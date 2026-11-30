@@ -258,7 +258,7 @@ async function checkMainPath() {
     for (const artifact of artifacts) assert.ok(fs.statSync(path.join(storage, artifact.relativePath)).size > 0);
     // 不只检查存在音轨：逐个字幕时间窗抽取 PCM，确认对应位置确实有声音。
     const pcmPath = path.join(root, 'final.pcm');
-    await runFfmpeg(['-i', finalPath, '-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0', '-f', 's16le', '-ac', '1', '-ar', '8000', '-y', pcmPath]);
+    await runFfmpeg(['-i', finalPath, '-map', '0:a:0', '-f', 's16le', '-ac', '1', '-ar', '8000', '-y', pcmPath]);
     const pcm = fs.readFileSync(pcmPath);
     for (const cue of group.subtitleCues) {
       const from = Math.ceil((20 / 24 + cue.startUs / 1e6 + 0.05) * 8000);

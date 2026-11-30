@@ -92,7 +92,8 @@ export async function renderFinalEditSnapshot(input: {
   const narrationGainDb = normalizeNarrationGainDb(snapshot.group.narrationGainDb);
   const sourceNarrationSec = snapshot.group.narrationDurationUs / 1_000_000;
   const bodySec = sourceNarrationSec / narrationPlaybackRate;
-  const totalSec = FINAL_EDIT_INTRO_DURATION_US / 1_000_000 + bodySec;
+  const introSec = FINAL_EDIT_INTRO_DURATION_US / 1_000_000;
+  const totalSec = introSec + bodySec;
   const preset = snapshot.variant.outputPreset;
   const output = OUTPUT_PRESETS[preset];
   const jobRelativeDir = path.join('final-edits', 'jobs', input.jobId);
@@ -148,7 +149,7 @@ export async function renderFinalEditSnapshot(input: {
   }
 
   const filters: string[] = [];
-  filters.push(`[0:v]trim=duration=${(FINAL_EDIT_INTRO_DURATION_US / 1_000_000).toFixed(6)},setpts=PTS-STARTPTS,scale=${output.width}:${output.height},fps=24,format=yuv420p[intro]`);
+  filters.push(`[0:v]trim=duration=${introSec.toFixed(6)},setpts=PTS-STARTPTS,scale=${output.width}:${output.height},fps=24,format=yuv420p[intro]`);
   const bodyParts: string[] = [];
   let cursor = 0;
   const addGap = (frames: number) => {
@@ -180,8 +181,6 @@ export async function renderFinalEditSnapshot(input: {
     currentVideo = next;
   });
   const narrationTempo = Math.abs(narrationPlaybackRate - 1) < 1e-8 ? '' : `atempo=${narrationPlaybackRate.toFixed(4)},`;
-  // 不上 loudnorm:单遍动态模式会给音频流附加异常时间基准,下游 adelay
-  // 插入的片头静音会被吞掉,造成音画不同步(2026-08-12 实测复现)。
   filters.push(`[${narrationInput}:a]asetpts=PTS-STARTPTS,${audioCutFilter(snapshot.variant.timeline.audio?.narration)}${narrationTempo}aresample=48000,volume=${narrationGainDb.toFixed(1)}dB,atrim=duration=${bodySec.toFixed(6)},asetpts=PTS-STARTPTS[narration]`);
   if (snapshot.bgm && bgmInput != null) {
     const fadeInDuration = Math.min(Math.max(0, snapshot.bgm.fadeInSec), bodySec);
@@ -196,7 +195,10 @@ export async function renderFinalEditSnapshot(input: {
   } else {
     filters.push('[narration]anull[bodyaudio]');
   }
-  filters.push(`[bodyaudio]adelay=833.333|833.333,apad,atrim=duration=${totalSec.toFixed(6)},alimiter=limit=0.84[audio]`);
+  // 从正文分出同声道布局的静音段。显式拼接让 AAC 写满片头，避免 adelay 在多路导出时只留下时间戳空洞。
+  filters.push('[bodyaudio]asplit=2[introinput][bodymix]');
+  filters.push(`[introinput]volume=0,apad,atrim=duration=${introSec.toFixed(6)},asetpts=N/SR/TB[introsilence]`);
+  filters.push(`[introsilence][bodymix]concat=n=2:v=0:a=1,apad,atrim=duration=${totalSec.toFixed(6)},alimiter=limit=0.84[audio]`);
   const filterFile = path.join(jobDir, 'filter-complex.txt');
   fs.writeFileSync(filterFile, filters.join(';\n'));
   const tempVideo = path.join(jobDir, 'final.mp4.tmp');

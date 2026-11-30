@@ -23,7 +23,9 @@ await runFfmpeg(['-f', 'lavfi', '-i', 'sine=frequency=880:duration=2', '-ar', '4
 await runFfmpeg(['-f', 'lavfi', '-i', 'sine=frequency=220:duration=0.7', '-ar', '48000', '-ac', '1', '-c:a', 'pcm_s16le', '-y', bgm]);
 await sharp({ create: { width: 320, height: 240, channels: 3, background: '#446688' } }).png().toFile(cover);
 await sharp({ create: { width: 1080, height: 1440, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).png().toFile(path.join(storage, 'overlays', 'title.png'));
-await sharp({ create: { width: 1080, height: 1440, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).png().toFile(path.join(storage, 'overlays', 'subtitle-cue-1.png'));
+await sharp({ create: { width: 1080, height: 1440, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+  .composite([{ input: { create: { width: 32, height: 32, channels: 3, background: '#ff00ff' } }, left: 0, top: 0 }])
+  .png().toFile(path.join(storage, 'overlays', 'subtitle-cue-1.png'));
 const fingerprint = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');
 const bgmFingerprint = crypto.createHash('sha256').update(fs.readFileSync(bgm)).digest('hex');
 
@@ -78,9 +80,8 @@ const fastResult = await renderFinalEditSnapshot({
 });
 assert.ok(Math.abs(fastResult.durationSec - (1 + 20 / 24)) < 1 / 24 + 0.02, '2.0x 成片总时长必须按当前音轨的有效时长缩短');
 const decodeMonoPcm = async (videoPath: string, pcmPath: string): Promise<Int16Array> => {
-  // 裸 PCM 不携带时间戳；解码时显式按 MP4 PTS 补齐 intro 的静音间隙，
-  // 否则 adelay 产生的首包时长会被压掉，RMS 窗口会错误地从文件开头取样。
-  await runFfmpeg(['-i', videoPath, '-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0', '-f', 's16le', '-ac', '1', '-ar', '8000', '-y', pcmPath]);
+  // 直接检查 AAC 解码样本，按时间戳补静音会掩盖封面期间提前起声的问题。
+  await runFfmpeg(['-i', videoPath, '-map', '0:a:0', '-f', 's16le', '-ac', '1', '-ar', '8000', '-y', pcmPath]);
   const pcmBytes = fs.readFileSync(pcmPath);
   return new Int16Array(pcmBytes.buffer, pcmBytes.byteOffset, Math.floor(pcmBytes.byteLength / 2));
 };
@@ -93,10 +94,25 @@ const pcmRms = (samples: Int16Array, startSec: number, endSec: number): number =
 };
 const fastPcm = path.join(root, 'fast-narration.pcm');
 const samples = await decodeMonoPcm(path.join(storage, fastResult.videoRelativePath), fastPcm);
+const intro = snapshot.variant.timeline.introFrames / snapshot.variant.timeline.fps;
+const subtitlePixels = path.join(root, 'subtitle-boundary.rgb');
+await runFfmpeg(['-i', path.join(storage, result.videoRelativePath), '-vf',
+  `select='between(n,${snapshot.variant.timeline.introFrames - 1},${snapshot.variant.timeline.introFrames})',crop=8:8:8:8,scale=1:1`,
+  '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-y', subtitlePixels]);
+const pixels = fs.readFileSync(subtitlePixels);
+assert.equal(pixels.length, 6);
+assert.ok(pixels[1] > 50, '封面最后一帧应显示底图');
+assert.ok(pixels[3] > 230 && pixels[4] < 25 && pixels[5] > 230, '正文第一帧应显示首条字幕图层');
+for (const audio of [
+  samples,
+  await decodeMonoPcm(path.join(storage, result.videoRelativePath), path.join(root, 'mixed.pcm')),
+]) {
+  assert.ok(pcmRms(audio, 0, intro - 0.01) < 30, '20 帧封面必须包含真实静音采样');
+  assert.ok(pcmRms(audio, intro + 0.01, intro + 1 / 24) > 500, '第一句字幕出现时必须已有配音');
+}
 const earlyNarrationRms = pcmRms(samples, 1.1, 1.5);
-const lateNarrationRms = pcmRms(samples, 2.2, 2.6);
 assert.ok(earlyNarrationRms > 500, '2.0x 成片的前半段必须保留可听口播');
-assert.ok(lateNarrationRms < earlyNarrationRms * 0.2, '2.0x 成片口播必须在约一半时间后结束，不能只改变编辑器显示');
+assert.ok(Math.abs(samples.length / 8000 - (intro + 1)) < 0.025, '2.0x 成片解码出的音轨应包含完整片头和一秒口播');
 
 const quietFastResult = await renderFinalEditSnapshot({
   jobId: 'job-quiet-narration',
@@ -127,7 +143,6 @@ edited.variant.timeline.audio = { narration: [{ id: 'voice', startUs: 500_000, e
 const cutResult = await renderFinalEditSnapshot({ jobId: 'job-cut-speed', storageRoot: storage, snapshot: edited });
 const cutVideo = path.join(storage, cutResult.videoRelativePath);
 const cutSamples = await decodeMonoPcm(cutVideo, path.join(root, 'cut.pcm'));
-const intro = 20 / 24;
 assert.ok(pcmRms(cutSamples, intro + 0.1, intro + 0.35) < 30, '被裁掉的开头音频应静音');
 assert.ok(pcmRms(cutSamples, intro + 0.7, intro + 1.3) > 500, '保留音频可听');
 assert.ok(pcmRms(cutSamples, intro + 1.65, intro + 1.9) < 30, '被裁掉的末尾音频应静音');
