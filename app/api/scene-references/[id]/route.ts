@@ -1,7 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
+import { requireAccessContext } from '@/lib/media-core/access-context';
+import { assertSceneReferenceProjectWrite, ResourceAccessError } from '@/lib/team-service/resource-scopes';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
+
+function sceneReferenceWriteError(error: unknown) {
+  if (error instanceof ResourceAccessError) {
+    return NextResponse.json({ error: error.message }, { status: error.status });
+  }
+  return NextResponse.json({ error: String(error) }, { status: 500 });
+}
 
 async function __teamRoutePATCH(
   request: NextRequest,
@@ -10,10 +19,8 @@ async function __teamRoutePATCH(
   try {
     const { id } = await params;
     const db = getDb();
+    assertSceneReferenceProjectWrite(db, requireAccessContext(), id);
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;
-
-    const ref = db.prepare(`SELECT * FROM scene_references WHERE id = ?`).get(id);
-    if (!ref) return NextResponse.json({ error: '场景参考图不存在' }, { status: 404 });
 
     if (body.status === 'archived') {
       db.prepare(`UPDATE scene_references SET status = 'archived' WHERE id = ?`).run(id);
@@ -27,7 +34,7 @@ async function __teamRoutePATCH(
 
     return NextResponse.json({ success: true });
   } catch (err) {
-    return NextResponse.json({ error: String(err) }, { status: 500 });
+    return sceneReferenceWriteError(err);
   }
 }
 
@@ -38,10 +45,11 @@ async function __teamRouteDELETE(
   try {
     const { id } = await params;
     const db = getDb();
+    assertSceneReferenceProjectWrite(db, requireAccessContext(), id);
     db.prepare(`DELETE FROM scene_references WHERE id = ?`).run(id);
     return NextResponse.json({ success: true });
   } catch (err) {
-    return NextResponse.json({ error: String(err) }, { status: 500 });
+    return sceneReferenceWriteError(err);
   }
 }
 export const PATCH = withTeamRoute('/api/scene-references/[id]', 'PATCH', __teamRoutePATCH);

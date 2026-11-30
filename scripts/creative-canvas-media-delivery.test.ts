@@ -192,6 +192,7 @@ try {
       await kling4Adapter.submit(request);
       assert.deepEqual(deliveredKling4Frames, inputs.map(() => [720, 960]));
       assert.equal(kling4Body.resolution, resolution);
+      assert.equal(String(kling4Body.prompt).includes('1242×1656'), resolution === '1080p');
       assert.equal(kling4Body.size, undefined);
       assert.equal(kling4Body.aspect_ratio, undefined);
       assert.deepEqual(kling4Body.images, [inputs[0].deliveryRef]);
@@ -258,7 +259,7 @@ try {
   const referenceImage = fixtures[0];
   const referenceImagePath = path.join(root, referenceImage.name);
   const largeKling4Reference = context(kling4, referenceImagePath, referenceImage.bytes, referenceImage.mime);
-  largeKling4Reference.parameters = { ...reference.parameters, resolution: '1080p' };
+  largeKling4Reference.parameters = { ...reference.parameters, resolution: '1080p', aspectRatio: '3:4' };
   const kling4CosAdapter = createCompanyCanvasAdapter({
     db, deliverer: createDefaultCanvasDeliverer(),
     fetchImpl: async (_input, init) => {
@@ -275,6 +276,7 @@ try {
   assert.deepEqual(fs.readFileSync(referenceImagePath), referenceImage.bytes);
   assert.deepEqual(uploadCopies(), []);
   await kling4CosAdapter.submit(largeKling4Reference);
+  assert.match(String(kling4Body.prompt), /1242×1656/);
   assert.equal(kling4Body.resolution, '1080p');
   assert.deepEqual(kling4Body.image_urls, [largeKling4Reference.inputs[0].deliveryRef]);
 

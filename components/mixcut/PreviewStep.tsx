@@ -140,6 +140,8 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const layoutCommandAbortRef = useRef<AbortController | null>(null);
   const layoutCommandGenerationRef = useRef(0);
   const [layoutCommandPending, setLayoutCommandPending] = useState(false);
+  const [statusErrorOpen, setStatusErrorOpen] = useState(false);
+  const statusErrorWrapRef = useRef<HTMLDivElement>(null);
   const autoLayoutDraftRef = useRef<{
     key: string;
     candidatePayload: { autoGroupId: string; stickers: PackagingStickerInstance[] };
@@ -193,6 +195,23 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+  useEffect(() => {
+    if (!statusErrorOpen) return;
+    const closeOnOutside = (event: MouseEvent) => {
+      if (statusErrorWrapRef.current && !statusErrorWrapRef.current.contains(event.target as Node)) {
+        setStatusErrorOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setStatusErrorOpen(false);
+    };
+    window.addEventListener('mousedown', closeOnOutside);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      window.removeEventListener('mousedown', closeOnOutside);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [statusErrorOpen]);
 
   const publishGroup = (next: FinalEditGroupView) => {
     groupRef.current = next;
@@ -382,8 +401,30 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     layoutRevalidateRef.current = { key, generation };
     const expectedRevision = currentGroup.revision;
     const expectedPackaging = currentGroup.packaging;
+    const presetSize = OUTPUT_PRESETS[selected.outputPreset];
+    const alreadyResolvedForVariant = expectedPackaging.layoutResolution?.status === 'resolved'
+      && expectedPackaging.layoutResolution.outputWidth === presetSize.width
+      && expectedPackaging.layoutResolution.outputHeight === presetSize.height;
     const controller = new AbortController();
-    setMessage('正在更新自动布局…');
+    let shownPending = false;
+    let pendingMessageTimer: number | null = null;
+    if (!alreadyResolvedForVariant) {
+      shownPending = true;
+      setMessage('正在更新自动布局…');
+    } else {
+      pendingMessageTimer = window.setTimeout(() => {
+        if (!controller.signal.aborted && layoutRevalidateRef.current.generation === generation) {
+          shownPending = true;
+          setMessage('正在更新自动布局…');
+        }
+      }, 300);
+    }
+    const clearPendingTimer = () => {
+      if (pendingMessageTimer !== null) {
+        window.clearTimeout(pendingMessageTimer);
+        pendingMessageTimer = null;
+      }
+    };
     void (async () => {
       try {
         const result = await responseBody<{ status: string; view?: FinalEditGroupView; message?: string }>(await fetch(`/api/final-edit-groups/${currentGroup.id}/packaging-layout`, {
@@ -392,21 +433,32 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
           signal: controller.signal,
           body: JSON.stringify({ operation: 'revalidate', expectedRevision, expectedPackaging, variantId: previewVariantId }),
         }));
+        clearPendingTimer();
         if (controller.signal.aborted || layoutRevalidateRef.current.generation !== generation) return;
         if (result.status === 'resolved' && result.view && groupRef.current.revision === expectedRevision) {
-          publishGroupRef.current(result.view);
-          setMessage('自动布局已更新');
+          const nextResolution = result.view.packaging.layoutResolution;
+          const changed = !alreadyResolvedForVariant
+            || nextResolution?.inputHash !== expectedPackaging.layoutResolution?.inputHash
+            || nextResolution?.geometryManifestHash !== expectedPackaging.layoutResolution?.geometryManifestHash;
+          if (changed) {
+            publishGroupRef.current(result.view);
+            setMessage('自动布局已更新');
+          } else if (shownPending) {
+            setMessage('');
+          }
         } else if (result.status !== 'resolved') {
           layoutRevalidateRef.current.key = '';
           setMessage(result.message || '自动布局未完成，请调整后重试');
         }
       } catch (error) {
+        clearPendingTimer();
         if (layoutRevalidateRef.current.generation !== generation || controller.signal.aborted) return;
         layoutRevalidateRef.current.key = '';
         setMessage(`自动布局更新失败：${error instanceof Error ? error.message : String(error)}`);
       }
     })();
     return () => {
+      clearPendingTimer();
       controller.abort();
       if (layoutRevalidateRef.current.generation === generation) layoutRevalidateRef.current.key = '';
     };
@@ -1437,7 +1489,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                     </span>
                     <span className={styles.repInfo}>
                       <span className={styles.repN}>{materialName(asset)}</span>
-                      <span className={styles.repM}>{(asset.durationUs / 1_000_000).toFixed(1)}s · {asset.source === 'external' ? '外部导入' : '模块 4'} · {asset.analysisStatus === 'succeeded' ? '已分析' : asset.analysisStatus === 'failed' ? '分析失败' : '待分析'}</span>
+                      <span className={styles.repM}>{(asset.durationUs / 1_000_000).toFixed(1)}s · {asset.source === 'external' ? '外部导入' : '第 4 步视频'} · {asset.analysisStatus === 'succeeded' ? '已分析' : asset.analysisStatus === 'failed' ? '分析失败' : '待分析'}</span>
                     </span>
                     {materialSelected
                       ? <span className={`${styles.chip} ${styles.chipBlue}`}><Icon name="check" size={10} />已选</span>
@@ -1489,7 +1541,46 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
             <span className={`${styles.chip} ${styles.chipBlue}`}>匹配：{selectedMatchReasonLabel} · {selectedMatchReason.score.toFixed(2)}</span>
           )}
           <span className={styles.spacer} />
-          <span className={styles.flowHint} aria-live="polite">{layoutCommandPending ? '正在计算自动布局…' : busy ? '正在保存…' : message}</span>
+          {(() => {
+            const statusText = (layoutCommandPending ? '正在计算自动布局…' : busy ? '正在保存…' : message).replace(/\s+/g, ' ').trim();
+            const isError = !layoutCommandPending && !busy && /(失败|未完成|不足|缺失|冲突|无效|错误|超时)/.test(statusText);
+            if (!statusText) return null;
+            if (!isError) {
+              return (
+                <span className={styles.flowHint} title={statusText} aria-live="polite">{statusText}</span>
+              );
+            }
+            const shortLabel = statusText.startsWith('自动布局')
+              ? '自动布局异常'
+              : statusText.startsWith('保存失败')
+                ? '保存失败'
+                : '操作异常';
+            return (
+              <div ref={statusErrorWrapRef} className={styles.statusErrorWrap}>
+                <button
+                  type="button"
+                  className={`${styles.chip} ${styles.statusErrorTrigger}`}
+                  aria-expanded={statusErrorOpen}
+                  aria-haspopup="dialog"
+                  title="点击展开或收起报错详情"
+                  onClick={() => setStatusErrorOpen((open) => !open)}
+                >
+                  <Icon name="alert" size={12} />
+                  <span>{shortLabel}</span>
+                  <span className={styles.statusErrorToggle}>{statusErrorOpen ? '收起' : '详情'}</span>
+                </button>
+                {statusErrorOpen && (
+                  <div className={styles.statusErrorPopover} role="alert">
+                    <div className={styles.statusErrorPopoverHead}>
+                      <strong>{shortLabel}</strong>
+                      <button type="button" className={styles.statusErrorClose} onClick={() => setStatusErrorOpen(false)}>收起</button>
+                    </div>
+                    <p className={styles.statusErrorPopoverBody}>{statusText}</p>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           {layoutCommandPending && <button type="button" className={`${styles.btn} ${styles.small}`} onClick={cancelLayoutCommand}>取消自动布局</button>}
           {group.variants.length > 1 && (
             <select aria-label="选择成片草稿" value={variant.id} onChange={(event) => { setSelectedVariantId(event.target.value); clearHistory(); setSelectedCueId(''); setSelectedClipId(''); setSelectedMaterialKey(''); setPreviewMaterialKey(''); setPreviewMode('output'); setTrimClip(null); setPlayheadSec(0); }}>

@@ -144,14 +144,31 @@ async function finishJob(
   );
 }
 
-const inflight = new Map<string, Promise<string>>();
+interface BrowserPreviewGlobalState {
+  inflight: Map<string, Promise<string>>;
+  probeCache: Map<string, { identity: string; probe: VideoMediaProbe }>;
+  activeProbes: number;
+  probeWaiters: Array<() => void>;
+}
+const BROWSER_PREVIEW_STATE_KEY = Symbol.for('creative-studio.video-browser-preview-state');
+function browserPreviewState(): BrowserPreviewGlobalState {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (!globals[BROWSER_PREVIEW_STATE_KEY]) {
+    globals[BROWSER_PREVIEW_STATE_KEY] = {
+      inflight: new Map(),
+      probeCache: new Map(),
+      activeProbes: 0,
+      probeWaiters: [],
+    } satisfies BrowserPreviewGlobalState;
+  }
+  return globals[BROWSER_PREVIEW_STATE_KEY] as BrowserPreviewGlobalState;
+}
+const inflight = browserPreviewState().inflight;
 // Format inspection is light I/O, independent of production/transcoding capacity.
 // Bound cold probes separately; repeated Range requests reuse metadata until the file changes.
 const PROBE_CONCURRENCY = 2;
 const PROBE_CACHE_LIMIT = 256;
-let activeProbes = 0;
-const probeWaiters: Array<() => void> = [];
-const probeCache = new Map<string, { identity: string; probe: VideoMediaProbe }>();
+const probeCache = browserPreviewState().probeCache;
 
 function sourceIdentity(videoPath: string): string {
   const stat = fs.statSync(videoPath);
@@ -167,10 +184,11 @@ async function probePreviewSource(videoPath: string): Promise<VideoMediaProbe> {
     return cached.probe;
   }
   probeCache.delete(videoPath);
+  const state = browserPreviewState();
   await new Promise<void>((resolve) => {
-    const acquire = () => { activeProbes += 1; resolve(); };
-    if (activeProbes < PROBE_CONCURRENCY) acquire();
-    else probeWaiters.push(acquire);
+    const acquire = () => { state.activeProbes += 1; resolve(); };
+    if (state.activeProbes < PROBE_CONCURRENCY) acquire();
+    else state.probeWaiters.push(acquire);
   });
   try {
     const probe = await probeVideoMedia(videoPath);
@@ -180,8 +198,8 @@ async function probePreviewSource(videoPath: string): Promise<VideoMediaProbe> {
     }
     return probe;
   } finally {
-    activeProbes -= 1;
-    probeWaiters.shift()?.();
+    state.activeProbes -= 1;
+    state.probeWaiters.shift()?.();
   }
 }
 

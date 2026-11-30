@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict';
 import {
   SCENE_VIEW_MODES,
+  buildDefaultSceneReferenceName,
   canMarkShotAvailable,
   canRegenerateShot,
   canRetryShot,
@@ -36,6 +37,12 @@ assert.deepEqual([...SCENE_VIEW_MODES], ['compare', 'grid']);
 assert.equal(isSceneViewMode('compare'), true);
 assert.equal(isSceneViewMode('grid'), true);
 assert.equal(isSceneViewMode('list'), false, '只有对照与网格两种视图');
+
+// 场景参考图沿用提示词场景名，按活跃名称取第一个可用序号。
+const bedroomPrompt = '保留产品，让卧室温馨舒适。';
+assert.equal(buildDefaultSceneReferenceName(bedroomPrompt, []), '卧室场景 1');
+assert.equal(buildDefaultSceneReferenceName('保留产品并调整光线。', []), '场景参考 1');
+assert.equal(buildDefaultSceneReferenceName(bedroomPrompt, [' 卧室场景 1 ', '卧室场景 3', '场景参考 2']), '卧室场景 2');
 
 // ── 点选顺序 = 镜头顺序；再点一次取消 ──
 let picks: string[] = [];

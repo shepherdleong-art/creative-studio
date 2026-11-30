@@ -48,15 +48,31 @@ export function packagingPreviewResources(config: FinalEditPackagingConfig, reso
     fontRoot: userFontDir(), baseHref: `/api/packaging/templates/${encodeURIComponent(config.template)}/` };
 }
 
+const FROZEN_DIGEST_CACHE_KEY = Symbol.for('creative-studio.packaging-frozen-digests');
+function frozenDigestCache(): Map<string, string> {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (!globals[FROZEN_DIGEST_CACHE_KEY]) globals[FROZEN_DIGEST_CACHE_KEY] = new Map();
+  return globals[FROZEN_DIGEST_CACHE_KEY] as Map<string, string>;
+}
+
 function verifiedBytes(root: string, files: Record<string, string>, relative: string): Buffer {
   const expected = files[relative];
   if (!expected) throw new PackagingError('layout_resource_missing', '自动布局资源不存在', 404);
   const file = path.join(root, relative);
   if (!fs.existsSync(file)) throw new PackagingError('layout_resource_missing', '自动布局资源已缺失', 409);
+  const stat = fs.statSync(file);
+  const cacheKey = JSON.stringify([path.resolve(file), stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+  const cache = frozenDigestCache();
   const bytes = fs.readFileSync(file);
-  if (createHash('sha256').update(bytes).digest('hex') !== expected) {
+  if (cache.get(cacheKey) === expected && bytes.length === stat.size) {
+    return bytes;
+  }
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== expected) {
     throw new PackagingError('layout_resource_mismatch', '自动布局资源已变化，请重新完成布局', 409);
   }
+  cache.set(cacheKey, actual);
+  if (cache.size > 1024) cache.delete(cache.keys().next().value!);
   return bytes;
 }
 

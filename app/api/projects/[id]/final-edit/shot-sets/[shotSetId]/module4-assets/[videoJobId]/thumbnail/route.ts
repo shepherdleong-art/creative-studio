@@ -25,12 +25,17 @@ async function __teamRouteGET(
   try {
     const storageRoot = path.join(dataRoot(), 'storage');
     const absolutePath = resolveStoragePath(storageRoot, row.localVideoPath, { allowAbsolute: true });
-    if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
-      return NextResponse.json({ error: 'asset_missing', message: '视频文件已丢失，请返回模块 4 重新生成' }, { status: 404 });
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(absolutePath);
+    } catch {
+      return NextResponse.json({ error: 'asset_missing', message: '视频文件已丢失，请返回第 4 步重新生成视频' }, { status: 404 });
+    }
+    if (!stat.isFile()) {
+      return NextResponse.json({ error: 'asset_missing', message: '视频文件已丢失，请返回第 4 步重新生成视频' }, { status: 404 });
     }
     const media = await probeVideoMedia(absolutePath);
     const frameUs = Math.max(0, Math.min(1_000_000, Math.floor(media.durationUs * 0.1)));
-    const stat = fs.statSync(absolutePath);
     const scopeHash = crypto.createHash('sha256').update(`${projectId}:${shotSetId}:${videoJobId}`).digest('hex');
     const frame = await materializeVideoFrame({
       storageRoot,

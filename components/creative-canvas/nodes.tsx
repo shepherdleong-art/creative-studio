@@ -9,6 +9,7 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { Handle, NodeResizeControl, Position, ResizeControlVariant, useOnViewportChange, type NodeProps } from '@xyflow/react';
 import { CANVAS_DRAFT_FINAL_HANDLE, resolveCanvasMentions } from '@/lib/creative-canvas/graph';
 import { normalizeCanvasParameterValue } from '@/lib/creative-canvas/capabilities';
+import { kling4CanvasAspectRatio, QINIU_KLING_4_PROVIDER_ID, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
 import {
   filterMentionCandidates,
   findActiveMentionQuery,
@@ -817,6 +818,8 @@ export const GenerationNode = memo(function GenerationNode({
     ? ['text-to-video', 'image-to-video']
     : ['text-to-image', 'image-to-image']);
   const currentMode = (data.generationMode ?? modeOptions[0]) as CanvasGenerationMode;
+  const kling4Portrait = capability?.key.split(':provider:')[0] === QINIU_KLING_4_PROVIDER_ID
+    && kling4CanvasAspectRatio(currentMode, data.parameters ?? {}) === '3:4';
   const modeHint = capability?.modeHints?.[currentMode] ?? REFERENCE_MODE_HINTS[currentMode];
 
   return (
@@ -970,7 +973,8 @@ export const GenerationNode = memo(function GenerationNode({
               .filter((parameter) => data.parameters?.generationStage !== 'final-from-draft' || ['resolution', ...(capability.providerKind === 'company' ? [] : ['outputFormat', 'watermark'])].includes(parameter.key))
               .filter((parameter) => !parameter.modes || parameter.modes.includes(currentMode))
               .map((parameter) => {
-                const options = canvasParameterOptions(
+                const fixedPortraitResolution = kling4Portrait && parameter.key === 'resolution';
+                const options = fixedPortraitResolution ? [QINIU_KLING_4_PORTRAIT.resolution] : canvasParameterOptions(
                   capability?.key,
                   parameter.key,
                   parameter.options,
@@ -988,7 +992,7 @@ export const GenerationNode = memo(function GenerationNode({
                 {parameter.type === 'enum' ? (
                   <select
                     className="nodrag sc-canvas-select flex-1"
-                    disabled={parameter.key === 'resolution' && ['draft', 'final-from-draft'].includes(String(data.parameters?.generationStage))}
+                    disabled={fixedPortraitResolution || (parameter.key === 'resolution' && ['draft', 'final-from-draft'].includes(String(data.parameters?.generationStage)))}
                     value={selectedValue}
                     aria-label={parameter.label}
                     onChange={(event) => controller.updateNodeData(id, {

@@ -117,12 +117,12 @@ export function MaterialStep({
           <h1 className={styles.stepTitle} id="mixcut-material-heading">确认本次混剪要用的素材</h1>
           <div className={styles.stepSub} style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
             当前分镜组的完成视频默认全部参与混剪，点卡片排除；点击“预览”查看视频。
-            <span className={styles.linked}>已与模块 4 联动，仅显示「{shotSetName || '当前分镜组'}」的真实成功视频</span>
+            <span className={styles.linked}>已自动同步第 4 步视频，仅显示「{shotSetName || '当前分镜组'}」的真实成功视频</span>
           </div>
         </div>
         <div className={styles.stepActions}>
           <button type="button" className={styles.btn} onClick={onRefresh} disabled={loading}>
-            <Icon name="retry" size={14} />{loading ? '同步中' : '同步模块 4'}
+            <Icon name="retry" size={14} />{loading ? '同步中' : '同步第 4 步视频'}
           </button>
           <button
             type="button"
@@ -177,7 +177,7 @@ export function MaterialStep({
             {materials.map((material) => {
               const selectable = material.status === 'ready';
               const excluded = selectable && !included.has(material.key);
-              const sourceLabel = material.source === 'module4' ? '模块 4' : '外部导入';
+              const sourceLabel = material.source === 'module4' ? '第 4 步视频' : '外部导入';
               const stateLabel = material.status === 'missing' ? '文件丢失' : material.status === 'failed' ? '导入失败' : excluded ? '已排除' : '将参与混剪';
               return (
                 <div
@@ -245,7 +245,7 @@ export function MaterialStep({
           <div className={styles.emptyState}>
             <Icon name="video" size={26} />
             <strong>当前组还没有可用视频</strong>
-            <span>请先返回模块 4 完成视频生成；其他分镜组的素材不会在这里兜底出现。</span>
+            <span>请先返回第 4 步生成视频；其他分镜组的素材不会在这里兜底出现。</span>
           </div>
         )}
 

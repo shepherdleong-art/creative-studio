@@ -156,25 +156,24 @@ async function __teamRoutePOST(
       sourceImageIds: shots.map((shot) => shot.sourceImageId),
       unifiedImage,
     });
-    const replay = findUnifiedJobRequestReplay(db, {
-      projectId: set.projectId,
-      requestKey,
-      requestHash,
-      expectedCount: shots.length,
-      creationSource,
-    });
-    if (replay) {
-      return NextResponse.json({
-        success: true,
-        jobCount: replay.length,
-        jobIds: replay,
-        replayed: true,
+    const result = db.transaction(() => {
+      const replay = findUnifiedJobRequestReplay(db, {
+        projectId: set.projectId,
+        requestKey,
+        requestHash,
+        expectedCount: shots.length,
+        creationSource,
       });
-    }
+      if (replay) return { jobIds: replay, replayed: true };
 
-    // ── Create one job per shot：同一请求写同一 createdAt、按分镜顺序写 creationIndex ──
-    const createdJobs: string[] = [];
-    db.transaction(() => {
+      const activeReference = db.prepare(
+        "SELECT 1 FROM scene_references WHERE id = ? AND projectId = ? AND status = 'active'",
+      ).get(sceneReferenceId, set.projectId);
+      if (!activeReference) return null;
+      if (access.kind === 'team') access.assertAccess('scene_reference', sceneReferenceId, 'read');
+
+      // 同一请求写同一 createdAt，按分镜顺序写 creationIndex。
+      const createdJobs: string[] = [];
       const batchCreatedAt = new Date().toISOString();
       const insertJob = db.prepare(`
         INSERT INTO jobs (
@@ -235,9 +234,13 @@ async function __teamRoutePOST(
         createdJobs.push(jobId);
       });
       db.prepare(`UPDATE shot_sets SET status = 'generating', sceneReferenceId = ? WHERE id = ?`).run(sceneReferenceId, id);
+      return { jobIds: createdJobs, replayed: false };
     }).immediate();
 
-    return NextResponse.json({ success: true, jobCount: createdJobs.length, jobIds: createdJobs, replayed: false });
+    if (!result) {
+      return NextResponse.json({ error: '这张场景参考图已取消，请重新选择' }, { status: 409 });
+    }
+    return NextResponse.json({ success: true, jobCount: result.jobIds.length, ...result });
   } catch (err) {
     if (err instanceof UnifiedJobRequestConflictError) {
       return NextResponse.json({ error: err.message }, { status: 409 });

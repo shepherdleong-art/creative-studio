@@ -197,6 +197,54 @@ try {
   registerInheritedScope(db, {
     resourceType: 'scene_reference', resourceId: 'scene-a', parent: { resourceType: 'project', resourceId: 'project-a' },
   });
+  db.prepare("INSERT INTO shot_sets (id, projectId, name, sceneReferenceId) VALUES ('set-a', 'project-a', '分镜组', 'scene-a')").run();
+  registerInheritedScope(db, {
+    resourceType: 'shot_set', resourceId: 'set-a', parent: { resourceType: 'project', resourceId: 'project-a' },
+  });
+
+  const outsider = await service.createUser(admin, { employeeId: '0002', displayName: '其他员工', role: 'employee' });
+  const outsiderLogin = await service.login({ employeeId: '0002', password: outsider.credential });
+  await service.changeOwnPassword(outsiderLogin.principal, outsider.credential, 'outsider-lifecycle-password');
+  const outsiderSession = await service.login({ employeeId: '0002', password: 'outsider-lifecycle-password' });
+  const outsiderCookie = sessionCookie(outsiderSession.token).split(';', 1)[0];
+  const sceneUrl = 'https://studio.example.test/api/scene-references/scene-a';
+  const sceneParams = { params: Promise.resolve({ id: 'scene-a' }) };
+  const patchScene = (cookie: string) =>
+    sceneReferenceRoute.PATCH(request('PATCH', sceneUrl, cookie, { status: 'archived' }), sceneParams);
+  const deleteScene = (cookie: string) =>
+    sceneReferenceRoute.DELETE(request('DELETE', sceneUrl, cookie), sceneParams);
+  for (const mutateScene of [patchScene, deleteScene]) {
+    const denied = await mutateScene(outsiderCookie);
+    assert.ok([403, 404].includes(denied.status), '其他项目的员工不能修改场景参考图');
+  }
+
+  // 项目已不可用而参考图作用域仍活跃时，项目所有者也不能再修改参考图。
+  db.prepare("UPDATE team_resource_scopes SET deletedAt = datetime('now'), deletedBy = ? WHERE resourceType = 'project' AND resourceId = 'project-a'").run(employee.userId);
+  for (const mutateScene of [patchScene, deleteScene]) {
+    const denied = await mutateScene(employeeCookie);
+    assert.equal(denied.status, 404, '所属项目不可用时拒绝修改场景参考图');
+  }
+  db.prepare("UPDATE team_resource_scopes SET deletedAt = NULL, deletedBy = NULL WHERE resourceType = 'project' AND resourceId = 'project-a'").run();
+
+  const archived = await patchScene(employeeCookie);
+  assert.equal(archived.status, 200, await archived.clone().text());
+  const refsAfterArchive = await sceneReferenceListRoute.GET(
+    request('GET', 'https://studio.example.test/api/projects/project-a/scene-references', employeeCookie),
+    { params: Promise.resolve({ id: 'project-a' }) },
+  );
+  const [archivedRef] = await refsAfterArchive.json() as Array<{ id: string; status: string }>;
+  assert.equal(archivedRef.id, 'scene-a');
+  assert.equal(archivedRef.status, 'archived');
+
+  const linkedSet = await shotSetRoute.GET(
+    request('GET', 'https://studio.example.test/api/shot-sets/set-a', employeeCookie),
+    { params: Promise.resolve({ id: 'set-a' }) },
+  );
+  assert.equal(linkedSet.status, 200, await linkedSet.clone().text());
+  const linkedSetBody = await linkedSet.json() as { sceneReferenceId?: string; sceneRefName?: string };
+  assert.equal(linkedSetBody.sceneReferenceId, 'scene-a');
+  assert.equal(linkedSetBody.sceneRefName, '场景');
+
   const sceneDeleted = await sceneReferenceRoute.DELETE(
     request('DELETE', 'https://studio.example.test/api/scene-references/scene-a', employeeCookie),
     { params: Promise.resolve({ id: 'scene-a' }) },
@@ -210,10 +258,6 @@ try {
   );
   assert.deepEqual(await scenes.json(), [], '已软删场景参考图不得出现在列表');
 
-  db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES ('set-a', 'project-a', '分镜组')").run();
-  registerInheritedScope(db, {
-    resourceType: 'shot_set', resourceId: 'set-a', parent: { resourceType: 'project', resourceId: 'project-a' },
-  });
   const setDeleted = await shotSetRoute.DELETE(
     request('DELETE', 'https://studio.example.test/api/shot-sets/set-a', employeeCookie),
     { params: Promise.resolve({ id: 'set-a' }) },

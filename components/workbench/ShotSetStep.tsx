@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Segmented, Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
+import type { ToastNotify } from '@/components/ui/Toast';
+import ImagePickerGrid, { type ImagePickerItem } from '@/components/ImagePickerGrid';
 import HoverZoomImage from '@/components/HoverZoomImage';
 import ImagePreview from '@/components/media/ImagePreview';
 import { MAX_SHOTS_PER_SET } from '@/lib/shot-set-domain';
@@ -38,6 +40,14 @@ import { StepEmpty } from './StepEmpty';
 import UploadDrop from './UploadDrop';
 import s from './workbench.module.css';
 import type { WorkbenchImage, WorkbenchProvider } from './types';
+import type { WorkbenchTabId } from './WorkbenchStepNav';
+
+export interface ShotSetSceneGeneration {
+  sceneReferenceId: string;
+  prompt: string;
+  providerId?: string;
+  requestKey: string;
+}
 
 interface ShotCandidate {
   shotId: string;
@@ -148,8 +158,14 @@ export default function ShotSetStep({
   images,
   sceneReferences,
   jobs,
+  defaultShotPrompt,
+  defaultProviderId,
   onUploaded,
   onApplyScene,
+  onGenerate,
+  onRefreshProgress,
+  onNotify,
+  onGoStep,
   onShotChanged,
   onDeleteAsset,
 }: {
@@ -159,8 +175,14 @@ export default function ShotSetStep({
   images: WorkbenchImage[];
   sceneReferences: SceneReferenceRecord[];
   jobs: Array<{ id: string; status: string; outputImageId?: string }>;
+  defaultShotPrompt: string;
+  defaultProviderId: string;
   onUploaded: () => void | Promise<void>;
   onApplyScene: (shotSetId: string) => void;
+  onGenerate: (setId: string, generation: ShotSetSceneGeneration) => Promise<{ jobCount: number; queueRunning: boolean }>;
+  onRefreshProgress: () => Promise<void>;
+  onNotify: ToastNotify;
+  onGoStep: (step: WorkbenchTabId) => void;
   onShotChanged: () => void | Promise<void>;
   onDeleteAsset: (assetId: string) => void | Promise<void>;
 }) {
@@ -181,6 +203,7 @@ export default function ShotSetStep({
   const [redoReferenceIds, setRedoReferenceIds] = useState<string[] | null>(null);
   const [referencePickerOpen, setReferencePickerOpen] = useState(false);
   const [redoing, setRedoing] = useState(false);
+  const [markingShots, setMarkingShots] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ShotSet | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -301,6 +324,13 @@ export default function ShotSetStep({
   const activeSet = sets.find((set) => set.id === activeSetId) ?? null;
   const currentShot = shots[clampIndex(shotIndex, shots.length)] as Shot | undefined;
   const currentIndex = shots.length > 0 ? clampIndex(shotIndex, shots.length) : 0;
+  const markableShots = shots.filter((shot) => {
+    const url = resolveShotVersion(shot).imageUrl || shot.generatedImageUrl;
+    return canMarkShotAvailable(resolveShotResultState(shot.jobStatus, Boolean(url)));
+  });
+  const unmarkedAvailableShots = markableShots.filter((shot) => shot.reviewMark !== 'available');
+  const hasGeneratedShots = (activeSet?.generatedCount ?? 0) > 0 || markableShots.length > 0;
+  const reapplyingScene = Boolean(activeSet?.sceneReferenceId) && hasGeneratedShots;
   const selectedReferenceIds = [...new Set(redoReferenceIds ?? parseRedoReferenceIds(currentShot?.referenceImageIds))]
     .filter((id) => id !== currentShot?.sourceImageId);
   const referenceCandidates = (() => {
@@ -402,15 +432,80 @@ export default function ShotSetStep({
     void selectVersion(target.imageAssetId);
   };
 
-  const markShot = async (mark: string) => {
-    if (!activeSetId || !currentShot || !canMark) return;
-    await fetch(`/api/shot-sets/${activeSetId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ shotId: currentShot.id, reviewMark: mark }),
-    });
-    await loadShots(activeSetId, true);
-    await loadSets(true);
+  const markShots = async (shotIds: string[], reviewMark: string, bulk = false) => {
+    if (!activeSetId || markingShots || shotIds.length === 0) return;
+    setMarkingShots(true);
+    const results = await Promise.allSettled(shotIds.map(async (shotId) => {
+      const response = await fetch(`/api/shot-sets/${activeSetId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shotId, reviewMark }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.message || body.error || `标记失败（${response.status}）`);
+      }
+    }));
+    await Promise.all([loadShots(activeSetId, true), loadSets(true)]);
+    setMarkingShots(false);
+
+    const failed = results.filter((result) => result.status === 'rejected');
+    if (bulk) {
+      const message = `已将 ${results.length - failed.length} 张分镜标为可用`;
+      onNotify(failed.length > 0 ? `${message}，${failed.length} 张标记失败` : message, failed.length > 0 ? 'warn' : 'ok');
+    } else if (failed.length > 0) {
+      const reason = failed[0].reason;
+      onNotify(reason instanceof Error ? reason.message : '标记失败', 'fail');
+    }
+  };
+
+  const markShot = (mark: string) => {
+    if (currentShot && canMark) void markShots([currentShot.id], mark);
+  };
+
+  const handleSetsCreated = async (created: CreatedShotSetItem[], createError?: string) => {
+    if (created.length === 0) return;
+    const firstSetId = created[0].setId;
+    try {
+      const toGenerate = created.filter((item): item is { setId: string; generation: ShotSetSceneGeneration } => Boolean(item.generation));
+      if (toGenerate.length === 0) return;
+
+      if (created.length === 1) {
+        const { jobCount, queueRunning } = await onGenerate(toGenerate[0].setId, toGenerate[0].generation);
+        if (queueRunning) onNotify(`已创建分镜组并开始生成 ${jobCount} 张分镜`, 'ok');
+        else onNotify(`分镜组已创建，${jobCount} 张分镜等待队列启动`, 'warn');
+        return;
+      }
+
+      let totalJobs = 0;
+      let anyQueueRunning = false;
+      let failedCount = 0;
+      let firstError = '';
+      for (const item of toGenerate) {
+        try {
+          const { jobCount, queueRunning } = await onGenerate(item.setId, item.generation);
+          totalJobs += jobCount;
+          if (queueRunning) anyQueueRunning = true;
+        } catch (cause) {
+          failedCount += 1;
+          if (!firstError) firstError = cause instanceof Error ? cause.message : String(cause);
+        }
+      }
+      if (failedCount > 0) {
+        onNotify(`已创建 ${created.length} 组分镜，其中 ${failedCount} 组生成提交失败：${firstError}`, 'fail');
+      } else if (anyQueueRunning) {
+        onNotify(`已创建 ${created.length} 组分镜并开始生成共 ${totalJobs} 张分镜`, 'ok');
+      } else {
+        onNotify(`已创建 ${created.length} 组分镜，共 ${totalJobs} 张分镜等待队列启动`, 'warn');
+      }
+    } catch (cause) {
+      onNotify(`分镜组已创建，生成提交失败：${cause instanceof Error ? cause.message : String(cause)}`, 'fail');
+    } finally {
+      await Promise.all([loadSets(true), loadShots(firstSetId, true), onRefreshProgress()]);
+      selectSet(firstSetId);
+      setCreateOpen(false);
+      if (createError) onNotify(`已创建 ${created.length} 组，后续分镜组创建失败：${createError}`, 'fail');
+    }
   };
 
   /** 重做的唯一提交口：新建一个任务（会多出一版，旧版保留）。 */
@@ -458,10 +553,6 @@ export default function ShotSetStep({
     } finally {
       setRedoing(false);
     }
-  };
-
-  const redoShot = async () => {
-    await submitRedo();
   };
 
   const retryShot = async () => {
@@ -512,7 +603,7 @@ export default function ShotSetStep({
         next.delete(deleteTarget.id);
         return next;
       });
-      await loadSets(true);
+      await Promise.all([loadSets(true), onRefreshProgress()]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '删除失败');
     } finally {
@@ -521,9 +612,115 @@ export default function ShotSetStep({
   };
 
   const groupCounts = (set: ShotSet) => `${set.shotCount} 张 · ${set.generatedCount} 已生成 · ${set.approvedCount} 可用`;
+  const sceneReferenceItems = useMemo(
+    () => sceneReferences.map((ref) => ({
+      id: ref.id,
+      label: ref.name,
+      filename: ref.imageFilename,
+      imageUrl: images.find((image) => image.id === ref.imageAssetId)?.imageUrl,
+    })),
+    [sceneReferences, images],
+  );
+  const handleShotSourceUploaded = async () => {
+    await onUploaded();
+    await loadSets(true);
+  };
+  const showOnboarding = !loading && !activeSet;
 
   return (
     <div className={`${s.page} ${s.storyboardPage}`} data-testid="workbench-storyboard" data-view={view} data-empty={activeSet ? 'false' : 'true'}>
+      {showOnboarding ? (
+        <StepFrame
+          left={<>
+            <div className={s.onboardingLeftSection}>
+              <PaneHead action={
+                <Tag tone={shotSourceImages.length > 0 ? 'ok' : 'idle'}>
+                  <span className="tnum">{shotSourceImages.length} 张</span>
+                </Tag>
+              }>1. 原始分镜图</PaneHead>
+              {shotSourceImages.length > 0 ? (
+                <>
+                  <div className={s.onboardingAssetGrid}>
+                    {shotSourceImages.map((asset) => (
+                      <div key={asset.id} className={s.onboardingAssetTile}>
+                        {asset.imageUrl
+                          ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
+                          : <span className={s.pickEmpty}><Icon name="image" size={14} /></span>}
+                        <button
+                          type="button"
+                          className={s.pickDelete}
+                          aria-label={`删除 ${asset.filename}`}
+                          title="从素材里删掉这张"
+                          onClick={() => void onDeleteAsset(asset.id)}
+                        ><Icon name="close" size={11} /></button>
+                      </div>
+                    ))}
+                  </div>
+                  <UploadDrop
+                    projectId={projectId}
+                    usage="shot_source"
+                    label="上传原始分镜图"
+                    hint="继续补传，可多选"
+                    maxFiles={MAX_SHOTS_PER_SET}
+                    onUploaded={handleShotSourceUploaded}
+                  />
+                </>
+              ) : (
+                <UploadDrop
+                  projectId={projectId}
+                  usage="shot_source"
+                  label="上传原始分镜图"
+                  hint="拖入或点击，可多选"
+                  maxFiles={MAX_SHOTS_PER_SET}
+                  variant="accent"
+                  onUploaded={handleShotSourceUploaded}
+                />
+              )}
+            </div>
+
+            <hr className={s.onboardingDivider} />
+
+            <div className={`${s.onboardingLeftSection} ${shotSourceImages.length === 0 ? s.onboardingSectionMuted : ''}`}>
+              <PaneHead action={<Tag tone="idle"><span className="tnum">0</span></Tag>}>2. 分镜组</PaneHead>
+              <p className={s.note}>
+                {shotSourceImages.length > 0
+                  ? '在右侧按镜头顺序勾选图片并保存，即可创建第一个分镜组。'
+                  : '上传原始分镜图后解锁。'}
+              </p>
+            </div>
+          </>}
+          main={shotSourceImages.length === 0 ? (
+            <div className={s.onboardingHero} data-testid="step-empty">
+              <div className={s.onboardingHeroCard}>
+                <span className={s.onboardingStepPill}>第 1 步（共 2 步）</span>
+                <h2 className={s.onboardingHeroTitle}>先上传原始分镜图</h2>
+                <p className={s.onboardingHeroDesc}>
+                  分镜组需要从原始分镜图里挑选。把待换景的产品原图一次性拖进来（最多 {MAX_SHOTS_PER_SET} 张），上传后直接在这里排好镜头顺序建组。
+                </p>
+                <UploadDrop
+                  projectId={projectId}
+                  usage="shot_source"
+                  label="拖入图片到此处，或点击多选上传"
+                  hint={`支持 PNG / JPEG / WebP，一次最多 ${MAX_SHOTS_PER_SET} 张`}
+                  maxFiles={MAX_SHOTS_PER_SET}
+                  variant="hero"
+                  onUploaded={handleShotSourceUploaded}
+                />
+              </div>
+            </div>
+          ) : (
+            <InlineCreateShotSet
+              projectId={projectId}
+              assets={shotSourceImages}
+              sceneReferences={sceneReferenceItems}
+              defaultShotPrompt={defaultShotPrompt}
+              defaultProviderId={defaultProviderId}
+              onDeleteAsset={onDeleteAsset}
+              onCreated={handleSetsCreated}
+            />
+          )}
+        />
+      ) : (
       <StepFrame
         left={<>
           <PaneHead action={
@@ -555,7 +752,6 @@ export default function ShotSetStep({
                 ><Icon name="trash" size={12} /></button>
               </div>
             ))}
-            {!loading && sets.length === 0 ? <p className={s.note}>还没有分镜组。上传原始分镜图后按顺序选，再建组。</p> : null}
           </PaneList>
 
           {activeSet?.sceneReferenceId ? (
@@ -576,11 +772,11 @@ export default function ShotSetStep({
             label="上传原始分镜图"
             hint="拖入或点击，可多选"
             maxFiles={MAX_SHOTS_PER_SET}
-            onUploaded={async () => { await onUploaded(); await loadSets(true); }}
+            onUploaded={handleShotSourceUploaded}
           />
           <button type="button" className={`${s.drop} ${s.dropSolid}`} onClick={() => setCreateOpen(true)}>
             新建分镜组
-            <small>{`已传 ${shotSourceImages.length} 张原始分镜图`}</small>
+            <small className="tnum">{`已传 ${shotSourceImages.length} 张原始分镜图`}</small>
           </button>
         </>}
         main={<>
@@ -604,12 +800,7 @@ export default function ShotSetStep({
 
           {!activeSet ? (
             <div className={s.emptyWrap}>
-              <StepEmpty
-                title="还没有分镜组"
-                description={`先上传原始分镜图，再按顺序选 1 到 ${MAX_SHOTS_PER_SET} 张创建分镜组，配合场景参考图批量生成。`}
-                icon="film"
-                action={<UploadDrop projectId={projectId} usage="shot_source" label="上传原始分镜图" hint="支持多选" onUploaded={async () => { await onUploaded(); await loadSets(true); }} solid />}
-              />
+              <p className={s.note}>正在读取分镜…</p>
             </div>
           ) : !currentDetail && currentRead?.error ? (
             <div className={s.emptyWrap}><StepEmpty title="分镜组读取失败" description={currentRead.error} icon="logs"
@@ -712,7 +903,7 @@ export default function ShotSetStep({
                           <>
                             <Icon name="image" size={22} />
                             <b>还没有生成</b>
-                            <span>在右栏「生成分镜」里用场景参考图生成这一组。</span>
+                            <span>在右栏选择场景参考图并生成这一组。</span>
                           </>
                         ) : (
                           <><span className={s.spin} /><span>{SHOT_STATE_LABELS[shotState]}</span></>
@@ -808,28 +999,25 @@ export default function ShotSetStep({
                   type="button"
                   className="cap"
                   aria-pressed={currentShot.reviewMark === 'available'}
-                  disabled={!canMark}
+                  disabled={!canMark || markingShots}
                   title={canMark ? undefined : '没生成出来的分镜不能标可用'}
-                  onClick={() => void markShot('available')}
+                  onClick={() => markShot('available')}
                 ><Icon name="check" size={14} />可用</button>
                 <button
                   type="button"
                   className="cap"
                   aria-pressed={currentShot.reviewMark === 'rework'}
-                  disabled={!canMark}
-                  onClick={() => void markShot('rework')}
+                  disabled={!canMark || markingShots}
+                  onClick={() => markShot('rework')}
                 ><Icon name="retry" size={14} />待返工</button>
                 <button
                   type="button"
                   className="cap"
                   aria-pressed={currentShot.reviewMark === 'discard'}
-                  disabled={!canMark}
-                  onClick={() => void markShot('discard')}
+                  disabled={!canMark || markingShots}
+                  onClick={() => markShot('discard')}
                 ><Icon name="trash" size={14} />废弃</button>
                 <hr />
-                <button type="button" className="cap" disabled={!canRegenerate || redoing} onClick={() => void redoShot()}>
-                  <Icon name="retry" size={14} />{redoing ? '提交中…' : '重新生成'}
-                </button>
                 {resultUrl ? <a className="cap" href={resultUrl} download><Icon name="download" size={14} />下载</a> : null}
                 <span className={s.stretch} />
                 <span className={s.note}>{shots.length > 1 ? `左右键切分镜（${currentIndex + 1}/${shots.length}）` : null}</span>
@@ -855,15 +1043,23 @@ export default function ShotSetStep({
                   <span>{`${activeSet.approvedCount} 张`}</span>
                 </div>
               </div>
-              <button type="button" className="cap" onClick={() => onApplyScene(activeSet.id)}>
-                <Icon name="image" size={14} />{activeSet.sceneReferenceId ? '更换整组场景参考图' : '选择场景参考图'}
+              <button type="button" className={reapplyingScene ? 'cap' : 'cap cap-primary'} onClick={() => onApplyScene(activeSet.id)}>
+                <Icon name="image" size={14} />{reapplyingScene ? '更换场景参考图并重跑' : '选场景参考图并生成'}
               </button>
               <p className={s.note}>{currentDetail?.sceneRefName ? `整组场景参考：${currentDetail.sceneRefName}` : '先选择场景参考图，再生成这一组分镜。'}</p>
               <div className={s.rowButtons}>
+                <button
+                  type="button"
+                  className="cap"
+                  disabled={markingShots || unmarkedAvailableShots.length === 0}
+                  onClick={() => void markShots(unmarkedAvailableShots.map((shot) => shot.id), 'available', true)}
+                ><Icon name="check" size={14} />全部标为可用</button>
                 <a className="cap" href={`/api/shot-sets/${activeSet.id}/download`}><Icon name="download" size={14} />下载 ZIP</a>
-                <button type="button" className="cap" onClick={() => onApplyScene(activeSet.id)}>生成分镜</button>
                 <button type="button" className="cap" onClick={() => setDeleteTarget(activeSet)}>删除</button>
               </div>
+              {hasGeneratedShots ? (
+                <button type="button" className="cap cap-primary" onClick={() => onGoStep('script')}>下一步：去写脚本 →</button>
+              ) : null}
             </div>
           ) : <p className={s.note}>先建一个分镜组。</p>}
 
@@ -929,12 +1125,13 @@ export default function ShotSetStep({
                 type="button"
                 className={s.go}
                 disabled={redoing || !redoPrompt.trim() || !canRegenerate}
-                onClick={() => void redoShot()}
+                onClick={() => void submitRedo()}
               >{redoing ? '提交中…' : generating ? '生成中…' : '重新生成这一张'}</button>
             </>
           ) : null}
         </>}
       />
+      )}
 
       {referencePickerOpen && currentShot ? (
         <Dialog open title="选择本张参考图" description="可多选，再点一次取消；关闭后保留选择，重新生成时生效。" onClose={() => setReferencePickerOpen(false)}
@@ -964,15 +1161,13 @@ export default function ShotSetStep({
         <CreateShotSetDialog
           projectId={projectId}
           assets={shotSourceImages}
+          sceneReferences={sceneReferenceItems}
+          defaultShotPrompt={defaultShotPrompt}
+          defaultProviderId={defaultProviderId}
           onClose={() => setCreateOpen(false)}
-          onUploaded={async () => { await onUploaded(); await loadSets(true); }}
+          onUploaded={handleShotSourceUploaded}
           onDeleteAsset={onDeleteAsset}
-          onCreated={async (setId) => {
-            setCreateOpen(false);
-            await loadSets(true);
-            selectSet(setId);
-            await onShotChanged();
-          }}
+          onCreated={handleSetsCreated}
         />
       ) : null}
 
@@ -995,13 +1190,79 @@ export default function ShotSetStep({
   );
 }
 
+interface CreatedShotSetItem {
+  setId: string;
+  generation?: ShotSetSceneGeneration;
+}
+
+function toggleSceneReferenceId(current: string[], id: string): string[] {
+  return current.includes(id) ? current.filter((item) => item !== id) : [...current, id];
+}
+
+function planShotSetBatch(baseName: string, selectedSceneRefs: ImagePickerItem[]): Array<{ name: string; sceneReferenceId?: string }> {
+  const cleanName = baseName.trim();
+  return selectedSceneRefs.map((ref) => ({
+    name: !cleanName ? ref.label : selectedSceneRefs.length === 1 ? cleanName : `${cleanName} · ${ref.label}`,
+    sceneReferenceId: ref.id,
+  }));
+}
+
+async function createShotSetBatch({
+  projectId,
+  baseName,
+  shotImageIds,
+  selectedSceneRefs,
+  generate,
+  prompt,
+  providerId,
+}: {
+  projectId: string;
+  baseName: string;
+  shotImageIds: string[];
+  selectedSceneRefs: ImagePickerItem[];
+  generate: boolean;
+  prompt: string;
+  providerId: string;
+}): Promise<{ created: CreatedShotSetItem[]; error?: string }> {
+  const targets = generate
+    ? planShotSetBatch(baseName, selectedSceneRefs)
+    : [{ name: baseName.trim(), sceneReferenceId: undefined }];
+  const created: CreatedShotSetItem[] = [];
+  for (const target of targets) {
+    try {
+      const response = await fetch(`/api/projects/${projectId}/shot-sets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: target.name, shotImageIds }),
+      });
+      const body = (await response.json().catch(() => ({}))) as { id?: string; error?: string };
+      if (!response.ok || !body.id) return { created, error: body.error || '创建失败' };
+      created.push({
+        setId: body.id,
+        generation: generate && target.sceneReferenceId ? {
+          sceneReferenceId: target.sceneReferenceId,
+          prompt: prompt.trim(),
+          providerId: providerId || undefined,
+          requestKey: crypto.randomUUID(),
+        } : undefined,
+      });
+    } catch (cause) {
+      return { created, error: cause instanceof Error ? cause.message : '创建失败' };
+    }
+  }
+  return { created };
+}
+
 /**
  * 新建分镜组窗口：能继续上传/删图、全选再点取消、点选顺序=镜头顺序、
- * 悬停「设为开场」把任意一张移到第一位。规则实现全在 `lib/workbench-shots.ts`。
+ * 悬停「设为开场」把任意一张移到第一位；场景参考图支持多选一键建多组。
  */
 function CreateShotSetDialog({
   projectId,
   assets,
+  sceneReferences,
+  defaultShotPrompt,
+  defaultProviderId,
   onClose,
   onUploaded,
   onDeleteAsset,
@@ -1009,14 +1270,27 @@ function CreateShotSetDialog({
 }: {
   projectId: string;
   assets: WorkbenchImage[];
+  sceneReferences: ImagePickerItem[];
+  defaultShotPrompt: string;
+  defaultProviderId: string;
   onClose: () => void;
   onUploaded: () => void | Promise<void>;
   onDeleteAsset: (assetId: string) => void | Promise<void>;
-  onCreated: (setId: string) => void | Promise<void>;
+  onCreated: (created: CreatedShotSetItem[], createError?: string) => Promise<void>;
 }) {
   const [name, setName] = useState('');
+  const [prompt, setPrompt] = useState(defaultShotPrompt);
+  const [sceneRefSelections, setSceneRefSelections] = useState<string[] | null>(null);
+  const availableSceneIds = new Set(sceneReferences.map((item) => item.id));
+  const selectedSceneRefIds = (sceneRefSelections ?? (sceneReferences.length === 1 ? [sceneReferences[0].id] : []))
+    .filter((id) => availableSceneIds.has(id));
+  const selectedSceneRefs = selectedSceneRefIds
+    .map((id) => sceneReferences.find((item) => item.id === id))
+    .filter((item): item is ImagePickerItem => Boolean(item));
+  const allScenesSelected = sceneReferences.length > 0 && selectedSceneRefIds.length === sceneReferences.length;
   const [picks, setPicks] = useState<string[]>([]);
-  const [saving, setSaving] = useState(false);
+  const [submission, setSubmission] = useState<'create' | 'generate' | null>(null);
+  const saving = submission !== null;
   const [error, setError] = useState('');
 
   // 图片被删掉后不能还留在已选里 —— 直接在渲染期派生，避免 effect 回写 state。
@@ -1030,26 +1304,30 @@ function CreateShotSetDialog({
     setPicks((current) => next(current.filter((id) => availableIds.has(id))));
   };
 
-  const submit = async () => {
-    if (!name.trim() || effectivePicks.length === 0 || saving) return;
-    setSaving(true);
+  const canCreate = Boolean(name.trim()) && effectivePicks.length > 0;
+  const canGenerate = effectivePicks.length > 0 && selectedSceneRefs.length > 0 && Boolean(prompt.trim());
+  const batchPlan = selectedSceneRefs.length > 1 ? planShotSetBatch(name, selectedSceneRefs) : [];
+
+  const submit = async (generate: boolean) => {
+    if (saving || !(generate ? canGenerate : canCreate)) return;
+    setSubmission(generate ? 'generate' : 'create');
     setError('');
     try {
-      const response = await fetch(`/api/projects/${projectId}/shot-sets`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim(), shotImageIds: effectivePicks }),
+      const result = await createShotSetBatch({
+        projectId,
+        baseName: name,
+        shotImageIds: effectivePicks,
+        selectedSceneRefs,
+        generate,
+        prompt,
+        providerId: defaultProviderId,
       });
-      const body = (await response.json().catch(() => ({}))) as { id?: string; error?: string };
-      if (!response.ok || !body.id) {
-        setError(body.error || '创建失败');
-        return;
-      }
-      await onCreated(body.id);
+      if (result.created.length > 0) await onCreated(result.created, result.error);
+      else if (result.error) setError(result.error);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '创建失败');
     } finally {
-      setSaving(false);
+      setSubmission(null);
     }
   };
 
@@ -1061,12 +1339,18 @@ function CreateShotSetDialog({
       width="wide"
       onClose={() => { if (!saving) onClose(); }}
       footer={<>
-        <span className={s.dialogFootNote}>
+        <span className={`${s.dialogFootNote} tnum`}>
           已选 {effectivePicks.length}/{MAX_SHOTS_PER_SET} 张{openingId ? '，第 1 张用作开场' : ''}
+          {selectedSceneRefs.length > 1 ? ` · 将建 ${selectedSceneRefs.length} 组` : ''}
         </span>
         <button type="button" className="cap" disabled={saving} onClick={onClose}>取消</button>
-        <button type="button" className="cap cap-primary" disabled={saving || !name.trim() || effectivePicks.length === 0} onClick={() => void submit()}>
-          {saving ? '创建中…' : `创建分镜组（${effectivePicks.length}）`}
+        <button type="button" className="cap" disabled={saving || !canCreate} onClick={() => void submit(false)}>
+          {submission === 'create' ? '创建中…' : '仅创建分镜组'}
+        </button>
+        <button type="button" className="cap cap-primary" disabled={saving || !canGenerate} onClick={() => void submit(true)}>
+          {submission === 'generate'
+            ? '提交中…'
+            : selectedSceneRefs.length > 1 ? `创建 ${selectedSceneRefs.length} 组并开始生成` : '创建并开始生成'}
         </button>
       </>}
     >
@@ -1077,7 +1361,7 @@ function CreateShotSetDialog({
             className={s.input}
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="例如：卧室场景分镜 1-6"
+            placeholder={selectedSceneRefs.length ? '留空则按场景名生成' : '例如：产品展示分镜'}
             autoFocus
           />
         </label>
@@ -1159,8 +1443,268 @@ function CreateShotSetDialog({
             镜头顺序：{effectivePicks.map((id) => assets.find((asset) => asset.id === id)?.filename || id).join(' → ')}
           </p>
         ) : null}
+        <div className={s.dialogGeneration}>
+          <div role="group" aria-label="场景参考图" className={s.field}>
+            <div className={s.sceneRefHead}>
+              <span>场景参考图（可多选，选几张就建几组分镜）</span>
+              {sceneReferences.length > 1 ? (
+                <button
+                  type="button"
+                  className="cap"
+                  aria-pressed={allScenesSelected}
+                  onClick={() => setSceneRefSelections(allScenesSelected ? [] : sceneReferences.map((item) => item.id))}
+                >{allScenesSelected ? '取消全选场景' : `全选 ${sceneReferences.length} 张场景`}</button>
+              ) : null}
+            </div>
+            <ImagePickerGrid
+              items={sceneReferences}
+              selectedIds={selectedSceneRefIds}
+              onSelect={(id) => setSceneRefSelections(toggleSceneReferenceId(selectedSceneRefIds, id))}
+              emptyText="暂无场景参考图，可先创建分镜组，或回第 1 步设一张参考图"
+            />
+            {batchPlan.length > 1 ? (
+              <p className={s.note}>
+                将按所选场景创建 {batchPlan.length} 个分镜组：{batchPlan.map((item) => item.name).join('、')}
+              </p>
+            ) : null}
+          </div>
+          <label className={s.field}>
+            <span>分镜提示词</span>
+            <textarea className={s.textarea} rows={4} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+          </label>
+        </div>
         {error ? <p className={s.errorText} role="alert">{error}</p> : null}
       </div>
     </Dialog>
+  );
+}
+
+/**
+ * 方案 B 主区内联建组工作区：项目尚无分镜组、但已上传原始分镜图时，
+ * 直接在中间栏按顺序点选图片、设开场图，并支持多选场景参考图一键建多组。
+ */
+function InlineCreateShotSet({
+  projectId,
+  assets,
+  sceneReferences,
+  defaultShotPrompt,
+  defaultProviderId,
+  onDeleteAsset,
+  onCreated,
+}: {
+  projectId: string;
+  assets: WorkbenchImage[];
+  sceneReferences: ImagePickerItem[];
+  defaultShotPrompt: string;
+  defaultProviderId: string;
+  onDeleteAsset: (assetId: string) => void | Promise<void>;
+  onCreated: (created: CreatedShotSetItem[], createError?: string) => Promise<void>;
+}) {
+  const [name, setName] = useState('');
+  const [prompt, setPrompt] = useState(defaultShotPrompt);
+  const [sceneRefSelections, setSceneRefSelections] = useState<string[] | null>(null);
+  const availableSceneIds = new Set(sceneReferences.map((item) => item.id));
+  const selectedSceneRefIds = (sceneRefSelections ?? (sceneReferences.length === 1 ? [sceneReferences[0].id] : []))
+    .filter((id) => availableSceneIds.has(id));
+  const selectedSceneRefs = selectedSceneRefIds
+    .map((id) => sceneReferences.find((item) => item.id === id))
+    .filter((item): item is ImagePickerItem => Boolean(item));
+  const allScenesSelected = sceneReferences.length > 0 && selectedSceneRefIds.length === sceneReferences.length;
+  const [picks, setPicks] = useState<string[]>(() => assets.slice(0, MAX_SHOTS_PER_SET).map((asset) => asset.id));
+  const [submission, setSubmission] = useState<'create' | 'generate' | null>(null);
+  const saving = submission !== null;
+  const [error, setError] = useState('');
+
+  const availableIds = new Set(assets.map((asset) => asset.id));
+  const effectivePicks = picks.filter((id) => availableIds.has(id));
+  const libraryIds = assets.map((asset) => asset.id);
+  const openingId = getOpeningShotId(effectivePicks);
+  const allSelected = effectivePicks.length > 0 && effectivePicks.length === Math.min(libraryIds.length, MAX_SHOTS_PER_SET);
+
+  const updatePicks = (next: (current: string[]) => string[]) => {
+    setPicks((current) => next(current.filter((id) => availableIds.has(id))));
+  };
+
+  const canCreate = effectivePicks.length > 0;
+  const canGenerate = canCreate && selectedSceneRefs.length > 0 && Boolean(prompt.trim());
+  const batchPlan = selectedSceneRefs.length > 1 ? planShotSetBatch(name, selectedSceneRefs) : [];
+
+  const submit = async (generate: boolean) => {
+    if (saving || !canCreate || (generate && !canGenerate)) return;
+    setSubmission(generate ? 'generate' : 'create');
+    setError('');
+    try {
+      const result = await createShotSetBatch({
+        projectId,
+        baseName: generate ? name : name.trim() || '分镜组 1',
+        shotImageIds: effectivePicks,
+        selectedSceneRefs,
+        generate,
+        prompt,
+        providerId: defaultProviderId,
+      });
+      if (result.created.length > 0) await onCreated(result.created, result.error);
+      else if (result.error) setError(result.error);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '创建失败');
+    } finally {
+      setSubmission(null);
+    }
+  };
+
+  return (
+    <div className={s.onboardingBuilder} data-testid="storyboard-inline-builder">
+      <div className={s.onboardingMainHead}>
+        <div className={s.onboardingHeadCopy}>
+          <div className={s.onboardingHeadTitleRow}>
+            <span className={s.onboardingStepPill}>第 2 步（共 2 步）</span>
+            <b>挑选镜头顺序，创建分镜组</b>
+          </div>
+          <small>点选顺序即镜头顺序；第 1 张是开场图，悬停其他已选图可设为开场（最多 {MAX_SHOTS_PER_SET} 张）。</small>
+        </div>
+        <button
+          type="button"
+          className="cap"
+          aria-pressed={allSelected}
+          onClick={() => updatePicks((current) => toggleSelectAll(current, libraryIds, MAX_SHOTS_PER_SET))}
+        >{allSelected ? '取消全选' : '全选'}</button>
+      </div>
+
+      <div className={s.onboardingBuilderBody}>
+        <div className={s.onboardingPicks}>
+          {assets.map((asset) => {
+            const index = effectivePicks.indexOf(asset.id);
+            const selected = index >= 0;
+            return (
+              <div key={asset.id} className={s.onboardingPickItem}>
+                <div className={s.pickWrap}>
+                  <button
+                    type="button"
+                    className={s.pick}
+                    aria-pressed={selected}
+                    data-testid="shot-pick"
+                    data-picked={selected ? 'true' : 'false'}
+                    aria-label={
+                      isOpeningShot(effectivePicks, asset.id)
+                        ? `${asset.filename}，开场图，第 1 张`
+                        : selected ? `${asset.filename}，第 ${index + 1} 张` : asset.filename
+                    }
+                    onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
+                  >
+                    {asset.imageUrl
+                      ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
+                    {selected ? <span className={`${s.pickNumber} tnum`}>{index + 1}</span> : null}
+                    {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}
+                  </button>
+                  {selected && !isOpeningShot(effectivePicks, asset.id) ? (
+                    <button
+                      type="button"
+                      className={s.setOpening}
+                      data-testid="set-opening"
+                      onClick={() => updatePicks((current) => movePickedToFront(current, asset.id))}
+                    >设为开场</button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={s.pickDelete}
+                    aria-label={`删除 ${asset.filename}`}
+                    title="从素材里删掉这张"
+                    onClick={async () => {
+                      updatePicks((current) => removePickedId(current, asset.id));
+                      await onDeleteAsset(asset.id);
+                    }}
+                  ><Icon name="close" size={11} /></button>
+                </div>
+                <span className={s.onboardingPickCaption} title={asset.filename}>{asset.filename}</span>
+              </div>
+            );
+          })}
+        </div>
+
+        {effectivePicks.length > 0 ? (
+          <p className={s.note}>
+            镜头顺序：{effectivePicks.map((id) => assets.find((asset) => asset.id === id)?.filename || id).join(' → ')}
+          </p>
+        ) : null}
+
+        <div className={s.onboardingConfig}>
+          <label className={s.field}>
+            <span>{selectedSceneRefs.length > 1 ? '分镜组名称前缀' : '分镜组名称'}</span>
+            <input
+              className={s.input}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder={selectedSceneRefs.length ? '留空则按场景名生成' : '分镜组 1'}
+            />
+          </label>
+          <div className={s.onboardingGenGrid}>
+            <div role="group" aria-label="场景参考图" className={s.field}>
+              <div className={s.sceneRefHead}>
+                <span>场景参考图（可多选，选几张就建几组分镜）</span>
+                {sceneReferences.length > 1 ? (
+                  <button
+                    type="button"
+                    className="cap"
+                    aria-pressed={allScenesSelected}
+                    onClick={() => setSceneRefSelections(allScenesSelected ? [] : sceneReferences.map((item) => item.id))}
+                  >{allScenesSelected ? '取消全选场景' : `全选 ${sceneReferences.length} 张场景`}</button>
+                ) : null}
+              </div>
+              <ImagePickerGrid
+                items={sceneReferences}
+                selectedIds={selectedSceneRefIds}
+                onSelect={(id) => setSceneRefSelections(toggleSceneReferenceId(selectedSceneRefIds, id))}
+                emptyText="暂无场景参考图，可先创建分镜组，或回第 1 步设一张参考图"
+              />
+              {batchPlan.length > 1 ? (
+                <p className={s.note}>
+                  将按所选场景创建 {batchPlan.length} 个分镜组：{batchPlan.map((item) => item.name).join('、')}
+                </p>
+              ) : null}
+            </div>
+            <label className={s.field}>
+              <span>分镜提示词</span>
+              <textarea
+                className={s.textarea}
+                rows={4}
+                value={prompt}
+                onChange={(event) => setPrompt(event.target.value)}
+              />
+            </label>
+          </div>
+        </div>
+
+        {error ? <p className={s.errorText} role="alert">{error}</p> : null}
+      </div>
+
+      <div className={s.onboardingFooter}>
+        <span className={`${s.dialogFootNote} tnum`}>
+          已选 {effectivePicks.length}/{MAX_SHOTS_PER_SET} 张{openingId ? '，第 1 张用作开场' : ''}
+          {selectedSceneRefs.length > 1 ? ` · 将建 ${selectedSceneRefs.length} 组` : ''}
+        </span>
+        <div className={s.onboardingFooterActions}>
+          <button
+            type="button"
+            className="cap"
+            disabled={saving || !canCreate}
+            onClick={() => void submit(false)}
+          >
+            {submission === 'create' ? '创建中…' : '仅创建分镜组'}
+          </button>
+          <button
+            type="button"
+            className="cap cap-primary"
+            disabled={saving || !canGenerate}
+            title={selectedSceneRefs.length === 0 ? '先选至少一张场景参考图即可直接生成，或先点左侧「仅创建分镜组」' : undefined}
+            onClick={() => void submit(true)}
+          >
+            {submission === 'generate'
+              ? '提交中…'
+              : selectedSceneRefs.length > 1 ? `创建 ${selectedSceneRefs.length} 组并开始生成` : '创建并开始生成'}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

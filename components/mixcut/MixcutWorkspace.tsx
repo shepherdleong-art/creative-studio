@@ -37,7 +37,7 @@ export default function MixcutWorkspace(props: MixcutWorkspaceProps) {
             ]}
           />
         </div>
-        <p className="px-2 text-xs text-ink-tertiary">两种模式数据隔离；切换不会启动任务。</p>
+        <p className="px-2 text-xs text-ink-tertiary">单条精准混剪：精修单条成片；批量生产：多脚本一次批量出片（数据独立，切换不启动任务）。</p>
       </div>
 
       {/* 单条面板保持挂载以保留会话状态;隐藏必须内联 display:none ——

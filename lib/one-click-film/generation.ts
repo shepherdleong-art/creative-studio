@@ -17,6 +17,7 @@ import { listEntries, type OneClickFilmEntry, type OneClickFilmRun } from './sto
 import { upsertReviewFromDetection } from './review.ts';
 import { narrationGate, narrationSignature } from './tts.ts';
 import { videoReferenceCapability } from '../video-reference-contract.ts';
+import { QINIU_KLING_4_PROJECT_RESOLUTION, supportsQiniuKling4Modes } from '../company-qiniu-kling-4.ts';
 
 /**
  * 确认稿直出原片（05）。
@@ -33,6 +34,7 @@ export interface OneClickFilmVideoJob {
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_check' | 'canceled';
   videoJobId: string | null;
   errorMessage: string | null;
+  rejected: boolean;
   model: string;
   providerId: string;
   aspectRatio: string;
@@ -52,7 +54,7 @@ function videoPathOf(db: Database.Database, videoJobId: string | null): string |
 
 export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneClickFilmVideoJob[] {
   const rows = db.prepare(`
-    SELECT v.*, vj.status AS queueStatus, vj.localVideoPath, vj.displayName
+    SELECT v.*, vj.status AS queueStatus, vj.localVideoPath, vj.displayName, vj.rejectedAt, vj.rejectReason
     FROM one_click_film_video_jobs v
     LEFT JOIN video_jobs vj ON vj.id = v.videoJobId
     WHERE v.runId = ?
@@ -61,7 +63,7 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
     id: string; entryId: string; entryCode: string; status: OneClickFilmVideoJob['status'];
     videoJobId: string | null; errorMessage: string | null; model: string; providerId: string;
     aspectRatio: string; durationSec: number; localVideoPath: string | null;
-    displayName: string | null; createdAt: string;
+    displayName: string | null; createdAt: string; rejectedAt: string | null; rejectReason: string | null;
   }>;
   return rows.map((row) => {
     const cuts = db.prepare(`SELECT status, durationUs, fps, cutsJson, errorMessage FROM one_click_film_scene_cuts WHERE videoJobId = ?`)
@@ -75,14 +77,15 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
       id: row.id,
       entryId: row.entryId,
       entryCode: row.entryCode,
-      status: row.queueStatus === 'needs_check' || row.queueStatus === 'canceled' ? row.queueStatus : row.status,
+      status: row.rejectedAt ? 'failed' : row.queueStatus === 'needs_check' || row.queueStatus === 'canceled' ? row.queueStatus : row.status,
       videoJobId: row.videoJobId,
-      errorMessage: row.errorMessage,
+      errorMessage: row.rejectedAt ? row.rejectReason || '原片已剔除' : row.errorMessage,
+      rejected: Boolean(row.rejectedAt),
       model: row.model,
       providerId: row.providerId,
       aspectRatio: row.aspectRatio,
       durationSec: row.durationSec,
-      localVideoPath: row.localVideoPath,
+      localVideoPath: row.rejectedAt ? null : row.localVideoPath,
       displayName: row.displayName,
       createdAt: row.createdAt,
       cuts: cuts ? {
@@ -164,6 +167,7 @@ export interface SubmitGenerationInput {
   /** 样片生成只给支持样片的通道；其余通道只能直出。 */
   mode?: 'draft' | 'direct';
   codes?: string[];
+  retryRejectedJobId?: string;
   db?: Database.Database;
 }
 
@@ -181,6 +185,15 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const entries = input.codes?.length
     ? allEntries.filter((entry) => input.codes!.includes(entry.code))
     : allEntries;
+  if (input.retryRejectedJobId) {
+    const rejectedEntryId = db.prepare(`
+      SELECT v.entryId FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
+      WHERE v.runId = ? AND j.id = ? AND j.rejectedAt IS NOT NULL
+    `).pluck().get(input.run.id, input.retryRejectedJobId);
+    if (entries.length !== 1 || entries[0].id !== rejectedEntryId) {
+      throw new OneClickFilmError('invalid_input', '待重新生成的原片与当前条目不匹配');
+    }
+  }
   assertEntriesReadyWithNarration(db, entries, input.durationSec);
   const analysisId = db.prepare('SELECT currentAnalysisId FROM one_click_film_runs WHERE id=?').pluck().get(input.run.id);
   const requiresReview = entries.filter((entry) => entry.promptDurationSec !== input.durationSec || entry.promptAspectRatio !== input.aspectRatio
@@ -197,6 +210,8 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const submitted: string[] = [];
   const reused: string[] = [];
   const now = new Date().toISOString();
+  const kling4 = supportsQiniuKling4Modes(provider.type, provider.defaultModel);
+  const resolution = input.resolution || (kling4 ? QINIU_KLING_4_PROJECT_RESOLUTION : '');
 
   for (const entry of entries) {
     const sourceImageId = db.prepare(`
@@ -231,10 +246,16 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
         text: entry.narration, providerId: entry.ttsProviderId, voice: entry.ttsVoice, speed: entry.ttsSpeed,
       })) as string | undefined : undefined,
     };
-    const requestKey = JSON.stringify([entry.id, entry.scriptConfirmedAt, entry.scriptRevision, input.providerId,
-      provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', input.resolution ?? '', sourceImageId.id]);
-    const findExisting = () => db.prepare('SELECT videoJobId FROM one_click_film_video_jobs WHERE runId=? AND requestKey=?')
-      .pluck().get(input.run.id, requestKey) as string | undefined;
+    const keyWithResolution = (tier: string) => JSON.stringify([entry.id, entry.scriptConfirmedAt, entry.scriptRevision, input.providerId,
+      provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImageId.id]);
+    const requestKey = input.retryRejectedJobId
+      ? JSON.stringify([keyWithResolution(resolution), 'retry-rejected', input.retryRejectedJobId])
+      : keyWithResolution(resolution);
+    // Older Kling submissions omitted the default tier from their key but already ran at 1080p.
+    const legacyKey = !input.retryRejectedJobId && kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION
+      ? keyWithResolution('') : requestKey;
+    const findExisting = () => db.prepare('SELECT videoJobId FROM one_click_film_video_jobs WHERE runId=? AND requestKey IN (?, ?)')
+      .pluck().get(input.run.id, requestKey, legacyKey) as string | undefined;
     if (findExisting()) {
       reused.push(entry.code);
       continue;
@@ -265,7 +286,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
           container.shotSetId, container.shotId, videoJobId,
           JSON.stringify(snapshot), provider.defaultModel, provider.id, provider.type,
           input.mode === 'draft' ? 'draft' : generationMode,
-          input.aspectRatio, input.durationSec, input.mode === 'draft' ? '480p' : input.resolution ?? '', now, now,
+          input.aspectRatio, input.durationSec, input.mode === 'draft' ? '480p' : resolution, now, now,
         );
         wasCreated = true;
       },
@@ -280,7 +301,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
         filmGenerationStage: input.mode ?? 'direct',
         referenceAssetIds: [],
         aspectRatio: input.aspectRatio,
-        resolution: input.resolution ?? null,
+        resolution: resolution || null,
       }],
     });
     if (!created.ok) throw new OneClickFilmError('invalid_input', `${entry.code}：${created.error}`);
@@ -312,21 +333,21 @@ export function startOneClickFilmVideoQueue(db: Database.Database, projectId: st
 /** 把队列里的视频任务状态同步到一键成片侧，并对成功媒体做实际切点识别。 */
 export async function syncGenerationStatus(db: Database.Database, run: OneClickFilmRun): Promise<void> {
   const rows = db.prepare(`
-    SELECT v.id, v.videoJobId, v.entryId, vj.status, vj.localVideoPath, vj.errorMessage
+    SELECT v.id, v.videoJobId, v.entryId, vj.status, vj.localVideoPath, vj.errorMessage, vj.rejectedAt, vj.rejectReason
     FROM one_click_film_video_jobs v
     LEFT JOIN video_jobs vj ON vj.id = v.videoJobId
     WHERE v.runId = ?
   `).all(run.id) as Array<{
     id: string; videoJobId: string | null; entryId: string; status: string | null;
-    localVideoPath: string | null; errorMessage: string | null;
+    localVideoPath: string | null; errorMessage: string | null; rejectedAt: string | null; rejectReason: string | null;
   }>;
 
   for (const row of rows) {
-    const status = row.status === 'succeeded' ? 'succeeded'
+    const status = row.rejectedAt ? 'failed' : row.status === 'succeeded' ? 'succeeded'
       : row.status === 'failed' ? 'failed'
         : row.status === 'running' ? 'running' : 'queued';
     db.prepare(`UPDATE one_click_film_video_jobs SET status = ?, errorMessage = ?, updatedAt = ? WHERE id = ?`)
-      .run(status, row.errorMessage, new Date().toISOString(), row.id);
+      .run(status, row.rejectedAt ? row.rejectReason || '原片已剔除' : row.errorMessage, new Date().toISOString(), row.id);
 
     if (status !== 'succeeded' || !row.localVideoPath) continue;
     const existing = db.prepare(`SELECT status FROM one_click_film_scene_cuts WHERE videoJobId = ?`)

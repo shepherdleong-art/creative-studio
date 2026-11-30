@@ -129,6 +129,7 @@ export function runPackagingPipeline(input: {
   onStage?: (progress: number) => void;
   layoutBundleDir?: string;
   layoutEngineExecutable?: string;
+  layoutDependenciesRoot?: string;
 }): Promise<void> {
   return new Promise((resolve, reject) => {
     if (input.signal?.aborted) { reject(makeAbortError()); return; }
@@ -140,8 +141,10 @@ export function runPackagingPipeline(input: {
         CREATIVE_STUDIO_PACKAGING_WORK_ROOT: path.join(dataRoot(), 'storage', 'packaging', 'renders'),
         CREATIVE_STUDIO_PACKAGING_USER_FONTS: input.layoutBundleDir ? path.join(input.layoutBundleDir, 'user-fonts') : path.join(dataRoot(), 'storage', 'packaging', 'fonts'),
         ...(input.layoutBundleDir ? { CREATIVE_STUDIO_PACKAGING_RESOURCE_ROOT: input.layoutBundleDir } : {}),
-        ...(input.layoutEngineExecutable ? { HYPERFRAMES_BROWSER_PATH: input.layoutEngineExecutable,
-          CREATIVE_STUDIO_PACKAGING_DEPENDENCIES_ROOT: path.dirname(path.dirname(input.layoutEngineExecutable)) } : {}),
+        ...(input.layoutEngineExecutable ? {
+          HYPERFRAMES_BROWSER_PATH: input.layoutEngineExecutable,
+          CREATIVE_STUDIO_PACKAGING_DEPENDENCIES_ROOT: input.layoutDependenciesRoot ?? input.packagingDir,
+        } : {}),
       },
       windowsHide: true,
       detached: process.platform !== 'win32',

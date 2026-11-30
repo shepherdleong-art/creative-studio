@@ -46,6 +46,17 @@ export class ResourceAccessError extends Error {
   }
 }
 
+export function assertSceneReferenceProjectWrite(
+  db: Database.Database,
+  access: ResourceAccessContext,
+  id: string,
+): void {
+  const ref = db.prepare('SELECT projectId FROM scene_references WHERE id = ?')
+    .get(id) as { projectId: string } | undefined;
+  if (!ref) throw new ResourceAccessError('resource_not_found', '场景参考图不存在');
+  if (access.kind === 'team') access.assertAccess('project', ref.projectId, 'write');
+}
+
 interface ResourceRelation {
   table: string;
   select: string;

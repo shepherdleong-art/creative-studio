@@ -275,7 +275,17 @@
 .prepareLogCurrent { color: var(--blue); font-weight: 500; }
 
 /* ===== 第 3 步：工具行 + 大纸 ===== */
-.t3Toolbar { display: flex; min-height: 36px; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: 10px; padding: 0 2px; }
+.t3Toolbar { display: flex; min-height: 36px; flex-shrink: 0; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 0 2px; }
+.t3Toolbar .flowHint { max-width: min(240px, 28vw); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusErrorWrap { position: relative; flex-shrink: 0; }
+.statusErrorTrigger { background: var(--color-fail-tint); color: var(--color-fail); cursor: pointer; white-space: nowrap; }
+.statusErrorTrigger:hover { box-shadow: inset 0 0 0 1px currentColor; }
+.statusErrorToggle { opacity: .78; font-size: 10px; }
+.statusErrorPopover { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: min(380px, 70vw); padding: 10px 12px; border: .5px solid color-mix(in srgb, var(--color-fail) 28%, var(--line)); border-radius: 12px; background: var(--color-card); box-shadow: 0 12px 32px rgb(0 0 0 / 16%); }
+.statusErrorPopoverHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; color: var(--color-fail); font-size: 12px; }
+.statusErrorClose { border: 0; background: transparent; color: var(--sub); font-size: 11px; cursor: pointer; }
+.statusErrorClose:hover { color: var(--ink); }
+.statusErrorPopoverBody { margin: 0; max-height: 160px; overflow-y: auto; color: var(--ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .t3Title { font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
 .diagnosticsTrigger { background: var(--color-warn-tint); color: var(--color-warn); cursor: pointer; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .diagnosticsTrigger[data-blocking='true'] { background: var(--color-fail-tint); color: var(--color-fail); }

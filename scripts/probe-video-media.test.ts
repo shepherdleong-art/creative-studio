@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { mock } from 'node:test';
 import { probeVideoMedia, runFfmpeg } from '../lib/ffmpeg.ts';
 
 // probeVideoMedia 的旋转归一测试（技术计划 §7.3 要求探测「时长、尺寸、帧率、旋转」）。
@@ -50,4 +53,36 @@ assert.equal(spun.height, 640);
 assert.ok(spun.durationUs > 900_000 && spun.durationUs < 1_100_000);
 assert.ok(!spun.errorMessage, `旋转视频不应有探测错误：${spun.errorMessage}`);
 
-console.log('probe-video-media rotation tests passed');
+// 文件未变更时重复探测必须命中内存缓存，不得再次拉起子进程；文件内容变更后必须自动失效。
+{
+  let spawnCalls = 0;
+  const originalSpawn = childProcess.spawn;
+  const spawnMock = mock.method(childProcess, 'spawn', (...args: Parameters<typeof childProcess.spawn>) => {
+    spawnCalls += 1;
+    return originalSpawn(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const cached = await probeVideoMedia(landscape);
+    assert.equal(cached.width, 640);
+    assert.equal(cached.height, 360);
+    assert.equal(spawnCalls, 0, '未变更文件重复探测必须直接命中缓存');
+
+    // 修改文件大小/内容后缓存应立即失效并重新探测
+    await runFfmpeg([
+      '-f', 'lavfi', '-i', 'testsrc2=duration=2:size=320x240:rate=24',
+      '-pix_fmt', 'yuv420p', '-y', landscape,
+    ]);
+    spawnCalls = 0;
+    const updated = await probeVideoMedia(landscape);
+    assert.equal(updated.width, 320);
+    assert.equal(updated.height, 240);
+    assert.ok(spawnCalls >= 1, '文件变更后必须绕过旧缓存重新探测');
+  } finally {
+    spawnMock.mock.restore();
+    syncBuiltinESMExports();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+console.log('probe-video-media rotation and cache tests passed');

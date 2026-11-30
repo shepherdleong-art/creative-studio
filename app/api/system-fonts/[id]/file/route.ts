@@ -8,7 +8,8 @@ async function __teamRouteGET(_request: Request, context: { params: Promise<{ id
   const file = resolveSystemFontFile(id);
   if (!file) return Response.json({ error: 'font_not_found' }, { status: 404 });
   const contentType = ({ '.otf': 'font/otf', '.ttf': 'font/ttf', '.ttc': 'font/collection' } as Record<string, string>)[path.extname(file).toLowerCase()];
-  return new Response(new Uint8Array(fs.readFileSync(file)), { headers: {
+  const bytes = await fs.promises.readFile(file);
+  return new Response(new Uint8Array(bytes), { headers: {
     'Content-Type': contentType, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff',
   } });
 }

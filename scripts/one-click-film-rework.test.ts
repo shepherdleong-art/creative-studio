@@ -27,7 +27,8 @@ db.exec(`
     providerId TEXT NOT NULL DEFAULT 'p', model TEXT NOT NULL DEFAULT 'm', prompt TEXT NOT NULL DEFAULT ''
   );
   CREATE TABLE video_jobs (
-    id TEXT PRIMARY KEY, projectId TEXT, status TEXT, providerTaskId TEXT, localVideoPath TEXT, errorMessage TEXT
+    id TEXT PRIMARY KEY, projectId TEXT, status TEXT, providerTaskId TEXT, localVideoPath TEXT, errorMessage TEXT,
+    rejectedAt TEXT, rejectReason TEXT
   );
   INSERT INTO projects (id, name) VALUES ('proj-1', '云朵床项目');
 `);
@@ -81,7 +82,15 @@ db.prepare("INSERT INTO video_jobs (id, projectId, status, errorMessage) VALUES 
 db.prepare("UPDATE one_click_film_candidates SET videoJobId='candidate-job' WHERE id=?").run(candidate.id);
 assert.equal(listCandidates(db, run)[0]?.status, 'needs_check');
 assert.equal(listCandidates(db, run)[0]?.errorMessage, '等待供应商核对');
-db.prepare("UPDATE video_jobs SET status='succeeded', errorMessage=NULL WHERE id='candidate-job'").run();
+const { syncRework } = await import('../lib/one-click-film/rework-generation.ts');
+db.prepare("UPDATE video_jobs SET status='succeeded', localVideoPath='wide.mp4', errorMessage=NULL, rejectedAt=?, rejectReason=? WHERE id='candidate-job'")
+  .run(now, '画幅不符：1920×1080');
+await syncRework(db, run);
+const rejected = listCandidates(db, run).find((item) => item.id === candidate.id)!;
+assert.equal(rejected.status, 'failed');
+assert.equal(rejected.videoUrl, null);
+assert.equal(rejected.errorMessage, '画幅不符：1920×1080');
+db.prepare("UPDATE video_jobs SET rejectedAt=NULL, rejectReason=NULL WHERE id='candidate-job'").run();
 
 setCandidateResult(db, {
   run, candidateId: candidate.id, status: 'ready',

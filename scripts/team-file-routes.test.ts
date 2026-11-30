@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import module from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { pathToFileURL } from 'node:url';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
@@ -81,7 +82,7 @@ registerRootScope(db, { resourceType: 'test_resource', resourceId: 'resource-b',
 const storageRoot = path.join(root, 'storage');
 fs.mkdirSync(path.join(storageRoot, 'inputs'), { recursive: true });
 fs.mkdirSync(path.join(storageRoot, 'videos'), { recursive: true });
-const imageBytes = Buffer.from('not-a-real-image-but-route-authorization-is-independent-of-codecs');
+const imageBytes = await sharp({ create: { width: 1200, height: 800, channels: 3, background: '#df8a48' } }).png().toBuffer();
 fs.writeFileSync(path.join(storageRoot, 'inputs', 'a.png'), imageBytes);
 fs.writeFileSync(path.join(storageRoot, 'videos', 'b.mp4'), Buffer.from('0123456789'));
 const fileA = registerReadyTeamFile(db, {
@@ -111,6 +112,19 @@ try {
     params: Promise.resolve({ path: ['inputs', 'a.png'] }),
   });
   assert.equal(cross.status, 404);
+  const imagePreview = (cookie: string) => imagesRoute.GET(get('https://studio.example.test/api/images/inputs/a.png?thumbnail=1', cookie), {
+    params: Promise.resolve({ path: ['inputs', 'a.png'] }),
+  });
+  for (const read of ['first', 'cached']) {
+    const preview = await imagePreview(userA.cookie);
+    assert.equal(preview.status, 200, read);
+    assert.equal(preview.headers.get('Content-Type'), 'image/webp');
+    assert.equal(preview.headers.get('Cache-Control'), 'private, no-store');
+    const metadata = await sharp(Buffer.from(await preview.arrayBuffer())).metadata();
+    assert.equal(metadata.width, 240);
+    assert.equal(metadata.height, 160);
+  }
+  assert.equal((await imagePreview(userB.cookie)).status, 404);
   const missingRegistration = await videosRoute.GET(get('https://studio.example.test/api/videos/b.mp4', userB.cookie), {
     params: Promise.resolve({ path: ['videos', 'b.mp4'] }),
   });
@@ -142,6 +156,16 @@ try {
   registerInheritedScope(db, { resourceType: 'image', resourceId: 'image-a', parent: { resourceType: 'project', resourceId: 'project-a' } });
   db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES ('set-a', 'project-a', 'test')").run();
   registerInheritedScope(db, { resourceType: 'shot_set', resourceId: 'set-a', parent: { resourceType: 'project', resourceId: 'project-a' } });
+  db.prepare("UPDATE image_assets SET path = ? WHERE id = 'image-a'").run(path.join(storageRoot, 'inputs', 'a.png'));
+  db.prepare("INSERT INTO image_assets (id, projectId, role, filename, path) VALUES ('generated', 'project-a', 'output', 'b.png', ?)").run(path.join(storageRoot, 'outputs', 'b.png'));
+  db.prepare(`INSERT INTO shots (id, shotSetId, indexNum, sourceImageId, latestGeneratedImageId) VALUES
+    ('shot2', 'set-a', 2, 'image-a', NULL), ('shot1', 'set-a', 1, 'image-a', 'generated')`).run();
+  const shotSetRoute = await import('../app/api/shot-sets/[id]/route.ts');
+  const setResponse = await shotSetRoute.GET(get('https://studio.example.test/api/shot-sets/set-a?view=video', userA.cookie), { params: Promise.resolve({ id: 'set-a' }) });
+  assert.deepEqual((await setResponse.json()).shots, [
+    { id: 'shot1', indexNum: 1, sourceImageId: 'image-a', latestGeneratedImageId: 'generated', imageUrl: '/api/images/outputs/b.png' },
+    { id: 'shot2', indexNum: 2, sourceImageId: 'image-a', latestGeneratedImageId: null, imageUrl: '/api/images/inputs/a.png' },
+  ]);
   db.prepare("INSERT INTO video_providers (id, name, type, baseUrlEnv, apiKeyEnv, modelEnv, defaultModel) VALUES ('vp', 'test', 'jimeng', '', '', '', 'test')").run();
   const videoPath = path.join(storageRoot, 'videos', 'thumbnail-source.mp4');
   await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=blue:s=160x120:r=24:d=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', videoPath], { timeoutMs: 15_000 });

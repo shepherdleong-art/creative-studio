@@ -3,7 +3,7 @@ import { listTeamErrors, type TeamViewer } from './diagnostics.ts';
 import { listTeamTaskRecords } from './tasks.ts';
 import { readTeamMemberSummary } from './usage.ts';
 import { readProjectProgress } from '../project-progress-query.ts';
-import { deriveProjectProgress } from '../project-progress.ts';
+import { deriveProjectProgress, type ProjectProgress } from '../project-progress.ts';
 import { toStorageImageUrl } from '../storage-url.ts';
 import {
   describeRunningTask,
@@ -40,7 +40,7 @@ export interface DashboardProject {
   productionType: string;
   productCode: string;
   thumbnailImageUrl: string | null;
-  progress: { step: number; label: string; empty: boolean };
+  progress: ProjectProgress;
   totalJobs: number;
   completedJobs: number;
   lastOpenedAt: string | null;
@@ -218,7 +218,7 @@ export function readEmployeeDashboard(
 
   const projectRows = readProjects(db, viewer);
   const projectNames = new Map(projectRows.map((row) => [row.id, row.name]));
-  const progress = readProjectProgress(db, projectRows.map((row) => row.id));
+  const progress = readProjectProgress(db, projectRows.map((row) => row.id), true);
   const renderItems = readRenderProgress(
     db,
     projectRows.map((row) => row.id),
@@ -237,7 +237,7 @@ export function readEmployeeDashboard(
     running: { items: running, total: inFlightRecords.total + renderItems.length },
     projects: projectRows.map((row) => {
       const projectProgress = progress.get(row.id) ?? deriveProjectProgress({
-        sceneCandidateCount: 0, shotResultCount: 0, approvedShotSetCount: 0,
+        sceneCandidateCount: 0, sceneReferenceCount: 0, shotSetCount: 0, shotResultCount: 0, approvedShotSetCount: 0,
         scriptCount: 0, videoJobCount: 0, succeededVideoCount: 0, finalGroupCount: 0,
       });
       return {

@@ -22,6 +22,7 @@ export default function UploadDrop({
   maxFiles = 20,
   onUploaded,
   solid = false,
+  variant = 'default',
 }: {
   projectId: string;
   usage: 'scene_seed' | 'shot_source';
@@ -31,6 +32,7 @@ export default function UploadDrop({
   /** 上传成功后调用（一般传 `loadProject`）。 */
   onUploaded: () => void | Promise<void>;
   solid?: boolean;
+  variant?: 'default' | 'accent' | 'hero';
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
@@ -79,11 +81,13 @@ export default function UploadDrop({
     void send(event.dataTransfer.files);
   };
 
+  const variantClass = variant === 'hero' ? ` ${s.dropHero}` : variant === 'accent' ? ` ${s.dropAccent}` : '';
+
   return (
     <div className={s.upload}>
       <button
         type="button"
-        className={`${s.drop}${solid ? ` ${s.dropSolid}` : ''}${dragOver ? ` ${s.dropOver}` : ''}`}
+        className={`${s.drop}${solid ? ` ${s.dropSolid}` : ''}${variantClass}${dragOver ? ` ${s.dropOver}` : ''}`}
         disabled={uploading}
         onClick={() => inputRef.current?.click()}
         onDragOver={(event) => { event.preventDefault(); setDragOver(true); }}
@@ -91,7 +95,12 @@ export default function UploadDrop({
         onDrop={onDrop}
         aria-label={`${label}（拖入或点击，可多选）`}
       >
-        <span>{uploading ? '上传中…' : label}</span>
+        {variant === 'hero' ? (
+          <span className={s.dropHeroIcon}><Icon name="upload" size={20} /></span>
+        ) : variant === 'accent' ? (
+          <Icon name="upload" size={15} />
+        ) : null}
+        <span className={variant === 'hero' ? s.dropHeroTitle : undefined}>{uploading ? '上传中…' : label}</span>
         {hint ? <small>{uploading ? '正在写入素材库' : hint}</small> : null}
       </button>
       <input

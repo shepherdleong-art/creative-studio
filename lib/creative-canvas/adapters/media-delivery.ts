@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { dataRoot } from '../../data-root.ts';
 import { preferReadableCosOrigin } from '../../cos-media.ts';
-import { encodeImageWithinByteBudget } from '../../media-core/image-byte-budget.ts';
+import { prepareReferenceImageCopy } from '../../media-core/image-byte-budget.ts';
 import {
   deliverVideoReferenceMedia,
   precheckVideoReferenceDeliveryMedia,
@@ -106,21 +106,10 @@ export async function prepareCanvasDeliveryMedia(
   };
   try {
     const bytes = await fs.promises.readFile(request.absolutePath);
-    const metadata = await sharp(bytes).metadata();
     const allowedMime = options.outputImageMimeTypes ?? options.mimeTypes ?? CANVAS_DELIVERY_LIMITS.image.mimeTypes;
-    // Preserve transparency with PNG when the model does not accept WebP (H3 / Wan).
-    const mimeType = metadata.hasAlpha && allowedMime.includes('image/png')
-      ? 'image/png' : allowedMime.includes('image/jpeg') ? 'image/jpeg' : request.mimeType;
-    const { width, height } = metadata.autoOrient;
-    const ratioUnits = cropToAspectRatio?.split(':').map(Number);
-    const crop = ratioUnits ? centerCrop(width, height, ratioUnits) : null;
-    const needsOrientation = ratioUnits !== undefined && (metadata.orientation ?? 1) !== 1;
-    if (!crop && !needsOrientation && bytes.length <= maxBytes && allowedMime.includes(request.mimeType)) {
-      return { request: { ...request, imageCompression: false }, dispose };
-    }
-    const image = crop ? await sharp(bytes).autoOrient().extract(crop).png().toBuffer() : bytes;
-    const compressed = await encodeImageWithinByteBudget(image, mimeType,
-      Math.max(crop?.width ?? width, crop?.height ?? height), maxBytes, signal, ratioUnits ? Math.max(...ratioUnits) : 1);
+    const copy = await prepareReferenceImageCopy(bytes, request.mimeType, allowedMime, maxBytes, cropToAspectRatio, signal);
+    if (!copy) return { request: { ...request, imageCompression: false }, dispose };
+    const { bytes: compressed, mimeType } = copy;
     const prepared = { ...request, mimeType, byteSize: compressed.length, imageCompression: false as const };
     const remainingProblems = precheckCanvasDeliveryMedia(prepared, options);
     if (remainingProblems.length) throw new Error('compressed image failed validation');
@@ -163,16 +152,6 @@ async function prepareMiniMaxH3CanvasImage(request: CanvasDeliveryRequest, maxBy
     }
     throw new CanvasAdapterError('prepare', '无法读取 MiniMax H3 参考图，请检查图片格式后重试。', { code: 'reference_preparation_failed' });
   }
-}
-
-function centerCrop(width: number, height: number, [ratioWidth, ratioHeight]: number[]) {
-  const units = Math.floor(Math.min(width / ratioWidth, height / ratioHeight));
-  const cropWidth = units * ratioWidth;
-  const cropHeight = units * ratioHeight;
-  if (!Number.isFinite(units) || cropWidth <= 0 || cropHeight <= 0) throw new Error('invalid crop aspect ratio');
-  if (cropWidth === width && cropHeight === height) return null;
-  return { left: Math.floor((width - cropWidth) / 2), top: Math.floor((height - cropHeight) / 2),
-    width: cropWidth, height: cropHeight };
 }
 
 /** COS → 本机 URL 的默认交付实现（旧工作台已验证的通道）。 */

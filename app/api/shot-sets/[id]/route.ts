@@ -5,6 +5,7 @@ import path from 'path';
 import { dataRoot } from '@/lib/data-root';
 import { deleteShotSet } from '@/lib/shot-set-service';
 import { resolveShotSetStatus } from '@/lib/shot-set-status';
+import { toStorageImageUrl } from '@/lib/storage-url';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
@@ -13,7 +14,7 @@ function toImageUrl(storageRoot: string, imagePath: string | null | undefined): 
 }
 
 async function __teamRouteGET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -22,6 +23,18 @@ async function __teamRouteGET(
 
     const set = db.prepare(`SELECT * FROM shot_sets WHERE id = ?`).get(id) as { status: string; kind?: string } | undefined;
     if (!set) return NextResponse.json({ error: '分镜组不存在' }, { status: 404 });
+
+    if (new URL(request.url).searchParams.get('view') === 'video') {
+      const rows = db.prepare(`
+        SELECT s.id, s.indexNum, s.sourceImageId, s.latestGeneratedImageId,
+               COALESCE(g.path, i.path) AS imagePath
+        FROM shots s
+        LEFT JOIN image_assets g ON g.id = s.latestGeneratedImageId
+        LEFT JOIN image_assets i ON i.id = s.sourceImageId
+        WHERE s.shotSetId = ? ORDER BY s.indexNum
+      `).all(id) as Array<{ id: string; indexNum: number; sourceImageId: string; latestGeneratedImageId: string | null; imagePath: string | null }>;
+      return NextResponse.json({ shots: rows.map(({ imagePath, ...shot }) => ({ ...shot, imageUrl: toStorageImageUrl(imagePath) })) });
+    }
 
     const shots = db.prepare(`
       SELECT s.*,

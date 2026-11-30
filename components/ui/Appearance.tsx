@@ -114,7 +114,7 @@ export function Segmented<T extends string>({
   semantics = 'tabs',
 }: {
   value: T;
-  options: { value: T; label: ReactNode }[];
+  options: { value: T; label: ReactNode; description?: string }[];
   onChange: (value: T) => void;
   label: string;
   size?: 'default' | 'small';
@@ -132,6 +132,7 @@ export function Segmented<T extends string>({
           key={option.value}
           type="button"
           role={toggling ? undefined : 'tab'}
+          aria-description={option.description}
           aria-selected={toggling ? undefined : option.value === value}
           aria-pressed={toggling ? option.value === value : undefined}
           onClick={() => onChange(option.value)}

@@ -160,11 +160,13 @@ export async function submitRework(db: Database.Database, input: {
 
 export async function syncRework(db: Database.Database, run: OneClickFilmRun): Promise<void> {
   const jobs = db.prepare(`
-    SELECT c.id,c.shotId,c.replaceEndUs,j.status,j.localVideoPath,j.errorMessage FROM one_click_film_candidates c
+    SELECT c.id,c.shotId,c.replaceEndUs,j.status,j.localVideoPath,j.errorMessage,j.rejectedAt,j.rejectReason FROM one_click_film_candidates c
     JOIN video_jobs j ON j.id=c.videoJobId WHERE c.runId=? AND (c.status IN ('queued','running') OR (c.status='ready' AND c.framesVerified=0))
-  `).all(run.id) as Array<{ id: string; shotId: string; replaceEndUs: number; status: string; localVideoPath: string | null; errorMessage: string | null }>;
+  `).all(run.id) as Array<{ id: string; shotId: string; replaceEndUs: number; status: string; localVideoPath: string | null; errorMessage: string | null; rejectedAt: string | null; rejectReason: string | null }>;
   for (const job of jobs) {
-    if (job.status === 'succeeded' && job.localVideoPath) {
+    if (job.rejectedAt) {
+      setCandidateResult(db, { run, candidateId: job.id, status: 'failed', errorMessage: job.rejectReason || '原片已剔除' });
+    } else if (job.status === 'succeeded' && job.localVideoPath) {
       let frames: number;
       try {
         frames = await countFilmFrames(job.localVideoPath);

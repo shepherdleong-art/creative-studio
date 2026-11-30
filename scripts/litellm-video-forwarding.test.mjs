@@ -122,6 +122,7 @@ try {
     if (middle) await sharp({ create: { width, height: 1200, channels: 3, background: '#aa7755' } }).png().toFile(middlePath);
     const result = await openaiVideoAdapter.submit({
       model: 'qiniuyun/kling-4.0', prompt: 'portrait forwarding fixture',
+      aspectRatio: '3:4',
       sourceImagePath: portraitPath, sourceMimeType: 'image/png', durationSec: 5, resolution: '1080p',
       ...(tail ? { tailImagePath: portraitPath, tailMimeType: 'image/png' } : {}),
       ...(middle ? { middleFrames: [{ id: 'middle', kind: 'image', path: middlePath, mimeType: 'image/png',
@@ -131,6 +132,7 @@ try {
     const forwarded = captured.at(-1);
     assert.equal(forwarded.model, 'qiniuyun/kling-4.0');
     assert.equal(forwarded.resolution, '1080p');
+    assert.match(forwarded.prompt, /1242×1656.*portrait forwarding fixture$/s);
     assert.equal(Number(forwarded.duration), 5);
     assert.equal(forwarded.size, undefined);
     assert.equal(forwarded.aspect_ratio, undefined);
@@ -147,20 +149,23 @@ try {
     }
   }
   const referenceUrl = 'https://cos-fixture.example.com/reference.png';
-  const reference = await openaiVideoAdapter.submitReference({
-    model: 'qiniuyun/kling-4.0', prompt: 'single reference forwarding fixture', durationSec: 5,
-    aspectRatio: '9:16', resolution: '1080p', references: [{ kind: 'image', mimeType: 'image/png', url: referenceUrl }],
-  }, 'local-fake-key', `http://127.0.0.1:${port}`);
-  assert.ok(reference.providerTaskId);
-  const forwardedReference = captured.at(-1);
-  const imageUrls = typeof forwardedReference.image_urls === 'string'
-    ? JSON.parse(forwardedReference.image_urls) : forwardedReference.image_urls;
-  assert.deepEqual(imageUrls, [referenceUrl]);
-  assert.equal(forwardedReference.aspect_ratio, '9:16');
-  assert.equal(forwardedReference.resolution, '1080p');
-  assert.equal(forwardedReference.start_image_url, undefined);
-  assert.equal(forwardedReference.end_image_url, undefined);
-  assert.equal(captured.length, 10);
+  for (const [aspectRatio, wireRatio] of [['9:16', '9:16'], ['3:4', 'adaptive']]) {
+    const reference = await openaiVideoAdapter.submitReference({
+      model: 'qiniuyun/kling-4.0', prompt: 'single reference forwarding fixture', durationSec: 5,
+      aspectRatio, resolution: '1080p', references: [{ kind: 'image', mimeType: 'image/png', url: referenceUrl }],
+    }, 'local-fake-key', `http://127.0.0.1:${port}`);
+    assert.ok(reference.providerTaskId);
+    const forwardedReference = captured.at(-1);
+    const imageUrls = typeof forwardedReference.image_urls === 'string'
+      ? JSON.parse(forwardedReference.image_urls) : forwardedReference.image_urls;
+    assert.deepEqual(imageUrls, [referenceUrl]);
+    assert.equal(forwardedReference.aspect_ratio, wireRatio);
+    if (aspectRatio === '3:4') assert.match(forwardedReference.prompt, /1242×1656.*single reference forwarding fixture$/s);
+    assert.equal(forwardedReference.resolution, '1080p');
+    assert.equal(forwardedReference.start_image_url, undefined);
+    assert.equal(forwardedReference.end_image_url, undefined);
+  }
+  assert.equal(captured.length, 11);
   console.log('litellm video forwarding tests passed');
 } finally {
   globalThis.fetch = originalFetch;

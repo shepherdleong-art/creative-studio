@@ -10,7 +10,8 @@
  *   3. 批量检查窗口：统一供应商/统一秒数在顶部，统一秒数是**所选模型都支持的秒数交集**；
  *      换统一供应商后秒数选项跟着更新；交集为空时给出说明；
  *   4. 每个分镜的提示词能直接改且打字不丢焦点；一键填充只填空着的；逐条秒数仍可改；
- *   5. 视频页没有任何并发设置。
+ *   5. 视频页没有任何并发设置；
+ *   6. 默认分镜组、刷新恢复、分镜状态、无组引导、自由工位的确认与失败提示、跳转混剪。
  *
  * 排版与「两内核 × 三窗口 × 浅深两色」的尺寸检查归 04 的验收工具
  * （TEAM_ACCEPTANCE_UI_SCREENS=project-video）。
@@ -36,10 +37,14 @@ await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));
 const port = socket.address().port;
 await new Promise((resolve) => socket.close(resolve));
 const baseUrl = `http://127.0.0.1:${port}`;
-const server = spawn(process.execPath, [path.resolve(process.env.VIDEO_STEP_STANDALONE ?? '.next/standalone', 'server.js')], {
+const server = spawn(process.execPath, [
+  '--require', path.resolve('scripts/team-server/no-external-network.cjs'),
+  path.resolve(process.env.VIDEO_STEP_STANDALONE ?? '.next/standalone', 'server.js'),
+], {
   env: {
     ...process.env, PORT: String(port), HOSTNAME: '127.0.0.1', NODE_ENV: 'production',
-    CREATIVE_STUDIO_DATA_ROOT: root, CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0',
+    CREATIVE_STUDIO_DATA_ROOT: root, CREATIVE_STUDIO_DEPLOYMENT_MODE: 'local',
+    CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0',
   },
   stdio: 'ignore',
 });
@@ -102,10 +107,23 @@ try {
     },
   })));
 
+  providers.push({
+    ...providers[0],
+    id: 'prov-unconfigured', name: '未配置测试供应商', configured: false, hasApiKey: false,
+  });
+
   const shots = [
     { id: 'shot-1', indexNum: 1, sourceImageId: 'img-1', sourceImageUrl: '/api/images/uploads/shot-1.png' },
     { id: 'shot-2', indexNum: 2, sourceImageId: 'img-2', sourceImageUrl: '/api/images/uploads/shot-2.png' },
   ];
+
+  const storyboardSet = { id: 'set-1', name: '验收分镜组', shotCount: 2, kind: 'storyboard' };
+  const freeSet = { id: 'free-set', name: '自由素材工位', shotCount: 0, kind: 'free' };
+  const freeShot = { ...shots[0], id: 'free-shot' };
+  let shotSets = [freeSet, storyboardSet];
+  let freeShots = [];
+  let freeSetOpenAttempts = 0;
+  const deleteRequests = [];
 
   const templates = [
     { id: 'tpl-push', name: '推进', description: '镜头推进', prompt: '以当前图片为首帧，镜头推进，向主体缓慢靠近，运动平稳自然。', isBuiltin: 1, inRandomPool: 1 },
@@ -134,6 +152,7 @@ try {
   const projectPatches = [];
   const rejectedReasons = [];
   const unrejectedJobIds = [];
+  let heldVideoJobsResponse;
 
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1536, height: 900 } });
@@ -144,6 +163,7 @@ try {
     const url = new URL(route.request().url());
     const pathname = url.pathname;
     const method = route.request().method();
+    let status = 200;
     let body = {};
     if (pathname === '/api/projects/p1') {
       if (method === 'PATCH') {
@@ -156,10 +176,36 @@ try {
         };
       }
     } else if (pathname === '/api/projects/p1/shot-sets') {
-      body = [{ id: 'set-1', name: '验收分镜组', shotCount: 2, kind: 'storyboard' }];
+      body = shotSets.map((set) => set.id === freeSet.id ? { ...set, shotCount: freeShots.length } : set);
+    } else if (pathname === '/api/projects/p1/free-shot-set' && method === 'POST') {
+      freeSetOpenAttempts += 1;
+      if (freeSetOpenAttempts === 1) {
+        status = 409;
+        body = { error: '工位暂时不可用' };
+      } else {
+        shotSets.push(freeSet);
+        body = { id: freeSet.id, created: true };
+      }
+    } else if (pathname === '/api/shot-sets/free-set') {
+      if (method === 'DELETE') {
+        deleteRequests.push('free-set');
+        shotSets = shotSets.filter((set) => set.id !== freeSet.id);
+        freeShots = [];
+      } else {
+        body = { shots: freeShots.map(shot => ({ ...shot, imageUrl: shot.sourceImageUrl })) };
+      }
+    } else if (pathname === '/api/shot-sets/free-set/video-jobs') {
+      body = { jobs: [] };
+    } else if (pathname === '/api/shot-sets/free-set/shots' && method === 'POST') {
+      freeShots.push(freeShot);
+      body = { shotId: freeShot.id };
+    } else if (pathname === '/api/shot-sets/free-set/shots/free-shot' && method === 'DELETE') {
+      deleteRequests.push('free-shot');
+      freeShots = [];
     } else if (pathname === '/api/shot-sets/set-1') {
-      body = { shots };
+      body = { shots: shots.map(shot => ({ ...shot, imageUrl: shot.sourceImageUrl })) };
     } else if (pathname === '/api/shot-sets/set-1/video-jobs') {
+      if (heldVideoJobsResponse) await heldVideoJobsResponse;
       body = { jobs: videoJobs };
     } else if (pathname === '/api/shot-sets/set-1/video-jobs/batch') {
       submittedBatches.push(route.request().postDataJSON());
@@ -187,7 +233,7 @@ try {
     } else if (pathname === '/api/upload') {
       body = { files: [{ id: 'uploaded-tail', filename: 'tail.png', imageUrl: '/api/images/uploads/tail.png' }] };
     }
-    await route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+    await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
   });
 
   // 用与视频接口一致的字节范围响应，允许浏览器拖动进度条定位。
@@ -207,24 +253,63 @@ try {
   });
   await page.route('**/api/images/**', (route) => route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture }));
 
-  await page.goto(`${baseUrl}/projects/p1?tab=video`);
-  await expect(page.getByRole('heading', { name: '视频生成', exact: true })).toBeVisible({ timeout: 30_000 });
-
-  // ── 5. 视频页没有并发设置 ──────────────────────────────────────────
-  await expect(page.getByText('并发', { exact: false })).toHaveCount(0);
-
+  await page.goto(`${baseUrl}/projects/p1?tab=video&filmGroup=stale-group`);
   const setSelect = page.getByLabel('选择分镜组', { exact: true });
-  await setSelect.waitFor({ timeout: 15_000 });
+  const bulkButton = page.getByRole('button', { name: '批量配置并生成（2）', exact: true });
+  const nextMixcut = page.getByRole('button', { name: '下一步：去混剪 →', exact: true });
+  // 接口先返回自由工位，首次进入仍直接选中普通分镜组。
+  await expect(setSelect).toHaveValue('set-1', { timeout: 30_000 });
+  await expect(bulkButton).toBeVisible();
+  await expect(nextMixcut).toBeVisible();
+
+  // 只有 deferred 任务时也要继续轮询。旧组迟到的轮询结果不影响新组。
+  videoJobs.push({ id: 'job-deferred-only', shotId: 'shot-2', status: 'deferred', providerId: 'minimax-h3', durationSec: 5,
+    errorMessage: '旧媒体操作已持久 deferred：fair_share' });
+  await page.reload();
+  await expect(page.getByRole('button', { name: '分镜 2', exact: true }))
+    .toHaveAccessibleDescription(/1 条已完成.*1 条生成中/);
+  await page.getByRole('button', { name: '分镜 2', exact: true }).click();
+  const waitingCard = page.locator('[data-job-id="job-deferred-only"]');
+  await expect(waitingCard).toContainText('等待公平共享名额');
+  await expect(waitingCard.getByRole('button', { name: '查看报错详情' })).toHaveCount(0);
+  const videoPoll = page.waitForRequest((request) => request.url().endsWith('/set-1/video-jobs'));
+  const releasePoll = Promise.withResolvers();
+  heldVideoJobsResponse = releasePoll.promise;
+  try {
+    await videoPoll;
+    // 手动切换后刷新，保留这次选择。
+    await setSelect.selectOption('free-set');
+    await expect(page.getByText('添加首帧图', { exact: true })).toBeVisible();
+    await expect(nextMixcut).toHaveCount(0);
+    const oldResponse = page.waitForResponse((response) => response.url().endsWith('/set-1/video-jobs'));
+    releasePoll.resolve();
+    await (await oldResponse).finished();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(nextMixcut).toHaveCount(0);
+  } finally {
+    heldVideoJobsResponse = undefined;
+    releasePoll.resolve();
+    videoJobs.pop();
+  }
+  await page.reload();
+  await expect(setSelect).toHaveValue('free-set');
   await setSelect.selectOption('set-1');
-  await expect(page.getByRole('button', { name: /^批量检查 2 个分镜$/ })).toBeVisible({ timeout: 15_000 });
+  await expect(bulkButton).toBeVisible();
+
+  // 本地版保留技术提示和禁用的未配置供应商选项。
+  await expect(page.getByText('未配置的视频供应商需要先补齐环境变量。', { exact: true })).toBeVisible();
+  await expect(page.getByRole('option', { name: '未配置测试供应商（未配置）', exact: true })).toBeDisabled();
+  await expect(page.getByText('并发', { exact: false })).toHaveCount(0);
 
   // 左栏缩略图悬浮显示可辨认的完整大图，并在小窗口内保持可见。
   for (const width of [1536, 1024]) {
     await page.setViewportSize({ width, height: 900 });
     const thumbnail = page.locator('.video-shot-thumb').first();
+    await expect(thumbnail).toHaveAttribute('src', shots[0].sourceImageUrl + '?thumbnail=1');
     await thumbnail.hover();
     const preview = page.locator('.theme-preview-popover');
     await expect(preview).toBeVisible();
+    await expect(preview.locator('img')).toHaveAttribute('src', shots[0].sourceImageUrl);
     await preview.locator('img').evaluate((img) => img.decode());
     const box = await preview.boundingBox();
     assert.ok(box.width >= 250 && box.height >= 300, '悬浮图应明显大于缩略图');
@@ -297,8 +382,8 @@ try {
   await expect(page.getByRole('button', { name: /显示已剔除（\d+）/ })).toHaveCount(0);
 
   // ── 3/4. 批量检查窗口 ────────────────────────────────────────────────
-  await page.getByRole('button', { name: /^批量检查 2 个分镜$/ }).click();
-  const dialog = page.getByRole('dialog', { name: '批量检查分镜' });
+  await bulkButton.click();
+  const dialog = page.getByRole('dialog', { name: '批量配置并生成 2 个分镜', exact: true });
   await dialog.waitFor({ timeout: 15_000 });
 
   const bulkProvider = dialog.getByTestId('bulk-provider');
@@ -360,7 +445,7 @@ try {
   assert.equal(submittedBatches.length, 0, '已有任务的分镜不得再次提交');
 
   await page.screenshot({ path: path.resolve('outputs/video-step-bulk-drawer.png'), fullPage: true });
-  await page.getByRole('button', { name: '关闭批量检查' }).click();
+  await dialog.getByRole('button', { name: '关闭批量配置', exact: true }).click();
   await page.getByRole('button', { name: '分镜 2', exact: true }).click();
   const motionCard = page.locator('.video-motion-card').first();
   for (const model of ['minimax-h3', 'wan-3.0']) {
@@ -438,9 +523,14 @@ try {
     templateId: null, prompt: '生成失败的描述', durationSec: 5, status: 'failed',
     displayName: '失败任务', errorMessage: longError, generationMode: 'reference-to-video',
   });
+  for (const status of ['pending', 'running', 'needs_check', 'deferred']) {
+    videoJobs.push({ id: `job-${status}`, shotId: 'shot-2', status, providerId: 'minimax-h3', durationSec: 5 });
+  }
   await page.reload();
-  await setSelect.selectOption('set-1');
-  await page.getByRole('button', { name: '分镜 2', exact: true }).click();
+  await expect(setSelect).toHaveValue('set-1');
+  const shotTwo = page.getByRole('button', { name: '分镜 2', exact: true });
+  await expect(shotTwo).toHaveAccessibleDescription(/1 条已完成.*4 条生成中.*1 条失败/);
+  await shotTwo.click();
   await cards.filter({ hasText: '素材 B' }).click();
   await expect.poll(() => page.locator('.video-player').evaluate(video => video.videoWidth)).toBe(360);
   const failedCard = cards.filter({ hasText: '失败任务' });
@@ -460,9 +550,56 @@ try {
   await expect(errorDialog).toHaveCount(0);
   await expect(errorButton).toBeFocused();
   await expect(promptInput).toHaveValue(videoJobs[1].prompt);
+  const mixcutContext = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return url.pathname === '/api/projects/p1/final-edit/context' && url.searchParams.get('shotSetId') === 'set-1';
+  });
+  await nextMixcut.click();
+  await expect(page).toHaveURL(/\?tab=final-edit&filmShotSet=set-1$/);
+  await mixcutContext;
+
+  // 无分镜组时两条路径都能继续。工位创建失败仍留在空态，并可直接重试。
+  shotSets = [];
+  await page.goto(`${baseUrl}/projects/p1?tab=video`);
+  const emptyTitle = page.getByText('还没有可用于生成视频的分镜组', { exact: true });
+  const useFreeSet = page.getByRole('button', { name: '使用自由素材工位直接传图', exact: true });
+  await expect(emptyTitle).toBeVisible();
+  await page.getByRole('button', { name: '去第 2 步建分镜组', exact: true }).click();
+  await expect(page).toHaveURL(/\?tab=storyboard$/);
+  await page.getByRole('tab', { name: '视频', exact: true }).click();
+  await useFreeSet.click();
+  await expect(page.getByRole('alert').filter({ hasText: '打开自由素材工位失败：工位暂时不可用' })).toBeVisible();
+  await expect(emptyTitle).toBeVisible();
+  await useFreeSet.click();
+  await expect(setSelect).toHaveValue('free-set');
+  await expect(page.getByText('添加首帧图', { exact: true })).toBeVisible();
+
+  // 只剩自由工位时，清除记忆再进入也会直达。
+  await page.evaluate(() => localStorage.removeItem('creative-studio:video-shot-set:p1'));
+  await page.reload();
+  await expect(setSelect).toHaveValue('free-set');
+
+  await page.getByLabel(/添加首帧图/).setInputFiles({ name: 'free.png', mimeType: 'image/png', buffer: imageFixture });
+  const deleteShot = page.getByRole('button', { name: '删掉这张图', exact: true });
+  await deleteShot.click();
+  const shotDeleteDialog = page.getByRole('dialog', { name: '删掉这张图？', exact: true });
+  await expect(shotDeleteDialog).toBeVisible();
+  await shotDeleteDialog.getByRole('button', { name: '取消', exact: true }).click();
+  assert.deepEqual(deleteRequests, [], '取消时不得删除自由工位图片');
+  await deleteShot.click();
+  await shotDeleteDialog.getByRole('button', { name: '删除', exact: true }).click();
+  await expect(page.getByText('添加首帧图', { exact: true })).toBeVisible();
+
+  const deleteSet = page.getByRole('button', { name: '删除这个自由素材工位', exact: true });
+  await deleteSet.click();
+  const setDeleteDialog = page.getByRole('dialog', { name: '删除自由素材工位「自由素材工位」？', exact: true });
+  await expect(setDeleteDialog).toContainText('视频文件保留在本地磁盘上，不会被删除');
+  await setDeleteDialog.getByRole('button', { name: '删除', exact: true }).click();
+  await expect(emptyTitle).toBeVisible();
+  assert.deepEqual(deleteRequests, ['free-shot', 'free-set']);
   assert.deepEqual(pageErrors, [], '页面不应出现运行时异常');
   assert.deepEqual(projectPatches, [], '视频页不得再提交并发设置等生产参数');
-  console.log('video-step-settings.playwright.test.mjs: ok (saved settings follow the selected clip, direct editing, intersection durations + provider switch, editable prompts without focus loss, fill-empty-only, generate-missing-only, reject with reason + restore + hide-rejected, no concurrency control)');
+  console.log('video-step-settings.playwright.test.mjs: ok (saved settings follow the selected clip, direct editing, intersection durations + provider switch, editable prompts without focus loss, fill-empty-only, generate-missing-only, reject with reason + restore + hide-rejected, no concurrency control, default and remembered set, job status, empty state, free asset deletion and mixcut navigation)');
 } finally {
   await browser?.close();
   const exited = new Promise((resolve) => server.once('exit', resolve));

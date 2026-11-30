@@ -10,6 +10,8 @@ interface HoverZoomImageProps {
   className?: string;
   /** Use a different (usually higher-res) URL for the zoomed image */
   zoomSrc?: string;
+  /** Request a small rendition from the workbench image route until zoomed. */
+  useThumbnail?: boolean;
   /** Max width/height of the zoom overlay (default 280x220) */
   zoomMaxWidth?: number;
   zoomMaxHeight?: number;
@@ -27,6 +29,7 @@ export default function HoverZoomImage({
   alt,
   className,
   zoomSrc,
+  useThumbnail = false,
   zoomMaxWidth = 280,
   zoomMaxHeight = 220,
   gap = 14,
@@ -91,7 +94,7 @@ export default function HoverZoomImage({
     <>
       <img
         ref={imgRef}
-        src={src}
+        src={useThumbnail && src.startsWith('/api/images/') ? `${src}${src.includes('?') ? '&' : '?'}thumbnail=1` : src}
         alt={alt}
         className={className}
         tabIndex={0}

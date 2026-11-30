@@ -22,16 +22,18 @@ import s from './workbench.module.css';
  * 2. **宽度**：三栏各列都 `min-width: 0`，不要把固定宽度的控件塞进来（会横向溢出）；
  * 3. **颜色**：只引用 `app/globals.css` 的令牌，不写死浅色值。
  */
-export function StepFrame({ left, main, right }: { left: ReactNode; main: ReactNode; right: ReactNode }) {
+export function StepFrame({ left, main, right }: { left: ReactNode; main: ReactNode; right?: ReactNode }) {
   return (
-    <div className={s.columns}>
+    <div className={right == null ? `${s.columns} ${s.columnsTwo}` : s.columns}>
       <section className={s.left} aria-label="素材与列表">
         {left}
       </section>
       <section className={s.main}>{main}</section>
-      <aside className={s.right} aria-label="设置">
-        {right}
-      </aside>
+      {right != null ? (
+        <aside className={s.right} aria-label="设置">
+          {right}
+        </aside>
+      ) : null}
     </div>
   );
 }

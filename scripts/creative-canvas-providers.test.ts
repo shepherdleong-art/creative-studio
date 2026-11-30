@@ -448,6 +448,17 @@ async function runOnce(
   assert.match(result.errorMessage ?? '', /必须通过本机 LiteLLM 地址/);
   assert.equal(deliveries, 0, '公司尾帧必须在交付素材前拒绝非回环网关');
   assert.equal(result.posts, 0);
+  for (const mode of ['reference-to-video', 'image-to-video'] as const) {
+    const key = mode === 'reference-to-video' ? 'aspectRatio' : 'frameAspectRatio';
+    for (const ratio of ['3:4', '1:1']) {
+      const node = videoNode('portrait-plan', capability.key, { resolution: '720p', durationSec: '8', [key]: ratio }, mode);
+      save([material('ref', firstFrameAsset), node], [edge('ref-edge', 'ref', node.id)]);
+      const result = planCanvasRun(db, { canvasId: canvas.id, mode: 'single', targetNodeId: node.id, requestKey: 'portrait-plan' });
+      assert.ok(result.ok, result.ok ? '' : JSON.stringify(result.problems));
+      assert.equal(result.plan.tasks[0].parameters.resolution, ratio === '3:4' ? '1080p' : '720p');
+      assert.equal(result.plan.tasks[0].parameters.durationSec, '8');
+    }
+  }
 }
 
 // --- 2. Seedance 2.5：双图参考 + 1080p size -----------------------------------

@@ -160,6 +160,7 @@ try {
   }
   cos._resetCosMediaCacheForTest();
   const uploads: Buffer[] = [];
+  db.prepare("UPDATE video_jobs SET aspectRatio='3:4' WHERE model='qiniuyun/kling-4.0' AND projectId='oversized-company-source'").run();
   globalThis.fetch = async (_url, input) => {
     if (input?.method === 'PUT') {
       assert.ok(Buffer.isBuffer(input.body));
@@ -176,17 +177,22 @@ try {
   await queue.runVideoQueue({ projectId: 'oversized-company-source', concurrency: 3, timeoutMs: 60_000 });
   assert.equal(oversizedRequests.size, 3, '大图压缩成功后才提交三种全能参考任务');
   assert.equal(oversizedRequests.get('qiniuyun/kling-4.0')?.resolution, '1080p');
+  assert.equal(oversizedRequests.get('qiniuyun/kling-4.0')?.aspectRatio, '3:4');
   for (const { references } of oversizedRequests.values()) {
     assert.equal(references.length, 1);
     assert.equal(references[0].mimeType, 'image/png');
     assert.ok(references[0].url.startsWith('https://cos.example.test/'));
   }
   assert.ok(uploads.length > 0);
+  let croppedUploads = 0;
   for (const bytes of uploads) {
     assert.ok(bytes.length <= 10 * 1024 * 1024);
     const { format, hasAlpha, width, height } = await sharp(bytes).metadata();
-    assert.deepEqual({ format, hasAlpha, width, height }, { format: 'png', hasAlpha: true, width: 1600, height: 2400 });
+    if (width! * 4 === height! * 3) croppedUploads++;
+    else assert.deepEqual({ width, height }, { width: 1600, height: 2400 });
+    assert.deepEqual({ format, hasAlpha }, { format: 'png', hasAlpha: true });
   }
+  assert.equal(croppedUploads, 1, '只有可灵 4.0 的参考图上传副本应裁成 3:4');
   assert.ok(fs.readFileSync(largePng).equals(largeBytes));
 
   project('h3-dimension-limit');
@@ -257,6 +263,97 @@ try {
   await queue.runVideoQueue({ projectId: 'resume', concurrency: 1, timeoutMs: 60_000 });
   assert.equal(resumeSubmitCalls, 0, '已有 taskId 不得重新交付素材或重新 submit');
   assert.equal((db.prepare('SELECT providerTaskId FROM video_jobs WHERE id = ?').get('resume-job') as { providerTaskId: string }).providerTaskId, 'already-remote');
+
+  // 回放已受理任务的下载环节，检查最终能进入预览／混剪的 MP4。
+  const { runFfmpeg, probeVideoMedia } = await import('../lib/ffmpeg.ts');
+  project('kling4-portrait');
+  provider('portrait-provider', 'openai-video', 'qiniuyun/kling-4.0', 'http://127.0.0.1:4000');
+  for (const [kind, width, height] of [['landscape', 320, 180], ['rounded', 1244, 1660], ['smaller', 120, 160], ['exact', 1242, 1656]] as const) {
+    const id = 'portrait-' + kind;
+    job({ id, projectId: 'kling4-portrait', providerId: 'portrait-provider', model: 'qiniuyun/kling-4.0',
+      status: 'needs_check', providerTaskId: 'accepted-' + id });
+    const url = 'http://127.0.0.1:4000/v1/videos/' + id + '/content';
+    db.prepare("UPDATE video_jobs SET aspectRatio='3:4', providerStatus='download_failed', remoteVideoUrl=? WHERE id=?").run(url, id);
+    const originalFile = path.join(root, id + '.mp4');
+    await runFfmpeg(['-f', 'lavfi', '-i', `testsrc2=size=${width}x${height}:rate=24`, '-t', '0.25',
+      '-c:v', 'libx264', '-y', originalFile], { timeoutMs: 10_000 });
+    const originalBytes = fs.readFileSync(originalFile);
+    globalThis.fetch = async (input, init) => {
+      assert.equal(String(input), url);
+      assert.equal(init?.method ?? 'GET', 'GET');
+      return new Response(originalBytes, { headers: { 'Content-Type': 'video/mp4' } });
+    };
+    await queue.resumeVideoJobPolling(id);
+    const saved = db.prepare('SELECT status, rejectedAt, rejectReason, localVideoPath FROM video_jobs WHERE id = ?').get(id) as {
+      status: string; rejectedAt: string | null; rejectReason: string | null; localVideoPath: string };
+    assert.equal(saved.status, 'succeeded', '已付费的原片应保存');
+    if (kind === 'landscape') {
+      assert.match(saved.rejectReason ?? '', /320×180.*3:4/, '横片应说明实际尺寸并从可用结果剔除');
+      assert.ok(saved.rejectedAt);
+      assert.ok(fs.readFileSync(saved.localVideoPath).equals(originalBytes));
+    } else {
+      assert.equal(saved.rejectedAt, null);
+      const output = await probeVideoMedia(saved.localVideoPath);
+      assert.deepEqual([output.width, output.height], [1242, 1656]);
+      if (kind === 'exact') assert.ok(fs.readFileSync(saved.localVideoPath).equals(originalBytes));
+    }
+  }
+
+  // One-click uses the confirmed script and the same project queue. Replay the gateway with a landscape response.
+  const { ensureOneClickFilmSchemaReady } = await import('../lib/one-click-film/schema.ts');
+  const { getOrCreateRun, createAnalysisVersion, confirmEntry } = await import('../lib/one-click-film/store.ts');
+  const { submitOneClickFilmGeneration, syncGenerationStatus, listVideoJobs } = await import('../lib/one-click-film/generation.ts');
+  const { openaiVideoAdapter } = await import('../lib/video-providers/openai-video.ts');
+  await ensureOneClickFilmSchemaReady({ db, backupRoot: path.join(root, 'backups') });
+  project('film-portrait');
+  db.prepare("UPDATE image_assets SET usage='scene_seed' WHERE projectId='film-portrait'").run();
+  const run = getOrCreateRun(db, 'film-portrait');
+  const analysis = createAnalysisVersion(db, { run, sourceImageIds: ['poster-film-portrait'] });
+  db.prepare(`INSERT INTO one_click_film_entries
+    (id, runId, projectId, ordinal, code, structure, structureSource, soundMode, status, outline, narration, promptText,
+     promptDurationSec, promptAspectRatio, analysisId, createdAt, updatedAt)
+    VALUES ('film-entry', ?, 'film-portrait', 1, 'F01', 'scene', 'auto', 'native', 'pending', '沙发特写', '坐下来歇一歇。',
+     '镜头缓慢移向沙发。', 8, '3:4', ?, datetime('now'), datetime('now'))`).run(run.id, analysis.id);
+  const entry = confirmEntry(db, { run, code: 'F01' });
+  const landscape = fs.readFileSync(path.join(root, 'portrait-landscape.mp4'));
+  const requests: Record<string, unknown>[] = [];
+  process.env.CREATIVE_STUDIO_COS_SECRET_ID = 'test-id';
+  process.env.CREATIVE_STUDIO_COS_SECRET_KEY = 'test-key';
+  process.env.CREATIVE_STUDIO_COS_DOMAIN = 'cos.example.test';
+  cos._resetCosMediaCacheForTest();
+  globalThis.fetch = async (url, init) => {
+    if (new URL(String(url)).hostname === 'cos.example.test') return new Response(null, { status: init?.method === 'PUT' ? 200 : 404 });
+    assert.equal(new URL(String(url)).origin, 'http://127.0.0.1:4000');
+    if (init?.method === 'POST') {
+      requests.push(JSON.parse(String(init.body)));
+      return Response.json({ id: 'film-remote' });
+    }
+    return String(url).endsWith('/content') ? new Response(landscape) : Response.json({ id: 'film-remote', status: 'completed' });
+  };
+  providers.registerTestVideoAdapter('openai-video', openaiVideoAdapter);
+  const settings = { db, run, providerId: 'portrait-provider', durationSec: 8, aspectRatio: '3:4' };
+  const submitted = await submitOneClickFilmGeneration(settings);
+  await queue.runningVideoQueues.get(run.projectId)?.done;
+  assert.deepEqual(submitted.submitted, ['F01']);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].resolution, '1080p');
+  assert.equal(requests[0].duration, 8);
+  assert.equal(requests[0].aspect_ratio, 'adaptive');
+  assert.ok(String(requests[0].prompt).includes('1242×1656') && String(requests[0].prompt).endsWith(entry.promptText));
+  assert.ok(entry.promptText.includes('坐下来歇一歇。'));
+  const receipt = db.prepare('SELECT resolution,requestKey FROM one_click_film_video_jobs WHERE runId=?').get(run.id) as { resolution: string; requestKey: string };
+  assert.equal(receipt.resolution, '1080p');
+  await syncGenerationStatus(db, run);
+  const [film] = listVideoJobs(db, run);
+  assert.equal(film.status, 'failed');
+  assert.match(film.errorMessage ?? '', /320×180.*3:4/);
+  assert.equal(film.localVideoPath, null);
+  assert.equal(film.cuts, null);
+  db.prepare('UPDATE one_click_film_video_jobs SET requestKey=? WHERE runId=?')
+    .run(receipt.requestKey.replace('"1080p"', '""'), run.id);
+  assert.deepEqual((await submitOneClickFilmGeneration({ ...settings, resolution: '1080p' })).reused, ['F01']);
+  await queue.runningVideoQueues.get(run.projectId)?.done;
+  assert.equal(requests.length, 1);
 
   console.log('video queue reference tests passed');
 } finally {

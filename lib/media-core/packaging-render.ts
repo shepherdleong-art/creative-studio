@@ -8,7 +8,7 @@ import { buildTimelineVars, resolvePackagingDir, resolvePackagingNode, resolvePa
 import { safeFontFilename, userFontDir } from './packaging-font.ts';
 import { composeCoverJpg } from './cover-compose.ts';
 import { resolvePackagingStickerAssets } from './packaging-sticker-assets.ts';
-import { assertPackagingLayoutExportReady, packagingLayoutEngineExecutable } from './packaging-layout-manifest.ts';
+import { assertPackagingLayoutExportReady, packagingLayoutDependenciesRoot, packagingLayoutEngineExecutable } from './packaging-layout-manifest.ts';
 
 /** Render into the caller's private job directory; publishing and lineage remain the caller's responsibility. */
 export async function renderVideoPackaging(input: {
@@ -54,7 +54,8 @@ export async function renderVideoPackaging(input: {
     args: [path.join(resourceDir, 'package-video.mjs'), input.videoPath, varsPath, output, template,
       ...(input.paletteImagePath ? [input.paletteImagePath] : [])], signal: input.signal, onStage: input.onProgress,
     layoutBundleDir: layoutBundle?.bundleDir,
-    layoutEngineExecutable: layoutBundle ? packagingLayoutEngineExecutable(layoutBundle.manifest) : undefined });
+    layoutEngineExecutable: layoutBundle ? packagingLayoutEngineExecutable(layoutBundle.manifest) : undefined,
+    layoutDependenciesRoot: layoutBundle ? packagingLayoutDependenciesRoot(layoutBundle.manifest) : undefined });
   input.signal?.throwIfAborted();
   const overlay = path.join(jobDir, 'overlay.webm');
   if (input.coverEnabled === false) {

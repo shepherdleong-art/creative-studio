@@ -109,6 +109,9 @@ try {
   });
   await page.goto(`${baseUrl}/projects/p1?tab=script`);
   await expect(page.getByText('正在撰写脚本方案', { exact: true })).toBeVisible();
+  await expect(page.getByText('还没有可以写脚本的素材', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '1 上传详情页', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '下一步：去生成视频 →', exact: true })).toHaveCount(0);
   state = { ...state, succeededCount: 1 };
   await expect(page.getByText('已保存 1 / 3 条，其他方案仍在生成')).toBeVisible({ timeout: 8000 });
   await expect(page.getByRole('heading', { name: /已完成的脚本1/ })).toBeVisible();
@@ -185,6 +188,8 @@ try {
   await page.reload();
   await page.getByText('查看内容策划依据 · 直接解决').click();
   await page.screenshot({ path: path.resolve('outputs/script-pain-mode-results.png'), fullPage: true });
+  await page.getByRole('button', { name: '下一步：去生成视频 →', exact: true }).click();
+  await expect(page).toHaveURL(/\?tab=video$/);
   assert.deepEqual(pageErrors, [], '页面不应出现运行时异常');
   console.log('script-studio-progress.playwright.test.mjs: ok (early results, continued polling, cancellation, actual error, pain mode submit/regeneration/shortage/details)');
 } finally {

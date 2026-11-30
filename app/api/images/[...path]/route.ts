@@ -4,6 +4,7 @@ import path from 'path';
 import { dataRoot } from '@/lib/data-root';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { fileResponse } from '@/lib/media-core/file-response';
+import { imageThumbnailResponse } from '@/lib/media-core/image-thumbnail';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { ResourceAccessError } from '@/lib/team-service/resource-scopes';
 
@@ -61,6 +62,14 @@ async function __teamRouteGET(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
+    const relToStorage = path.relative(storagePath, resolvedPath);
+    if (!serverMode && !ALLOWED_DIRS.some((dir) => relToStorage.startsWith(dir + path.sep))) {
+      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+
+    if (new URL(request.url).searchParams.get('thumbnail') === '1') {
+      return await imageThumbnailResponse(resolvedPath);
+    }
     if (serverMode) {
       const mimeTypes: Record<string, string> = {
         '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
@@ -70,15 +79,6 @@ async function __teamRouteGET(
 
     if (!fs.existsSync(resolvedPath)) {
       return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    }
-
-    // Double-check: resolved path must still be in an allowed dir
-    const relToStorage = path.relative(storagePath, resolvedPath);
-    const stillAllowed = ALLOWED_DIRS.some((dir) =>
-      relToStorage === dir || relToStorage.startsWith(dir + path.sep)
-    );
-    if (!stillAllowed) {
-      return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
     const buffer = fs.readFileSync(resolvedPath);

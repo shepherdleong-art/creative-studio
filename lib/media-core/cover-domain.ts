@@ -23,11 +23,19 @@ export function resolveDefaultCjkFontFamily(available?: ReadonlySet<string>): st
   return candidates.find((family) => available.has(family)) || 'sans-serif';
 }
 
-let defaultCjkFontFamily: string = resolveDefaultCjkFontFamily();
+const DEFAULT_CJK_FONT_KEY = Symbol.for('creative-studio.default-cjk-font-family');
+
+function readDefaultCjkFontFamily(): string {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (typeof globals[DEFAULT_CJK_FONT_KEY] !== 'string') {
+    globals[DEFAULT_CJK_FONT_KEY] = resolveDefaultCjkFontFamily();
+  }
+  return globals[DEFAULT_CJK_FONT_KEY] as string;
+}
 
 /** 服务端启动时用真实可用字体覆盖默认值（见 lib/final-edit/runtime.ts）。 */
 export function setDefaultCjkFontFamily(family: string): void {
-  defaultCjkFontFamily = family || 'sans-serif';
+  (globalThis as Record<PropertyKey, unknown>)[DEFAULT_CJK_FONT_KEY] = family || 'sans-serif';
 }
 
 export function splitCoverTitle(title: string): { primary: string; secondary: string } {
@@ -52,7 +60,7 @@ export function splitCoverTitle(title: string): { primary: string; secondary: st
 export function defaultTextStyle(kind: 'coverPrimary' | 'coverSecondary' | 'subtitle', width: number): TextStyle {
   const subtitle = kind === 'subtitle';
   return {
-    fontFamily: defaultCjkFontFamily, fontSizePx: subtitle ? 56 : kind === 'coverPrimary' ? 84 : 72, italic: false,
+    fontFamily: readDefaultCjkFontFamily(), fontSizePx: subtitle ? 56 : kind === 'coverPrimary' ? 84 : 72, italic: false,
     x: 0.5, y: subtitle ? 0.82 : kind === 'coverPrimary' ? 0.2 : 0.31, scale: 1,
     color: kind === 'coverSecondary' ? '#2f7cf6' : '#ffffff', align: 'center', boxWidthPx: Math.round(width * 0.8), lineHeight: 1.2,
     stroke: { enabled: true, color: '#101010', widthPx: subtitle ? 4 : 3 },

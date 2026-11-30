@@ -4,6 +4,7 @@ export const QINIU_KLING_4_PROVIDER_NAME = '公司七牛可灵 4.0';
 export const QINIU_KLING_4_RESOLUTIONS = ['720p', '1080p'] as const;
 export const QINIU_KLING_4_DEFAULT_RESOLUTION = QINIU_KLING_4_RESOLUTIONS[0];
 export const QINIU_KLING_4_PROJECT_RESOLUTION = '1080p';
+export const QINIU_KLING_4_PORTRAIT = { width: 1242, height: 1656, resolution: QINIU_KLING_4_PROJECT_RESOLUTION } as const;
 export const QINIU_KLING_4_MAX_MIDDLE_FRAMES = 8;
 export const QINIU_KLING_4_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png'] as const;
 export const QINIU_KLING_4_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
@@ -12,6 +13,23 @@ export const QINIU_KLING_4_CANVAS_ASPECT_RATIOS = [...QINIU_KLING_4_ASPECT_RATIO
 
 export function supportsQiniuKling4Modes(providerType: string, model: string): boolean {
   return providerType === 'openai-video' && model === QINIU_KLING_4_MODEL;
+}
+
+export function kling4CanvasAspectRatio(mode: string, parameters: Readonly<Record<string, unknown>>) {
+  return mode === 'reference-to-video' ? parameters.aspectRatio : parameters.frameAspectRatio;
+}
+
+/** Keep the creative prompt intact, including confirmed narration and prompts copied from the successful sample. */
+export function qiniuKling4VideoPrompt(prompt: string, aspectRatio: unknown, resolution?: unknown): string {
+  if (aspectRatio !== '3:4') return prompt;
+  const composition = '【3:4 竖屏】按参考图的竖幅构图生成，全程保持 3:4 画幅。';
+  const { width, height } = QINIU_KLING_4_PORTRAIT;
+  const target = `目标画幅：${width}×${height} 像素，3:4 竖屏。`;
+  const lines = prompt.split(/\r?\n/, 2);
+  const content = lines[0] === composition ? prompt.slice(composition.length).replace(/^\r?\n/, '') : prompt;
+  const prefix = [composition];
+  if (resolution === QINIU_KLING_4_PORTRAIT.resolution && content.split(/\r?\n/, 1)[0] !== target) prefix.push(target);
+  return [...prefix, content].join('\n');
 }
 
 export function validateQiniuKling4MiddleFrames(frames: readonly {
@@ -45,7 +63,8 @@ export function qiniuKling4ReferenceFields(
   const videoUrls = references.filter(reference => reference.kind === 'video').map(reference => reference.url);
   return {
     ...qiniuKling4OutputFields(durationSec, resolution),
-    aspect_ratio: aspectRatio,
+    // 网关从 3:4 参考图推断画幅，显式传 3:4 会被拒绝。
+    aspect_ratio: aspectRatio === '3:4' ? 'adaptive' : aspectRatio,
     ...(imageUrls.length ? { image_urls: imageUrls } : {}),
     ...(videoUrls.length ? { video_urls: videoUrls } : {}),
   };

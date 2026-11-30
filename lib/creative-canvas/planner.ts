@@ -13,6 +13,7 @@ import { assertDraftSourceMatches, generationStage, requireCanvasDraftSource } f
  */
 
 import { createHash } from 'node:crypto';
+import { kling4CanvasAspectRatio, QINIU_KLING_4_MODEL, QINIU_KLING_4_PORTRAIT } from '../company-qiniu-kling-4.ts';
 import type Database from 'better-sqlite3';
 import { findCanvasCapability, normalizeCanvasParameterValue, validateCapabilityInputs, type CanvasModelCapability } from './capabilities.ts';
 import {
@@ -518,6 +519,9 @@ function buildTaskPlan(
     effectiveParameters[key] = normalizeCanvasParameterValue(declared, value);
   }
 
+  if (capability.modelAlias === QINIU_KLING_4_MODEL && kling4CanvasAspectRatio(node.data.generationMode, effectiveParameters) === '3:4') {
+    effectiveParameters.resolution = QINIU_KLING_4_PORTRAIT.resolution;
+  }
   const unifiedImage2 = capability.key === COMPANY_CANVAS_UNIFIED_IMAGE2_CAPABILITY.key;
   const unifiedKling3 = capability.key === COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.key;
   if (capability.providerIdentity === 'jimeng-2-0'

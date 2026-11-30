@@ -3,6 +3,7 @@ import { getDb } from '@/lib/db';
 import { v4 as uuidv4 } from 'uuid';
 import { referenceManagedFile, requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
+import { buildDefaultSceneReferenceName } from '@/lib/workbench-shots';
 
 
 async function __teamRouteGET(
@@ -41,11 +42,14 @@ async function __teamRoutePOST(
     if (access.kind === 'team') access.assertAccess('project', id, 'write');
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;
 
-    const name = (body.name as string)?.trim();
+    const explicitName = typeof body.name === 'string' ? body.name.trim() : '';
+    const scenePrompt = typeof body.scenePrompt === 'string' ? body.scenePrompt : null;
     const imageAssetId = body.imageAssetId as string;
     const sourceJobId = (body.sourceJobId as string) || null;
 
-    if (!name) return NextResponse.json({ error: '名称不能为空' }, { status: 400 });
+    if (!explicitName && scenePrompt === null) {
+      return NextResponse.json({ error: '名称不能为空' }, { status: 400 });
+    }
     if (!imageAssetId) return NextResponse.json({ error: '缺少图片' }, { status: 400 });
 
     // Verify image belongs to project
@@ -56,8 +60,25 @@ async function __teamRoutePOST(
       if (sourceJobId) access.assertAccess('job', sourceJobId, 'read');
     }
 
-    const refId = uuidv4();
     const create = db.transaction(() => {
+      let name = explicitName;
+      if (!name && scenePrompt !== null) {
+        const lifecycle = access.kind === 'team' ? `AND EXISTS (
+          SELECT 1 FROM team_resource_scopes scope
+          WHERE scope.resourceType = 'scene_reference' AND scope.resourceId = sr.id
+            AND scope.deletedAt IS NULL
+        )` : '';
+        const activeRefs = db.prepare(`
+          SELECT sr.id, sr.name, sr.imageAssetId FROM scene_references sr
+          WHERE sr.projectId = ? AND sr.status = 'active' ${lifecycle}
+          ORDER BY sr.createdAt DESC, sr.id
+        `).all(id) as Array<{ id: string; name: string; imageAssetId: string }>;
+        const existing = activeRefs.find((ref) => ref.imageAssetId === imageAssetId);
+        if (existing) return { id: existing.id, name: existing.name };
+        name = buildDefaultSceneReferenceName(scenePrompt, activeRefs.map((ref) => ref.name));
+      }
+
+      const refId = uuidv4();
       db.prepare(`
         INSERT INTO scene_references (id, projectId, imageAssetId, sourceJobId, name, productCode, category)
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -71,10 +92,10 @@ async function __teamRoutePOST(
           resourceType: 'scene_reference', resourceId: refId, role: 'input',
         });
       }
+      return { id: refId, name };
     });
-    create.immediate();
 
-    return NextResponse.json({ id: refId, name });
+    return NextResponse.json(create.immediate());
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

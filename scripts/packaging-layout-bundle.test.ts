@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import type { PackagingLayoutResolution } from '../lib/media-core/packaging-auto-layout.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'layout-bundle-'));
@@ -19,93 +18,64 @@ write(path.join(packaging, 'node_modules/hyperframes/bin/hyperframes.mjs'), 'ori
 write(path.join(packaging, 'stickers/catalog.json'), '{"assets":[]}');
 write(path.join(packaging, 'templates/overlay-poster/index.html'), '<html><head></head><body></body></html>');
 write(path.join(root, 'storage/packaging/fonts/user-point-test.ttf'), 'original font');
-const { materializePackagingLayoutBundle, assertPackagingLayoutExportReady, packagingLayoutEngineExecutable } = await import('../lib/media-core/packaging-layout-manifest.ts');
+const {
+  materializePackagingLayoutBundle,
+  assertPackagingLayoutExportReady,
+  packagingLayoutDependenciesRoot,
+  packagingLayoutEngineExecutable,
+} = await import('../lib/media-core/packaging-layout-manifest.ts');
 const { packagingPreviewHtml } = await import('../lib/media-core/packaging-preview.ts');
 const { packagingPreviewAssetResponse, packagingPreviewResources } = await import('../lib/media-core/packaging-preview-resources.ts');
 const config = { enabled: true, template: 'overlay-poster' as const, varsOverrides: {}, layoutRuntimeBundleVersion: 2,
   pointFont: { family: 'Test font', file: 'user-point-test.ttf' } };
 try {
+  // 冻结资源包期间源文件被原地修改时，不得发布半成品。
   const originalReadStream = fs.createReadStream;
   let mutated = false;
+  const replaySource = path.resolve(packaging, 'auto-layout/replay.js');
   fs.createReadStream = (file, options) => {
     const stream = originalReadStream(file, options);
-    if (!mutated && path.resolve(String(file)) === path.resolve(packaging, chrome)) {
-      stream.once('end', () => { mutated = true; write(path.join(packaging, chrome), 'updated-after-first-digest'); });
+    if (!mutated && path.resolve(String(file)) === replaySource) {
+      stream.once('end', () => { mutated = true; write(replaySource, 'updated-after-first-digest'); });
     }
     return stream;
   };
   try {
     await assert.rejects(() => materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1440 }), /已变化或缺失/);
     assert.equal(mutated, true);
-    assert.deepEqual(fs.readdirSync(path.join(root, 'storage/packaging/layout-engines')), [], '来源在冻结期间改变时不能发布半成品');
+    assert.deepEqual(fs.readdirSync(path.join(root, 'storage/packaging/layout-bundles')), [], '来源在冻结期间改变时不能发布半成品');
   } finally {
     fs.createReadStream = originalReadStream;
-    write(path.join(packaging, chrome), `original:${chrome}`);
+    write(replaySource, 'original:auto-layout/replay.js');
   }
-  let heartbeat = 0;
-  const heartbeatTimer = setInterval(() => { heartbeat += 1; }, 1);
+
   const first = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1440 });
-  clearInterval(heartbeatTimer);
-  assert.ok(heartbeat > 0, '首次冻结引擎必须让出事件循环，不能阻塞工作区轮询与编辑请求');
+  assert.equal(fs.existsSync(path.join(root, 'storage/packaging/layout-engines')), false, '轻量引擎复用只读运行时，不再复制整套 Chromium/node_modules');
+  assert.equal(packagingLayoutEngineExecutable(first.manifest), path.join(packaging, chrome));
+  assert.equal(packagingLayoutDependenciesRoot(first.manifest), packaging);
+
   const tall = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1920 });
   assert.notEqual(first.manifest.geometryManifestHash, tall.manifest.geometryManifestHash, '同资源不同画幅不得复用清单');
   const resolution = (bundle: typeof first): PackagingLayoutResolution => ({ schemaVersion: 1, status: 'resolved', inputHash: 'a'.repeat(64),
     runtimeBundleVersion: 2, geometryManifestHash: bundle.manifest.geometryManifestHash, outputWidth: bundle.manifest.outputWidth,
     outputHeight: bundle.manifest.outputHeight, elements: {}, validation: { frameCount: 24, digest: 'test' } });
   for (const bundle of [first, tall]) assert.ok(await assertPackagingLayoutExportReady({ ...config, layoutResolution: resolution(bundle) }, bundle.manifest.outputWidth, bundle.manifest.outputHeight));
+
   const saved = { ...config, layoutResolution: resolution(first) };
   await assert.rejects(() => assertPackagingLayoutExportReady({ ...saved, layoutRuntimeBundleVersion: 3 }, 1080, 1440), /不支持/);
   assert.throws(() => packagingPreviewHtml({ config: { ...saved, layoutRuntimeBundleVersion: 3 },
     vars: { title: '', subtitle: '', point1: '', point2: '', point3: '', accent1: '', accent2: '', accent3: '' }, totalSec: 3, coverSec: 20 / 24 }), /不支持/);
-  const hash = saved.layoutResolution.geometryManifestHash;
-  const frozenChrome = packagingLayoutEngineExecutable(first.manifest);
-  const chromeBytes = fs.readFileSync(frozenChrome);
-  const browserLogs = ['debug.log', 'chrome_debug.log'];
-  // 模拟旧版已保存的布局：日志参与原清单身份，随后被 Chromium 改写或由维护操作清理。
-  const enginesDir = path.join(root, 'storage/packaging/layout-engines');
-  const engineDir = path.join(enginesDir, first.manifest.engineHash);
-  const engine = JSON.parse(fs.readFileSync(path.join(engineDir, 'manifest.json'), 'utf8'));
-  for (const name of browserLogs) {
-    engine.files[`chrome-headless-shell/${name}`] = createHash('sha256').update('original log').digest('hex');
-  }
-  engine.files = Object.fromEntries(Object.entries(engine.files).sort(([left], [right]) => left.localeCompare(right)));
-  engine.engineHash = createHash('sha256').update(JSON.stringify({
-    files: engine.files,
-    hyperframesPackage: engine.files['node_modules/hyperframes/package.json'],
-    platform: engine.platform,
-    arch: engine.arch,
-  })).digest('hex');
-  const legacyEngineDir = path.join(enginesDir, engine.engineHash);
-  fs.cpSync(engineDir, legacyEngineDir, { recursive: true });
-  write(path.join(legacyEngineDir, 'manifest.json'), JSON.stringify(engine));
-  for (const name of browserLogs) write(path.join(legacyEngineDir, 'chrome-headless-shell', name), 'original log');
-  const legacyDebugLog = path.join(legacyEngineDir, 'chrome-headless-shell/debug.log');
-  const { geometryManifestHash: originalHash, ...legacyIdentity } = first.manifest;
-  legacyIdentity.engineHash = engine.engineHash;
-  const legacyHash = createHash('sha256').update(JSON.stringify(legacyIdentity)).digest('hex');
-  const legacyBundleDir = path.join(path.dirname(first.bundleDir), legacyHash);
-  fs.cpSync(path.join(path.dirname(first.bundleDir), originalHash), legacyBundleDir, { recursive: true });
-  write(path.join(legacyBundleDir, 'manifest.json'), JSON.stringify({ ...legacyIdentity, geometryManifestHash: legacyHash }));
-  const legacy = { ...saved, layoutResolution: { ...saved.layoutResolution, geometryManifestHash: legacyHash } };
-  fs.appendFileSync(legacyDebugLog, '\nChromium wrote a new line');
-  assert.equal((await assertPackagingLayoutExportReady(legacy, 1080, 1440))?.manifest.engineHash, engine.engineHash);
-  fs.unlinkSync(legacyDebugLog);
-  fs.unlinkSync(path.join(legacyEngineDir, 'chrome-headless-shell/chrome_debug.log'));
-  assert.ok(await assertPackagingLayoutExportReady(legacy, 1080, 1440));
-  write(path.join(legacyEngineDir, 'chrome-headless-shell/resources.pak'), 'changed legacy browser resource');
-  await assert.rejects(() => assertPackagingLayoutExportReady(legacy, 1080, 1440), /chrome-headless-shell\/resources\.pak/);
 
-  for (const name of browserLogs) write(path.join(packaging, 'runtime/chrome-headless-shell', name), 'live log');
+  const hash = saved.layoutResolution.geometryManifestHash;
+  // 浏览器运行日志不会改变引擎身份。
+  for (const name of ['debug.log', 'chrome_debug.log']) write(path.join(packaging, 'runtime/chrome-headless-shell', name), 'live log');
   const withLogs = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1440 });
   assert.equal(withLogs.manifest.geometryManifestHash, hash, '运行日志不能使同一资源产生新布局身份');
 
-  // 原地写，而非 rename，能抓到硬链接伪冻结。
-  write(path.join(packaging, chrome), 'changed chrome');
-  write(path.join(packaging, 'runtime/chrome-headless-shell/resources.pak'), 'changed resource');
+  // 模板、脚本与用户字体仍保持冻结快照，原地修改来源不影响已保存的布局。
   write(path.join(packaging, 'templates/overlay-poster/index.html'), 'changed template');
   write(path.join(packaging, 'auto-layout/replay.js'), 'changed replay');
   write(path.join(root, 'storage/packaging/fonts/user-point-test.ttf'), 'changed font');
-  assert.deepEqual(fs.readFileSync(frozenChrome), chromeBytes);
   assert.ok(await assertPackagingLayoutExportReady(saved, 1080, 1440));
   const vars = { title: '', subtitle: '', point1: '', point2: '', point3: '', accent1: '', accent2: '', accent3: '' };
   const html = packagingPreviewHtml({ config: saved, vars, totalSec: 3, coverSec: 20 / 24, resourceUrl: '/authorized/resources' });
@@ -117,8 +87,9 @@ try {
   for (const segments of [[tall.manifest.geometryManifestHash, 'fonts', 'shared.ttf'], [hash, '..', 'manifest.json'], [hash, 'manifest.json'], [hash, 'layout-service.mjs']]) {
     assert.throws(() => packagingPreviewAssetResponse(saved, segments));
   }
+
   const updated = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1440 });
-  assert.notEqual(updated.manifest.geometryManifestHash, hash, '任一实际使用资源变化必须产生新快照');
+  assert.notEqual(updated.manifest.geometryManifestHash, hash, '模板、脚本或字体变化必须产生新快照');
   const current = { ...config, layoutResolution: resolution(updated) };
   packagingPreviewResources(saved, '/metadata-only/resources');
   assert.throws(() => packagingPreviewAssetResponse(current, [hash, 'auto-layout', 'replay.js'], '/metadata-only/resources'),
@@ -131,17 +102,26 @@ try {
     /不存在/, '其他成片不能使用本成片的预览授权');
   assert.throws(() => packagingPreviewAssetResponse(current, [tall.manifest.geometryManifestHash, 'fonts', 'shared.ttf'], '/authorized/resources'),
     /不存在/, '存在于磁盘但未向该成片发出文档的旧快照不能访问');
-  const updatedChrome = packagingLayoutEngineExecutable(updated.manifest);
-  const engineManifestPath = path.join(path.dirname(path.dirname(updatedChrome)), 'manifest.json');
-  const engineManifest = JSON.parse(fs.readFileSync(engineManifestPath, 'utf8'));
-  write(updatedChrome, 'modified frozen engine');
-  engineManifest.files[`chrome-headless-shell/${path.basename(updatedChrome)}`] = createHash('sha256').update('modified frozen engine').digest('hex');
-  write(engineManifestPath, JSON.stringify(engineManifest));
-  await assert.rejects(() => assertPackagingLayoutExportReady({ ...config, layoutResolution: resolution(updated) }, 1080, 1440), /不匹配/, '引擎与清单一起修改仍不能冒用旧引擎身份');
+
+  // 引擎版本变化或浏览器缺失仍必须拦截。
+  write(path.join(packaging, 'node_modules/hyperframes/package.json'), '{"version":"0.9.0"}');
+  await assert.rejects(() => assertPackagingLayoutExportReady(saved, 1080, 1440), /版本与当前任务不匹配/);
+  write(path.join(packaging, 'node_modules/hyperframes/package.json'), '{"version":"0.8.134"}');
+  const chromeAbs = path.join(packaging, chrome);
+  const chromeBackup = fs.readFileSync(chromeAbs);
+  const runtimePath = path.join(packaging, 'film-runtime.json');
+  write(runtimePath, '{"chromeBuildId":"another-build"}');
+  await assert.rejects(() => assertPackagingLayoutExportReady(saved, 1080, 1440), /版本与当前任务不匹配/);
+  fs.unlinkSync(runtimePath);
+  fs.unlinkSync(chromeAbs);
+  await assert.rejects(() => assertPackagingLayoutExportReady(saved, 1080, 1440), /浏览器已缺失/);
+  write(chromeAbs, chromeBackup.toString());
+
+  // 冻结资源包本身被篡改仍必须被逐项哈希拦截。
   write(path.join(first.bundleDir, 'auto-layout/replay.js'), 'tampered frozen');
   assert.throws(() => packagingPreviewAssetResponse(saved, [hash, 'auto-layout', 'replay.js']), /已变化/);
   assert.throws(() => packagingPreviewAssetResponse(current, [hash, 'auto-layout', 'replay.js'], '/authorized/resources'),
     /已变化/, '历史预览授权也必须重验每一份资源的摘要');
   await assert.rejects(() => assertPackagingLayoutExportReady(saved, 1080, 1440), /已变化/);
-  console.log('布局冻结回归通过：多画幅、原地修改、引擎、字体、预览导出同源及路径边界。');
+  console.log('布局冻结回归通过：多画幅、模板/字体冻结、轻量引擎版本门禁及路径边界。');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

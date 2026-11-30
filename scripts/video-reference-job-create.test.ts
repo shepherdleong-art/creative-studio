@@ -220,6 +220,14 @@ try {
   assert.equal(klingReference.resolution, '1080p');
   assert.equal(klingReference.aspectRatio, '9:16');
   assert.deepEqual(links(klingReference.id), [], '当前分镜图由 sourceImageId 冻结');
+  db.prepare("UPDATE projects SET size = '1728x2304' WHERE id = (SELECT projectId FROM image_assets WHERE id = 'source')").run();
+  const projectPortrait = await create([item(autoReference), item({ ...autoReference, aspectRatio: '1:1' }),
+    item({ ...klingFirstFrame, tailImageId: 'tail-kling4' })], true);
+  assert.ok(projectPortrait.ok);
+  assert.equal(stored().find(row => row.id === projectPortrait.videoJobIds[0])?.aspectRatio, '3:4', '项目选择的 3:4 应冻结在可灵 4.0 任务上');
+  assert.equal(stored().find(row => row.id === projectPortrait.videoJobIds[1])?.aspectRatio, '1:1', '显式画幅优先');
+  assert.equal(stored().find(row => row.id === projectPortrait.videoJobIds[2])?.aspectRatio, '3:4', '首尾帧跟随项目 3:4');
+  const validJobCount = stored().length;
   const invalidDrafts = [
     { ...klingFirstFrame, generationMode: 'frames-to-video', referenceAssetIds: ['image'] },
     { ...autoReference, tailImageId: 'tail-kling4' },
@@ -236,7 +244,7 @@ try {
     assert.equal(result.ok, false);
     if (!result.ok) assert.match(result.error, /固定使用 1080p/);
   }
-  assert.equal(stored().length, 5, '非法批次不得写入部分任务');
+  assert.equal(stored().length, validJobCount, '非法批次不得写入部分任务');
 
   console.log('video reference job creation tests passed');
 } finally {

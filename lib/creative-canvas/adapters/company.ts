@@ -16,7 +16,7 @@ import type Database from 'better-sqlite3';
 import { snapCompanyImageSize, companyImageCapsForModel, companyImageCellExecutable, companyVideoCapsForModel, snapCompanyVideoSize, snapCompanyVideoAspectRatio } from '../../company-gateway-size.ts';
 import {
   QINIU_KLING_4_IMAGE_MAX_BYTES, QINIU_KLING_4_IMAGE_MIME_TYPES, QINIU_KLING_4_MODEL,
-  qiniuKling4FirstFrameFields, qiniuKling4ReferenceFields,
+  kling4CanvasAspectRatio, qiniuKling4FirstFrameFields, qiniuKling4ReferenceFields, qiniuKling4VideoPrompt, QINIU_KLING_4_PORTRAIT,
 } from '../../company-qiniu-kling-4.ts';
 import { assertCompanyTailFrameTransport } from '../../company-gateway-tail-frame.ts';
 import { validateVideoReferenceRequest } from '../../video-reference-contract.ts';
@@ -280,7 +280,7 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
         && companyCanvasModelRequiresCos(capability.modelAlias);
       const hasTailRole = mediaInputs.some((input) => input.role === 'last-frame');
       const isReferenceMode = context.generationMode === 'reference-to-video';
-      const imageRatio = isReferenceMode ? context.parameters.aspectRatio : context.parameters.frameAspectRatio;
+      const imageRatio = kling4CanvasAspectRatio(context.generationMode, context.parameters);
       const cropImages = isKling4 && typeof imageRatio === 'string' && imageRatio !== 'adaptive'
         && (!isReferenceMode || imageRatio === '3:4');
 
@@ -394,13 +394,12 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
         if (lastFrameInput) await assertCompanyTailFrameTransport(route.baseUrl);
         const durationSec = Number(context.parameters.durationSec ?? 5);
         const resolution = typeof context.parameters.resolution === 'string' ? context.parameters.resolution : undefined;
+        body.prompt = qiniuKling4VideoPrompt(String(body.prompt), kling4CanvasAspectRatio(context.generationMode, context.parameters), resolution);
         if (context.generationMode === 'reference-to-video') {
           const aspectRatio = String(context.parameters.aspectRatio ?? '16:9');
-          // 七牛的全能参考不接受显式 3:4，prepare 已将该档位的参考图副本裁好。
-          const gatewayAspectRatio = aspectRatio === '3:4' ? 'adaptive' : aspectRatio;
           Object.assign(body, qiniuKling4ReferenceFields(mediaInputs.flatMap(input => input.kind === 'text' ? [] : [{
             kind: input.kind, url: input.deliveryRef!,
-          }]), durationSec, gatewayAspectRatio, resolution));
+          }]), durationSec, aspectRatio, resolution));
         } else {
           const firstFrame = imageInputs.find(input => input.role === 'first-frame')!;
           if (!firstFrame.absolutePath || !await probeImageDimensions(firstFrame.absolutePath)) {
@@ -654,11 +653,12 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
       }
       if (context.mediaKind === 'image') return companyCanvasImageOutput(downloaded.buffer, context.modelAlias, context.parameters);
       const enforceThreeFour = context.modelAlias === QINIU_KLING_4_MODEL
-        && context.generationMode === 'reference-to-video' && context.parameters.aspectRatio === '3:4';
-      const cropMode = context.inputs.some(input => input.kind === 'image') ? 'rounding-only' : 'center-crop';
+        && kling4CanvasAspectRatio(context.generationMode, context.parameters) === '3:4';
+      const target = context.parameters.resolution === QINIU_KLING_4_PORTRAIT.resolution ? QINIU_KLING_4_PORTRAIT : undefined;
+      const cropMode = context.generationMode !== 'reference-to-video' || context.inputs.some(input => input.kind === 'image') ? 'rounding-only' : 'center-crop';
       return {
-        bytes: enforceThreeFour
-          ? await cropCanvasVideoToThreeFour(downloaded.buffer, context.task.id, signal, cropMode)
+        bytes: enforceThreeFour && (target || context.generationMode === 'reference-to-video')
+          ? await cropCanvasVideoToThreeFour(downloaded.buffer, context.task.id, signal, cropMode, target)
           : downloaded.buffer,
         mimeType: 'video/mp4',
       } satisfies CanvasDownloadOutcome;

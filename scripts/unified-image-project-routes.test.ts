@@ -24,12 +24,15 @@ const { seedProviders } = await import('../lib/seed.ts');
 const { UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY, UNIFIED_MEDIA_RULE_VERSION } =
   await import('../lib/media-core/unified-media/catalog.ts');
 const applyScene = await import('../app/api/shot-sets/[id]/apply-scene/route.ts');
+const sceneReferenceList = await import('../app/api/projects/[id]/scene-references/route.ts');
+const sceneReference = await import('../app/api/scene-references/[id]/route.ts');
+const shotSet = await import('../app/api/shot-sets/[id]/route.ts');
 const regenerate = await import('../app/api/jobs/[id]/regenerate/route.ts');
 const sceneJobs = await import('../app/api/projects/[id]/scene-jobs/route.ts');
 
-function request(body: unknown): Request {
+function request(body: unknown, method = 'POST'): Request {
   return new Request('http://localhost/api/test', {
-    method: 'POST',
+    method,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
@@ -66,6 +69,30 @@ try {
   `);
   insertShot.run('shot-a', 1, 'shot-image-a', now);
   insertShot.run('shot-b', 2, 'shot-image-b', now);
+
+  const projectParams = { params: Promise.resolve({ id: 'project-unified' }) };
+  const oneClickReference = (imageAssetId: string) => sceneReferenceList.POST(
+    request({ scenePrompt: '', imageAssetId }) as never, projectParams,
+  );
+  const newReferences = await Promise.all([
+    oneClickReference('shot-image-a'),
+    oneClickReference('shot-image-a'),
+    oneClickReference('shot-image-b'),
+  ]);
+  const newReferenceBodies = [];
+  for (const response of newReferences) {
+    assert.equal(response.status, 200, await response.clone().text());
+    newReferenceBodies.push(await response.json());
+  }
+  const [firstReference, repeatedReference, otherReference] = newReferenceBodies;
+  assert.deepEqual(firstReference, repeatedReference, '同一候选的并发一键操作应返回同一参考图');
+  assert.deepEqual([firstReference.name, otherReference.name].sort(), ['场景参考 1', '场景参考 2'],
+    '不同候选的并发一键操作分配唯一编号');
+  const explicitReference = await sceneReferenceList.POST(
+    request({ name: ' 手动名称 ', imageAssetId: 'shot-image-a' }) as never, projectParams,
+  );
+  assert.equal(explicitReference.status, 200, await explicitReference.clone().text());
+  assert.equal((await explicitReference.json()).name, '手动名称', '保留旧版显式名称的请求与返回格式');
 
   const applyBody = {
     sceneReferenceId: 'scene-ref',
@@ -150,6 +177,22 @@ try {
   assert.equal(crossProject.status, 400, 'cross-project shot material must be rejected before creating jobs');
   assert.equal((db.prepare('SELECT COUNT(*) FROM jobs').pluck().get() as number), 2);
   db.prepare("UPDATE shots SET sourceImageId = 'shot-image-b' WHERE id = 'shot-b'").run();
+
+  const sceneParams = { params: Promise.resolve({ id: 'scene-ref' }) };
+  const setParams = { params: Promise.resolve({ id: 'set-a' }) };
+  assert.equal((await sceneReference.PATCH(request({ status: 'archived' }, 'PATCH') as never, sceneParams)).status, 200);
+  const archivedRefSubmission = await applyScene.POST(
+    request({ ...applyBody, requestKey: 'apply-archived-scene' }) as never, setParams,
+  );
+  assert.equal(archivedRefSubmission.status, 409, '归档参考图不能创建新的分镜任务');
+  assert.match((await archivedRefSubmission.json()).error, /已取消/);
+  assert.equal((db.prepare('SELECT COUNT(*) FROM jobs').pluck().get() as number), 2);
+  const archivedRefReplay = await applyScene.POST(request(applyBody) as never, setParams);
+  assert.deepEqual((await archivedRefReplay.json()).jobIds, firstBody.jobIds, '归档前已受理的幂等提交仍可安全重试');
+  const linkedSet = await shotSet.GET(new Request('http://localhost/api/test') as never, setParams);
+  const linkedSetBody = await linkedSet.json();
+  assert.equal(linkedSetBody.sceneReferenceId, 'scene-ref');
+  assert.equal(linkedSetBody.sceneRefName, '客厅参考', '归档后原分镜组仍可读取已关联的参考图');
 
   const originalJobId = firstBody.jobIds[0];
   db.prepare("UPDATE jobs SET status = 'succeeded' WHERE id = ?").run(originalJobId);

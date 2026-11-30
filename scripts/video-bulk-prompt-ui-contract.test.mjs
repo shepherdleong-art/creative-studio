@@ -39,6 +39,7 @@ assert.doesNotMatch(generateBlock, /\balert\s*\(/, '批量结果不得用 alert 
 const toolbarStart = panel.indexOf('className="video-bulk-toolbar"');
 assert.notEqual(toolbarStart, -1, '批量工具栏必须有明确入口');
 const toolbar = panel.slice(toolbarStart, toolbarStart + 900);
+assert.match(toolbar, /批量配置并生成（\{safeShots\.length\}）/, '批量入口需要说明可以配置并生成');
 assert.doesNotMatch(toolbar, /handleBulkFillPrompts/, '外层工具栏不得重复提供一键填充提示词');
 
 const drawerStart = panel.indexOf('className="video-bulk-drawer"');
@@ -46,6 +47,7 @@ const drawerEnd = panel.indexOf('className="video-bulk-status-bar"', drawerStart
 assert.notEqual(drawerStart, -1, '必须有覆盖工作区的批量检查抽屉');
 assert.notEqual(drawerEnd, -1, '批量检查抽屉必须有结束边界');
 const drawer = panel.slice(drawerStart, drawerEnd);
+assert.match(drawer, /批量配置并生成 \{safeShots\.length\} 个分镜/);
 assert.match(drawer, /HoverZoomImage/);
 assert.match(drawer, /updateBulkRowTemplate/);
 assert.match(drawer, /updateBulkRowPrompt/);
@@ -117,5 +119,7 @@ assert.match(
   /createPortal\(\([\s\S]*?video-bulk-drawer[\s\S]*?\), document\.body\)/,
   '批量抽屉必须 portal 到 document.body，才能脱离任何会形成包含块的祖先',
 );
+
+assert.doesNotMatch(panel, /\b(?:alert|confirm)\s*\(/, '视频步骤统一使用轻提示和确认对话框');
 
 console.log('video bulk prompt UI contract tests passed');

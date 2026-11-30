@@ -99,6 +99,7 @@ async function __teamRoutePOST(
       mode,
       resolution: typeof body.resolution === 'string' ? body.resolution : undefined,
       codes,
+      retryRejectedJobId: typeof body.retryRejectedJobId === 'string' ? body.retryRejectedJobId : undefined,
       db,
     });
     return NextResponse.json({

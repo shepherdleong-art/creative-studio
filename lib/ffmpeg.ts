@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import ffmpegStatic from 'ffmpeg-static';
 import ffprobeStatic from 'ffprobe-static';
@@ -21,7 +22,28 @@ function bundledFfprobePath(): string | undefined {
 // Version validation launches a synchronous child on Windows. Reuse the result
 // while the executable identity is unchanged; actual media calls still execute
 // normally with their existing timeout, cancellation and fallback contracts.
-const binaryChecks = new Map<string, { identity: string; runnable: boolean; expiresAt: number }>();
+// Store shared caches on globalThis so separate Next.js route chunks share
+// binary checks, ffprobe metadata, and filter probes within the same Node process.
+interface FfmpegGlobalCaches {
+  binaryChecks: Map<string, { identity: string; runnable: boolean; expiresAt: number }>;
+  videoMediaProbeCache: Map<string, VideoMediaProbe>;
+  inFlightVideoMediaProbes: Map<string, Promise<VideoMediaProbe>>;
+  filterCache: Map<string, boolean>;
+}
+const FFMPEG_CACHES_KEY = Symbol.for('creative-studio.ffmpeg-caches');
+function ffmpegCaches(): FfmpegGlobalCaches {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (!globals[FFMPEG_CACHES_KEY]) {
+    globals[FFMPEG_CACHES_KEY] = {
+      binaryChecks: new Map(),
+      videoMediaProbeCache: new Map(),
+      inFlightVideoMediaProbes: new Map(),
+      filterCache: new Map(),
+    } satisfies FfmpegGlobalCaches;
+  }
+  return globals[FFMPEG_CACHES_KEY] as FfmpegGlobalCaches;
+}
+const binaryChecks = ffmpegCaches().binaryChecks;
 function canRunBinary(binPath: string): boolean {
   let file = false;
   let identity = JSON.stringify([process.cwd(), process.env.PATH, process.env.PATHEXT]);
@@ -334,6 +356,54 @@ function parseSampleAspectRatio(value: string | undefined, swap: boolean): numbe
 // file from an interrupted download) must not be able to block a request
 // indefinitely.
 const PROBE_VIDEO_MEDIA_TIMEOUT_MS = 10_000;
+const VIDEO_MEDIA_PROBE_CACHE_MAX = 512;
+
+// 按文件物理身份（绝对路径 + dev/ino/size/mtimeMs/ctimeMs + 可执行候选路径）缓存成功的媒体探测结果，
+// 并合并同文件的并发无信号探测；挂在 globalThis 上跨 Next.js 路由 chunk 共享。
+const videoMediaProbeCache = ffmpegCaches().videoMediaProbeCache;
+const inFlightVideoMediaProbes = ffmpegCaches().inFlightVideoMediaProbes;
+
+function videoMediaProbeCacheKey(filePath: string): string | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return null;
+    return JSON.stringify([
+      path.resolve(filePath),
+      stat.dev,
+      stat.ino,
+      stat.size,
+      stat.mtimeMs,
+      stat.ctimeMs,
+      resolveFfprobeCandidatePath(),
+      resolveFfmpegCandidatePath(),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+function isCacheableVideoMediaProbe(result: VideoMediaProbe): boolean {
+  return result.durationUs > 0 && result.width > 0 && result.height > 0 && !result.errorMessage;
+}
+
+function readCachedVideoMediaProbe(cacheKey: string): VideoMediaProbe | null {
+  const cached = videoMediaProbeCache.get(cacheKey);
+  if (!cached) return null;
+  // 命中时刷新 LRU 顺序
+  videoMediaProbeCache.delete(cacheKey);
+  videoMediaProbeCache.set(cacheKey, cached);
+  return { ...cached };
+}
+
+function writeCachedVideoMediaProbe(cacheKey: string, result: VideoMediaProbe): void {
+  if (!isCacheableVideoMediaProbe(result)) return;
+  videoMediaProbeCache.delete(cacheKey);
+  videoMediaProbeCache.set(cacheKey, { ...result });
+  if (videoMediaProbeCache.size > VIDEO_MEDIA_PROBE_CACHE_MAX) {
+    const oldest = videoMediaProbeCache.keys().next().value;
+    if (oldest !== undefined) videoMediaProbeCache.delete(oldest);
+  }
+}
 
 /**
  * ffprobe 一次性取时长 + 视频流宽高/帧率（JSON 输出）。只做元数据读取（毫秒级），
@@ -344,6 +414,34 @@ const PROBE_VIDEO_MEDIA_TIMEOUT_MS = 10_000;
  */
 export function probeVideoMedia(filePath: string, options: { signal?: AbortSignal } = {}): Promise<VideoMediaProbe> {
   const signal = options.signal;
+  const aborted = (): VideoMediaProbe => ({ durationUs: 0, width: 0, height: 0, fps: 0, errorMessage: 'media probe aborted' });
+  if (signal?.aborted) return Promise.resolve(aborted());
+  const cacheKey = videoMediaProbeCacheKey(filePath);
+  if (cacheKey) {
+    const cached = readCachedVideoMediaProbe(cacheKey);
+    if (cached) return Promise.resolve(cached);
+    if (!signal) {
+      const existing = inFlightVideoMediaProbes.get(cacheKey);
+      if (existing) return existing.then((result) => ({ ...result }));
+    }
+  }
+  const probePromise = runProbeVideoMedia(filePath, signal).then((result) => {
+    if (cacheKey) writeCachedVideoMediaProbe(cacheKey, result);
+    return result;
+  });
+  if (cacheKey && !signal) {
+    inFlightVideoMediaProbes.set(cacheKey, probePromise);
+    void probePromise.finally(() => {
+      if (inFlightVideoMediaProbes.get(cacheKey) === probePromise) {
+        inFlightVideoMediaProbes.delete(cacheKey);
+      }
+    });
+    return probePromise.then((result) => ({ ...result }));
+  }
+  return probePromise;
+}
+
+function runProbeVideoMedia(filePath: string, signal?: AbortSignal): Promise<VideoMediaProbe> {
   const aborted = (): VideoMediaProbe => ({ durationUs: 0, width: 0, height: 0, fps: 0, errorMessage: 'media probe aborted' });
   if (signal?.aborted) return Promise.resolve(aborted());
   return new Promise((resolve) => {
@@ -513,7 +611,7 @@ function normalizeRotationDegrees(value: unknown): number {
   return ((Math.round(degrees) % 360) + 360) % 360;
 }
 
-const filterCache = new Map<string, boolean>();
+const filterCache = ffmpegCaches().filterCache;
 
 /** 探测滤镜可用性（sidechaincompress / tpad 等），结果缓存 */
 export function supportsFilter(name: string): Promise<boolean> {

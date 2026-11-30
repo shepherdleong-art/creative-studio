@@ -33,6 +33,13 @@ import type { PackagingTemplateId } from '@/lib/media-core/packaging-vars';
 import { OUTPUT_PRESETS } from '@/lib/final-edit/types';
 
 
+const COVER_PALETTE_CACHE_KEY = Symbol.for('creative-studio.packaging-cover-palette-cache');
+function coverPaletteCache(): Map<string, { accents: string[]; palette: PackagingPalette | null }> {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (!globals[COVER_PALETTE_CACHE_KEY]) globals[COVER_PALETTE_CACHE_KEY] = new Map();
+  return globals[COVER_PALETTE_CACHE_KEY] as Map<string, { accents: string[]; palette: PackagingPalette | null }>;
+}
+
 async function __teamRouteGET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
     const { id: groupId } = await params;
@@ -76,16 +83,26 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           preset: variant.outputPreset,
         });
         const frameAbs = path.join(storageRoot, frame.relativePath);
-        [accents, palette] = await Promise.all([
-          template === 'overlay-poster' ? extractAccentColorsFromImage(frameAbs) : [],
-          format === 'html' ? extractPackagingPalette(frameAbs, resolveTemplateHueMode(templateDir)) : null,
-        ]);
+        const frameStat = fs.statSync(frameAbs);
+        const hueMode = format === 'html' ? resolveTemplateHueMode(templateDir) : null;
+        const needAccents = template === 'overlay-poster';
+        const paletteKey = JSON.stringify([frameAbs, frameStat.size, frameStat.mtimeMs, needAccents, hueMode]);
+        const cache = coverPaletteCache();
+        const cachedColors = cache.get(paletteKey);
+        if (cachedColors) {
+          accents = cachedColors.accents;
+          palette = cachedColors.palette;
+        } else {
+          [accents, palette] = await Promise.all([
+            needAccents ? extractAccentColorsFromImage(frameAbs) : [],
+            hueMode ? extractPackagingPalette(frameAbs, hueMode) : null,
+          ]);
+          cache.set(paletteKey, { accents, palette });
+          if (cache.size > 128) cache.delete(cache.keys().next().value!);
+        }
       } catch { /* 预览降级：无底图/无吸色，模板回退默认配色 */ }
     }
 
-    if (editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2 && variant.cover.sourceKey) {
-      group = getFinalEditWorkspace().load(groupId);
-    }
     // v3 时序：对时卖点幂等提取（口播哈希不变则复用已存），totalSec 用组期望时长
     let pointCues: PointCue[] = group.packaging.pointCues ?? [];
     let pointCuesMode: 'timed' | 'even' | 'none' = group.packaging.pointCuesMode ?? 'none';
@@ -93,11 +110,13 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     // 编辑叠加层先使用保存的卖点，设置请求负责补提取和同步时间线。
     if (!editorOverlay) {
       try {
+        const hadPointCues = Array.isArray(group.packaging.pointCues);
         const ensured = await ensurePackagingPointCues(db, groupId);
+        const cuesUpdated = !hadPointCues || ensured.pointCuesKey !== pointCuesKey || ensured.mode !== pointCuesMode;
         pointCues = ensured.pointCues;
         pointCuesMode = ensured.mode;
         pointCuesKey = ensured.pointCuesKey;
-        if (group.packaging.layoutRuntimeBundleVersion === 2) group = getFinalEditWorkspace().load(groupId);
+        if (cuesUpdated && group.packaging.layoutRuntimeBundleVersion === 2) group = getFinalEditWorkspace().load(groupId);
       } catch (error) { if (group.packaging.layoutRuntimeBundleVersion === 2) throw error; /* 旧配置提取失败沿用已存/空 */ }
     }
     const defaults = buildPackagingVars({ coverTitle: { primary: group.coverTitle.primary.text, secondary: group.coverTitle.secondary.text }, subtitleCues: group.subtitleCues, exportIdentity, project, accents });

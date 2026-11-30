@@ -9,7 +9,8 @@
  *   第 1 步：默认对照 / 左右键切候选且不翻页 / 网格↔对照选中不变 /
  *            标记、场景参考图、类目提示词、数量与按钮文字、生成中占位 / 没有并发设置
  *   第 2 步：上传入口 / 全选再点取消 / 设为开场顺序 / 切版本不丢旧版 /
- *            失败分镜写明原因且不能标可用 / 删除前确认
+ *            失败分镜写明原因且不能标可用 / 删除前确认 / 建组一步生成和部分失败保留
+ *            批量标可用 / 跳到第 3 步
  *
  * 尺寸与「两内核 × 三窗口 × 浅深两色」的排版归 04 的界面验收工具：
  *   TEAM_ACCEPTANCE_UI_SCREENS=project-scene,project-storyboard,... node scripts/ui-acceptance.playwright.test.mjs
@@ -33,7 +34,7 @@ const port = await new Promise((resolve) => {
   });
 });
 const baseUrl = `http://127.0.0.1:${port}`;
-const entry = path.resolve('.next/standalone/server.js');
+const entry = path.resolve(process.env.WORKBENCH_STANDALONE ?? '.next/standalone', 'server.js');
 assert.ok(fs.existsSync(entry), '请先在当前 cwd 完成 npm run build，再运行本测试');
 
 const server = spawn(process.execPath, [entry], {
@@ -108,12 +109,20 @@ const regenerations = [];
 // 原地重试（POST /api/jobs/:id/retry）与重做（/regenerate）分开记，用来区分「原供应商重跑」与「按新供应商新建一版」。
 const retries = [];
 const appliedScenes = [];
-const sceneReferences = [
+const queueActions = [];
+const shotReviewMarks = new Map([['shot-3', 'available']]);
+let createdSetGenerationError = '';
+const DEFAULT_SHOT_PROMPT = '保留沙发产品与镜头构图，参考图2替换客厅布置。';
+const initialSceneReferences = [
   { id: 'scene-ref-1', name: '暖色客厅', imageAssetId: 'scene-out-1', status: 'active' },
   { id: 'scene-ref-2', name: '明亮客厅', imageAssetId: 'scene-out-2', status: 'active' },
 ];
+const sceneReferences = [];
+const archivedSceneReferences = [];
 let queueStatus = 'idle';
 let groupGenerationState = 'normal';
+let existingSetSceneReferenceId = 'scene-ref-1';
+let sceneArchiveFailureId;
 let delayedShotSet;
 // 票 01：第 1 镜保留 3 个有效候选，服务端选用的 asset 会随 PATCH 变化（刷新后必须保持）。
 let shot1SelectedImageId = 'shot-1-v3';
@@ -177,7 +186,7 @@ function shotDetail() {
         sourceImageId: a.id, sourceFilename: NAMES.a, sourceImageUrl: a.imageUrl,
         latestGeneratedImageId: shot1SelectedImageId,
         generatedImageUrl: `/api/images/outputs/${shot1SelectedImageId}.png`,
-        latestJobId: 'shot-job-1', jobStatus: 'succeeded', jobPrompt: '第 1 镜：产品全景', reviewMark: '',
+        latestJobId: 'shot-job-1', jobStatus: 'succeeded', jobPrompt: '第 1 镜：产品全景', reviewMark: shotReviewMarks.get('shot-1') || '',
         referenceImageIds: '["scene-out-1"]',
         resultCandidates: SHOT1_CANDIDATES,
       },
@@ -193,13 +202,18 @@ function shotDetail() {
         id: 'shot-3', indexNum: 3,
         sourceImageId: c.id, sourceFilename: NAMES.c, sourceImageUrl: c.imageUrl,
         latestGeneratedImageId: 'shot-3-v1', generatedImageUrl: '/api/images/outputs/shot-3-v1.png',
-        latestJobId: 'shot-job-3', jobStatus: 'succeeded', jobPrompt: '第 3 镜：细节', reviewMark: 'available',
+        latestJobId: 'shot-job-3', jobStatus: 'succeeded', jobPrompt: '第 3 镜：细节', reviewMark: shotReviewMarks.get('shot-3') || '',
         resultCandidates: [
           { shotId: 'shot-3', jobId: 'shot-job-3', imageAssetId: 'shot-3-v1', createdAt: '2026-11-01T00:00:00Z', imageUrl: '/api/images/outputs/shot-3-v1.png', jobStatus: 'succeeded', jobPrompt: '第 3 镜：细节' },
         ],
       },
+      ...(groupGenerationState === 'running' ? [{
+        id: 'shot-4', indexNum: 4, sourceImageId: b.id, sourceFilename: NAMES.b, sourceImageUrl: b.imageUrl,
+        latestGeneratedImageId: 'shot-4-v1', generatedImageUrl: '/api/images/outputs/shot-4-v1.png',
+        latestJobId: 'shot-job-4', jobStatus: 'failed', reviewMark: shotReviewMarks.get('shot-4') || '',
+      }] : []),
     ],
-    sceneRefName: '验收场景参考',
+    sceneRefName: sceneReferences.find((ref) => ref.id === existingSetSceneReferenceId)?.name ?? '验收场景参考',
     sceneRefImageUrl: '/api/images/scene-reference.png',
   };
 }
@@ -222,25 +236,58 @@ async function installRoutes(page) {
       }
       return json(project);
     }
+    if (pathname === `/api/projects/${PROJECT_ID}/workbench-progress`) {
+      return json({
+        sceneRefs: sceneReferences.filter((ref) => ref.status === 'active').length,
+        shotSets: 2 + createdShotSets.length - deletedShotSets.length, scripts: 0, videos: 0, mixcuts: 0,
+      });
+    }
     if (pathname === `/api/projects/${PROJECT_ID}/run`) {
-      if (method === 'POST') queueStatus = 'running';
+      if (method === 'POST') {
+        queueActions.push(body.action);
+        queueStatus = 'running';
+      }
       return json({ queueStatus });
     }
     if (pathname === `/api/projects/${PROJECT_ID}/scene-jobs`) {
       sceneJobs = seedJobs();
       return json({ jobIds: sceneJobs.map((job) => job.id) });
     }
-    if (pathname === `/api/projects/${PROJECT_ID}/scene-references`) return json(sceneReferences);
+    if (pathname === `/api/projects/${PROJECT_ID}/scene-references`) {
+      if (method === 'POST') {
+        assert.equal(body.scenePrompt, project.scenePrompt);
+        assert.equal(body.name, undefined, '一键操作由服务端返回默认名称');
+        const number = sceneReferences.length + 1;
+        const ref = { ...body, id: `created-scene-ref-${number}`, name: `客厅场景 ${number}`, status: 'active' };
+        sceneReferences.unshift(ref);
+        return json({ id: ref.id, name: ref.name });
+      }
+      return json(sceneReferences);
+    }
+    if (pathname.startsWith('/api/scene-references/') && method === 'PATCH') {
+      const id = pathname.split('/').at(-1);
+      const ref = sceneReferences.find((item) => item.id === id);
+      if (!ref) return json({ error: '场景参考图不存在' }, 404);
+      if (sceneArchiveFailureId === id) return json({ error: '暂时无法取消' }, 500);
+      archivedSceneReferences.push({ id, body });
+      Object.assign(ref, body);
+      return json({ success: true });
+    }
     if (pathname === `/api/projects/${PROJECT_ID}/creative-package`) return png();
     if (pathname === `/api/projects/${PROJECT_ID}/shot-sets`) {
       if (method === 'POST') {
-        createdShotSets.push(body);
-        return json({ id: 'set-created', name: body.name, kind: 'storyboard' });
+        const created = { ...body, id: `set-created-${createdShotSets.length + 1}`, kind: 'storyboard' };
+        createdShotSets.push(created);
+        return json(created);
       }
       return json([
-        { id: 'set-1', name: '验收分镜组', shotCount: 2, generatedCount: 1, approvedCount: 0, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
+        { id: 'set-1', name: '验收分镜组', shotCount: groupGenerationState === 'running' ? 4 : 3, generatedCount: groupGenerationState === 'ungenerated' ? 0 : 1, approvedCount: shotReviewMarks.size, sceneReferenceId: groupGenerationState === 'ungenerated' ? undefined : existingSetSceneReferenceId, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
         { id: 'set-2', name: '第二分镜组', shotCount: 1, generatedCount: 0, approvedCount: 0, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
-      ]);
+        ...createdShotSets.map((set) => ({
+          ...set, shotCount: set.shotImageIds.length, generatedCount: 0, approvedCount: 0, status: 'draft',
+          sceneReferenceId: appliedScenes.findLast((scene) => scene.setId === set.id)?.sceneReferenceId,
+        })),
+      ].filter((set) => !deletedShotSets.includes(set.id)));
     }
     if (pathname === '/api/shot-sets/set-1' && method === 'GET') {
       if (delayedShotSet) await delayedShotSet;
@@ -250,12 +297,25 @@ async function installRoutes(page) {
       const asset = uploads.find((item) => item.filename === NAMES.c);
       return json({ id: 'set-2', shots: [{ id: 'second-group-shot', indexNum: 1, sourceImageId: asset.id, sourceFilename: asset.filename, sourceImageUrl: asset.imageUrl }] });
     }
-    if (pathname === '/api/shot-sets/set-1/apply-scene' && method === 'POST') {
-      appliedScenes.push(body);
-      return json({ success: true, jobCount: 2 });
+    const setId = pathname.split('/')[3];
+    const createdSet = createdShotSets.find((set) => set.id === setId);
+    if (pathname === `/api/shot-sets/${setId}` && createdSet && method === 'GET') {
+      return json({ ...createdSet, status: 'draft', shots: createdSet.shotImageIds.map((id, index) => {
+        const asset = uploads.find((item) => item.id === id);
+        return { id: `${setId}-shot-${index + 1}`, indexNum: index + 1, sourceImageId: id, sourceFilename: asset.filename, sourceImageUrl: asset.imageUrl };
+      }) });
+    }
+    if (pathname === `/api/shot-sets/${setId}/apply-scene` && method === 'POST') {
+      if (createdSet && createdSetGenerationError) return json({ error: createdSetGenerationError }, 409);
+      if (!sceneReferences.some((ref) => ref.id === body.sceneReferenceId && ref.status === 'active')) {
+        return json({ error: '这张场景参考图已取消，请重新选择' }, 409);
+      }
+      appliedScenes.push({ ...body, setId });
+      return json({ success: true, jobCount: createdSet?.shotImageIds.length ?? 2 });
     }
     if (pathname.startsWith('/api/shot-sets/') && method === 'PATCH') {
       selectionPatches.push(body);
+      if (body?.reviewMark) shotReviewMarks.set(body.shotId, body.reviewMark);
       if (body?.selectedImageAssetId) {
         if (selectionPatchFailure) {
           const failure = selectionPatchFailure;
@@ -312,6 +372,7 @@ async function waitForDisabledState(locator, expectedDisabled, timeout = 5_000) 
 
 let browser;
 const pageErrors = [];
+const nativeDialogs = [];
 try {
   let ready = false;
   const readyDeadline = Date.now() + 40_000;
@@ -329,7 +390,7 @@ try {
     productCode: 'XQ9A', storeCode: 'B店', productionType: 'AI种草', editorName: '验收',
     providerId: 'provider-1', model: 'gpt-image-2', size: '1024x1024',
     prompt: '', scenePrompt: '保持图中床的一致性不变，更换其他家具和软装布置，让卧室温馨舒适，全景图',
-    shotPrompt: '图1是待编辑分镜图，图2是场景参考图。',
+    shotPrompt: DEFAULT_SHOT_PROMPT,
     status: 'draft', concurrency: 3, maxAttempts: 2,
     images: [], jobs: [],
     provider: { id: 'provider-1', name: '验收供应商', model: 'gpt-image-2' },
@@ -338,6 +399,10 @@ try {
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1536, height: 900 } });
   page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('dialog', async (dialog) => {
+    nativeDialogs.push(dialog.message());
+    await dialog.dismiss();
+  });
   await installRoutes(page);
   const checkComparison = async (original, result, label) => {
     for (const [width, height] of [[1536,900],[1280,720],[1024,720]]) {
@@ -394,8 +459,11 @@ try {
 
   // 类目带出提示词：改场景后提示词会同步到项目（PATCH scenePrompt）
   const promptBefore = project.scenePrompt;
-  await page.getByLabel('场景', { exact: true }).selectOption({ index: 1 });
-  await page.waitForFunction(() => true, null, { timeout: 1_500 });
+  await Promise.all([
+    page.waitForResponse((response) => response.request().method() === 'PATCH'
+      && response.url().endsWith(`/api/projects/${PROJECT_ID}`)),
+    page.getByLabel('场景', { exact: true }).selectOption('客厅'),
+  ]);
   assert.notEqual(project.scenePrompt, promptBefore, '选类目必须把提示词同步到项目');
 
   // 生成中占位 + 候选：默认对照，原图与候选并排
@@ -430,11 +498,69 @@ try {
   assert.equal(await page.getByRole('button', { name: '可用', exact: true }).first().isDisabled(), true, '失败候选不能标可用');
   assert.equal(await page.getByRole('button', { name: /设为场景参考图/ }).first().isDisabled(), true, '失败候选不能设为场景参考图');
 
-  // ═════════════ 第 2 步 ═════════════
+  const scene = page.getByTestId('workbench-scene');
+  const setSceneReference = scene.getByRole('button', { name: '设为场景参考图', exact: true });
+  const cancelSceneReference = scene.getByRole('button', { name: '取消场景参考图', exact: true });
+  const nextStep = scene.getByRole('button', { name: '下一步：去分镜 →', exact: true });
+  assert.equal(await nextStep.count(), 0, '没有活跃参考图时不显示下一步');
+
+  for (const number of [1, 2]) {
+    await scene.getByRole('button', { name: `候选 ${number}`, exact: true }).click();
+    await setSceneReference.click({ timeout: 10_000 });
+    const name = `客厅场景 ${number}`;
+    await page.getByRole('status').filter({ hasText: `已设为场景参考图（${name}）` }).waitFor({ timeout: 10_000 });
+    await cancelSceneReference.waitFor({ timeout: 10_000 });
+    assert.equal(await page.getByPlaceholder('例如: 现代奶油风卧室场景').count(), 0, '一键设为参考图不弹出名称输入框');
+    assert.equal(sceneReferences[0].name, name);
+    assert.equal(sceneReferences[0].imageAssetId, `scene-out-${number}`);
+    assert.equal(sceneReferences[0].sourceJobId, `scene-job-${number}`);
+  }
+
+  existingSetSceneReferenceId = 'created-scene-ref-1';
+  sceneReferences.push({ id: 'legacy-duplicate', name: '旧重复参考图', imageAssetId: 'scene-out-1', status: 'active' });
+  sceneArchiveFailureId = 'legacy-duplicate';
+  await scene.getByRole('button', { name: '候选 1', exact: true }).click();
+  await scene.getByText('场景参考图', { exact: true }).waitFor();
+  await cancelSceneReference.click();
+  await page.getByRole('alert').filter({ hasText: '已取消 1 条参考记录，仍有 1 条未能取消，请重试' }).waitFor({ timeout: 10_000 });
+  await cancelSceneReference.waitFor();
+  sceneArchiveFailureId = undefined;
+  await cancelSceneReference.click();
+  await page.getByRole('status').filter({ hasText: '已取消场景参考图' }).waitFor({ timeout: 10_000 });
+  await setSceneReference.waitFor({ timeout: 10_000 });
+  await scene.getByText('场景参考图', { exact: true }).waitFor({ state: 'detached' });
+  assert.deepEqual(archivedSceneReferences, [
+    { id: existingSetSceneReferenceId, body: { status: 'archived' } },
+    { id: 'legacy-duplicate', body: { status: 'archived' } },
+  ]);
+
   addUpload('shot_source', NAMES.a);
   addUpload('shot_source', NAMES.b);
   addUpload('shot_source', NAMES.c);
-  project.images.push(...sceneReferences.map((ref) => ({ id: ref.imageAssetId, role: 'output', filename: `${ref.name}.png`, imageUrl: `/api/images/outputs/${ref.imageAssetId}.png` })));
+  project.images.push(...initialSceneReferences.map((ref) => ({ id: ref.imageAssetId, role: 'output', filename: `${ref.name}.png`, imageUrl: `/api/images/outputs/${ref.imageAssetId}.png` })));
+  for (const [width, height] of [[1536, 900], [1280, 720], [1024, 720]]) {
+    await page.setViewportSize({ width, height });
+    const referenceBox = await setSceneReference.boundingBox();
+    const nextBox = await nextStep.boundingBox();
+    assert.ok(referenceBox && nextBox, `${width}×${height}：参考图操作和下一步都可见`);
+    assert.equal(Math.round(referenceBox.y), Math.round(nextBox.y), `${width}×${height}：主操作不折行`);
+    assert.ok(nextBox.x + nextBox.width <= width, `${width}×${height}：下一步不超出视口`);
+  }
+  await page.setViewportSize({ width: 1536, height: 900 });
+  await nextStep.click();
+  await page.waitForURL(`**/projects/${PROJECT_ID}?tab=storyboard`);
+  await page.getByTestId('workbench-storyboard').waitFor({ timeout: 60_000 });
+  await page.getByText('整组场景参考：客厅场景 1', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '更换场景参考图并重跑', exact: true }).click();
+  const applySceneDialog = page.getByRole('dialog', { name: '选择新场景图并生成分镜', exact: true });
+  await applySceneDialog.getByText('客厅场景 2', { exact: true }).waitFor();
+  assert.equal(await applySceneDialog.getByText('客厅场景 1', { exact: true }).count(), 0, '归档参考图不再出现在分镜可选列表');
+  await page.keyboard.press('Escape');
+  await applySceneDialog.waitFor({ state: 'detached' });
+
+  // ═════════════ 第 2 步 ═════════════
+  existingSetSceneReferenceId = 'scene-ref-1';
+  sceneReferences.splice(0, sceneReferences.length, ...initialSceneReferences);
   await page.goto(`${baseUrl}/projects/${PROJECT_ID}?tab=storyboard`, { waitUntil: 'domcontentloaded' });
   await page.getByTestId('workbench-storyboard').waitFor({ timeout: 60_000 });
 
@@ -602,12 +728,13 @@ try {
   assert.equal(shot1SelectedImageId, 'shot-1-v2');
 
   // 改提示词重做：带这一张的提示词
-  await page.getByRole('button', { name: /重新生成/ }).first().click();
+  assert.equal(await page.getByRole('button', { name: '重新生成', exact: true }).count(), 0, '中间动作条不再重复提供重新生成');
+  await page.getByRole('button', { name: '重新生成这一张', exact: true }).click();
   await page.waitForFunction(() => true, null, { timeout: 1_500 });
   assert.equal(regenerations[0]?.prompt, '第 1 镜：产品全景', '重做必须带上这一张的提示词');
   assert.equal('referenceImageIds' in (regenerations[0] ?? {}), false, '重做不得把参考图清空（不传 referenceImageIds 才沿用原任务）');
 
-  // ── 失败分镜：两个「重新生成」入口必须可用；换供应商后「重试」必须按新供应商重做 ──
+  // ── 失败分镜：右栏「重新生成这一张」保持可用；换供应商后「重试」按新供应商重做 ──
   // 契约：
   //   1) 失败分镜（jobStatus='failed'）也要能点「重新生成」——之前拿 canMark（只允许 succeeded）当门禁；
   //   2) 右栏供应商改成与失败任务不同的 provider-2 后，点失败占位里的「重试」必须走
@@ -639,11 +766,7 @@ try {
     { timeout: 10_000 },
   );
 
-  const bottomRegenerate = storyboard.getByRole('button', { name: '重新生成', exact: true });
-  const bottomRegenerateDisabled = await waitForDisabledState(bottomRegenerate, false);
-  expectContract('失败分镜下底部动作条「重新生成」必须可用', () => {
-    assert.equal(bottomRegenerateDisabled, false, '失败分镜（jobStatus=failed）也要能重新生成，不能因为「不能标可用」被禁用');
-  });
+  assert.equal(await storyboard.getByRole('button', { name: '重新生成', exact: true }).count(), 0);
   const sideRegenerate = page.getByRole('button', { name: '重新生成这一张', exact: true });
   const sideRegenerateDisabled = await waitForDisabledState(sideRegenerate, false);
   expectContract('失败分镜下右栏「重新生成这一张」必须可用', () => {
@@ -709,16 +832,19 @@ try {
 
   assert.deepEqual(contractViolations, [], `失败分镜重新生成相关的行为契约未满足：\n${contractViolations.join('\n')}`);
 
-  // 新版右栏必须保留整组场景选择入口，且提交选择的场景记录。
-  await page.getByRole('button', { name: '选择场景参考图', exact: true }).click();
-  await page.getByRole('heading', { name: '选择新场景图并生成分镜', exact: true }).waitFor();
-  await page.getByRole('button', { name: /明亮客厅/ }).click();
+  // 右栏只保留一个整组场景选择入口，并提交选中的场景参考图。
+  assert.equal(await shotSettings.getByRole('button', { name: '生成分镜', exact: true }).count(), 0);
+  assert.equal(await shotSettings.getByRole('button', { name: '更换整组场景参考图', exact: true }).count(), 0);
+  await shotSettings.getByRole('button', { name: '更换场景参考图并重跑', exact: true }).click();
+  await applySceneDialog.waitFor();
+  assert.equal(await applySceneDialog.getByLabel('提示词模板').inputValue(), project.shotPrompt);
+  await applySceneDialog.getByRole('button', { name: /明亮客厅/ }).click();
   await Promise.all([
     page.waitForResponse((response) => response.url().endsWith('/set-1/apply-scene')),
-    page.getByRole('button', { name: '创建任务并开始', exact: true }).click(),
+    applySceneDialog.getByRole('button', { name: '创建任务并开始', exact: true }).click(),
   ]);
   assert.equal(appliedScenes.at(-1)?.sceneReferenceId, 'scene-ref-2');
-  await page.getByRole('heading', { name: '选择新场景图并生成分镜', exact: true }).waitFor({ state: 'detached' });
+  await applySceneDialog.waitFor({ state: 'detached' });
 
   // 单张选择按任务参考图回填；换图、多选和清空必须真正进入请求。
   await page.getByRole('button', { name: '选择本张参考图（1）', exact: true }).click();
@@ -758,6 +884,8 @@ try {
   await dialog.waitFor({ state: 'detached', timeout: 10_000 });
 
   // 新建分镜组窗口：全选 → 再点取消 → 点选顺序 → 设为开场
+  sceneReferences.length = 0;
+  await page.reload({ waitUntil: 'domcontentloaded' });
   await page.getByRole('button', { name: /^新建分镜组$/ }).first().click();
   const sheet = page.getByRole('dialog', { name: '新建分镜组' });
   await sheet.waitFor({ timeout: 10_000 });
@@ -783,8 +911,14 @@ try {
   assert.match(reordered, /shot-1\.png → shot-3\.png → shot-2\.png/, `设为开场后其余顺序不变：${reordered}`);
 
   await sheet.getByLabel('分镜组名称').fill('验收新建分镜组');
-  await sheet.getByRole('button', { name: /^创建分镜组（3）$/ }).click();
-  await page.waitForFunction(() => true, null, { timeout: 1_500 });
+  await sheet.getByText('暂无场景参考图，可先创建分镜组，或回第 1 步设一张参考图', { exact: true }).waitFor();
+  assert.equal(await sheet.getByRole('button', { name: '创建并开始生成', exact: true }).isDisabled(), true);
+  const submitsBeforeCreateOnly = appliedScenes.length;
+  const queueActionsBeforeCreateOnly = queueActions.length;
+  await sheet.getByRole('button', { name: '仅创建分镜组', exact: true }).click();
+  await sheet.waitFor({ state: 'detached' });
+  assert.equal(appliedScenes.length, submitsBeforeCreateOnly, '仅创建分镜组不应生成');
+  assert.equal(queueActions.length, queueActionsBeforeCreateOnly, '仅创建分镜组不应启动队列');
   // 点选顺序 img-4(shot-3) → img-2(shot-1) → img-3(shot-2)；把 shot-1 设为开场后
   // 变成 img-2 → img-4 → img-3（其余顺序不变）。
   assert.deepEqual(createdShotSets.at(-1)?.shotImageIds, ['img-2', 'img-4', 'img-3'], '建组必须按点选顺序提交镜头（开场图在第一张）');
@@ -802,6 +936,8 @@ try {
   const submitsBeforeEmpty = appliedScenes.length;
   await page.goto(`${baseUrl}/projects/${PROJECT_ID}?tab=storyboard`, { waitUntil: 'domcontentloaded' });
   await page.getByText('还没有生成', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '下一步：去写脚本 →', exact: true }).count(), 0);
+  assert.equal(await settings.getByRole('button', { name: '选场景参考图并生成', exact: true }).count(), 1);
   await page.getByRole('group', { name: '分镜视图' }).getByRole('button', { name: '全部', exact: true }).click();
   const emptyShot = page.getByTestId('workbench-storyboard').getByRole('button', { name: /^分镜 1，/ });
   assert.match(await emptyShot.innerText(), /未生成/, '未提交的分镜网格不能显示生成中');
@@ -819,6 +955,105 @@ try {
     if (state === 'blocked') assert.equal(await emptyShot.locator('[class*="spin"]').count(), 0, '安全失败后不能继续转圈');
   }
 
+  // 批量标记跳过已有标记、失败或运行中的分镜，服务端写入后刷新组详情和列表。
+  groupGenerationState = 'running';
+  await page.goto(`${baseUrl}/projects/${PROJECT_ID}?tab=storyboard`, { waitUntil: 'domcontentloaded' });
+  await settings.getByText('生成中', { exact: true }).waitFor();
+  const bulkMark = page.getByRole('button', { name: '全部标为可用', exact: true });
+  const patchesBeforeBulkMark = selectionPatches.length;
+  await bulkMark.click();
+  await page.getByText('已将 1 张分镜标为可用', { exact: true }).waitFor({ timeout: 10_000 });
+  assert.deepEqual(selectionPatches.slice(patchesBeforeBulkMark), [{ shotId: 'shot-1', reviewMark: 'available' }]);
+  assert.equal(await page.getByRole('button', { name: '可用', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await bulkMark.isDisabled(), true, '全部成功结果已标记后应禁用');
+  await settings.getByText('2 张', { exact: true }).waitFor();
+  await page.getByRole('button', { name: /验收分镜组.*2 可用/ }).waitFor();
+  await page.getByRole('button', { name: '下一步：去写脚本 →', exact: true }).click();
+  await page.waitForURL((url) => url.searchParams.get('tab') === 'script');
+
+  // 唯一活跃参考图预选后，可以按项目提示词一步建组并启动生成队列。
+  sceneReferences.splice(0, sceneReferences.length, initialSceneReferences[0], { ...initialSceneReferences[1], status: 'archived' });
+  project.shotPrompt = DEFAULT_SHOT_PROMPT;
+  queueStatus = 'idle';
+  const queueActionsBeforeCreate = queueActions.length;
+  await page.goto(`${baseUrl}/projects/${PROJECT_ID}?tab=storyboard`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: '新建分镜组', exact: true }).click();
+  await sheet.getByRole('button', { name: /暖色客厅/, pressed: true }).waitFor({ timeout: 10_000 });
+  assert.equal(await sheet.getByRole('button', { name: /明亮客厅/ }).count(), 0, '已取消的场景参考图不得出现');
+  assert.equal(await sheet.getByLabel('分镜提示词').inputValue(), DEFAULT_SHOT_PROMPT);
+  const createAndGenerate = sheet.getByRole('button', { name: '创建并开始生成', exact: true });
+  assert.equal(await createAndGenerate.isDisabled(), true, '缺少名称或原始分镜图时不能提交');
+  await sheet.getByLabel('分镜组名称').fill('一步建组验收');
+  await sheet.getByTestId('shot-pick').first().click();
+  await createAndGenerate.click();
+  await page.getByText('已创建分镜组并开始生成 1 张分镜', { exact: true }).waitFor({ timeout: 10_000 });
+  await sheet.waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: /^一步建组验收/ }).and(page.locator('[aria-current="true"]')).waitFor();
+  assert.equal(appliedScenes.at(-1)?.setId, createdShotSets.at(-1)?.id);
+  assert.equal(appliedScenes.at(-1)?.sceneReferenceId, initialSceneReferences[0].id);
+  assert.equal(appliedScenes.at(-1)?.prompt, DEFAULT_SHOT_PROMPT);
+  assert.equal(appliedScenes.at(-1)?.providerId, project.providerId);
+  assert.deepEqual(queueActions.slice(queueActionsBeforeCreate), ['start']);
+
+  // 建组完成但生成被拒绝时，出错后仍选中新组，用户可在本组重试生成。
+  const createdBeforeFailure = createdShotSets.length;
+  const queueActionsBeforeFailure = queueActions.length;
+  createdSetGenerationError = '当前供应商不可用';
+  await page.getByRole('button', { name: '新建分镜组', exact: true }).click();
+  await sheet.getByLabel('分镜组名称').fill('生成失败保留分镜组');
+  await sheet.getByTestId('shot-pick').first().click();
+  await createAndGenerate.click();
+  await page.getByText('分镜组已创建，生成提交失败：当前供应商不可用', { exact: true }).waitFor({ timeout: 10_000 });
+  await sheet.waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: /^生成失败保留分镜组/ }).and(page.locator('[aria-current="true"]')).waitFor();
+  assert.equal(createdShotSets.length, createdBeforeFailure + 1);
+  assert.equal(queueActions.length, queueActionsBeforeFailure);
+  await page.getByRole('tab', { name: '分镜', exact: true }).and(page.locator(`[aria-description="当前数量 ${2 + createdShotSets.length}"]`)).waitFor();
+  await settings.getByRole('button', { name: '选场景参考图并生成', exact: true }).waitFor();
+
+  await settings.getByRole('button', { name: '删除', exact: true }).click();
+  await dialog.getByRole('button', { name: '删除分镜组', exact: true }).click();
+  await page.getByRole('tab', { name: '分镜', exact: true })
+    .and(page.locator(`[aria-description="当前数量 ${1 + createdShotSets.length}"]`)).waitFor();
+  assert.deepEqual(deletedShotSets, [createdShotSets.at(-1).id], '删除成功后更新顶部进度');
+
+  // ── 无分镜组两步引导（方案 B）：0 张图先传图 → 传图后主区直接排镜 + 多选场景一键建多组 ──
+  deletedShotSets.push('set-1', 'set-2', ...createdShotSets.map((set) => set.id));
+  project = { ...project, images: project.images.filter((image) => image.usage !== 'shot_source') };
+  sceneReferences.splice(0, sceneReferences.length, ...initialSceneReferences);
+  createdSetGenerationError = '';
+  const appliedBeforeMulti = appliedScenes.length;
+  await page.goto(`${baseUrl}/projects/${PROJECT_ID}?tab=storyboard`, { waitUntil: 'domcontentloaded' });
+  await page.getByTestId('step-empty').waitFor({ timeout: 30_000 });
+  assert.match(await page.getByTestId('step-empty').innerText(), /先上传原始分镜图/, '0 张原始分镜图时必须明确提示先上传');
+  assert.equal(await page.getByTestId('workbench-storyboard').getByRole('complementary', { name: '设置' }).count(), 0, '无分镜组引导态不应显示空白右栏');
+
+  addUpload('shot_source', NAMES.a);
+  addUpload('shot_source', NAMES.b);
+  addUpload('shot_source', NAMES.c);
+  await uploadViaChooser(page, '拖入图片到此处，或点击多选上传', [NAMES.a, NAMES.b, NAMES.c]);
+  const inlineBuilder = page.getByTestId('storyboard-inline-builder');
+  await inlineBuilder.waitFor({ timeout: 30_000 });
+  assert.equal(await inlineBuilder.locator('[data-testid="shot-pick"][data-picked="true"]').count(), 3, '传图后应默认勾选已上传原图');
+  await inlineBuilder.locator('[data-testid="set-opening"]').first().click({ force: true });
+  assert.match(await inlineBuilder.getByText(/^镜头顺序：/).innerText(), /shot-2\.png → shot-1\.png → shot-3\.png/, '内联建组设为开场必须重排顺序');
+  await inlineBuilder.getByRole('button', { name: '全选 2 张场景', exact: true }).click();
+  await inlineBuilder.getByText('将按所选场景创建 2 个分镜组：暖色客厅、明亮客厅', { exact: true }).waitFor();
+  await inlineBuilder.getByLabel('分镜组名称前缀').fill('首组引导');
+  await inlineBuilder.getByText('将按所选场景创建 2 个分镜组：首组引导 · 暖色客厅、首组引导 · 明亮客厅', { exact: true }).waitFor();
+  await inlineBuilder.getByLabel('分镜组名称前缀').fill('');
+  await inlineBuilder.getByRole('button', { name: '创建 2 组并开始生成', exact: true }).click();
+  await page.getByText('已创建 2 组分镜并开始生成共 6 张分镜', { exact: true }).waitFor({ timeout: 10_000 });
+  await page.getByRole('button', { name: /^暖色客厅/ }).and(page.locator('[aria-current="true"]')).waitFor({ timeout: 10_000 });
+  await page.getByRole('button', { name: /^明亮客厅/ }).waitFor({ timeout: 10_000 });
+  await page.getByTestId('workbench-storyboard').getByRole('complementary', { name: '设置' }).waitFor({ timeout: 10_000 });
+  assert.deepEqual(
+    appliedScenes.slice(appliedBeforeMulti).map((item) => item.sceneReferenceId),
+    initialSceneReferences.map((ref) => ref.id),
+    '多选场景参考图必须按顺序为每组分镜提交对应场景生成',
+  );
+
+  assert.deepEqual(nativeDialogs, [], '建组和重新生成不得弹出原生提示');
   assert.deepEqual(pageErrors, [], '页面不应出现运行时异常');
   console.log('workbench scene/shot browser tests passed');
 } finally {

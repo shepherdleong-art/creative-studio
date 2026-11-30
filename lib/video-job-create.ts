@@ -3,6 +3,7 @@ import sharp from 'sharp';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from './db.ts';
 import { snapCompanyVideoAspectRatio } from './company-gateway-size.ts';
+import { getGptImage2AspectRatio } from './gpt-image-2-size-presets.ts';
 import { resolveTemplateOpeningCode } from './media-core/production-code-reader.ts';
 import { getVideoProviderConfigState } from './video-auth.ts';
 import { parseVideoDuration, videoDurationError } from './video-duration.ts';
@@ -12,7 +13,7 @@ import { validateVideoReferenceRequest, videoReferenceCapability, type VideoRefe
 import { validateVideoTailFrameAsset } from './video-tail-frame.ts';
 import { readVideoSourceReference } from './video-source-reference.ts';
 import {
-  QINIU_KLING_4_PROJECT_RESOLUTION,
+  QINIU_KLING_4_ASPECT_RATIOS, QINIU_KLING_4_PROJECT_RESOLUTION,
   supportsQiniuKling4Modes,
 } from './company-qiniu-kling-4.ts';
 import { requireAccessContext } from './media-core/access-context.ts';
@@ -179,7 +180,9 @@ export async function createVideoJobsForShot(input: {
     if (durationError) return { ok: false, status: 400, error: itemError(index, durationError) };
   }
 
-  const shotSet = db.prepare(`SELECT projectId FROM shot_sets WHERE id = ?`).get(shotSetId) as { projectId: string } | undefined;
+  const shotSet = db.prepare(`
+    SELECT ss.projectId, p.size FROM shot_sets ss JOIN projects p ON p.id = ss.projectId WHERE ss.id = ?
+  `).get(shotSetId) as { projectId: string; size: string | null } | undefined;
   if (!shotSet) return { ok: false, status: 404, error: 'Shot set not found' };
   const sourceImageId = input.frozenSourceImageId ?? (shot.latestGeneratedImageId || shot.sourceImageId);
   if (input.frozenSourceImageId && !db.prepare('SELECT 1 FROM image_assets WHERE id=? AND projectId=?').get(sourceImageId, shotSet.projectId)) {
@@ -281,6 +284,7 @@ export async function createVideoJobsForShot(input: {
       };
     }
     const isKling4 = supportsQiniuKling4Modes(provider.type, provider.model);
+    const projectThreeFour = isKling4 && getGptImage2AspectRatio(shotSet.size) === '3:4';
     if (isKling4 && item.resolution && item.resolution !== QINIU_KLING_4_PROJECT_RESOLUTION) {
       return { error: itemError(index, '普通项目的可灵 4.0 固定使用 1080p。') };
     }
@@ -291,19 +295,22 @@ export async function createVideoJobsForShot(input: {
       const resolution = isKling4 ? QINIU_KLING_4_PROJECT_RESOLUTION
         : item.filmGenerationStage ? item.resolution : null;
       return { item, provider,
-        aspectRatio: item.filmGenerationStage ? item.aspectRatio : null,
+        aspectRatio: item.filmGenerationStage ? item.aspectRatio : projectThreeFour ? '3:4' : null,
         resolution,
         frozen: null };
     }
     if (item.tailImageId) return { error: itemError(index, '全能参考模式不能携带尾帧图') };
     const capability = videoReferenceCapability(provider.type, provider.model);
     if (!capability.supported) return { error: itemError(index, `模型 ${provider.model} 不支持全能参考`) };
-    const specificRatios = capability.aspectRatios.filter((ratio) => ratio !== 'adaptive');
+    const specificRatios = isKling4 ? QINIU_KLING_4_ASPECT_RATIOS : capability.aspectRatios.filter((ratio) => ratio !== 'adaptive');
     let aspectRatio: string | null = item.aspectRatio;
     if (aspectRatio) {
       if (!capability.aspectRatios.includes(aspectRatio)) {
         return { error: itemError(index, `输出比例 ${aspectRatio} 不受支持`) };
       }
+    } else if (projectThreeFour || (isKling4 && sourceDimensions
+      && getGptImage2AspectRatio(`${sourceDimensions.width}x${sourceDimensions.height}`) === '3:4')) {
+      aspectRatio = '3:4';
     } else if (sourceDimensions) {
       aspectRatio = snapCompanyVideoAspectRatio(sourceDimensions.width, sourceDimensions.height, { tiers: [], ratios: [...specificRatios] });
     } else {

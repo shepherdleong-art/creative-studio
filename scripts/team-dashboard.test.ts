@@ -108,7 +108,7 @@ insertProject.run('project-bob', 'B店-PC672-AI种草-强尼', 'B店', 'AI种草
 registerRootScope(db, { resourceType: 'project', resourceId: 'project-alice', ownerUserId: alice.principal.userId });
 registerRootScope(db, { resourceType: 'project', resourceId: 'project-bob', ownerUserId: bob.principal.userId });
 
-// alice 的项目已走过第 1 步（有场景候选），第 2 步还没有产出。
+// alice 的项目已有场景候选，尚未设为参考图。
 const insertImage = db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, usage) VALUES (?, ?, ?, ?, ?, ?)`);
 // Production image paths are absolute; include URL-special characters so the
 // homepage must use the same storage URL conversion as the project list.
@@ -178,8 +178,8 @@ try {
   assert.equal(aliceBody.greetingName, '成员0001', '问候语用登录人显示名');
   assert.deepEqual(aliceBody.projects.map((project) => project.id), ['project-alice'],
     '首页只能看到自己的项目');
-  assert.deepEqual(aliceBody.projects[0].progress, { step: 2, label: '分镜', empty: true },
-    '有场景候选、还没分镜产出 → 第 2 步');
+  assert.deepEqual(aliceBody.projects[0].progress, { step: 1, label: '场景图', empty: false },
+    '有场景候选但尚未设为参考图时，继续第 1 步');
   assert.equal(aliceBody.projects[0].storeCode, 'B店');
   assert.equal(aliceBody.projects[0].productionType, 'AI种草');
   const thumbnailUrl = aliceBody.projects[0].thumbnailImageUrl!;

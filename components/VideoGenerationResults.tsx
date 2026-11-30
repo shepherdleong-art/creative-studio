@@ -5,6 +5,7 @@ import { useCallback, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
+import { WAITING_REASON_LABELS } from '@/lib/team-task-labels';
 
 interface VideoJob {
   id: string;
@@ -53,9 +54,18 @@ const STATUS_LABELS: Record<string, string> = {
   failed: '失败',
   running: '运行中',
   pending: '等待',
+  deferred: '排队中',
   needs_check: '结果确认中',
   canceled: '已取消',
 };
+
+function videoWaitDescription(message?: string): string {
+  if (!message) return '等待运行条件';
+  const legacy = /^旧媒体操作已持久 deferred[：:]\s*(.*)$/.exec(message);
+  if (!legacy) return message;
+  return legacy[1].split(',').map(reason => WAITING_REASON_LABELS[reason.trim()])
+    .filter(Boolean).join('；') || '等待运行条件';
+}
 
 export default function VideoGenerationResults({ videoJobs, onPreview, onSelect, onRetry, onResumePoll, onCancel, onReject, onUnreject, activePreviewJobId }: Props) {
   const [showRejected, setShowRejected] = useState(false);
@@ -70,6 +80,7 @@ export default function VideoGenerationResults({ videoJobs, onPreview, onSelect,
   }, []);
   const rejectedJobs = videoJobs.filter((job) => Boolean(job.rejectedAt));
   const visibleJobs = showRejected ? videoJobs : videoJobs.filter((job) => !job.rejectedAt);
+  const latestRejection = videoJobs[0]?.rejectedAt && videoJobs[0].rejectReason;
   if (videoJobs.length === 0) {
     return (
       <div className="result-empty">
@@ -104,6 +115,9 @@ export default function VideoGenerationResults({ videoJobs, onPreview, onSelect,
 
   return (
     <div className="flex flex-col gap-3">
+      {!showRejected && latestRejection && (
+        <p className="text-xs text-ink-secondary">最新结果已剔除。{latestRejection}</p>
+      )}
       {rejectedJobs.length > 0 && (
         <button
           type="button"
@@ -128,10 +142,11 @@ export default function VideoGenerationResults({ videoJobs, onPreview, onSelect,
         const isRejected = Boolean(job.rejectedAt);
         const isFailed = job.status === 'failed' || (job.status === 'canceled' && !hasResult);
         const isRunning = job.status === 'pending' || job.status === 'running';
+        const isDeferred = job.status === 'deferred';
         const isNeedsCheck = job.status === 'needs_check';
         const lateResult = job.status === 'canceled' && hasResult;
         const errorMessage = job.errorMessage;
-        const errorButton = errorMessage ? (
+        const errorButton = errorMessage && !isDeferred ? (
           <button
             type="button"
             className="status-badge result-status status-failed cursor-pointer underline underline-offset-2"
@@ -267,7 +282,7 @@ export default function VideoGenerationResults({ videoJobs, onPreview, onSelect,
                     补抓结果
                   </button>
                 )}
-                {(isRunning || isNeedsCheck) && !job.cancelRequestedAt && (
+                {(isRunning || isNeedsCheck || isDeferred) && !job.cancelRequestedAt && (
                   <button
                     type="button"
                     onClick={(e) => { e.stopPropagation(); onCancel(job.id); }}
@@ -287,6 +302,9 @@ export default function VideoGenerationResults({ videoJobs, onPreview, onSelect,
                 )}
                 {!isFailed && errorButton}
               </div>
+              {isDeferred && (
+                <p className="mt-1 text-xs text-ink-secondary">{videoWaitDescription(errorMessage)}</p>
+              )}
 
               {isSucceeded && !isRejected && rejectingJobId === job.id && (
                 <form

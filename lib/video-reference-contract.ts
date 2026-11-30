@@ -145,7 +145,7 @@ export function videoReferenceCapability(providerType: string, model: string): V
         minDurationSec: 2, maxDurationSec: 30, maxTotalDurationSec: 30 },
       audio: { maxCount: 0, mimeTypes: [], maxBytes: 0 },
       allowsAudioOnly: false,
-      aspectRatios: QINIU_KLING_4_ASPECT_RATIOS,
+      aspectRatios: [...QINIU_KLING_4_ASPECT_RATIOS, '3:4'],
       resolutions: QINIU_KLING_4_RESOLUTIONS,
       defaultResolution: QINIU_KLING_4_DEFAULT_RESOLUTION,
     };

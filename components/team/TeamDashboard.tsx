@@ -10,6 +10,7 @@ import PageToolbar from './PageToolbar';
 import TeamConsoleOverview from './TeamConsoleOverview';
 import ResolveErrorButton from './ResolveErrorButton';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
+import { workbenchTabForStep } from '@/lib/project-progress';
 import { WORKSPACE_CREATE_ENTRIES, WORKSPACE_PROJECT_CREATE_ENTRIES, type WorkspaceRole } from '@/lib/workspace-navigation';
 
 async function read<T>(url: string): Promise<T> {
@@ -179,7 +180,9 @@ function EmployeeWorkbench({
           : <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-3">
             {dashboard.projects.map((project) => <Link
               key={project.id}
-              href={`/projects/${project.id}`}
+              href={project.workflowType === 'complex_product'
+                ? `/projects/${project.id}?tab=${workbenchTabForStep(project.progress.step)}`
+                : `/projects/${project.id}`}
               className="group overflow-hidden rounded-xl border border-hairline bg-card transition-colors hover:border-accent"
               data-testid="dashboard-project"
             >

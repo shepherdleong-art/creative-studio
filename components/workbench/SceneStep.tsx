@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Segmented, Tag } from '@/components/ui/Appearance';
 import { Icon } from '@/components/ui/Icon';
+import type { ToastNotify } from '@/components/ui/Toast';
 import { MAX_SHOTS_PER_SET } from '@/lib/shot-set-domain';
 import { getGptImage2AspectRatio } from '@/lib/gpt-image-2-size-presets';
 import { unifiedMediaDisplayName } from '@/lib/media-core/unified-media/catalog';
@@ -21,6 +22,7 @@ import {
 import { MainHead, PaneHead, PaneList, SettingsHeading, StepFrame } from './Frame';
 import { StepEmpty } from './StepEmpty';
 import UploadDrop from './UploadDrop';
+import type { WorkbenchTabId } from './WorkbenchStepNav';
 import s from './workbench.module.css';
 import {
   getJobDisplayName,
@@ -62,15 +64,15 @@ export default function SceneStep({
   sceneReferences,
   defaultPrompt,
   defaultProviderId,
-  queueStatus,
   onStart,
-  onPause,
-  onResume,
-  onCancel,
+  onNotify,
   onMark,
   onRetry,
   onRegenerate,
   onSetSceneRef,
+  onCancelSceneRef,
+  sceneRefSubmitting,
+  onGoStep,
   onDeleteAsset,
   loadProject,
 }: {
@@ -86,15 +88,15 @@ export default function SceneStep({
   /** 项目里已保存的场景提示词（选类目会同步到项目，再读回来）。 */
   defaultPrompt: string;
   defaultProviderId: string;
-  queueStatus: 'idle' | 'running' | 'paused';
-  onStart: () => void;
-  onPause: () => void;
-  onResume: () => void;
-  onCancel: () => void;
+  onStart: () => Promise<boolean>;
+  onNotify: ToastNotify;
   onMark: (jobId: string, mark: string) => void | Promise<void>;
   onRetry: (jobId: string) => void | Promise<void>;
   onRegenerate: (jobId: string, prompt: string, providerId: string, requestKey: string) => void | Promise<void>;
-  onSetSceneRef: (jobId: string, imageAssetId: string) => void;
+  onSetSceneRef: (jobId: string, imageAssetId: string, scenePrompt: string) => Promise<void>;
+  onCancelSceneRef: (imageAssetId: string) => Promise<void>;
+  sceneRefSubmitting: boolean;
+  onGoStep: (step: WorkbenchTabId) => void;
   onDeleteAsset: (assetId: string) => void | Promise<void>;
   loadProject: () => void | Promise<void>;
 }) {
@@ -179,12 +181,11 @@ export default function SceneStep({
     && Boolean(effectiveProviderId)
     && effectiveProviderId !== jobProviderId;
 
-  const activeCount = jobs.filter((job) => isActiveJobStatus(job.status)).length;
+  const activeCount = jobs.filter((job) => job.status !== 'pending' && isActiveJobStatus(job.status)).length;
   const succeededCount = jobs.filter((job) => getResultJobKind(job) === 'succeeded').length;
   const failedCount = jobs.filter((job) => getResultJobKind(job) === 'failed').length;
-  const pendingCount = jobs.filter((job) => job.status === 'pending').length;
+  const pendingCount = jobs.filter((job) => job.status === 'pending' || job.status === 'deferred').length;
   const canceledSettlingCount = jobs.filter((job) => job.cancelRequestedAt).length;
-  const running = queueStatus === 'running';
   const hasCandidates = candidates.length > 0;
   const showEmpty = seedImages.length === 0;
 
@@ -207,15 +208,15 @@ export default function SceneStep({
 
   const submitGeneration = async () => {
     if (!selectedSeed) {
-      window.alert('请先在左栏选择一张原始场景图 A');
+      onNotify('请先在左栏选择一张原始场景图 A', 'warn');
       return;
     }
     if (!prompt.trim()) {
-      window.alert('请输入场景提示词');
+      onNotify('请输入场景提示词', 'warn');
       return;
     }
     if (!effectiveProviderId) {
-      window.alert('请选择可用供应商');
+      onNotify('请选择可用供应商', 'warn');
       return;
     }
     setGenerating(true);
@@ -234,13 +235,12 @@ export default function SceneStep({
       });
       const data = (await response.json().catch(() => ({}))) as { error?: string };
       if (!response.ok) {
-        window.alert(`创建失败: ${data.error || '未知错误'}`);
+        onNotify(`创建失败：${data.error || '未知错误'}`, 'fail');
         return;
       }
-      onStart();
-      await loadProject();
+      await onStart();
     } catch (error) {
-      window.alert(`创建失败: ${String(error)}`);
+      onNotify(`创建失败：${String(error)}`, 'fail');
     } finally {
       setGenerating(false);
     }
@@ -255,7 +255,7 @@ export default function SceneStep({
   const submitRegen = async () => {
     if (!selectedJob || regenSubmitting) return;
     if (!regenPrompt.trim()) {
-      window.alert('请输入提示词');
+      onNotify('请输入提示词', 'warn');
       return;
     }
     setRegenSubmitting(true);
@@ -269,17 +269,21 @@ export default function SceneStep({
 
   const cancelSelectedJob = async () => {
     if (!selectedJob || !selectedJob.unifiedModel) return;
-    const response = await fetch(`/api/jobs/${encodeURIComponent(selectedJob.id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'cancel' }),
-    });
-    const payload = await response.json().catch(() => ({})) as { error?: string };
-    if (!response.ok) {
-      window.alert(payload.error || '停止任务失败');
-      return;
+    try {
+      const response = await fetch(`/api/jobs/${encodeURIComponent(selectedJob.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel' }),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({})) as { error?: string };
+        onNotify(payload.error || '停止任务失败', 'fail');
+        return;
+      }
+      await loadProject();
+    } catch (error) {
+      onNotify(`停止任务失败：${String(error)}`, 'fail');
     }
-    await loadProject();
   };
 
   /**
@@ -541,53 +545,71 @@ export default function SceneStep({
             </div>
           ) : null}
 
-          {!showEmpty ? (
-            <div className={s.actions}>
-              <button
-                type="button"
-                className="cap"
-                aria-pressed={selectedJob?.reviewMark === 'available'}
-                disabled={!marked}
-                onClick={() => selectedJob && void onMark(selectedJob.id, 'available')}
-              ><Icon name="check" size={14} />可用</button>
-              <button
-                type="button"
-                className="cap"
-                aria-pressed={selectedJob?.reviewMark === 'rework'}
-                disabled={!marked}
-                onClick={() => selectedJob && void onMark(selectedJob.id, 'rework')}
-              ><Icon name="retry" size={14} />待返工</button>
-              <button
-                type="button"
-                className="cap"
-                aria-pressed={selectedJob?.reviewMark === 'discard'}
-                disabled={!marked}
-                onClick={() => selectedJob && void onMark(selectedJob.id, 'discard')}
-              ><Icon name="trash" size={14} />废弃</button>
-              <hr />
-              <button type="button" className="cap" disabled={!canRegenerate} onClick={openRegen}>
-                <Icon name="retry" size={14} />重新生成
-              </button>
-              {selectedJob?.unifiedModel
-                && ['pending', 'running', 'retrying', 'deferred', 'needs_check'].includes(selectedJob.status)
-                && !selectedJob.cancelRequestedAt ? (
-                  <button type="button" className="cap" onClick={() => void cancelSelectedJob()}>
-                    停止这条任务
+          {!showEmpty || sceneReferences.size > 0 ? (
+            <div className={`${s.actions} ${s.sceneActions}`}>
+              {!showEmpty ? (
+                <>
+                  <div className={s.sceneCandidateActions} role="group" aria-label="候选操作">
+                    <button
+                      type="button"
+                      className="cap"
+                      aria-pressed={selectedJob?.reviewMark === 'available'}
+                      disabled={!marked}
+                      onClick={() => selectedJob && void onMark(selectedJob.id, 'available')}
+                    ><Icon name="check" size={14} />可用</button>
+                    <button
+                      type="button"
+                      className="cap"
+                      aria-pressed={selectedJob?.reviewMark === 'rework'}
+                      disabled={!marked}
+                      onClick={() => selectedJob && void onMark(selectedJob.id, 'rework')}
+                    ><Icon name="retry" size={14} />待返工</button>
+                    <button
+                      type="button"
+                      className="cap"
+                      aria-pressed={selectedJob?.reviewMark === 'discard'}
+                      disabled={!marked}
+                      onClick={() => selectedJob && void onMark(selectedJob.id, 'discard')}
+                    ><Icon name="trash" size={14} />废弃</button>
+                    <hr />
+                    <button type="button" className="cap" disabled={!canRegenerate} onClick={openRegen}>
+                      <Icon name="retry" size={14} />重新生成
+                    </button>
+                    {selectedJob?.unifiedModel
+                      && ['pending', 'running', 'retrying', 'deferred', 'needs_check'].includes(selectedJob.status)
+                      && !selectedJob.cancelRequestedAt ? (
+                        <button type="button" className="cap" onClick={() => void cancelSelectedJob()}>
+                          停止这条任务
+                        </button>
+                      ) : null}
+                    {selectedResultUrl ? (
+                      <a className="cap" href={selectedResultUrl} download><Icon name="download" size={14} />下载</a>
+                    ) : null}
+                    <span className={s.stretch} />
+                    <span className={s.note}>
+                      {candidates.length > 1 ? `左右键切换（${clampIndex(effectiveIndex, candidates.length) + 1}/${candidates.length}）` : null}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={selectedReference ? 'cap' : 'cap cap-primary'}
+                    disabled={sceneRefSubmitting || !marked || !selectedJob?.outputImageId}
+                    onClick={() => {
+                      if (!selectedJob?.outputImageId) return;
+                      if (selectedReference) void onCancelSceneRef(selectedJob.outputImageId);
+                      else void onSetSceneRef(selectedJob.id, selectedJob.outputImageId, prompt);
+                    }}
+                  >
+                    <Icon name="image" size={14} />
+                    {selectedReference ? '取消场景参考图' : '设为场景参考图'}
                   </button>
-                ) : null}
-              <button
-                type="button"
-                className="cap"
-                disabled={!marked || !selectedJob?.outputImageId || Boolean(selectedReference)}
-                onClick={() => { if (selectedJob?.outputImageId) onSetSceneRef(selectedJob.id, selectedJob.outputImageId); }}
-              ><Icon name="video" size={14} />设为场景参考图</button>
-              {selectedResultUrl ? (
-                <a className="cap" href={selectedResultUrl} download><Icon name="download" size={14} />下载</a>
+                </>
               ) : null}
-              <span className={s.stretch} />
-              <span className={s.note}>
-                {candidates.length > 1 ? `左右键切换（${clampIndex(effectiveIndex, candidates.length) + 1}/${candidates.length}）` : null}
-              </span>
+              {sceneReferences.size > 0 ? (
+                <button type="button" className={`cap ${s.sceneNext}`} onClick={() => onGoStep('storyboard')}>
+                  下一步：去分镜 →
+                </button>
+              ) : null}
             </div>
           ) : null}
         </>}
@@ -674,19 +696,11 @@ export default function SceneStep({
         </>}
       />
 
-      <div className={s.status}>
-        <b><i className={`status-dot-${running ? 'run' : 'idle'}`} />{running ? '生成中' : queueStatus === 'paused' ? '已暂停' : '队列空闲'}</b>
+      <div className={`${s.status} tnum`}>
         <span>排队中 {pendingCount}</span>
         <span>生成中 {activeCount}</span>
         <span className="text-ok">成功 {succeededCount}</span>
         <span className={failedCount > 0 ? 'text-fail' : undefined}>失败 {failedCount}</span>
-        <span className={s.statusActions}>
-          {!running && pendingCount > 0 && queueStatus !== 'paused'
-            ? <button type="button" className="cap" onClick={onStart}>开始</button> : null}
-          {running ? <button type="button" className="cap" onClick={onPause}>暂停</button> : null}
-          {queueStatus === 'paused' ? <button type="button" className="cap cap-primary" onClick={onResume}>继续</button> : null}
-          {running || queueStatus === 'paused' ? <button type="button" className="cap" onClick={onCancel}>停止后续生成</button> : null}
-        </span>
       </div>
     </div>
   );

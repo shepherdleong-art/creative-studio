@@ -231,6 +231,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/projects/[id]/shot-sets': 'GET POST',
   '/api/projects/[id]/video-reference-assets': 'POST',
   '/api/projects/[id]/video-run': 'GET POST',
+  '/api/projects/[id]/workbench-progress': 'GET',
   '/api/providers': 'GET POST',
   '/api/providers/script': 'GET POST',
   '/api/providers/script/[id]': 'DELETE PUT',

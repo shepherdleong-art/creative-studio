@@ -47,7 +47,7 @@ function sourcePresentation(source: PrepareSourceView): { label: string; detail:
   const health = HEALTH_LABELS[source.health];
   switch (source.sourceKind) {
     case 'module4':
-      return { label: '模块 4', detail: source.displayName, health };
+      return { label: '第 4 步视频', detail: source.displayName, health };
     case 'managed':
       return { label: '托管副本', detail: source.displayName, health };
     case 'linked':

@@ -25,7 +25,7 @@ import type { PackagingStickerDefaults, PackagingStickerInstance } from '../medi
 import { resolvePackagingStickerAssets } from '../media-core/packaging-sticker-assets.ts';
 import type { FinalEditRenderSnapshot } from './renderer.ts';
 import { composeCoverJpg } from './cover-compose.ts';
-import { assertPackagingLayoutExportReady, packagingLayoutEngineExecutable } from '../media-core/packaging-layout-manifest.ts';
+import { assertPackagingLayoutExportReady, packagingLayoutDependenciesRoot, packagingLayoutEngineExecutable } from '../media-core/packaging-layout-manifest.ts';
 import type { PackagingLayoutResolution } from '../media-core/packaging-auto-layout.ts';
 import { assertNoStorageSymlink, resolveStoragePath } from './storage-path.ts';
 import { registerSingleArtifact } from './project-artifacts.ts';
@@ -442,6 +442,7 @@ export async function executePackagingJob(input: {
     onStage: (stage) => input.onProgress?.(stage),
     layoutBundleDir: layoutBundle?.bundleDir,
     layoutEngineExecutable: layoutBundle ? packagingLayoutEngineExecutable(layoutBundle.manifest) : undefined,
+    layoutDependenciesRoot: layoutBundle ? packagingLayoutDependenciesRoot(layoutBundle.manifest) : undefined,
   });
   if (input.signal?.aborted) throw makeAbortError();
   const stat = fs.statSync(temporaryOutput, { throwIfNoEntry: false });

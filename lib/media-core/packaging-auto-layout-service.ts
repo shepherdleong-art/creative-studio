@@ -82,6 +82,16 @@ function killTree(child: { pid?: number; killed: boolean }): void {
   } catch { /* 已退出 */ }
 }
 
+function summarizeLayoutStderr(stderrTail: string, fallback?: string): string {
+  const lines = stderrTail
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('at ') && !line.startsWith('Node.js v'));
+  const preferred = lines.find((line) => /Error:|Exception:|失败|缺失|超时|无效/.test(line)) ?? lines.at(-1) ?? '';
+  const summary = (preferred || fallback || '未知错误').replace(/\s+/g, ' ').trim();
+  return summary.length > 180 ? `${summary.slice(0, 179)}…` : summary;
+}
+
 function makeAbortError(): PackagingError {
   const error = new PackagingError('layout_aborted', '自动布局已取消', 409);
   error.name = 'AbortError';
@@ -196,10 +206,10 @@ export async function resolvePackagingAutoLayout(input: {
       child.on('close', (code) => {
         if (stopError) { finish(stopError); return; }
         try {
-          if (!fs.existsSync(outputPath)) throw new PackagingError('layout_failed', `自动布局失败：${stderrTail || '无错误输出'}`, 409);
+          if (!fs.existsSync(outputPath)) throw new PackagingError('layout_failed', `自动布局失败：${summarizeLayoutStderr(stderrTail, '无错误输出')}`, 409);
           const result = JSON.parse(fs.readFileSync(outputPath, 'utf8')) as PackagingAutoLayoutResult & { inputHash?: string; geometryManifestHash?: string };
           const resultMessage = 'message' in result ? result.message : undefined;
-          if (code !== 0 && code !== 3) throw new PackagingError('layout_failed', `自动布局失败：${stderrTail.slice(-800) || resultMessage || '未知错误'}`, 409);
+          if (code !== 0 && code !== 3) throw new PackagingError('layout_failed', `自动布局失败：${summarizeLayoutStderr(stderrTail, resultMessage)}`, 409);
           if (result.status === 'resolved') {
             if (result.inputHash !== inputHash || result.geometryManifestHash !== geometryManifestHash) {
               throw new PackagingError('layout_hash_mismatch', '自动布局结果与当前输入或资源不一致', 409);

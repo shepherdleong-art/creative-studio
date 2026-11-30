@@ -49,17 +49,28 @@ export default function NewProjectPage() {
 
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [session, setSession] = useState<SessionUser | null>(null);
+  const [localMode, setLocalMode] = useState(false);
+  const canManageProviders = localMode || session?.role === 'admin';
 
   // 剪辑师默认当前登录人；用户改过之后不再覆盖。
   const [editorTouched, setEditorTouched] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    void fetch('/api/team/auth/session', { credentials: 'same-origin', cache: 'no-store' })
-      .then((response) => (response.ok ? response.json() : null))
-      .then((body: { authenticated?: boolean; user?: { displayName?: string; role?: WorkspaceRole } } | null) => {
-        if (cancelled || !body?.authenticated || !body.user) return;
-        setSession({ displayName: body.user.displayName ?? '', role: body.user.role ?? 'employee' });
-        setDraft((current) => (current.editorName.trim() ? current : { ...current, editorName: body.user?.displayName ?? '' }));
+    void Promise.resolve()
+      .then(async () => {
+        if (cancelled) return;
+        if (document.documentElement.dataset.deploymentMode === 'local') {
+          setLocalMode(true);
+          return;
+        }
+
+        const response = await fetch('/api/team/auth/session', { credentials: 'same-origin', cache: 'no-store' });
+        if (!response.ok) return;
+        const body = await response.json() as { authenticated?: boolean; user?: Partial<SessionUser> };
+        if (cancelled || !body.authenticated || !body.user) return;
+        const displayName = body.user.displayName ?? '';
+        setSession({ displayName, role: body.user.role ?? 'employee' });
+        setDraft((current) => (current.editorName.trim() ? current : { ...current, editorName: displayName }));
       })
       .catch(() => { /* 读不到会话时按员工渲染，剪辑师留空由校验提示兜住 */ });
     return () => { cancelled = true; };
@@ -86,7 +97,7 @@ export default function NewProjectPage() {
   const [provider, setProvider] = useState<Provider | null>(null);
   const [model, setModel] = useState('gpt-image-2');
   const [aspectRatio, setAspectRatio] = useState('1:1');
-  const [resolution, setResolution] = useState('1k');
+  const [resolution, setResolution] = useState<string | null>(null);
   const [quality, setQuality] = useState('medium');
 
   const unifiedSelected = provider?.type === 'unified-image' && provider.model === UNIFIED_IMAGE_MODEL_KEY;
@@ -107,7 +118,10 @@ export default function NewProjectPage() {
       : getSupportedImageResolutions(model, selectedAspectRatio),
     [model, selectedAspectRatio, unifiedSelected],
   );
-  const selectedResolution = availableResolutions.includes(resolution) ? resolution : availableResolutions[0] || '1k';
+  const preferredResolution = resolution ?? (unifiedSelected ? '2k' : '1k');
+  const selectedResolution = availableResolutions.includes(preferredResolution)
+    ? preferredResolution
+    : availableResolutions[0] || '1k';
   const size = useMemo(() => {
     try {
       return unifiedSelected
@@ -246,6 +260,15 @@ export default function NewProjectPage() {
         {!editorTouched && session?.displayName ? <p className="mt-2 px-1 text-label text-ink-tertiary">剪辑师已填成你（{session.displayName}），可以直接改。</p> : null}
       </section>
 
+      <ProviderSettings
+        selectedId={provider?.id}
+        canManageProviders={canManageProviders}
+        onSelect={(next) => {
+          setProvider(next);
+          setModel(next.model);
+        }}
+      />
+
       <section>
         <h2 className="mb-2 px-1 text-label font-semibold text-ink-secondary">图片参数</h2>
         <GroupList>
@@ -269,14 +292,7 @@ export default function NewProjectPage() {
             <select
               aria-label="画面比例"
               value={selectedAspectRatio}
-              onChange={(event) => {
-                const next = event.target.value;
-                setAspectRatio(next);
-                const available = unifiedSelected
-                  ? unifiedImageResolutionsForRatio(next)
-                  : getSupportedImageResolutions(model, next);
-                if (!available.includes(resolution)) setResolution(available[0] || '1k');
-              }}
+              onChange={(event) => setAspectRatio(event.target.value)}
               className="input-field w-52"
             >
               {aspectRatioOptions.map((option) => <option key={option} value={option}>{option}</option>)}
@@ -307,15 +323,6 @@ export default function NewProjectPage() {
         </p>
       </section>
 
-      <ProviderSettings
-        selectedId={provider?.id}
-        onSelect={(next) => {
-          setProvider(next);
-          setModel(next.model);
-          if (next.type === 'unified-image') setResolution('2k');
-        }}
-      />
-
       <div className="flex flex-wrap items-center justify-end gap-3">
         {/* 校验提示写在按钮旁，不用浏览器弹窗。 */}
         <p
@@ -327,7 +334,7 @@ export default function NewProjectPage() {
             ? <span className="text-fail">{submitError}</span>
             : hint || (namePreview ? `创建后会直接进入第 1 步：${FIRST_STEP_EMPTY_HINT}` : '填完生产身份后，这里会显示项目名。')}
         </p>
-        <Link href="/" className="cap">取消</Link>
+        <Link href="/projects" className="cap">取消</Link>
         <button type="submit" disabled={creating} className="cap cap-primary" data-testid="new-project-submit">
           {creating ? '创建中…' : '创建项目'}
         </button>

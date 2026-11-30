@@ -5,6 +5,7 @@ import { assertTrustedWriteRequest, requirePrincipal } from './auth/request.ts';
 import { readRuntimeConfig } from './config.ts';
 import { getDb } from '../db.ts';
 import {
+  assertSceneReferenceProjectWrite,
   createTeamAccessContext,
   requireResourceAccess,
   scopeDescendsFrom,
@@ -398,7 +399,12 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
               ? (authorized.data.body as Record<string, string>).taskId : null);
           const softDelete = softDeleteReference(policy, authorized);
           if (softDelete) {
-            const deleted = softDeleteResource(getDb(), principal, softDelete);
+            const db = getDb();
+            // 团队软删在路由处理函数之前执行，需要在这里校验参考图所属项目。
+            if (softDelete.resourceType === 'scene_reference') {
+              assertSceneReferenceProjectWrite(db, context, softDelete.resourceId);
+            }
+            const deleted = softDeleteResource(db, principal, softDelete);
             return Response.json({ success: true, mode: 'soft', ...deleted }, {
               headers: { 'Cache-Control': 'private, no-store' },
             });

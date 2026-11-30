@@ -20,28 +20,29 @@ import {
 import { shouldInjectCompanyKlingMultiShot } from '../video-multi-shot.ts';
 import { videoDurationError } from '../video-duration.ts';
 import { providerHttpError } from '../media-core/submission-evidence.ts';
-import { encodeImageWithinByteBudget } from '../media-core/image-byte-budget.ts';
+import { prepareReferenceImageCopy } from '../media-core/image-byte-budget.ts';
 import { companyNativeVideoModel } from '../company-gateway-video-models.ts';
 import {
-  QINIU_KLING_4_IMAGE_MAX_BYTES, QINIU_KLING_4_MODEL,
-  qiniuKling4FirstFrameFields, qiniuKling4ReferenceFields, validateQiniuKling4MiddleFrames,
+  QINIU_KLING_4_IMAGE_MAX_BYTES, QINIU_KLING_4_IMAGE_MIME_TYPES, QINIU_KLING_4_MODEL,
+  qiniuKling4FirstFrameFields, qiniuKling4ReferenceFields, qiniuKling4VideoPrompt, validateQiniuKling4MiddleFrames,
 } from '../company-qiniu-kling-4.ts';
 import { validateVideoReferenceRequest, videoReferenceCapability } from '../video-reference-contract.ts';
 import { createCompanySeedanceVideoAdapter } from './company-seedance-video.ts';
 import { VideoReferenceMediaError } from './reference-media.ts';
 import type { VideoProviderAdapter, SubmitVideoRequest, SubmitVideoResult, PollVideoResult } from './types';
 
-async function uploadQiniuKling4Frame(filePath: string, label: string, signal?: AbortSignal): Promise<string> {
+async function uploadQiniuKling4Frame(filePath: string, label: string, aspectRatio?: string, signal?: AbortSignal): Promise<string> {
   try {
     signal?.throwIfAborted();
     const original = await readFile(filePath);
-    const { format, hasAlpha, width, height } = await sharp(original).metadata();
-    const mimeType = format === 'png' || hasAlpha ? 'image/png' : 'image/jpeg';
-    const bytes = (format === 'png' || format === 'jpeg') && original.length <= QINIU_KLING_4_IMAGE_MAX_BYTES
-      ? original
-      : await encodeImageWithinByteBudget(original, mimeType, Math.max(width ?? 0, height ?? 0), QINIU_KLING_4_IMAGE_MAX_BYTES, signal);
+    const { format, hasAlpha } = await sharp(original).metadata();
+    const originalMime = `image/${format}`;
+    const allowedMime = aspectRatio === '3:4' ? QINIU_KLING_4_IMAGE_MIME_TYPES
+      : [format === 'png' || hasAlpha ? 'image/png' : 'image/jpeg'];
+    const copy = await prepareReferenceImageCopy(original, originalMime, allowedMime, QINIU_KLING_4_IMAGE_MAX_BYTES,
+      aspectRatio === '3:4' ? aspectRatio : undefined, signal);
     signal?.throwIfAborted();
-    const url = await tryUploadBufferToCosAndSign(bytes, mimeType, { compress: false });
+    const url = await tryUploadBufferToCosAndSign(copy?.bytes ?? original, copy?.mimeType ?? originalMime, { compress: false });
     signal?.throwIfAborted();
     if (url) return url;
   } catch {
@@ -191,8 +192,8 @@ export const openaiVideoAdapter: VideoProviderAdapter = {
     let tailImageRef: string | null = null;
     if (isQiniuKling4) {
       await assertCompanyTailFrameTransport(cleanBase);
-      imageRef = await uploadQiniuKling4Frame(request.sourceImagePath, '首帧', signal);
-      if (request.tailImagePath) tailImageRef = await uploadQiniuKling4Frame(request.tailImagePath, '尾帧', signal);
+      imageRef = await uploadQiniuKling4Frame(request.sourceImagePath, '首帧', request.aspectRatio, signal);
+      if (request.tailImagePath) tailImageRef = await uploadQiniuKling4Frame(request.tailImagePath, '尾帧', request.aspectRatio, signal);
     } else if (hasTailImagePath) {
       // 公司尾帧（D9 硬门禁）：只允许本机回环 LiteLLM + COS 预签名 URL，
       // 首帧尾帧都走 COS，禁止回退本机/公网 URL；门禁或上传失败时不得发出 POST。
@@ -252,8 +253,9 @@ export const openaiVideoAdapter: VideoProviderAdapter = {
     if (isQiniuKling4) {
       const middleUrls: string[] = [];
       for (const frame of request.middleFrames ?? []) {
-        middleUrls.push(await uploadQiniuKling4Frame(frame.path, '中间帧', signal));
+        middleUrls.push(await uploadQiniuKling4Frame(frame.path, '中间帧', request.aspectRatio, signal));
       }
+      body.prompt = qiniuKling4VideoPrompt(String(body.prompt), request.aspectRatio, request.resolution);
       Object.assign(body, qiniuKling4FirstFrameFields(imageRef, request.durationSec, middleUrls, request.resolution));
     }
     if (nativeModel) {
@@ -413,9 +415,12 @@ export const openaiVideoAdapter: VideoProviderAdapter = {
       return createCompanySeedanceVideoAdapter().submitReference!(request, apiKey, cleanBase, signal);
     }
 
+    const referencePrompt = request.prompt || 'gentle camera movement, stable product detail';
     const body = {
       model: request.model,
-      prompt: request.prompt || 'gentle camera movement, stable product detail',
+      prompt: isQiniuKling4
+        ? qiniuKling4VideoPrompt(referencePrompt, request.aspectRatio, request.resolution)
+        : referencePrompt,
       ...(isQiniuKling4 ? qiniuKling4ReferenceFields(request.references, request.durationSec, request.aspectRatio ?? '16:9', request.resolution) : {
       seconds: String(request.durationSec),
       FileInfos: request.references.map((reference) => ({

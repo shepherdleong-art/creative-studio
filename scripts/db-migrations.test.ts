@@ -66,6 +66,7 @@ db.exec(`
     shotSetId TEXT NOT NULL
   );
 
+  CREATE TABLE scene_references (id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL);
   CREATE TABLE shot_sets (
     id TEXT PRIMARY KEY,
     projectId TEXT NOT NULL,
@@ -125,6 +126,12 @@ db.exec(`
   VALUES ('legacy-template', '历史模板', '以当前图片为首帧，推进。不要添加文字。', 1);
 `);
 
+db.exec(`
+  INSERT INTO scene_references VALUES ('living', 'legacy-project', '客厅场景 1');
+  INSERT INTO shot_sets (id, projectId, name, sceneReferenceId) VALUES
+    ('auto-scene-set', 'legacy-project', '分镜组 1 · 客厅场景 1', 'living'),
+    ('named-scene-set', 'legacy-project', '展示 · 客厅场景 1', 'living');
+`);
 for (const sql of CORE_DB_MIGRATIONS) {
   try {
     db.exec(sql);
@@ -132,6 +139,8 @@ for (const sql of CORE_DB_MIGRATIONS) {
     // Match production migration behavior for columns/tables that do not exist in this old schema.
   }
 }
+assert.equal(db.prepare("SELECT name FROM shot_sets WHERE id = 'auto-scene-set'").pluck().get(), '分镜组 1 · 客厅场景 1');
+assert.equal(db.prepare("SELECT name FROM shot_sets WHERE id = 'named-scene-set'").pluck().get(), '展示 · 客厅场景 1');
 
 assert.ok(
   CORE_DB_MIGRATIONS.includes(

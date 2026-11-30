@@ -91,8 +91,23 @@ function assertSafeRegularFile(storageRoot: string, sourcePath: string): string 
   return absolutePath;
 }
 
-const fingerprintCache = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; digest: string }>();
-const inFlightFingerprints = new Map<string, Promise<string>>();
+interface CoverFrameGlobalState {
+  fingerprintCache: Map<string, { size: number; mtimeMs: number; ctimeMs: number; digest: string }>;
+  inFlightFingerprints: Map<string, Promise<string>>;
+}
+const COVER_FRAME_STATE_KEY = Symbol.for('creative-studio.cover-frame-fingerprints');
+function coverFrameState(): CoverFrameGlobalState {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (!globals[COVER_FRAME_STATE_KEY]) {
+    globals[COVER_FRAME_STATE_KEY] = {
+      fingerprintCache: new Map(),
+      inFlightFingerprints: new Map(),
+    } satisfies CoverFrameGlobalState;
+  }
+  return globals[COVER_FRAME_STATE_KEY] as CoverFrameGlobalState;
+}
+const fingerprintCache = coverFrameState().fingerprintCache;
+const inFlightFingerprints = coverFrameState().inFlightFingerprints;
 
 function fileSha256(filePath: string): string {
   const stat = fs.statSync(filePath);

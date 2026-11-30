@@ -35,6 +35,7 @@ interface VideoJob {
   entryCode: string;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_check' | 'canceled';
   errorMessage: string | null;
+  rejected?: boolean;
   model: string;
   durationSec: number;
   aspectRatio: string;
@@ -156,7 +157,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
 
-  const submit = async () => {
+  const submit = async (rejectedJob?: VideoJob) => {
     setError('');
     if (!providerId) { setError('请选择视频通道。'); return; }
     if (!durationValid) { setError(`正文时长须为 ${option?.durationLabel ?? '通道支持的范围'}`); return; }
@@ -169,6 +170,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           providerId, durationSec: effectiveDurationSec, aspectRatio: effectiveAspectRatio, mode: effectiveMode,
+          ...(rejectedJob ? { codes: [rejectedJob.entryCode], retryRejectedJobId: rejectedJob.videoJobId } : {}),
         }),
       });
       const body = await response.json() as { message?: string; error?: string };
@@ -319,8 +321,11 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
                     : job.status === 'succeeded' && cuts?.status !== 'succeeded' ? <p className={styles.hint}>正在识别实际切点…</p> : null}
                   {job.status === 'needs_check' ? <p className={styles.hintWarn}>{job.errorMessage || '等待核对供应商结果。'}</p> : null}
                   {job.status === 'failed' ? <p className={styles.hintFail}>{job.errorMessage || '生成失败，可以单独重试。'}</p> : null}
-                  {job.status === 'failed' && job.videoJobId ? <ToolbarButton disabled={submitting}
-                    onClick={() => void retry(job.videoJobId!)}>重试 {code}</ToolbarButton> : null}
+                  {job.status === 'failed' && job.videoJobId && (!job.rejected || job.id === entryJobs[0].id) ? (
+                    <ToolbarButton disabled={submitting} onClick={() => void (job.rejected ? submit(job) : retry(job.videoJobId!))}>
+                      {job.rejected ? '按当前设置重新生成' : '重试'} {code}
+                    </ToolbarButton>
+                  ) : null}
                   {job.videoUrl ? <>
                     <div className={styles.inlineActions}>
                       <ToolbarButton icon="chevron-right" onClick={() => onReview(code)}>审片 {code}</ToolbarButton>

@@ -4,6 +4,7 @@ import { uploadImages } from '@/lib/image-upload-client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
+import { ToolbarButton } from '@/components/ui/Appearance';
 import type {
   ScriptStudioScriptContent,
   ScriptStudioTaskSnapshot,
@@ -25,6 +26,8 @@ import {
 
 interface Props {
   projectId: string;
+  hideTechnicalDetails?: boolean;
+  onGoStep?: (step: 'video') => void;
 }
 
 interface Asset {
@@ -48,7 +51,8 @@ function providerStorageKey(projectId: string): string {
   return `script-studio-provider:${projectId}`;
 }
 
-function providerOptionLabel(provider: ScriptProviderView): string {
+function providerOptionLabel(provider: ScriptProviderView, hideTechnicalDetails: boolean): string {
+  if (hideTechnicalDetails) return provider.model;
   const nameAlreadyIncludesModel = provider.name.toLocaleLowerCase().includes(provider.model.toLocaleLowerCase());
   const identity = nameAlreadyIncludesModel ? provider.name : `${provider.name} · ${provider.model}`;
   return `${identity} · ${provider.executionScope === 'company' ? '需要公司内网' : '外部直连'}`;
@@ -423,7 +427,7 @@ function activityLines(stages: StageView[]): Array<{ time: string; text: string 
   return lines.sort((a, b) => b.at - a.at).slice(0, 4).map(({ time, text }) => ({ time, text }));
 }
 
-export default function ScriptStudioPanel({ projectId }: Props) {
+export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = false, onGoStep }: Props) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [sourceMode, setSourceMode] = useState<'upload' | 'directory'>('upload');
@@ -1139,6 +1143,13 @@ export default function ScriptStudioPanel({ projectId }: Props) {
     [availableProviders, providerId],
   );
 
+  const providerScopeHint = !hideTechnicalDetails && selectedProvider
+    ? `（${selectedProvider.executionScope === 'company' ? '需要公司内网，并经本机 LiteLLM' : '外部直连'}）`
+    : '';
+  const noProviderHint = hideTechnicalDetails
+    ? '当前暂无可用脚本模型，请联系管理员配置'
+    : '请先在设置中配置一个支持图片读取的脚本模型';
+
   const changeProvider = useCallback((nextProviderId: string) => {
     setProviderId(nextProviderId);
     try {
@@ -1261,30 +1272,36 @@ export default function ScriptStudioPanel({ projectId }: Props) {
               </section>
             );
 
+  const stepLabels = {
+    1: '上传详情页',
+    2: productionMode === 'template_rewrite' ? '挑选模板与生成' : 'AI 分析与生成',
+    3: '脚本方案',
+  };
+
   return (
-    <div className="card">
-      <div className="flex items-center justify-between border-b border-hairline px-5 py-3.5">
-        <div className="flex items-center gap-3">
+    <div className="card min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-hairline px-5 py-3.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <h2 className="flex items-center gap-2 font-semibold text-ink">
             <Icon name="file-text" size={16} />
             详情页智能脚本生成
           </h2>
-          <div className="flex items-center gap-1.5 text-xs" aria-label="脚本生成步骤">
-            {([1, 2, 3] as Array<1 | 2 | 3>).map((item, index) => (
-              <div key={item} className="flex items-center gap-1.5">
-                {index > 0 && <span className="text-ink-tertiary">·</span>}
-                <button
-                  type="button"
-                  onClick={() => stepTo(item)}
-                  disabled={(item === 2 && !task && !submitting && !(productionMode === 'template_rewrite' && libraryReady)) || (item === 3 && scripts.length === 0)}
-                  title={item === 1 ? '第 1 页：提供素材' : item === 2 ? (productionMode === 'template_rewrite' ? '第 2 页：挑选爆文模板' : '第 2 页：AI 分析与生成') : '第 3 页：选择脚本方案'}
-                  className={`flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[0.7rem] font-semibold ${
-                    step === item ? 'bg-accent text-white' : item <= step ? 'bg-ok text-white' : 'bg-surface-subtle text-ink-tertiary'
-                  }`}
-                >
-                  {item < step ? '✓' : item}
-                </button>
-              </div>
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="脚本生成步骤">
+            {([1, 2, 3] as const).map((item) => (
+              <button
+                key={item}
+                type="button"
+                onClick={() => stepTo(item)}
+                disabled={(item === 2 && !task && !submitting && !(productionMode === 'template_rewrite' && libraryReady)) || (item === 3 && scripts.length === 0)}
+                aria-label={`${item} ${stepLabels[item]}`}
+                aria-current={step === item ? 'step' : undefined}
+                className={`flex min-h-8 items-center gap-1.5 rounded-pill px-2 py-1 text-label font-semibold ${
+                  step === item ? 'bg-accent/10 text-accent' : item < step ? 'bg-ok-tint text-ok' : 'bg-surface-subtle text-ink-secondary'
+                }`}
+              >
+                <span aria-hidden="true" className="tnum">{item < step ? '✓' : item}</span>
+                <span>{stepLabels[item]}</span>
+              </button>
             ))}
           </div>
         </div>
@@ -1326,16 +1343,19 @@ export default function ScriptStudioPanel({ projectId }: Props) {
                   void upload(input.files).finally(() => { input.value = ''; });
                 }}
               />
-              <div className="mb-3 flex items-center justify-between">
+              <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <h3 className="text-base font-semibold">提供素材</h3>
                   <p className="mt-1 text-sm text-ink-secondary">可以一次性放入一张或多张同一商品详情页。</p>
                 </div>
-                {assets.length > 0 && sourceMode === 'upload' && (
-                  <button type="button" className="btn-primary btn-sm" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
-                    {uploading ? '正在上传…' : '继续添加'}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="tnum rounded-pill bg-group px-2.5 py-1 text-label text-ink-secondary">已添加 {assets.length} 张</span>
+                  {assets.length > 0 && sourceMode === 'upload' && (
+                    <button type="button" className="btn-primary btn-sm" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
+                      {uploading ? '正在上传…' : '继续添加'}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="mb-4 flex gap-2" role="group" aria-label="素材来源">
                 <button type="button" disabled={uploading || submitting || taskRunning} aria-pressed={sourceMode === 'upload'} className={sourceMode === 'upload' ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'} onClick={() => setSourceMode('upload')}>上传详情页图片</button>
@@ -1413,14 +1433,14 @@ export default function ScriptStudioPanel({ projectId }: Props) {
                   {availableProviders.length === 0 && <option value="">暂无可用视觉模型</option>}
                   {availableProviders.map((provider) => (
                     <option key={provider.id} value={provider.id}>
-                      {providerOptionLabel(provider)}
+                      {providerOptionLabel(provider, hideTechnicalDetails)}
                     </option>
                   ))}
                 </select>
-                <p className="mt-1.5 text-xs leading-5 text-ink-tertiary">
+                <p className="mt-1.5 break-words text-xs leading-5 text-ink-tertiary">
                   {selectedProvider
-                    ? `本次识图、卖点整理和脚本生成统一使用 ${selectedProvider.model}（${selectedProvider.executionScope === 'company' ? '需要公司内网，并经本机 LiteLLM' : '外部直连'}）`
-                    : '请先在设置中配置一个支持图片读取的脚本模型'}
+                    ? `本次识图、卖点整理和脚本生成统一使用 ${selectedProvider.model}${providerScopeHint}`
+                    : noProviderHint}
                 </p>
               </div>
               <div>
@@ -1459,10 +1479,6 @@ export default function ScriptStudioPanel({ projectId }: Props) {
                 </select>
               </div>
               )}
-              <div>
-                <label className="label">已添加图片</label>
-                <div className="flex h-9 items-center text-sm text-ink-secondary">{assets.length} 张</div>
-              </div>
             </section>
 
             {productionMode !== 'template_rewrite' && (
@@ -1744,6 +1760,9 @@ export default function ScriptStudioPanel({ projectId }: Props) {
                   <button type="button" onClick={() => void retryTask()} className="btn-secondary btn-sm">补跑缺失条目</button>
                 )}
                 <button type="button" onClick={() => setStep(1)} className="btn-secondary btn-sm">返回第 1 页</button>
+                {scripts.length > 0 && onGoStep && (
+                  <ToolbarButton variant="primary" onClick={() => onGoStep('video')}>下一步：去生成视频 →</ToolbarButton>
+                )}
               </div>
             </div>
 

@@ -7,7 +7,12 @@ import { createPortal } from 'react-dom';
 import HoverZoomImage from '@/components/HoverZoomImage';
 import VideoGenerationPreview from '@/components/VideoGenerationPreview';
 import VideoGenerationResults from '@/components/VideoGenerationResults';
+import { EmptyState } from '@/components/ui/Appearance';
+import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
+import type { ToastNotify } from '@/components/ui/Toast';
+import type { WorkbenchTabId } from '@/lib/project-progress';
+import { FREE_SHOT_SET_NAME } from '@/lib/shot-set-domain';
 import { resolveVideoGenerationSelection, type VideoGenerationProvider } from '@/lib/video-generation-options';
 import { normalizeVideoDraftDuration } from '@/lib/video-duration';
 import { describeDurationIntersection, intersectDurations } from '@/lib/video-duration-intersection';
@@ -90,6 +95,10 @@ interface VideoJob {
 interface Props {
   projectId: string;
   shotSetId?: string;
+  hideTechnicalDetails?: boolean;
+  onNotify: ToastNotify;
+  onGoStep?: (tab: WorkbenchTabId) => void;
+  onGoMixcut?: (shotSetId: string) => void;
   shots?: Array<{
     id: string;
     indexNum: number;
@@ -104,7 +113,16 @@ const FREE_HEAD_FRAME_DRAG_KEY = '__free-head-frame__';
 /** 首尾帧（带尾帧）运镜的默认提示词：空提示词时自动补这句，批量生成不再算它「未填写」。 */
 const TAIL_TRANSITION_DEFAULT_PROMPT = '从首帧丝滑转场到尾帧';
 
-export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Props) {
+type FreeAssetDeletion =
+  | { kind: 'set'; setId: string; name: string }
+  | { kind: 'shot'; setId: string; shotId: string };
+
+const isActiveVideoJob = (job: VideoJob) =>
+  job.status === 'pending' || job.status === 'deferred' || job.status === 'running' || job.status === 'needs_check';
+
+export default function VideoGenerationPanel({
+  projectId, shotSetId, shots, hideTechnicalDetails = false, onNotify, onGoStep, onGoMixcut,
+}: Props) {
   const [providers, setProviders] = useState<VideoGenerationProvider[]>([]);
   const [templates, setTemplates] = useState<MotionTemplate[]>([]);
   const [videoJobs, setVideoJobs] = useState<VideoJob[]>([]);
@@ -113,10 +131,11 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
   // Shot set selection (for top-level Panel 4)
   const [availableSets, setAvailableSets] = useState<Array<{ id: string; name: string; shotCount: number; kind?: string }>>([]);
   const [deletingSet, setDeletingSet] = useState(false);
+  const [openingFreeSet, setOpeningFreeSet] = useState(false);
+  const [pendingDeletion, setPendingDeletion] = useState<FreeAssetDeletion | null>(null);
   const [selectedSetId, setSelectedSetId] = useState<string>(shotSetId || '');
   const selectedSetIdRef = useRef<string>(shotSetId || '');
   const [selectedSetShots, setSelectedSetShots] = useState<typeof shots>(shots);
-  const restoredSetRef = useRef(false);
 
   // Per-shot form state (one active shot at a time)
   const [selectedShot, setSelectedShot] = useState<string | null>(null);
@@ -155,6 +174,13 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
   const defaultDuration = 5;
   const storageKey = `creative-studio:video-shot-set:${projectId}`;
   const configuredProviders = providers.filter((provider) => provider.configured !== false);
+  const visibleProviders = hideTechnicalDetails ? configuredProviders : providers;
+  const noProviderLabel = providers.length > 0
+    ? '暂无可用供应商'
+    : '暂无供应商';
+  const providerRequiredMessage = hideTechnicalDetails
+    ? '当前没有可用的视频供应商，请联系管理员配置'
+    : '请先配置视频供应商';
 
   const getRowSelection = (row: Pick<VideoMotionRow, 'providerId'> & Partial<VideoMotionRow>) =>
     resolveVideoGenerationSelection(providers, bulkProviderId, row);
@@ -273,9 +299,8 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
   const loadAvailableSets = useCallback(async () => {
     const res = await fetch(`/api/projects/${projectId}/shot-sets`);
     const data = await res.json();
-    return Array.isArray(data)
-      ? data as Array<{ id: string; name: string; shotCount: number; kind?: string }>
-      : [];
+    if (!res.ok || !Array.isArray(data)) throw new Error('加载分镜组失败');
+    return data as Array<{ id: string; name: string; shotCount: number; kind?: string }>;
   }, [projectId]);
 
   useEffect(() => {
@@ -312,14 +337,11 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
 
   const loadShotsForSet = async (setId: string) => {
     try {
-      const res = await fetch(`/api/shot-sets/${setId}`);
+      const res = await fetch(`/api/shot-sets/${setId}?view=video`);
       const data = await res.json();
-      if (data.shots && selectedSetIdRef.current === setId) {
-        const loadedShots = data.shots.map((s: { id: string; indexNum: number; sourceImageId: string; latestGeneratedImageId?: string; sourceImageUrl?: string; generatedImageUrl?: string }) => ({
-          id: s.id, indexNum: s.indexNum, sourceImageId: s.sourceImageId,
-          latestGeneratedImageId: s.latestGeneratedImageId,
-          imageUrl: s.generatedImageUrl || s.sourceImageUrl || '',
-        }));
+      if (!mountedRef.current || selectedSetIdRef.current !== setId) return;
+      if (res.ok && Array.isArray(data.shots)) {
+        const loadedShots: NonNullable<Props['shots']> = data.shots;
         setSelectedSetShots(loadedShots);
         if (loadedShots.length > 0) {
           replaceSelectedShot(loadedShots[0].id);
@@ -332,7 +354,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
       // Load video jobs
       const jobRes = await fetch(`/api/shot-sets/${setId}/video-jobs`);
       const jobData = await jobRes.json().catch(() => ({ jobs: [] }));
-      if (jobData.jobs && selectedSetIdRef.current === setId) {
+      if (jobData.jobs && mountedRef.current && selectedSetIdRef.current === setId) {
         setVideoJobs(jobData.jobs);
         syncPreviewSelection(jobData.jobs);
       }
@@ -357,8 +379,10 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
     setSelectedSetShots(undefined);
     setVideoJobs([]);
     if (!shotSetId) {
-      if (setId) window.localStorage.setItem(storageKey, setId);
-      else window.localStorage.removeItem(storageKey);
+      try {
+        if (setId) window.localStorage.setItem(storageKey, setId);
+        else window.localStorage.removeItem(storageKey);
+      } catch { /* Storage may be disabled; selection still works for this visit. */ }
     }
     if (setId) loadShotsForSet(setId);
   };
@@ -368,65 +392,65 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
   const FREE_SET_OPTION = '__free__';
 
   const handleSelectFreeSet = async () => {
+    if (openingFreeSet || creatingRef.current) return;
+    setOpeningFreeSet(true);
     try {
       const res = await fetch(`/api/projects/${projectId}/free-shot-set`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { alert('打开自由素材工位失败：' + (data.error || `HTTP ${res.status}`)); return; }
-      try { setAvailableSets(await loadAvailableSets()); } catch { /* ignore */ }
-      handleSelectSet(String(data.id));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (typeof data.id !== 'string' || !data.id) throw new Error('没有返回工位编号');
+      if (!mountedRef.current) return;
+      setAvailableSets((current) => current.some((set) => set.id === data.id)
+        ? current
+        : [...current, { id: data.id, name: FREE_SHOT_SET_NAME, shotCount: 0, kind: 'free' }]);
+      handleSelectSet(data.id);
+      try { setAvailableSets(await loadAvailableSets()); } catch { /* keep the opened workspace */ }
     } catch (err) {
-      alert('打开自由素材工位失败：' + String(err));
+      onNotify('打开自由素材工位失败：' + (err instanceof Error ? err.message : String(err)), 'fail');
+    } finally {
+      setOpeningFreeSet(false);
     }
   };
 
   const selectedSetMeta = availableSets.find((set) => set.id === selectedSetId);
   const isFreeSet = selectedSetMeta?.kind === 'free';
   const canDeleteSelectedSet = !shotSetId && isFreeSet;
-  const selectorLocked = creating || deletingSet || headFrameBusy;
+  const selectorLocked = creating || deletingSet || headFrameBusy || deletingShot || openingFreeSet;
 
-  const handleDeleteFreeSet = async () => {
-    if (!canDeleteSelectedSet || !selectedSetMeta || selectorLocked) return;
-    // 记住目标 id:删除是异步的,期间用户可能已经切到别的组。
-    const targetId = selectedSetId;
-    const confirmed = window.confirm(
-      `删除自由素材工位「${selectedSetMeta.name}」？\n\n` +
-      '· 视频文件保留在本地磁盘上，不会被删除\n' +
-      '· 已经登记到批量生产素材库的视频会继续保留\n' +
-      '· 尚未登记的视频将无法再登记，也不再出现在第 5 步智能混剪里\n' +
-      '· 这个操作不可撤销',
-    );
-    if (!confirmed) return;
+  const handleDeleteFreeSet = async (targetId: string) => {
+    if (!canDeleteSelectedSet || selectedSetIdRef.current !== targetId || selectorLocked) return;
     setDeletingSet(true);
     try {
       const res = await fetch(`/api/shot-sets/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         // 还有任务没跑完时服务端返回 409(D14),把原因原样告诉用户。
-        alert('删除失败：' + (data.error || `HTTP ${res.status}`));
+        onNotify('删除失败：' + (data.error || `HTTP ${res.status}`), 'fail');
         return;
       }
-      // 只有当前仍停在被删的那个组时才清空选择,否则会把用户刚切过去的
-      // 新组一起清掉。selectedSetIdRef 在 handleSelectSet 里是同步更新的。
+      // 先移除已删除的组，后续刷新失败时仍能回到剩余组或空态。
+      setAvailableSets((current) => current.filter((set) => set.id !== targetId));
       if (selectedSetIdRef.current === targetId) handleSelectSet('');
       try { setAvailableSets(await loadAvailableSets()); } catch { /* ignore */ }
     } catch (err) {
-      alert('删除失败：' + String(err));
+      onNotify('删除失败：' + String(err), 'fail');
     } finally {
       setDeletingSet(false);
     }
   };
 
-  // Restore the last selected shot set after tab remounts.
+  // Restore the last selected set, or land on the first storyboard set.
   useEffect(() => {
-    if (shotSetId || restoredSetRef.current || availableSets.length === 0 || selectedSetIdRef.current) return;
-    restoredSetRef.current = true;
-    const storedSetId = window.localStorage.getItem(storageKey);
-    if (storedSetId && availableSets.some((set) => set.id === storedSetId)) {
-      const timer = window.setTimeout(() => handleSelectSet(storedSetId), 0);
-      return () => window.clearTimeout(timer);
-    }
-    return undefined;
-    // handleSelectSet intentionally stays out of deps; this one-shot restore is guarded by refs.
+    if (shotSetId || availableSets.length === 0 || selectedSetIdRef.current) return;
+    let storedSetId: string | null = null;
+    try { storedSetId = window.localStorage.getItem(storageKey); } catch { /* Storage may be disabled. */ }
+    const nextSet = availableSets.find((set) => set.id === storedSetId)
+      ?? availableSets.find((set) => set.kind !== 'free')
+      ?? availableSets[0];
+    const timer = window.setTimeout(() => {
+      if (!selectedSetIdRef.current) handleSelectSet(nextSet.id);
+    }, 0);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [availableSets, shotSetId, storageKey]);
 
@@ -514,7 +538,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
       if (uploadedId) {
         await fetch(`/api/images/${encodeURIComponent(uploadedId)}`, { method: 'DELETE' }).catch(() => undefined);
       }
-      alert('添加图片失败：' + (error instanceof Error ? error.message : String(error)));
+      onNotify('添加图片失败：' + (error instanceof Error ? error.message : String(error)), 'fail');
     } finally {
       setHeadFrameBusy(false);
     }
@@ -529,19 +553,18 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
       || (job.status === 'canceled' && Boolean(job.hasLocalVideo || job.filename))
     ));
 
-  const handleDeleteFreeShot = async (shotId: string) => {
-    if (!effectiveSetId || !canDeleteShot(shotId) || deletingShot || creatingRef.current) return;
-    if (!window.confirm('删掉这张图？它下面还没生成过视频，删了不影响其他图。')) return;
+  const handleDeleteFreeShot = async (setId: string, shotId: string) => {
+    if (effectiveSetId !== setId || !canDeleteShot(shotId) || selectorLocked || creatingRef.current) return;
     setDeletingShot(true);
     try {
       const res = await fetch(
-        `/api/shot-sets/${encodeURIComponent(effectiveSetId)}/shots/${encodeURIComponent(shotId)}`,
+        `/api/shot-sets/${encodeURIComponent(setId)}/shots/${encodeURIComponent(shotId)}`,
         { method: 'DELETE' },
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         // 前端算完到点下去这段时间里任务可能已经跑起来了，服务端会返回 409。
-        alert('删除失败：' + (data.error || `HTTP ${res.status}`));
+        onNotify('删除失败：' + (data.error || `HTTP ${res.status}`), 'fail');
         return;
       }
       // best-effort 清掉上传的图片资源。还被别处引用时接口会返回 409，忽略即可。
@@ -551,13 +574,20 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
           .catch(() => undefined);
       }
       perShotMotionCache.current.delete(shotId);
-      await loadShotsForSet(effectiveSetId);
+      await loadShotsForSet(setId);
       try { setAvailableSets(await loadAvailableSets()); } catch { /* keep the active workspace usable */ }
     } catch (err) {
-      alert('删除失败：' + String(err));
+      onNotify('删除失败：' + String(err), 'fail');
     } finally {
       setDeletingShot(false);
     }
+  };
+
+  const confirmFreeAssetDeletion = () => {
+    if (!pendingDeletion) return;
+    setPendingDeletion(null);
+    if (pendingDeletion.kind === 'set') void handleDeleteFreeSet(pendingDeletion.setId);
+    else void handleDeleteFreeShot(pendingDeletion.setId, pendingDeletion.shotId);
   };
 
   const ensureVideoQueueRunning = async (projectIdToUse: string) => {
@@ -571,7 +601,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
     try {
       const res = await fetch(`/api/shot-sets/${effectiveSetId}/video-jobs`);
       const data = await res.json().catch(() => ({ jobs: [] }));
-      if (data.jobs) {
+      if (data.jobs && mountedRef.current && selectedSetIdRef.current === effectiveSetId) {
         setVideoJobs(data.jobs);
         syncPreviewSelection(data.jobs);
         // Auto-start video queue when pending jobs are detected; needs_check
@@ -587,8 +617,11 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
   // Poll video job status every 3s while any job is still active. needs_check
   // is included: those jobs hold a remote task_id and the queue resumes them.
   const hasActiveVideoJobs = useMemo(
-    () => videoJobs.some((j) => j.status === 'pending' || j.status === 'running' || j.status === 'needs_check'),
+    () => videoJobs.some(isActiveVideoJob),
     [videoJobs]
+  );
+  const hasVideoForMixcut = videoJobs.some(
+    (job) => job.status === 'succeeded' && !job.rejectedAt && Boolean(job.hasLocalVideo || job.videoUrl),
   );
   useEffect(() => {
     if (!effectiveSetId || !hasActiveVideoJobs) return;
@@ -815,7 +848,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
       ['image/png', 'image/jpeg', 'image/webp'].includes(candidate.type),
     );
     if (!file) {
-      alert('请拖入 PNG、JPEG 或 WebP 图片');
+      onNotify('请拖入 PNG、JPEG 或 WebP 图片', 'warn');
       return;
     }
     void handleAppendFreeShot(file);
@@ -853,13 +886,13 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
   };
 
   const handleCreateVideos = async (shotId: string) => {
-    const blockedRow = motionRows.find((row) => getVideoMotionRowIssue(
+    const issue = motionRows.map((row) => getVideoMotionRowIssue(
       row,
       getRowTailCapability(row),
       getRowReferenceCapability(row),
-    ));
-    if (blockedRow) {
-      alert(getVideoMotionRowIssue(blockedRow, getRowTailCapability(blockedRow), getRowReferenceCapability(blockedRow)));
+    )).find(Boolean);
+    if (issue) {
+      onNotify(issue, 'warn');
       return;
     }
     const items = motionRows
@@ -871,8 +904,12 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         ...serializeVideoGenerationFields(r),
       }))
       .filter((r) => r.prompt.length > 0);
-    if (items.length === 0) { alert('请至少填写一条描述提示词'); return; }
-    if (configuredProviders.length === 0) { alert('请先配置视频供应商'); return; }
+    if (items.length === 0) { onNotify('请至少填写一条描述提示词', 'warn'); return; }
+    if (configuredProviders.length === 0) { onNotify(providerRequiredMessage, 'warn'); return; }
+    if (items.some((item) => !configuredProviders.some((provider) => provider.id === item.providerId))) {
+      onNotify('所选视频供应商已不可用，请重新选择后生成。', 'warn');
+      return;
+    }
     const submittedTailIds = new Set(items.flatMap((item) => item.tailImageId ? [item.tailImageId] : []));
     pendingCreationTailIdsRef.current = submittedTailIds;
     creatingRef.current = true;
@@ -893,13 +930,13 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
           // 卸载/切组时的草稿清理不会误删它们。
         }
       } else {
-        if (mountedRef.current) alert('创建视频任务失败: ' + (data.error || '未知错误'));
+        if (mountedRef.current) onNotify('创建视频任务失败: ' + (data.error || '未知错误'), 'fail');
         else {
           for (const assetId of submittedTailIds) await deleteTailFrameAsset(assetId).catch(() => undefined);
         }
       }
     } catch (err) {
-      if (mountedRef.current) alert('创建失败: ' + String(err));
+      if (mountedRef.current) onNotify('创建失败: ' + String(err), 'fail');
       else {
         for (const assetId of submittedTailIds) await deleteTailFrameAsset(assetId).catch(() => undefined);
       }
@@ -946,7 +983,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
       return;
     }
     if (configuredProviders.length === 0) {
-      setBulkStatus('请先配置视频供应商，再批量生成。');
+      setBulkStatus(providerRequiredMessage);
       return;
     }
 
@@ -1137,10 +1174,10 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
     try {
       const res = await fetch(`/api/video-jobs/${jobId}/retry`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { alert('重试失败: ' + (data.error || `HTTP ${res.status}`)); return; }
+      if (!res.ok) { onNotify('重试失败: ' + (data.error || `HTTP ${res.status}`), 'fail'); return; }
       await refreshJobs();
     } catch (err) {
-      alert('重试失败: ' + String(err));
+      onNotify('重试失败: ' + String(err), 'fail');
     }
   };
 
@@ -1148,10 +1185,10 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
     try {
       const res = await fetch(`/api/video-jobs/${jobId}/resume-poll`, { method: 'POST' });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { alert('补抓失败: ' + (data.error || `HTTP ${res.status}`)); return; }
+      if (!res.ok) { onNotify('补抓失败: ' + (data.error || `HTTP ${res.status}`), 'fail'); return; }
       await refreshJobs();
     } catch (err) {
-      alert('补抓失败: ' + String(err));
+      onNotify('补抓失败: ' + String(err), 'fail');
     }
   };
 
@@ -1163,10 +1200,10 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         body: JSON.stringify({ action: 'cancel' }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { alert('取消失败: ' + (data.error || `HTTP ${res.status}`)); return; }
+      if (!res.ok) { onNotify('取消失败: ' + (data.error || `HTTP ${res.status}`), 'fail'); return; }
       await refreshJobs();
     } catch (err) {
-      alert('取消失败: ' + String(err));
+      onNotify('取消失败: ' + String(err), 'fail');
     }
   };
 
@@ -1178,7 +1215,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         body: JSON.stringify({ action: 'reject', reason: reason?.trim() || undefined }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { alert('剔除失败: ' + (data.error || `HTTP ${res.status}`)); return false; }
+      if (!res.ok) { onNotify('剔除失败: ' + (data.error || `HTTP ${res.status}`), 'fail'); return false; }
       if (videoPreviewJobId === jobId) {
         previewSuppressedRef.current = false;
         setVideoPreviewJobId(null);
@@ -1186,7 +1223,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
       await refreshJobs();
       return true;
     } catch (err) {
-      alert('剔除失败: ' + String(err));
+      onNotify('剔除失败: ' + String(err), 'fail');
       return false;
     }
   };
@@ -1199,10 +1236,10 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         body: JSON.stringify({ action: 'unreject' }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { alert('恢复失败: ' + (data.error || `HTTP ${res.status}`)); return; }
+      if (!res.ok) { onNotify('恢复失败: ' + (data.error || `HTTP ${res.status}`), 'fail'); return; }
       await refreshJobs();
     } catch (err) {
-      alert('恢复失败: ' + String(err));
+      onNotify('恢复失败: ' + String(err), 'fail');
     }
   };
 
@@ -1240,7 +1277,28 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
     setShotRows(shotId, [nextRow, ...rows.slice(1)]);
   };
 
-  if (loading) return <p className="text-xs text-ink-tertiary">加载视频功能...</p>;
+  if (loading || (availableSets.length > 0 && !effectiveSetId)) {
+    return <p className="text-xs text-ink-tertiary">加载视频功能...</p>;
+  }
+  if (availableSets.length === 0 && !effectiveSetId) {
+    return (
+      <EmptyState
+        icon="video"
+        title="还没有可用于生成视频的分镜组"
+        description="先去第 2 步整理分镜组，或直接用自由素材工位传图做视频"
+        action={(
+          <div className="flex flex-wrap justify-center gap-2">
+            <button type="button" className="btn-primary btn-sm" onClick={() => onGoStep?.('storyboard')}>
+              去第 2 步建分镜组
+            </button>
+            <button type="button" className="btn-secondary btn-sm" onClick={handleSelectFreeSet} disabled={openingFreeSet}>
+              使用自由素材工位直接传图
+            </button>
+          </div>
+        )}
+      />
+    );
+  }
   const storyboardSets = availableSets.filter((s) => s.kind !== 'free');
   const freeSet = availableSets.find((s) => s.kind === 'free');
 
@@ -1259,7 +1317,6 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
           className="input-field text-sm"
           disabled={selectorLocked}
         >
-          <option value="">-- 选择分镜组 --</option>
           {storyboardSets.map((s) => (<option key={s.id} value={s.id}>{s.name} ({s.shotCount} 张)</option>))}
           {/* D15:一个项目一个自由工位。已经建过就直接列出来,没建过用哨兵值,
               选中时才 get-or-create。 */}
@@ -1267,10 +1324,10 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
             ? <option value={freeSet.id}>＋ 自由素材工位（{freeSet.shotCount} 张）</option>
             : <option value={FREE_SET_OPTION}>＋ 自由素材工位（直接传图做视频）</option>}
         </select>
-        {canDeleteSelectedSet && (
+        {canDeleteSelectedSet && selectedSetMeta && (
           <button
             type="button"
-            onClick={handleDeleteFreeSet}
+            onClick={() => setPendingDeletion({ kind: 'set', setId: selectedSetId, name: selectedSetMeta.name })}
             disabled={selectorLocked}
             className="icon-btn text-ink-tertiary hover:text-fail"
             title="删除这个自由素材工位"
@@ -1280,25 +1337,13 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
           </button>
         )}
       </div>
-      {availableSets.length === 0 && (
-        <p className="mt-1 text-xs text-ink-tertiary">
-          还没有分镜组。可以在分镜生成里创建，也可以直接选「自由素材工位」传图做视频。
-        </p>
-      )}
     </div>
   ) : null;
 
-  if (!effectiveSetId && !shotSetId) {
-    // Top-level: show shot set selector
-    return (
-      <div>
-        {shotSetSelector}
-        {!selectedSetId && <p className="text-xs text-ink-tertiary">选择一个分镜组后可以创建视频任务。</p>}
-      </div>
-    );
-  }
-
   const selectedShotData = safeShots.find((s) => s.id === selectedShot);
+  const selectedBulkProviderId = bulkDrawerOpen ? getBulkProviderId() : '';
+  const bulkProviderUnavailable = Boolean(selectedBulkProviderId) && selectedBulkProviderId !== '__mixed__'
+    && !visibleProviders.some((provider) => provider.id === selectedBulkProviderId);
   const pendingFreeShotIndex = safeShots.reduce(
     (maxIndex, shot) => Math.max(maxIndex, shot.indexNum),
     0,
@@ -1325,25 +1370,53 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         <aside className="panel-col source-col" aria-label="选择分镜">
           {shotSetSelector}
           <div className="panel-col-header">
+            {safeShots.length > 0 && (
+              <div className="video-bulk-toolbar">
+                <button type="button" className="btn-primary btn-sm w-full px-1 tnum" onClick={handleOpenBulkDrawer} disabled={selectorLocked}>
+                  批量配置并生成（{safeShots.length}）
+                </button>
+              </div>
+            )}
+            {hasVideoForMixcut && effectiveSetId && onGoMixcut && (
+              <button type="button" className="btn-secondary btn-sm mb-2 w-full" onClick={() => onGoMixcut(effectiveSetId)}>
+                下一步：去混剪 →
+              </button>
+            )}
             {/* Shot tabs */}
             {(safeShots.length > 0 || isFreeSet) && (
               <div className="shot-tab-row" aria-label="分镜列表">
-                {safeShots.map((shot) => (
-                  <button
-                    key={shot.id}
-                    type="button"
-                    onClick={() => activate(shot.id)}
-                    aria-label={isFreeSet ? `图 ${shot.indexNum}` : `分镜 ${shot.indexNum}`}
-                    disabled={creating}
-                    className={`shot-tab-item ${selectedShot === shot.id ? 'active' : ''}`}
-                  >
-                    {shot.imageUrl && <HoverZoomImage src={shot.imageUrl} alt={`分镜 ${shot.indexNum} 图片`} className="video-shot-thumb" zoomMaxWidth={520} zoomMaxHeight={520} />}
-                    <span>{isFreeSet ? `图 ${shot.indexNum}` : `分镜 ${shot.indexNum}`}<small>{videoJobs.filter((job) => job.shotId === shot.id && (
-                      job.status === 'succeeded'
-                      || (job.status === 'canceled' && Boolean(job.hasLocalVideo || job.filename))
-                    )).length} 条已完成</small></span>
-                  </button>
-                ))}
+                {safeShots.map((shot) => {
+                  const shotJobs = videoJobs.filter((job) => job.shotId === shot.id);
+                  const completedCount = shotJobs.filter((job) => (
+                    job.status === 'succeeded'
+                    || (job.status === 'canceled' && Boolean(job.hasLocalVideo || job.filename))
+                  )).length;
+                  const activeCount = shotJobs.filter(isActiveVideoJob).length;
+                  const failedCount = shotJobs.filter((job) => job.status === 'failed').length;
+                  const label = isFreeSet ? `图 ${shot.indexNum}` : `分镜 ${shot.indexNum}`;
+                  const statusId = `video-shot-status-${shot.id}`;
+                  return (
+                    <button
+                      key={shot.id}
+                      type="button"
+                      onClick={() => activate(shot.id)}
+                      aria-label={label}
+                      aria-describedby={statusId}
+                      disabled={creating}
+                      className={`shot-tab-item ${selectedShot === shot.id ? 'active' : ''}`}
+                    >
+                      {shot.imageUrl && <HoverZoomImage useThumbnail src={shot.imageUrl} alt={`${label} 图片`} className="video-shot-thumb" zoomMaxWidth={520} zoomMaxHeight={520} />}
+                      <span className="min-w-0">
+                        {label}
+                        <small id={statusId} className="tnum whitespace-normal">
+                          <span className="inline-block">{completedCount} 条已完成</span>
+                          {activeCount > 0 && <> <span className="inline-block text-run">· {activeCount} 条生成中</span></>}
+                          {failedCount > 0 && <> <span className="inline-block text-fail">· {failedCount} 条失败</span></>}
+                        </small>
+                      </span>
+                    </button>
+                  );
+                })}
                 {isFreeSet && freeHeadFrameSlotOpen && (
                   <button
                     type="button"
@@ -1369,25 +1442,13 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                 )}
               </div>
             )}
-            {safeShots.length > 0 && (
-              <div className="video-bulk-toolbar">
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  onClick={handleOpenBulkDrawer}
-                  disabled={creating}
-                >
-                  批量检查 {safeShots.length} 个分镜
-                </button>
-              </div>
-            )}
             {isFreeSet && selectedShot && (
               <div className="free-shot-actions">
                 <span>当前：图 {selectedShotData?.indexNum}</span>
                 <button
                   type="button"
-                  onClick={() => void handleDeleteFreeShot(selectedShot)}
-                  disabled={!canDeleteShot(selectedShot) || deletingShot || creating}
+                  onClick={() => setPendingDeletion({ kind: 'shot', setId: effectiveSetId, shotId: selectedShot })}
+                  disabled={!canDeleteShot(selectedShot) || selectorLocked}
                   title={canDeleteShot(selectedShot)
                     ? '删掉这张图'
                     : '这张图已经生成过视频了，不能删除'}
@@ -1521,6 +1582,8 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                   const generationMode = getRowGenerationMode(row);
                   const multiShotCapability = getRowMultiShotCapability(row);
                   const tailIssue = getVideoMotionRowIssue(row, tailCapability, referenceCapability);
+                  const rowProviderId = getRowProviderId(row);
+                  const providerUnavailable = Boolean(rowProviderId) && !visibleProviders.some((provider) => provider.id === rowProviderId);
                   const tailBusy = row.tailUploadState === 'uploading' || row.tailUploadState === 'deleting';
                   const tailDropEnabled = tailCapability?.supported === true && !tailBusy && !creating;
                   const tailDragging = tailFrameDragRowKey === row.key;
@@ -1540,6 +1603,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                       <div className="video-frame-tile video-frame-source">
                         {selectedShotData?.imageUrl ? (
                           <HoverZoomImage
+                            useThumbnail
                             src={selectedShotData.imageUrl}
                             alt={`分镜 ${selectedShotData.indexNum} ${generationMode === 'reference-to-video' ? '参考图' : '首帧'}`}
                             className="video-frame-image"
@@ -1668,20 +1732,21 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                     )}
 
                     <select
-                      value={getRowProviderId(row)}
+                      value={providerUnavailable ? '' : rowProviderId}
                       onChange={(e) => updateRowProvider(row.key, e.target.value)}
                       className="input-field video-control"
                       disabled={creating || configuredProviders.length === 0}
                     >
-                      {providers.length === 0 && <option value="">暂无供应商</option>}
-                      {providers.length > 0 && configuredProviders.length === 0 && <option value="">暂无可用供应商</option>}
-                      {providers.map((p) => (
+                      {providerUnavailable
+                        ? <option value="" disabled>所选供应商已不可用，请重新选择</option>
+                        : configuredProviders.length === 0 && <option value="">{noProviderLabel}</option>}
+                      {visibleProviders.map((p) => (
                         <option key={p.id} value={p.id} disabled={p.configured === false}>
                           {p.name}{p.configured === false ? '（未配置）' : ''}
                         </option>
                       ))}
                     </select>
-                    {providers.some((p) => p.configured === false) && (
+                    {!hideTechnicalDetails && visibleProviders.some((p) => p.configured === false) && (
                       <p className="text-[11px] leading-4 text-ink-tertiary">
                         未配置的视频供应商需要先补齐环境变量。
                       </p>
@@ -1771,16 +1836,38 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         </aside>
       </div>
 
-      {/* 必须 portal 到 body：外层 .video-generation-section 用 transform: translateX(-50%)
-          做全宽布局，而 transform 会给后代的 position: fixed 造一个包含块，抽屉会跟着被
-          按在页面流里——1440×780 这类笔记本视口下，底部的「全部生成」直接掉到屏幕外。 */}
+      {pendingDeletion && (
+        <Dialog
+          open
+          title={pendingDeletion.kind === 'set' ? `删除自由素材工位「${pendingDeletion.name}」？` : '删掉这张图？'}
+          description={pendingDeletion.kind === 'shot' ? '它下面还没生成过视频，删了不影响其他图。' : undefined}
+          onClose={() => setPendingDeletion(null)}
+          footer={(
+            <>
+              <button type="button" className="btn-secondary" onClick={() => setPendingDeletion(null)}>取消</button>
+              <button type="button" className="btn-danger" onClick={confirmFreeAssetDeletion}>删除</button>
+            </>
+          )}
+        >
+          {pendingDeletion.kind === 'set' && (
+            <ul className="list-disc space-y-1 pl-5 text-body">
+              <li>视频文件保留在本地磁盘上，不会被删除</li>
+              <li>已经登记到批量生产素材库的视频会继续保留</li>
+              <li>尚未登记的视频将无法再登记，也不再出现在第 5 步智能混剪里</li>
+              <li>这个操作不可撤销</li>
+            </ul>
+          )}
+        </Dialog>
+      )}
+
+      {/* Portal 避免祖先布局影响固定定位，保证窄窗口也能点到「全部生成」。 */}
       {bulkDrawerOpen && typeof document !== 'undefined' && createPortal((
-        <div className="video-bulk-drawer" role="dialog" aria-modal="true" aria-label="批量检查分镜">
+        <div className="video-bulk-drawer" role="dialog" aria-modal="true" aria-label={`批量配置并生成 ${safeShots.length} 个分镜`}>
           <div className="video-bulk-drawer-panel" data-draft-revision={draftRevision}>
             <div className="video-bulk-drawer-header">
               <div>
                 <p className="video-bulk-eyebrow">第四步 · 视频生成</p>
-                <h2>批量检查 {safeShots.length} 个分镜</h2>
+                <h2>批量配置并生成 {safeShots.length} 个分镜</h2>
                 <p>逐条扫一遍提示词、模板和时长；首尾帧请回到单个分镜编辑，全能参考直接使用对应分镜图。</p>
               </div>
               <button
@@ -1788,7 +1875,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                 className="video-bulk-close"
                 onClick={() => setBulkDrawerOpen(false)}
                 disabled={creating}
-                aria-label="关闭批量检查"
+                aria-label="关闭批量配置"
               >
                 <Icon name="close" size={16} />
               </button>
@@ -1802,16 +1889,15 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                     id="bulk-provider"
                     data-testid="bulk-provider"
                     className="input-field video-control"
-                    value={getBulkProviderId()}
+                    value={bulkProviderUnavailable ? '' : selectedBulkProviderId}
                     onChange={(event) => applyBulkProvider(event.target.value)}
                     disabled={creating || configuredProviders.length === 0}
                   >
-                    {getBulkProviderId() === '__mixed__' && <option value="__mixed__" disabled>多个供应商（选择后统一应用）</option>}
-                    {getBulkProviderId() !== '__mixed__' && getBulkProviderId() && !providers.some((provider) => provider.id === getBulkProviderId()) && (
-                      <option value={getBulkProviderId()} disabled>所选供应商已不可用，请重新选择</option>
-                    )}
-                    {providers.length === 0 && <option value="">暂无供应商</option>}
-                    {providers.map((provider) => (
+                    {selectedBulkProviderId === '__mixed__' && <option value="__mixed__" disabled>多个供应商（选择后统一应用）</option>}
+                    {bulkProviderUnavailable
+                      ? <option value="" disabled>所选供应商已不可用，请重新选择</option>
+                      : visibleProviders.length === 0 && <option value="">{noProviderLabel}</option>}
+                    {visibleProviders.map((provider) => (
                       <option key={provider.id} value={provider.id} disabled={provider.configured === false}>
                         {provider.name}{provider.configured === false ? '（未配置）' : ''}
                       </option>
@@ -1868,6 +1954,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
                         <div className="video-bulk-shot-image">
                           {shot.imageUrl ? (
                             <HoverZoomImage
+                              useThumbnail
                               src={shot.imageUrl}
                               alt={`分镜 ${shot.indexNum} 缩略图`}
                               className="video-bulk-shot-thumb"
@@ -1996,7 +2083,7 @@ export default function VideoGenerationPanel({ projectId, shotSetId, shots }: Pr
         </div>
       )}
 
-      {safeShots.length === 0 && !isFreeSet && (
+      {effectiveShots && safeShots.length === 0 && !isFreeSet && (
         <p className="text-xs text-ink-tertiary mt-3">分镜组中没有分镜。</p>
       )}
     </div>

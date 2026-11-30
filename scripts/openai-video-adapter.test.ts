@@ -660,7 +660,15 @@ try {
   await sharp({ create: { width: 1600, height: 2400, channels: 4, background: '#33669980' } })
     .png({ compressionLevel: 0 }).toFile(largeFramePath);
   assert.ok(fs.statSync(largeFramePath).size > 10 * 1024 * 1024);
+  const frameDimensions: number[][] = [];
+  _resetCosMediaCacheForTest();
   globalThis.fetch = async (input, init) => {
+    if (new Headers(init?.headers).has('range')) return new Response(null, { status: 404 });
+    if (init?.method === 'PUT' && Buffer.isBuffer(init.body)) {
+      const { width, height } = await sharp(init.body).metadata();
+      frameDimensions.push([width, height]);
+      return new Response(null, { status: 200 });
+    }
     if (String(input).endsWith('/v1/videos') && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
       const frames = [body.start_image_url, body.end_image_url].filter(Boolean);
@@ -679,13 +687,16 @@ try {
       const result = await openaiVideoAdapter.submit({
         model: 'qiniuyun/kling-4.0', prompt: '自然生长', durationSec: 5, resolution: '1080p',
         sourceImagePath: largeFramePath, sourceMimeType: 'image/png',
-        ...(withTail ? { tailImagePath: tailImagePath, tailMimeType: 'image/png' } : {}),
+        ...(withTail ? { aspectRatio: '3:4', tailImagePath, tailMimeType: 'image/png' } : {}),
       }, 'gateway-key', 'http://127.0.0.1:4000');
       assert.equal(result.providerTaskId, 'video_xxx');
       assert.equal((capturedBody as Record<string, unknown>).resolution, '1080p');
       assert.equal((capturedBody as Record<string, unknown>).size, undefined);
       assert.equal((capturedBody as Record<string, unknown>).aspect_ratio, undefined);
+      if (withTail) assert.match(String(capturedBody?.prompt), /1242×1656[\s\S]*自然生长$/);
+      else assert.equal(capturedBody?.prompt, '自然生长');
     }
+    assert.deepEqual(frameDimensions, [[1600, 2400], [1599, 2132], [450, 600]]);
   } finally {
     globalThis.fetch = mockFetch;
   }
@@ -715,6 +726,14 @@ try {
     model: 'qiniuyun/kling-4.0', prompt: '参考图片和视频', seconds: '3', duration: 3, resolution: '1080p',
     aspect_ratio: '16:9', image_urls: [imageUrl], video_urls: [videoUrl],
   });
+  await openaiVideoAdapter.submitReference!({
+    model: 'qiniuyun/kling-4.0', prompt: '目标画幅：1242×1656 像素，3:4 竖屏。\n竖版', durationSec: 5, aspectRatio: '3:4', resolution: '1080p',
+    references: [{ kind: 'image', url: imageUrl, mimeType: 'image/png' }],
+  }, 'gateway-key', 'http://127.0.0.1:4000');
+  assert.equal(capturedBody?.aspect_ratio, 'adaptive');
+  assert.equal(capturedBody?.prompt, '【3:4 竖屏】按参考图的竖幅构图生成，全程保持 3:4 画幅。\n目标画幅：1242×1656 像素，3:4 竖屏。\n竖版');
+  assert.ok(String(capturedBody?.prompt).endsWith('竖版'), '保留原运镜指令');
+  assert.deepEqual(capturedBody?.image_urls, [imageUrl]);
 
   await openaiVideoAdapter.submit({
     model: 'qiniuyun/kling-3.0', prompt: '单镜头',

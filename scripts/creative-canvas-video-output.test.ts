@@ -62,7 +62,7 @@ try {
   fs.writeFileSync(croppedFile, output.bytes);
   const original = await probeVideoMedia(sourceFile);
   const cropped = await probeVideoMedia(croppedFile);
-  assert.deepEqual([cropped.width, cropped.height], [144, 192], 'references without photos retain their existing 3:4 export');
+  assert.deepEqual([cropped.width, cropped.height], [1242, 1656], 'pure video references are cropped to the selected output');
   assert.equal(cropped.durationUs, original.durationUs);
   assert.equal(cropped.fps, original.fps);
   assert.equal(cropped.audioCodec, 'aac');
@@ -79,14 +79,15 @@ try {
   gatewayVideo = fs.readFileSync(anamorphicFile);
   fs.writeFileSync(croppedFile, (await adapter.download(context)).bytes);
   const square = await probeVideoMedia(croppedFile);
-  assert.deepEqual([square.width, square.height, square.sampleAspectRatio ?? 1], [60, 80, 1]);
+  assert.deepEqual([square.width, square.height, square.sampleAspectRatio ?? 1], [1242, 1656, 1]);
 
   gatewayVideo = source;
   const photoContext = { ...context, inputs: [...context.inputs, {
     ...context.inputs[0], refId: 'ref2', orderIndex: 1, role: 'product' as const, kind: 'image' as const,
     assetId: 'photo', mimeType: 'image/png', durationSec: null,
   }] };
-  assert.ok((await adapter.download(photoContext)).bytes.equals(source), 'keep the entire product if the provider still returns landscape');
+  await assert.rejects(adapter.download(photoContext), /320×192.*1242×1656/);
+  assert.ok((await adapter.download({ ...photoContext, parameters: { aspectRatio: '3:4', resolution: '720p' } })).bytes.equals(source));
 
   const roundedFile = path.join(root, 'rounded.mp4');
   await runFfmpeg([
@@ -95,11 +96,12 @@ try {
   gatewayVideo = fs.readFileSync(roundedFile);
   fs.writeFileSync(croppedFile, (await adapter.download(photoContext)).bytes);
   const aligned = await probeVideoMedia(croppedFile);
-  assert.deepEqual([aligned.width, aligned.height], [120, 160], 'only pixel rounding may be corrected after image-guided generation');
+  assert.deepEqual([aligned.width, aligned.height], [1242, 1656]);
   gatewayVideo = source;
   for (const generationMode of ['image-to-video', 'frames-to-video'] as const) {
-    const frames = { ...context, generationMode, parameters: { frameAspectRatio: '3:4' } };
-    assert.deepEqual((await adapter.download(frames)).bytes, source);
+    const frames = { ...photoContext, generationMode, parameters: { frameAspectRatio: '3:4', resolution: '1080p' } };
+    await assert.rejects(adapter.download(frames), /320×192.*1242×1656/);
+    assert.deepEqual((await adapter.download({ ...frames, parameters: { frameAspectRatio: 'adaptive', aspectRatio: '3:4' } })).bytes, source);
   }
   const adaptive = { ...context, parameters: { aspectRatio: 'adaptive' } };
   assert.deepEqual((await adapter.download(adaptive)).bytes, source);

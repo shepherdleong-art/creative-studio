@@ -20,7 +20,7 @@
  *      audience: 'employee',                      // 'employee' | 'admin'，决定用哪个账号登录
  *      href: ({ project }) => `/projects/${project.id}?tab=video`,
  *      ready: async (page) => {                   // 必须等到「这一屏真的画出来了」再量
- *        await page.getByRole('heading', { name: '视频生成', exact: true }).waitFor({ timeout: 60_000 });
+ *        await page.getByLabel('选择分镜组', { exact: true }).waitFor({ timeout: 60_000 });
  *      },
  *      actions: [                                 // 可选：每弹窗都量，就把「怎么打开它」写在这里
  *        async (page) => {
@@ -57,8 +57,7 @@ import { CHECK_KEYS } from './ui-acceptance-checks.mjs';
 export const ALL_CHECKS = [...CHECK_KEYS];
 
 
-/** 新项目每一步的空状态落点：工具栏 + 五步切换 + data-testid="step-empty"。
- * 第 1/2 步的空状态在中间栏，第 3/4/5 步是内容组件上面的提示条，两者同一个 testid。 */
+/** 场景、分镜和混剪使用共用空状态。 */
 const emptyStepReady = async (page) => {
   await page.getByTestId('page-toolbar').first().waitFor({ timeout: 60_000 });
   await page.getByRole('tab', { name: '场景图', exact: true }).waitFor({ timeout: 60_000 });
@@ -377,26 +376,33 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
   // project-video / mixcut 已经在量的同一页）。但「一屏零检查」等于没量，且 04 的
   // 清单自检要求每屏默认跑满四项。改为：这两屏照常量四项，但 **owner 指向该步的归属票**
   // （第 4 步 ui-08、第 5 步 ui-09）——溢出归谁负责由 owner 表达，而不是靠不量来回避。
-  ...['scene', 'storyboard', 'script'].map((step) => base(
+  ...['scene', 'storyboard', 'final-edit'].map((step) => base(
     `project-empty-${step}`,
     `项目工作台 · 新项目空状态（${step}）`,
-    'ui-07',
+    step === 'final-edit' ? 'ui-09' : 'ui-07',
     {
       href: ({ emptyProject }) => `/projects/${emptyProject.id}?tab=${step}`,
       skipUnless: 'emptyProject',
       ready: emptyStepReady,
     },
   )),
-  ...['video', 'final-edit'].map((step) => base(
-    `project-empty-${step}`,
-    `项目工作台 · 新项目空状态（${step}）`,
-    step === 'video' ? 'ui-08' : 'ui-09',
-    {
-      href: ({ emptyProject }) => `/projects/${emptyProject.id}?tab=${step}`,
-      skipUnless: 'emptyProject',
-      ready: emptyStepReady,
+  base('project-empty-script', '项目工作台 · 新项目直接写脚本', 'ui-08', {
+    href: ({ emptyProject }) => `/projects/${emptyProject.id}?tab=script`,
+    skipUnless: 'emptyProject',
+    ready: async (page) => {
+      await page.getByTestId('script-studio-upload-dropzone').waitFor({ timeout: 60_000 });
+      if (await page.getByTestId('step-empty').count()) throw new Error('空项目应能直接上传详情页');
     },
-  )),
+  }),
+  base('project-empty-video', '项目工作台 · 新项目视频入口', 'ui-08', {
+    href: ({ emptyProject }) => `/projects/${emptyProject.id}?tab=video`,
+    skipUnless: 'emptyProject',
+    ready: async (page) => {
+      await page.getByText('还没有可用于生成视频的分镜组', { exact: true }).waitFor({ timeout: 60_000 });
+      await page.getByRole('button', { name: '去第 2 步建分镜组', exact: true }).waitFor({ timeout: 30_000 });
+      await page.getByRole('button', { name: '使用自由素材工位直接传图', exact: true }).waitFor({ timeout: 30_000 });
+    },
+  }),
 
   // 第 3 步（08 号票）：三页表单 + 卖点库 + 爆文模板。空项目夹具下也有这一屏，
   // 所以 ready 只等「这一屏真的画出来」的落点：标题、三步切换、提供素材的重心上传区。
@@ -410,22 +416,16 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.getByLabel('生产模式', { exact: true }).waitFor({ timeout: 30_000 });
     },
   }),
-  // 第 4 步（08 号票）：点选分镜组之后才是三栏工作台（左编辑 / 中预览 / 右「这条视频用的设置」+ 结果卡）。
-  // 只等标题会漏掉整页溢出——那一屏真正的排版在选中分镜组之后才出现，所以 ready 先选组。
+  // 等自动选组后的三栏工作台，避免测量分镜组仍在加载时的界面。
   base('project-video', '项目工作台 · 第 4 步 视频生成', 'ui-08', {
     href: ({ project }) => `/projects/${project.id}?tab=video`,
     skipUnless: 'workbenchAssets',
     ready: async (page) => {
-      await page.getByRole('heading', { name: '视频生成', exact: true }).waitFor({ timeout: 60_000 });
       const setSelect = page.getByLabel('选择分镜组', { exact: true });
       await setSelect.waitFor({ timeout: 60_000 });
-      // 选验收夹具建的那个分镜组（它的名字是「验收分镜组」，选项文案带张数）。
-      const options = await setSelect.locator('option').allTextContents();
-      const target = options.find((label) => label.includes('验收分镜组'));
-      if (!target) throw new Error(`分镜组下拉里没有验收夹具的分镜组，实际选项：${options.join(' | ')}`);
-      await setSelect.selectOption({ label: target });
-      // 三栏工作台的落点：批量检查按钮（左栏）与结果栏（右栏）。
-      await page.getByRole('button', { name: /^批量检查 \d+ 个分镜$/ }).waitFor({ timeout: 60_000 });
+      await page.getByRole('button', { name: /^批量配置并生成（\d+）$/ }).waitFor({ timeout: 60_000 });
+      const selected = await setSelect.locator('option:checked').textContent();
+      if (!selected?.includes('验收分镜组')) throw new Error(`没有自动选中验收分镜组，当前选项：${selected}`);
       await page.getByRole('button', { name: /^分镜 1$/ }).waitFor({ timeout: 30_000 });
     },
     actions: [
@@ -445,10 +445,10 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
         }
         if (!await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1)) throw new Error('多条描述导致整页出现纵向滚动');
       },
-      // 批量检查窗口：统一供应商 / 统一秒数在顶部，且秒数只列交集。
+      // 批量配置窗口：统一供应商 / 统一秒数在顶部，且秒数只列交集。
       async (page) => {
-        await page.getByRole('button', { name: /^批量检查 \d+ 个分镜$/ }).click();
-        const dialog = page.getByRole('dialog', { name: '批量检查分镜' });
+        await page.getByRole('button', { name: /^批量配置并生成（\d+）$/ }).click();
+        const dialog = page.getByRole('dialog', { name: /^批量配置并生成 \d+ 个分镜$/ });
         await dialog.waitFor({ timeout: 30_000 });
         await dialog.getByTestId('bulk-provider').waitFor({ timeout: 30_000 });
         await dialog.getByTestId('bulk-duration').waitFor({ timeout: 30_000 });

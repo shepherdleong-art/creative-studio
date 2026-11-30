@@ -581,7 +581,7 @@ function selectedAssets(db: Database.Database, storageRoot: string, projectId: s
   return requested.map((assetKey) => {
     const moduleAsset = module4ByKey.get(assetKey);
     if (moduleAsset) return moduleAsset;
-    if (assetKey.startsWith('module4:')) throw new FinalEditError('material_not_ready', '所选模块 4 素材不存在、未完成或不属于当前分镜组');
+    if (assetKey.startsWith('module4:')) throw new FinalEditError('material_not_ready', '所选第 4 步视频不存在、未完成或不属于当前分镜组');
     if (!assetKey.startsWith('external:')) throw new FinalEditError('material_key_invalid', '素材标识格式无效');
     const assetId = assetKey.slice('external:'.length);
     const row = db.prepare(`
@@ -997,6 +997,28 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
   const load = (groupId: string): FinalEditGroupView => {
     const group = db.prepare(`SELECT * FROM final_edit_groups WHERE id = ?`).get(groupId) as Record<string, unknown> | undefined;
     if (!group) throw new FinalEditError('group_not_found', '成片组不存在', 404);
+    const jobs = (db.prepare(`SELECT id, variantId, kind, status, phase, progress, estimatedCost, costCurrency, errorCode, errorMessage, startedAt, finishedAt, createdAt, inputSnapshotJson FROM final_edit_jobs WHERE groupId = ? ORDER BY createdAt DESC`).all(groupId) as Array<Record<string, unknown>>).map((row) => ({
+      id: String(row.id),
+      variantId: row.variantId == null ? null : String(row.variantId),
+      kind: String(row.kind),
+      status: String(row.status),
+      phase: String(row.phase),
+      progress: Number(row.progress),
+      estimatedCost: row.estimatedCost == null ? null : Number(row.estimatedCost),
+      costCurrency: String(row.costCurrency),
+      errorCode: row.errorCode == null ? null : String(row.errorCode),
+      errorMessage: row.errorMessage == null ? null : String(row.errorMessage),
+      startedAt: row.startedAt == null ? null : String(row.startedAt),
+      finishedAt: row.finishedAt == null ? null : String(row.finishedAt),
+      createdAt: String(row.createdAt),
+      renderRevision: row.kind === 'render' ? parseRenderRevisionFromSnapshot(parseJson<unknown>(String(row.inputSnapshotJson || 'null'), null)) : null,
+    })) as FinalEditGroupView['jobs'];
+    const latestRenderStatusByVariantId = new Map<string, string>();
+    for (const job of jobs) {
+      if (job.kind === 'render' && job.variantId && !latestRenderStatusByVariantId.has(job.variantId)) {
+        latestRenderStatusByVariantId.set(job.variantId, job.status);
+      }
+    }
     const variantLifecycle = requireAccessContext().kind === 'local' ? '' : `AND EXISTS (
       SELECT 1 FROM team_resource_scopes scope
       WHERE scope.resourceType = 'final_variant' AND scope.resourceId = final_edit_variants.id
@@ -1014,7 +1036,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       maxOverlap: Number(parseJson<{ maxScore?: number }>(String(row.overlapJson), {}).maxScore || 0),
       revision: Number(row.revision),
       lastRenderedRevision: row.lastRenderedRevision == null ? null : Number(row.lastRenderedRevision),
-      renderStatus: (db.prepare(`SELECT status FROM final_edit_jobs WHERE variantId = ? AND kind = 'render' ORDER BY createdAt DESC LIMIT 1`).get(String(row.id)) as { status: string } | undefined)?.status || null,
+      renderStatus: latestRenderStatusByVariantId.get(String(row.id)) || null,
       previewUrl: row.previewRelativePath
         ? `/api/videos/${String(row.previewRelativePath).split(/[\\/]+/).map(encodeURIComponent).join('/')}`
         : null,
@@ -1039,15 +1061,31 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         return [{ assetKey, source: 'external' as const, videoJobId: `external-asset-${id}`, shotSetId: row.shotSetId, shotId: null, filename: row.originalFilename, displayName: row.originalFilename, localVideoPath: absolutePath, durationSec: row.durationUs / 1_000_000 }];
       } catch { return []; }
     });
-    const assets = [...module4Assets, ...externalAssets]
-      .sort((a, b) => Number(selectedKeySet.has(b.assetKey!)) - Number(selectedKeySet.has(a.assetKey!)))
-      .map((asset) => {
-      const analysis = db.prepare(`SELECT * FROM final_edit_asset_analysis WHERE videoJobId = ?`).get(asset.videoJobId) as Record<string, unknown> | undefined;
+    const sortedAssets = [...module4Assets, ...externalAssets]
+      .sort((a, b) => Number(selectedKeySet.has(b.assetKey!)) - Number(selectedKeySet.has(a.assetKey!)));
+    const analysisByJobId = new Map<string, Record<string, unknown>>();
+    const assetVideoJobIds = [...new Set(sortedAssets.map((asset) => asset.videoJobId))];
+    if (assetVideoJobIds.length > 0) {
+      const placeholders = assetVideoJobIds.map(() => '?').join(',');
+      const analysisRows = db.prepare(`SELECT * FROM final_edit_asset_analysis WHERE videoJobId IN (${placeholders})`).all(...assetVideoJobIds) as Array<Record<string, unknown>>;
+      for (const row of analysisRows) analysisByJobId.set(String(row.videoJobId), row);
+    }
+    const usageCountByFingerprint = new Map<string, number>();
+    const assetFingerprints = [...new Set(sortedAssets.map((asset) => {
+      const analysis = analysisByJobId.get(asset.videoJobId);
+      return analysis ? String(analysis.fileFingerprint) : '';
+    }))];
+    if (assetFingerprints.length > 0) {
+      const placeholders = assetFingerprints.map(() => '?').join(',');
+      const usageRows = db.prepare(`SELECT assetKey, COUNT(*) AS count FROM final_edit_usage WHERE assetKind = 'video' AND assetKey IN (${placeholders}) GROUP BY assetKey`).all(...assetFingerprints) as Array<{ assetKey: string; count: number }>;
+      for (const row of usageRows) usageCountByFingerprint.set(String(row.assetKey), Number(row.count || 0));
+    }
+    const assets = sortedAssets.map((asset) => {
+      const analysis = analysisByJobId.get(asset.videoJobId);
       const generated = analysis ? parseJson<VideoAnalysisResult>(String(analysis.generatedJson), {} as VideoAnalysisResult) : null;
       const manual = analysis ? parseJson<Partial<VideoAnalysisResult>>(String(analysis.manualOverrideJson), {}) : {};
       const effective = generated ? { ...generated, ...manual } : null;
       const fingerprint = analysis ? String(analysis.fileFingerprint) : '';
-      const usage = db.prepare(`SELECT COUNT(*) AS count FROM final_edit_usage WHERE assetKind = 'video' AND assetKey = ?`).get(fingerprint) as { count: number };
       const externalId = asset.source === 'external' ? asset.assetKey!.slice('external:'.length) : null;
       const relative = asset.source === 'external' ? '' : path.relative(storageRoot, asset.localVideoPath).split(path.sep).map(encodeURIComponent).join('/');
       return {
@@ -1071,25 +1109,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         analysisStatus: (analysis?.status || 'pending') as FinalEditAssetView['analysisStatus'],
         summary: effective?.summary || '',
         autoUseDisabled: Boolean(analysis?.autoUseDisabled),
-        usageCount: Number(usage?.count || 0),
+        usageCount: usageCountByFingerprint.get(fingerprint) ?? 0,
       } satisfies FinalEditAssetView;
     });
-    const jobs = (db.prepare(`SELECT id, variantId, kind, status, phase, progress, estimatedCost, costCurrency, errorCode, errorMessage, startedAt, finishedAt, createdAt, inputSnapshotJson FROM final_edit_jobs WHERE groupId = ? ORDER BY createdAt DESC`).all(groupId) as Array<Record<string, unknown>>).map((row) => ({
-      id: String(row.id),
-      variantId: row.variantId == null ? null : String(row.variantId),
-      kind: String(row.kind),
-      status: String(row.status),
-      phase: String(row.phase),
-      progress: Number(row.progress),
-      estimatedCost: row.estimatedCost == null ? null : Number(row.estimatedCost),
-      costCurrency: String(row.costCurrency),
-      errorCode: row.errorCode == null ? null : String(row.errorCode),
-      errorMessage: row.errorMessage == null ? null : String(row.errorMessage),
-      startedAt: row.startedAt == null ? null : String(row.startedAt),
-      finishedAt: row.finishedAt == null ? null : String(row.finishedAt),
-      createdAt: String(row.createdAt),
-      renderRevision: row.kind === 'render' ? parseRenderRevisionFromSnapshot(parseJson<unknown>(String(row.inputSnapshotJson || 'null'), null)) : null,
-    })) as FinalEditGroupView['jobs'];
     const bgmTracks = listReadyFinalEditBgmTracks(db);
     const imageCoverCandidates = db.prepare(`SELECT ia.id FROM shots s JOIN image_assets ia ON ia.id=s.latestGeneratedImageId WHERE s.shotSetId=? AND s.latestGeneratedImageId IS NOT NULL ORDER BY s.indexNum`).all(String(group.shotSetId)) as Array<{ id: string }>;
     const videoCoverCandidates = (db.prepare(`

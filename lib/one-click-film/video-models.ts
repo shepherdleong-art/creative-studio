@@ -5,6 +5,7 @@ import { projectTeamVideoModels, unifiedKlingProviderAvailability } from '../med
 import type Database from 'better-sqlite3';
 import { videoDurationOptions, describeVideoDurationOptions } from '../video-duration.ts';
 import { videoReferenceCapability } from '../video-reference-contract.ts';
+import { QINIU_KLING_4_PROJECT_RESOLUTION, supportsQiniuKling4Modes } from '../company-qiniu-kling-4.ts';
 import { OneClickFilmError } from './errors.ts';
 import { getVideoAdapter } from '../video-providers/index.ts';
 import { seedanceContract } from '../video-providers/seedance-contract.ts';
@@ -88,7 +89,8 @@ export function listVideoModelOptions(db: Database.Database): VideoModelOption[]
       durations,
       durationLabel: describeVideoDurationOptions(durations),
       aspectRatios: reference.supported ? [...reference.aspectRatios] : ['3:4', '9:16', '16:9', '1:1'],
-      resolutions: reference.supported ? [...reference.resolutions] : [],
+      resolutions: supportsQiniuKling4Modes(row.type, row.defaultModel) ? [QINIU_KLING_4_PROJECT_RESOLUTION]
+        : reference.supported ? [...reference.resolutions] : [],
       // 样片只在 Seedance 2.5 的支持通道开放；其余只能直出。
       modes: seedanceContract(row.defaultModel)?.draft && getVideoAdapter(row.type)?.submitFinal ? ['draft', 'direct'] : ['direct'],
       hasApiKey: row.configured,

@@ -36,8 +36,9 @@ import {
 } from './video-providers/reference-media.ts';
 import { SEEDANCE_25 } from './video-providers/seedance-contract.ts';
 import { readVideoSourceReference } from './video-source-reference.ts';
-import { encodeImageWithinByteBudget } from './media-core/image-byte-budget.ts';
-import { supportsQiniuKling4Modes, validateQiniuKling4MiddleFrames } from './company-qiniu-kling-4.ts';
+import { encodeImageWithinByteBudget, prepareReferenceImageCopy } from './media-core/image-byte-budget.ts';
+import { prepareThreeFourVideo } from './media-core/video-three-four.ts';
+import { QINIU_KLING_4_PORTRAIT, supportsQiniuKling4Modes, validateQiniuKling4MiddleFrames } from './company-qiniu-kling-4.ts';
 import { registerManagedFile } from './media-core/access-context.ts';
 import {
   assertLegacyMediaProviderRecovery,
@@ -424,11 +425,12 @@ async function prepareReferenceSubmitRequest(
   const assets = readVideoJobReferenceAssets(db, job);
   const usesSourceReference = assets.length === 0;
   const isMiniMaxH3 = job.model === 'minimax-h3';
+  const prepareThreeFour = supportsQiniuKling4Modes(providerType, job.model) && job.aspectRatio === '3:4';
   if (usesSourceReference) {
     const source = await readVideoSourceReference(db, job.sourceImageId, job.projectId);
     let imageBuffer = job.model === SEEDANCE_25 ? await prepareSeedanceSourceReference(source.path, source.byteSize) : undefined;
     const mimeType = imageBuffer ? 'image/jpeg' : source.mimeType;
-    if (!isMiniMaxH3 && (imageBuffer?.length ?? source.byteSize) > capability.image.maxBytes) {
+    if (!isMiniMaxH3 && !prepareThreeFour && (imageBuffer?.length ?? source.byteSize) > capability.image.maxBytes) {
       imageBuffer = await encodeImageWithinByteBudget(
         imageBuffer ?? await fs.promises.readFile(source.path), mimeType, source.longestEdge, capability.image.maxBytes, signal,
       );
@@ -438,6 +440,15 @@ async function prepareReferenceSubmitRequest(
   if (new Set(assets.map((asset) => asset.id)).size !== assets.length) throw new Error('全能参考素材不能重复');
 
   for (const asset of assets) {
+    if (prepareThreeFour && asset.kind === 'image' && capability.image.mimeTypes.includes(asset.mimeType)) {
+      const copy = await prepareReferenceImageCopy(await fs.promises.readFile(asset.path, { signal }), asset.mimeType,
+        capability.image.mimeTypes, capability.image.maxBytes, '3:4', signal);
+      if (copy) {
+        asset.imageBuffer = copy.bytes;
+        asset.mimeType = copy.mimeType;
+        asset.byteSize = copy.bytes.length;
+      }
+    }
     if (isMiniMaxH3 && asset.kind === 'image' && capability.image.mimeTypes.includes(asset.mimeType)) {
       const buffer = await prepareMiniMaxH3ReferenceImage(asset.path, asset.mimeType, asset.byteSize, capability.image.maxBytes, signal);
       if (buffer) {
@@ -486,7 +497,7 @@ async function prepareReferenceSubmitRequest(
       requireCos: providerType === 'openai-video',
       isFrameImage: false,
       imageBuffer: asset.imageBuffer,
-      imageCompression: usesSourceReference || isMiniMaxH3 ? false : undefined,
+      imageCompression: usesSourceReference || isMiniMaxH3 || prepareThreeFour ? false : undefined,
       imageFallback: 'data-url',
     }, signal);
     references.push({
@@ -810,6 +821,14 @@ async function runAuthorizedVideoJob(
     }
 
     async function downloadVideoResult(videoUrl: string): Promise<boolean> {
+      async function markDownloadFailed(detail: string, code: string): Promise<false> {
+        await captureLegacyMediaFailure({ module: 'video', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: code });
+        db.prepare(
+          `UPDATE video_jobs SET status = 'failed', errorMessage = ?, providerStatus = 'download_failed', remoteVideoUrl = ?, finishedAt = datetime('now')
+           WHERE id = ? AND status = 'running'`
+        ).run(detail, videoUrl, job.id);
+        return false;
+      }
       logInfo(`Video generation succeeded, downloading: ${redactMediaUrlForLog(videoUrl, apiKey)}`);
       const downloadResult = await downloadVideoMediaForProvider({
         providerType: provider!.type,
@@ -820,25 +839,32 @@ async function runAuthorizedVideoJob(
       if (!downloadResult.ok) {
         const failure = describeGatewayDownloadFailure('video', videoUrl, downloadResult, apiKey);
         logError(`${failure.errorMessage} URL: ${failure.logUrl}`);
-        await captureLegacyMediaFailure({ module: 'video', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
-        db.prepare(
-          `UPDATE video_jobs SET status = ?, errorMessage = ?, providerStatus = ?, remoteVideoUrl = ?, finishedAt = datetime('now')
-           WHERE id = ? AND status = 'running'`
-        ).run(
-          failure.status,
-          submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail,
-          failure.providerStatus,
-          videoUrl,
-          job.id,
-        );
-        return false;
+        return markDownloadFailed(submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail, 'result_download_failed');
+      }
+
+      let outputBytes: Buffer = downloadResult.buffer;
+      let aspectRejection: string | null = null;
+      if (supportsQiniuKling4Modes(provider!.type, job.model) && job.aspectRatio === '3:4') {
+        const refs = job.generationMode === 'reference-to-video' ? readVideoJobReferenceAssets(db, job) : [];
+        const hasImage = refs.length === 0 || refs.some(ref => ref.kind === 'image');
+        try {
+          const target = job.resolution === QINIU_KLING_4_PORTRAIT.resolution ? QINIU_KLING_4_PORTRAIT : undefined;
+          const output = await prepareThreeFourVideo(outputBytes, job.id, reqAbort.signal, hasImage ? 'rounding-only' : 'center-crop', target);
+          outputBytes = output.bytes;
+          if (output.mismatch) {
+            aspectRejection = `画幅不符：可灵返回 ${output.mismatch.width}×${output.mismatch.height}，项目要求 3:4。原片已保留。`;
+          }
+        } catch {
+          reqAbort.signal.throwIfAborted();
+          return markDownloadFailed('成片画幅处理失败，可重试下载。', 'output_aspect_ratio_failed');
+        }
       }
 
       try {
       const videosDir = path.join(dataRoot(), 'storage', 'videos');
       if (!fs.existsSync(videosDir)) fs.mkdirSync(videosDir, { recursive: true });
       const displayName = resolveVideoJobDisplayNames(db, [job.id]).get(job.id) || '未命名视频.mp4';
-      const { filename: videoFilename, videoPath } = writeVideoOutputFile(videosDir, displayName, downloadResult.buffer);
+      const { filename: videoFilename, videoPath } = writeVideoOutputFile(videosDir, displayName, outputBytes);
       const originalFileId = registerManagedFile({
         absolutePath: videoPath,
         mimeType: 'video/mp4',
@@ -865,11 +891,14 @@ async function runAuthorizedVideoJob(
         `UPDATE video_jobs SET
           status = ?, providerStatus = 'succeeded', remoteVideoUrl = ?,
           localVideoPath = ?, filename = ?, finishedAt = ?,
+          rejectReason = CASE WHEN rejectedAt IS NULL THEN COALESCE(?, rejectReason) ELSE rejectReason END,
+          rejectedAt = COALESCE(rejectedAt, ?),
           usageSnapshotJson = COALESCE(?, usageSnapshotJson), errorMessage = ?
          WHERE id = ? AND (status = 'running' OR (status = 'canceled' AND cancelRequestedAt IS NOT NULL))`
       ).run(
         lateCanceled ? 'canceled' : 'succeeded',
         videoUrl, videoPath, videoFilename, finishedAt,
+        aspectRejection, aspectRejection ? finishedAt : null,
         unifiedExecution ? usageSnapshot : null,
         lateCanceled
           ? '已停止后续生成；晚到的视频已保存到任务记录，可预览或手动使用。'

@@ -1,3 +1,5 @@
+import { readFurniturePrompt } from './furniture-prompt.ts';
+
 /**
  * 项目工作台第 1 步（场景图）与第 2 步（分镜）的纯规则（07 号票）。
  *
@@ -14,6 +16,15 @@ export const SCENE_VIEW_MODES: readonly SceneViewMode[] = ['compare', 'grid'];
 
 export function isSceneViewMode(value: unknown): value is SceneViewMode {
   return typeof value === 'string' && (SCENE_VIEW_MODES as readonly string[]).includes(value);
+}
+
+export function buildDefaultSceneReferenceName(scenePrompt: string, existingNames: readonly string[]): string {
+  const room = readFurniturePrompt(scenePrompt).room.trim();
+  const prefix = room ? `${room}场景` : '场景参考';
+  const names = new Set(existingNames.map((name) => name.trim()));
+  let number = 1;
+  while (names.has(`${prefix} ${number}`)) number += 1;
+  return `${prefix} ${number}`;
 }
 
 /**

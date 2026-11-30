@@ -1,9 +1,14 @@
 'use client';
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import type { WorkbenchTabId } from '@/lib/project-progress';
+
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Tag } from '@/components/ui/Appearance';
+import { Dialog } from '@/components/ui/Dialog';
+import { ToastViewport, useToast } from '@/components/ui/Toast';
+import { teamError } from '@/components/team/client';
 import { Icon } from '@/components/ui/Icon';
 import { WORKSPACE_PROJECT_CREATE_ENTRIES } from '@/lib/workspace-navigation';
 
@@ -124,7 +129,19 @@ function ProjectTypeTag({ workflowType }: Pick<Project, 'workflowType'>) {
   return <Tag>{WORKSPACE_PROJECT_CREATE_ENTRIES[entry].name}</Tag>;
 }
 
-export default function ProjectsHome({ team = false, canManageProviders = true }: { team?: boolean; canManageProviders?: boolean }) {
+export default function ProjectsHome({
+  team = false,
+  canManageProviders = true,
+  resumeTabs,
+}: {
+  team?: boolean;
+  canManageProviders?: boolean;
+  resumeTabs?: Partial<Record<string, WorkbenchTabId>>;
+}) {
+  const projectHref = (id: string) => {
+    const tab = resumeTabs?.[id];
+    return tab ? `/projects/${id}?tab=${tab}` : `/projects/${id}`;
+  };
   const router = useRouter();
   const [projects, setProjects] = useState<Project[]>([]);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus>({ total: 0, configured: 0 });
@@ -133,6 +150,9 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
   const [query, setQuery] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('lastOpenedAt');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [deleteTarget, setDeleteTarget] = useState<Pick<Project, 'id' | 'name'> | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const { notify, toasts, dismiss } = useToast();
 
   const loadProjects = () => {
     fetch('/api/projects')
@@ -156,10 +176,28 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
       .catch(() => {});
   }, []);
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('确定删除此项目？所有关联的图片和任务将被清除。')) return;
-    await fetch(`/api/projects/${id}`, { method: 'DELETE' });
-    loadProjects();
+  const closeDeleteDialog = useCallback(() => {
+    if (!deleting) setDeleteTarget(null);
+  }, [deleting]);
+
+  const handleDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    const fallback = '删除项目失败，请稍后重试。';
+    try {
+      const response = await fetch(`/api/projects/${deleteTarget.id}`, { method: 'DELETE' });
+      if (!response.ok) {
+        notify(await teamError(response, fallback), 'fail');
+        return;
+      }
+      setProjects((current) => current.filter((project) => project.id !== deleteTarget.id));
+      setDeleteTarget(null);
+      notify(team ? '项目已移入回收站' : '已删除项目', 'ok');
+    } catch {
+      notify(fallback, 'fail');
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -361,7 +399,7 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
               <Icon name="image" size={26} />
             </div>
             <h3 className="mb-2 text-lg font-medium text-ink">暂无项目</h3>
-            <p className="mb-5 text-sm text-ink-tertiary">创建第一个批量图片编辑项目</p>
+            <p className="mb-5 text-sm text-ink-tertiary">创建第一个常规项目，从场景图一路做到成片</p>
             <Link href="/projects/new" className="btn-primary">新建项目</Link>
           </div>
         ) : noMatches ? (
@@ -393,7 +431,7 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
                   {tableProjects.map((p) => (
                     <tr
                       key={p.id}
-                      onClick={() => router.push(`/projects/${p.id}`)}
+                      onClick={() => router.push(projectHref(p.id))}
                       className="cursor-pointer border-b border-hairline-soft transition-colors last:border-b-0 hover:bg-surface-subtle"
                     >
                       <td className="max-w-[22rem] px-4 py-2.5">
@@ -407,7 +445,7 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
                           </div>
                           <div className="flex min-w-0 flex-col items-start gap-1">
                             <Link
-                              href={`/projects/${p.id}`}
+                              href={projectHref(p.id)}
                               onClick={(e) => e.stopPropagation()}
                               className="max-w-full truncate font-medium text-ink hover:underline"
                               title={p.name}
@@ -450,7 +488,8 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
                       <td className="whitespace-nowrap px-4 py-2.5 text-xs text-ink-secondary">{formatCompactTime(p.lastOpenedAt || p.createdAt)}</td>
                       <td className="px-4 py-2.5">
                         <button
-                          onClick={(e) => { e.stopPropagation(); handleDelete(p.id); }}
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); setDeleteTarget(p); }}
                           className="icon-btn text-ink-tertiary hover:text-fail"
                           title="删除"
                           aria-label={`删除项目 ${p.name}`}
@@ -471,7 +510,7 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
             <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 lg:grid-cols-4">
               {filteredProjects.map((p) => (
                 <div key={p.id} className="group relative">
-                  <Link href={`/projects/${p.id}`} className="block">
+                  <Link href={projectHref(p.id)} className="block">
                     <div className="relative aspect-[4/3] overflow-hidden rounded-xl bg-surface-subtle ring-1 ring-hairline transition-shadow group-hover:shadow-[0_10px_30px_rgba(0,0,0,.14)]">
                       {p.thumbnailImageUrl ? (
                         <img src={p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
@@ -508,7 +547,8 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
                     </div>
                   </Link>
                   <button
-                    onClick={() => handleDelete(p.id)}
+                    type="button"
+                    onClick={() => setDeleteTarget(p)}
                     className="absolute right-1.5 top-1.5 grid h-7 w-7 place-items-center rounded-lg bg-black/45 text-white opacity-0 transition-opacity hover:bg-fail focus-visible:opacity-100 group-hover:opacity-100"
                     title="删除"
                     aria-label={`删除项目 ${p.name}`}
@@ -521,6 +561,22 @@ export default function ProjectsHome({ team = false, canManageProviders = true }
           </div>
         ) : null}
       </section>
+
+      <Dialog
+        open={deleteTarget !== null}
+        title="删除项目"
+        description={team ? '项目将移入团队回收站。' : '项目及其关联图片和任务将永久删除。'}
+        onClose={closeDeleteDialog}
+        footer={<>
+          <button type="button" className="cap" onClick={closeDeleteDialog} disabled={deleting}>取消</button>
+          <button type="button" className="btn-danger" onClick={() => void handleDelete()} disabled={deleting}>
+            {deleting ? '删除中…' : '确认删除'}
+          </button>
+        </>}
+      >
+        <p className="wrap-anywhere">确认删除「{deleteTarget?.name}」？</p>
+      </Dialog>
+      <ToastViewport toasts={toasts} dismiss={dismiss} />
     </div>
   );
 }

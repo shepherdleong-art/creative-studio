@@ -1,12 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useEffectEvent, useState, type ReactNode } from 'react';
 import { EmptyState, GroupHeading, StatusDot } from '@/components/ui/Appearance';
 
 interface Provider {
   id: string;
   name: string;
-  baseUrl: string;
   model: string;
   type: string;
   enabled: number;
@@ -17,81 +16,65 @@ interface Provider {
 interface Props {
   selectedId?: string;
   onSelect: (provider: Provider) => void;
+  canManageProviders?: boolean;
 }
 
-export default function ProviderSettings({ selectedId, onSelect }: Props) {
+export default function ProviderSettings({ selectedId, onSelect, canManageProviders = true }: Props) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const selectDefaultProvider = useEffectEvent((data: Provider[]) => {
+    const firstSelectable = data.find((provider) => provider.enabled && provider.hasApiKey);
+    if (!selectedId && firstSelectable) onSelect(firstSelectable);
+  });
+
   useEffect(() => {
-    fetch('/api/team/models?kind=image')
-      .then((r) => r.json())
-      .then((data: Provider[]) => {
+    const request = new AbortController();
+    void fetch('/api/team/models?kind=image', { signal: request.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('无法加载图片供应商');
+        const data = await response.json() as Provider[];
+        if (request.signal.aborted) return;
         setProviders(data);
-        const selectable = data.filter((p) => p.enabled && p.hasApiKey);
-        if (!selectedId && selectable.length > 0) {
-          onSelect(selectable[0]);
-        }
+        selectDefaultProvider(data);
       })
-      .catch(console.error)
-      .finally(() => setLoading(false));
+      .catch((error) => {
+        if (!request.signal.aborted) console.error(error);
+      })
+      .finally(() => {
+        if (!request.signal.aborted) setLoading(false);
+      });
+    return () => request.abort();
   }, []);
 
+  const enabledProviders = providers.filter((provider) => provider.enabled);
+  const hasSelectableProvider = enabledProviders.some((provider) => provider.hasApiKey);
+
+  let content: ReactNode;
   if (loading) {
-    return <div className="py-4 text-[13px] text-ink-secondary">加载供应商列表...</div>;
-  }
-
-  const enabledProviders = providers.filter((p) => p.enabled);
-  const selectableProviders = enabledProviders.filter((p) => p.hasApiKey);
-
-  // Empty state: no enabled providers
-  if (enabledProviders.length === 0) {
-    return (
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <GroupHeading>供应商</GroupHeading>
-          <a href="/settings" className="link-accent text-[13px]">
-            管理供应商
-          </a>
-        </div>
-        <EmptyState
-          icon="alert"
-          title="当前没有启用的供应商"
-          description="请先到供应商配置里启用 GeekAI、Packy 或其他 API。"
-          action={<a className="cap" href="/settings">去供应商配置</a>}
-        />
-      </div>
+    content = <p className="py-4 text-input text-ink-secondary">正在加载供应商列表…</p>;
+  } else if (!hasSelectableProvider && !canManageProviders) {
+    content = <EmptyState icon="alert" title="当前没有可用图片模型，请联系管理员在控制台配置" />;
+  } else if (enabledProviders.length === 0) {
+    content = (
+      <EmptyState
+        icon="alert"
+        title="当前没有启用的供应商"
+        description="请先到供应商配置里启用 GeekAI、Packy 或其他 API。"
+        action={<a className="cap" href="/settings">去供应商配置</a>}
+      />
     );
-  }
-
-  // Empty state: enabled but no keys
-  if (selectableProviders.length === 0) {
-    return (
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <GroupHeading>供应商</GroupHeading>
-          <a href="/settings" className="link-accent text-[13px]">
-            管理供应商
-          </a>
-        </div>
-        <EmptyState
-          icon="key"
-          title="已启用供应商，但还没有可用 API Key"
-          description="请先到供应商配置里填写 Key。"
-          action={<a className="cap" href="/settings">去填写 Key</a>}
-        />
-      </div>
+  } else if (!hasSelectableProvider) {
+    content = (
+      <EmptyState
+        icon="key"
+        title="已启用供应商，但还没有可用 API Key"
+        description="请先到供应商配置里填写 Key。"
+        action={<a className="cap" href="/settings">去填写 Key</a>}
+      />
     );
-  }
-
-  return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <GroupHeading>供应商</GroupHeading>
-        <a href="/settings" className="link-accent text-[13px]">
-          管理供应商
-        </a>
-      </div>
+  } else {
+    content = (
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {enabledProviders.map((p) => (
           <button
@@ -100,7 +83,7 @@ export default function ProviderSettings({ selectedId, onSelect }: Props) {
             disabled={!p.hasApiKey}
             onClick={() => onSelect(p)}
             aria-pressed={selectedId === p.id}
-            className={`rounded-[11px] border p-4 text-left transition-colors ${
+            className={`min-w-0 rounded-[11px] border p-4 text-left wrap-anywhere transition-colors ${
               selectedId === p.id
                 ? 'border-accent bg-run-tint'
                 : p.hasApiKey
@@ -108,20 +91,33 @@ export default function ProviderSettings({ selectedId, onSelect }: Props) {
                 : 'border-hairline-soft bg-group opacity-70'
             }`}
           >
-            <div className="text-[13px] font-medium text-ink">{p.name}</div>
-            <div className="mt-0.5 text-[12px] text-ink-secondary">{p.model}</div>
-            <div className="mt-0.5 text-[12px] text-ink-tertiary">类型: {p.type}</div>
+            <div className="text-input font-medium text-ink">{p.name}</div>
+            <div className="mt-0.5 text-label text-ink-secondary">{p.model}</div>
+            {canManageProviders && <div className="mt-0.5 text-label text-ink-tertiary">类型: {p.type}</div>}
             {p.defaultCostPerImage != null && (
-              <div className="mt-0.5 text-[12px] text-ink-tertiary">
+              <div className="tnum mt-0.5 text-label text-ink-tertiary">
                 预估成本: ¥{p.defaultCostPerImage}/张
               </div>
             )}
             {!p.hasApiKey && (
-              <div className="mt-1 flex items-center gap-1 text-[12px] text-warn"><StatusDot tone="warn" /> 未配置 Key，请到管理供应商设置</div>
+              <div className="mt-1 flex items-center gap-1 text-label text-warn">
+                <StatusDot tone="warn" />{canManageProviders ? '未配置 Key，请到管理供应商设置' : '当前不可用，请联系管理员配置'}
+              </div>
             )}
           </button>
         ))}
       </div>
-    </div>
+    );
+  }
+
+  return (
+    <section className="min-w-0 space-y-2">
+      <GroupHeading action={canManageProviders ? (
+        <a href="/settings" className="link-accent text-input">管理供应商</a>
+      ) : undefined}>
+        <h2>供应商 / 模型</h2>
+      </GroupHeading>
+      {content}
+    </section>
   );
 }

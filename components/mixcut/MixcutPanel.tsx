@@ -151,6 +151,15 @@ export default function MixcutPanel({
     setLoading(true);
     try {
       const query = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
+      const groupsPromise = fetch(`/api/projects/${projectId}/final-edit/groups`, { signal: controller.signal })
+        .then(readJson<{ groups: FinalEditGroupView[] }>)
+        .catch(() => ({ groups: [] }));
+      const providersPromise = fetch('/api/team/models?kind=tts', { signal: controller.signal })
+        .then(readJson<MixcutTtsProviderView[]>)
+        .catch(() => []);
+      const visionPromise = fetch('/api/team/models?kind=script', { signal: controller.signal })
+        .then(readJson<VisionProviderView[]>)
+        .catch(() => []);
       const next = await readJson<MixcutContextResponse>(
         await fetch(`/api/projects/${projectId}/final-edit/context${query}`, { signal: controller.signal }),
       );
@@ -160,9 +169,9 @@ export default function MixcutPanel({
           ? fetch(`/api/projects/${projectId}/final-edit/shot-sets/${encodeURIComponent(next.currentShotSetId)}/external-assets`, { signal: controller.signal })
             .then(readJson<{ assets: FinalEditExternalAssetView[] }>)
           : Promise.resolve({ assets: [] }),
-        fetch(`/api/projects/${projectId}/final-edit/groups`, { signal: controller.signal }).then(readJson<{ groups: FinalEditGroupView[] }>).catch(() => ({ groups: [] })),
-        fetch('/api/team/models?kind=tts', { signal: controller.signal }).then(readJson<MixcutTtsProviderView[]>).catch(() => []),
-        fetch('/api/team/models?kind=script', { signal: controller.signal }).then(readJson<VisionProviderView[]>).catch(() => []),
+        groupsPromise,
+        providersPromise,
+        visionPromise,
       ]);
       if (requestRef.current?.sequence !== sequence) return;
       for (let index = 0; index < groupsResult.groups.length; index += 1) {
@@ -397,7 +406,6 @@ export default function MixcutPanel({
     persistVersionRef.current = 0;
     lastSavedVersionRef.current = 0;
     setPersistVersion(0);
-    setSelectionByShotSet({});
     setActiveStep(0);
     setPendingDraftId(null);
     setPendingSyncDraftId(null);
@@ -451,7 +459,7 @@ export default function MixcutPanel({
   };
 
   const toggleMaterial = (materialKey: string) => {
-    if (!activeShotSetId) return;
+    if (!activeShotSetId || loading) return;
     setSelectionByShotSet((current) => toggleMaterialSelection(current, activeShotSetId, materialKey));
     markPersistenceDirty();
   };
