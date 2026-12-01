@@ -140,6 +140,7 @@ export default function MixcutPanel({
   const [pendingSyncDraftId, setPendingSyncDraftId] = useState<string | null>(null);
   const [groupScriptSource, setGroupScriptSource] = useState<(ScriptSourceRevisionState & { draftId: string }) | null>(null);
   const [pendingTarget, setPendingTarget] = useState<MixcutTarget | null>(null);
+  const [failedSwitch, setFailedSwitch] = useState<{ target: MixcutTarget; error: string } | null>(null);
   const [ttsProviders, setTtsProviders] = useState<MixcutTtsProviderView[]>([]);
   const [ttsProviderId, setTtsProviderId] = useState('');
   const [voice, setVoice] = useState('');
@@ -293,6 +294,7 @@ export default function MixcutPanel({
         clipId: selectedGroupId ? requested.clipId : undefined,
       };
       const previousTarget = committedTargetRef.current;
+      setFailedSwitch(null);
       committedTargetRef.current = nextTarget;
       if ((previousTarget && !sameTarget(previousTarget, nextTarget)) || requested.groupId || requested.shotSetId) {
         updateTarget(nextTarget);
@@ -396,8 +398,13 @@ export default function MixcutPanel({
       setMessage('');
     } catch (error) {
       if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError') || !addressIsCurrent()) return;
-      if (!refreshOnly && committedTargetRef.current) updateTarget(committedTargetRef.current);
-      setMessage(error instanceof Error ? error.message : String(error));
+      const detail = error instanceof Error ? error.message : String(error);
+      const committed = committedTargetRef.current;
+      if (!refreshOnly && committed) {
+        updateTarget(committed);
+        if (!sameTarget(committed, requested)) setFailedSwitch({ target: requested, error: detail });
+      }
+      setMessage(detail);
     } finally {
       if (!refreshOnly && requestRef.current === controller && !controller.signal.aborted) setLoading(false);
     }
@@ -576,6 +583,7 @@ export default function MixcutPanel({
     if (resolution === 'discard') {
       persistenceEpochRef.current += 1;
       saveAbortRef.current?.abort();
+      lastSavedVersionRef.current = persistVersionRef.current;
     }
     setPendingSwitch(null);
     if (activeShotSetId) {
@@ -604,7 +612,8 @@ export default function MixcutPanel({
       if (requested.groupId || committed.groupId) updateTarget(next);
       setPendingSwitch(null);
       setLoading(false);
-      if (reactivated) void loadContext(next, true);
+      if (failedSwitch) void loadContext(next);
+      else if (reactivated) void loadContext(next, true);
     } else {
       requestSwitch(requested);
     }
@@ -1084,10 +1093,18 @@ export default function MixcutPanel({
           disabled={loading || submitting}
         />
       )}
-      previewActive={activeStep === 2 && Boolean(preparedGroup)}
+      previewActive={!failedSwitch && activeStep === 2 && Boolean(preparedGroup)}
       dataAttributes={{ 'data-mixcut-shot-set-id': activeShotSetId ?? '' }}
       main={(controls) => (
-        activeStep === 2 ? (
+        failedSwitch ? (
+          <main className={styles.mainCol}>
+            <div role="status" className={styles.errorBanner}>{failedSwitch.error}</div>
+            <div className={styles.emptyState}>
+              <button type="button" disabled={loading} className={styles.btn} onClick={() => void loadContext(failedSwitch.target)}>重新读取分镜组</button>
+              <button type="button" disabled={loading} className={styles.btn} onClick={() => void loadContext(committedTargetRef.current ?? {})}>返回原分镜组</button>
+            </div>
+          </main>
+        ) : activeStep === 2 ? (
           preparedGroup ? (
             preparedGroup.reassembled?.template === 'classic' ? (
               <AdoptFilmStep

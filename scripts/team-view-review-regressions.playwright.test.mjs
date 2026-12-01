@@ -212,6 +212,49 @@ test('team warm views preserve role boundaries and click history against standal
         });
       });
 
+      await t.test('hidden batch panels pause polling and resume the same asset proxy task', async () => {
+        await withPage(browser, service.origin, fixtures.employeeSession, async page => {
+          const task = 'asset-proxy-review';
+          let submissions = 0;
+          let polls = 0;
+          await page.route('**/api/batch-production/assets/*/proxies?*', route => {
+            submissions++;
+            return route.fulfill({ json: { requested: [{ taskId: task + submissions, requestId: 'asset-proxy-request-' + submissions }] } });
+          });
+          const release = Promise.withResolvers();
+          let slowPolls = 0;
+          await page.route(url => url.pathname === '/api/batch-production/tasks/' + task + '1', async route => {
+            slowPolls++;
+            await release.promise;
+            await route.fulfill({ json: { status: 'running' } }).catch(() => undefined);
+          });
+          await page.route(url => url.pathname === '/api/batch-production/tasks/' + task + '2', route => {
+            polls++;
+            return route.fulfill({ json: { status: 'running' } });
+          });
+          await page.goto(service.origin + '/projects/' + fixtures.a.id + '?tab=final-edit');
+          await page.getByRole('tab', { name: '批量生产', exact: true }).click();
+          const generate = page.getByRole('button', { name: '生成低清代理', exact: true });
+          try {
+            await generate.first().click();
+            await expect.poll(() => slowPolls).toBe(1);
+            await generate.first().click();
+            await expect.poll(() => polls, { timeout }).toBeGreaterThan(1);
+            assert.equal(slowPolls, 1, 'never poll a running request twice');
+            await page.getByRole('tab', { name: '场景图', exact: true }).click();
+          } finally {
+            release.resolve();
+          }
+          const hiddenPolls = polls;
+          await sleep(2600);
+          assert.equal(polls, hiddenPolls);
+          assert.equal(slowPolls, 1);
+          await page.getByRole('tab', { name: '混剪', exact: true }).click();
+          await expect.poll(() => polls).toBeGreaterThan(hiddenPolls);
+          assert.equal(submissions, 2);
+        });
+      });
+
       await t.test('explicit mixcut groups retain their address across a failed lookup and retry', async () => {
         const { groupId, shotSetA } = fixtures.mixcut;
         assert.ok(groupId && shotSetA);
@@ -240,6 +283,19 @@ test('team warm views preserve role boundaries and click history against standal
           await retry.click();
           await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetA) + ']').first()).toBeVisible();
           assert.ok(contexts.length && contexts.every(id => id === shotSetA));
+          assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);
+          const shotSetB = fixtures.mixcut.shotSetB;
+          await page.getByLabel('切换图片与视频分组').selectOption(shotSetB);
+          await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetB) + ']').first()).toBeVisible();
+          // The previous group stays the committed address until a different target is verified.
+          groupRead = 0;
+          await page.evaluate(group => window.history.pushState(null, '', '?tab=final-edit&filmGroup=' + group), groupId);
+          await expect(retry).toBeVisible();
+          assert.equal(new URL(page.url()).searchParams.get('filmShotSet'), shotSetB);
+          await retry.click();
+          await expect(page.getByText('找不到指定的成片组，请重新选择或重试。')).toBeVisible();
+          await retry.click();
+          await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetA) + ']').first()).toBeVisible();
           assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);
         });
       });

@@ -41,6 +41,11 @@ fs.mkdirSync(path.dirname(source), { recursive: true });
 await sharp({ create: { width: 800, height: 1200, channels: 3, background: '#df8a48' } }).png().toFile(source);
 
 try {
+  // A Next development process can retain this state across a module reload.
+  Reflect.set(globalThis, Symbol.for('creative-studio.preview-thumbnails'), {
+    inflight: new Map(), verifiedSources: new Map(), usage: new Map(),
+    queued: new Map(), warming: new Map(), stopping: false,
+  });
   const { GET } = await import('../app/api/images/[...path]/route.ts');
   const response = await GET(new Request('http://localhost:3000/api/images/inputs/preview.png?thumbnail=480'), {
     params: Promise.resolve({ path: ['inputs', 'preview.png'] }),

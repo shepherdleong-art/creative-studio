@@ -1181,13 +1181,14 @@ export async function replayTeamUsageEvidence(db: Database.Database, signal: Abo
         const table = kind === 'image' ? 'jobs' : 'video_jobs';
         const quantityColumn = kind === 'image' ? 'attempt' : 'durationSec';
         const outputColumn = kind === 'image' ? 'outputImageId' : 'localVideoPath';
+        const lateSuccess = requiredColumnsExist(db, table, ['unifiedModel', 'cancelRequestedAt', 'providerStatus', outputColumn])
+          ? `(status = 'canceled' AND unifiedModel IS NOT NULL AND cancelRequestedAt IS NOT NULL
+              AND providerStatus = 'succeeded' AND finishedAt IS NOT NULL AND COALESCE(${outputColumn}, '') <> '')`
+          : '0';
         type JobRow = ReconcileImageJobRow & ReconcileVideoJobRow & { scanRowId: number };
         await visitUsageWindows<JobRow>(db, table, `
           id, projectId, ${quantityColumn}, finishedAt, startedAt,
-          CASE WHEN (status = 'succeeded' OR (
-            status = 'canceled' AND unifiedModel IS NOT NULL AND cancelRequestedAt IS NOT NULL
-            AND providerStatus = 'succeeded' AND finishedAt IS NOT NULL AND COALESCE(${outputColumn}, '') <> ''
-          )) AND NOT EXISTS (
+          CASE WHEN (status = 'succeeded' OR ${lateSuccess}) AND NOT EXISTS (
             SELECT 1 FROM usage_ledger WHERE eventKey = '${kind}-job:' || ${table}.id || ':succeeded'
           ) THEN usageSnapshotJson END AS usageSnapshotJson
         `, signal, (rows) => {

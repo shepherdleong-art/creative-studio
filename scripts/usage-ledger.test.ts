@@ -414,6 +414,9 @@ function insertVideoProvider(db: Database.Database, input: {
   const db = setupDb();
   setupCoreTables(db);
   db.exec('CREATE TABLE team_task_principals (module TEXT, taskId TEXT, actorUserId TEXT)');
+  const signal = new AbortController().signal;
+  insertImageJob(db, { id: 'older-schema', snapshot: snapshot() });
+  assert.equal((await replayTeamUsageEvidence(db, signal)).recorded, 1);
   const video = snapshot({ providerTable: 'video_providers', providerId: 'company-kling-3-0',
     providerType: 'openai-video', configuredModel: 'kling-3.0', requestModel: 'kling-3.0' });
   for (const kind of ['image', 'video'] as const) {
@@ -432,9 +435,8 @@ function insertVideoProvider(db: Database.Database, input: {
       db.prepare('INSERT INTO team_task_principals VALUES (?, ?, ?)').run(kind, id, 'owner');
     }
   }
-  const signal = new AbortController().signal;
   assert.equal((await replayTeamUsageEvidence(db, signal)).recorded, 2);
-  assert.deepEqual(db.prepare('SELECT eventKey, actorUserId, quantity FROM usage_ledger ORDER BY eventKey').all(), [
+  assert.deepEqual(db.prepare("SELECT eventKey, actorUserId, quantity FROM usage_ledger WHERE actorUserId='owner' ORDER BY eventKey").all(), [
     { eventKey: 'image-job:image-published:succeeded', actorUserId: 'owner', quantity: 1 },
     { eventKey: 'video-job:video-published:succeeded', actorUserId: 'owner', quantity: 7 },
   ]);

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { mkdir, open, readFile, readdir, rm, stat, utimes, writeFile, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { authorizeManagedFileRead } from './access-context.ts';
 import { assertNoStorageSymlink } from './storage-path.ts';
 import { fileContentWitness, fileIdentityJson, fileIdentityMatches, readFileHandleWitness } from './file-identity.ts';
@@ -28,7 +29,7 @@ interface ThumbnailState {
   inflight: Map<string, { preview: Promise<Buffer>; invalidated?: boolean }>;
   verifiedSources: Map<string, { fingerprint: string; stat: string; identity: string }>;
   usage: Map<string, CacheUsage>;
-  writing: Set<string>;
+  writing?: Set<string>;
   queued: Map<string, ThumbnailSource>;
   warming: Map<string, Promise<void>>;
   stopping: boolean;
@@ -36,10 +37,11 @@ interface ThumbnailState {
 
 const stateKey = Symbol.for('creative-studio.preview-thumbnails');
 const globals = globalThis as typeof globalThis & { [stateKey]?: ThumbnailState };
-const state = globals[stateKey] ??= {
+const state: ThumbnailState = globals[stateKey] ??= {
   inflight: new Map(), verifiedSources: new Map(), usage: new Map(),
-  queued: new Map(), warming: new Map(), writing: new Set(), stopping: false,
+  queued: new Map(), warming: new Map(), stopping: false,
 };
+const writing = state.writing ??= new Set<string>();
 const localPreviews = new Map<string, Promise<Buffer>>();
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -87,7 +89,7 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
       // Only the serving process publishes previews. Keep its in-flight files while
       // reclaiming private staging files left by an interrupted publication.
       const temp = /^([a-f0-9]{64}\.webp\.[a-f0-9-]{36}\.tmp)(?:\.sha256)?$/.exec(name);
-      if (temp && !state.writing.has(path.join(dir, temp[1]))) {
+      if (temp && !writing.has(path.join(dir, temp[1]))) {
         await rm(path.join(dir, name), { force: true });
         continue;
       }
@@ -98,6 +100,7 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
         // Both renames in writeCached run in the same JS turn. Check and remove
         // together so a newly published pair cannot lose its checksum.
         if (!fs.existsSync(preview)) fs.rmSync(preview + '.sha256', { force: true });
+        await yieldToRequests();
         continue;
       }
       if (!name.endsWith('.webp') || !FINGERPRINT.test(name.slice(0, -5))) continue;
@@ -154,7 +157,7 @@ async function writeCached(
   mayPublish: () => boolean,
 ): Promise<void> {
   const temporary = file + '.' + randomUUID() + '.tmp';
-  state.writing.add(temporary);
+  writing.add(temporary);
   try {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
@@ -177,7 +180,7 @@ async function writeCached(
     try {
       await Promise.all([rm(temporary, { force: true }), rm(temporary + '.sha256', { force: true })]);
     } finally {
-      state.writing.delete(temporary);
+      writing.delete(temporary);
     }
   }
 }

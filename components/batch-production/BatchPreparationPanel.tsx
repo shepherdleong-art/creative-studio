@@ -14,7 +14,7 @@ import { readFilenameAnalysisStream } from '@/lib/batch-production/filename-anal
 import type { BatchSnapshotDetail, BatchSnapshotResult } from '@/lib/batch-production/batch-flow';
 import type { BatchProductionStatus } from '@/lib/batch-production/versions';
 import type { BatchLutRow } from '@/lib/batch-production/lut-catalog';
-import type { BatchTasksView } from '@/lib/batch-production/tasks';
+import type { BatchTaskStatus, BatchTasksView } from '@/lib/batch-production/tasks';
 import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace';
 import { batchAllocationProgress, batchExportElapsedSec, batchSemanticProgress, splitBatchRenderTasks } from '@/lib/batch-production/progress-summary';
 import type { DesktopBridge } from '@/desktop/bridge-types';
@@ -266,7 +266,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
   const [cleanupBusy, setCleanupBusy] = useState<'selected' | 'project' | null>(null);
   const [previewInfos, setPreviewInfos] = useState<Record<string, PreviewInfo>>({});
   /** 素材级代理任务的轮询状态(key=assetId):素材卡按钮进度与播放器引导按钮的「生成中/失败」来源 */
-  const [assetProxyStates, setAssetProxyStates] = useState<Record<string, { taskId: string; status: string; progressJson?: unknown }>>({});
+  const [assetProxyStates, setAssetProxyStates] = useState<Record<string, { taskId: string; status: BatchTaskStatus; progressJson?: unknown }>>({});
   /** 代理请求 id → 素材 id(批次任务列表标签显示用;刷新后丢失回退默认文案) */
   const [proxyTaskAssetIds, setProxyTaskAssetIds] = useState<Record<string, string>>({});
   /** 面板卸载后停止素材级任务轮询 */
@@ -1486,44 +1486,50 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
 
   /** 素材级代理任务轮询:终态刷新 previewInfo,成功时把打开中的播放器切到代理。 */
   const pendingProxyTasks = Object.entries(assetProxyStates).filter(([, task]) =>
-    !['succeeded', 'failed', 'cancelled'].includes(task.status));
+    task.status === 'queued' || task.status === 'running');
   const hasPendingProxyTasks = pendingProxyTasks.length > 0;
-  const refreshProxyTasks = useEffectEvent(async (signal: AbortSignal) => {
-    await Promise.all(pendingProxyTasks.map(async ([assetId, { taskId }]) => {
-      let task: { status: string; progressJson?: unknown };
-      try {
-        task = await readJson(await fetch(
-          `/api/batch-production/tasks/${encodeURIComponent(taskId)}?projectId=${encodeURIComponent(projectId)}`,
-          { cache: 'no-store', signal },
-        ));
-      } catch {
-        // 网络抖动不中断轮询,下一轮重试
-        return;
-      }
+  const refreshProxyTask = async (assetId: string, taskId: string, signal: AbortSignal) => {
+    let task: { status: BatchTaskStatus; progressJson?: unknown };
+    try {
+      task = await readJson(await fetch(
+        `/api/batch-production/tasks/${encodeURIComponent(taskId)}?projectId=${encodeURIComponent(projectId)}`,
+        { cache: 'no-store', signal },
+      ));
+    } catch {
+      // 网络抖动不中断轮询,下一轮重试
+      return;
+    }
+    if (signal.aborted) return;
+    if (task.status === 'succeeded') {
+      // info 以服务器为准(含原片离线标注);只有确认解析到代理才重建解析路由 URL,
+      // 否则保持当前源——绝不把原片/直连源硬编码成"代理已就绪"。
+      // 总开关关闭时保持当前源(关=全局播原片),只更新 info。
+      const info = await refreshProxyPreviewInfo(assetId, signal);
       if (signal.aborted) return;
-      if (task.status === 'succeeded') {
-        // info 以服务器为准(含原片离线标注);只有确认解析到代理才重建解析路由 URL,
-        // 否则保持当前源——绝不把原片/直连源硬编码成"代理已就绪"。
-        // 总开关关闭时保持当前源(关=全局播原片),只更新 info。
-        const info = await refreshProxyPreviewInfo(assetId, signal);
-        if (signal.aborted) return;
-        if (previewAssetRef.current?.id === assetId && info?.kind === 'proxy' && proxyPlaybackRef.current) {
-          setPreviewAsset((current) => (
-            current ? { ...current, info, url: bustPreviewUrl(current.watchUrl || watchPreviewUrl(assetId)) } : current
-          ));
-        }
-        setFeedback({ kind: 'success', message: '低清代理已生成，预览将使用代理。' });
-      } else if (task.status === 'failed' || task.status === 'cancelled') {
-        setFeedback({
-          kind: 'error',
-          message: task.status === 'cancelled'
-            ? '代理生成已取消，可再次点击生成。'
-            : '代理生成失败，可再次点击重试。',
-        });
+      if (previewAssetRef.current?.id === assetId && info?.kind === 'proxy' && proxyPlaybackRef.current) {
+        setPreviewAsset((current) => (
+          current ? { ...current, info, url: bustPreviewUrl(current.watchUrl || watchPreviewUrl(assetId)) } : current
+        ));
       }
-      setAssetProxyStates((current) => current[assetId]?.taskId === taskId
-        ? { ...current, [assetId]: { taskId, status: task.status, progressJson: task.progressJson } } : current);
-    }));
+      setFeedback({ kind: 'success', message: '低清代理已生成，预览将使用代理。' });
+    } else if (task.status === 'failed' || task.status === 'cancelled') {
+      setFeedback({
+        kind: 'error',
+        message: task.status === 'cancelled'
+          ? '代理生成已取消，可再次点击生成。'
+          : '代理生成失败，可再次点击重试。',
+      });
+    }
+    setAssetProxyStates((current) => current[assetId]?.taskId === taskId
+      ? { ...current, [assetId]: { taskId, status: task.status, progressJson: task.progressJson } } : current);
+  };
+  const pollProxyTasks = useEffectEvent((signal: AbortSignal, inFlight: Set<string>) => {
+    if (signal.aborted) return;
+    for (const [assetId, { taskId }] of pendingProxyTasks) {
+      if (inFlight.has(taskId)) continue;
+      inFlight.add(taskId);
+      void refreshProxyTask(assetId, taskId, signal).finally(() => inFlight.delete(taskId));
+    }
   });
 
   useEffect(() => {
@@ -1531,14 +1537,9 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     if (!active || !activity || !pageVisible || !hasPendingProxyTasks) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([activity.signal, controller.signal]);
-    let timer: number;
-    const poll = async () => {
-      if (signal.aborted) return;
-      await refreshProxyTasks(signal);
-      if (!signal.aborted) timer = window.setTimeout(poll, 1200);
-    };
-    timer = window.setTimeout(poll, 1200);
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    const inFlight = new Set<string>();
+    const timer = window.setInterval(() => pollProxyTasks(signal, inFlight), 1200);
+    return () => { controller.abort(); window.clearInterval(timer); };
   }, [active, pageVisible, hasPendingProxyTasks]);
 
   /** 素材级代理请求(共识 2:不要求批次存在或已确认),供素材卡按钮与播放器引导按钮调用。 */
