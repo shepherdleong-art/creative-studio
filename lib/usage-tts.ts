@@ -145,7 +145,7 @@ export function markDoubaoTtsUsageBillable(
         source: 'doubao-tts',
       },
     });
-    if (marked.ok) drainBillableUsageCalls(handle.db);
+    if (marked.ok) drainBillableUsageCalls(handle.db, process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server' ? handle.eventKey : undefined);
   } catch {
     // The upstream audio is already valid; ledger errors are reconciled later.
   }
