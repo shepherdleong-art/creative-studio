@@ -66,7 +66,7 @@ export function TeamRouteView({ seed, identity, requestStamp }: {
   useLayoutEffect(() => {
     if (!cache?.isBound()) return;
     if (!liveIdentity) {
-      if (safe) refreshIdentity?.();
+      refreshIdentity?.();
       return;
     }
     if (safe) applyRouteSeed?.(seed, requestStamp);
@@ -79,18 +79,25 @@ export function TeamRouteView({ seed, identity, requestStamp }: {
   return <View seed={cold} identity={identity} />;
 }
 
-export function TeamDeniedProject({ id, scope, requestStamp }: { id: string; scope: string; requestStamp?: string }) {
+export function TeamDeniedProject({ id, identity, requestStamp }: {
+  id: string;
+  identity: TeamViewIdentity;
+  requestStamp?: string;
+}) {
   const view = useTeamView();
   const reject = view?.rejectProject;
   const target = view?.targetProject;
   const refreshIdentity = view?.refreshIdentity;
   const cache = view?.cache;
+  const fresh = cache?.acceptsRoute(requestStamp);
   useLayoutEffect(() => {
-    if (!cache?.acceptsRoute(requestStamp) || target?.() !== id) return;
-    if (cache.matches(scope)) reject?.(id);
-    else refreshIdentity?.();
-  }, [cache, id, refreshIdentity, reject, requestStamp, scope, target]);
-  return null;
+    if (!cache?.isBound() || target?.() !== id) return;
+    if (!cache.matches(identity.scope)) refreshIdentity?.();
+    else if (fresh) reject?.(id);
+  }, [cache, fresh, id, identity.scope, refreshIdentity, reject, target]);
+  // A router replay can retain the old denial after this project is restored.
+  // An authorized workbench read resolves that case before any data is rendered.
+  return fresh ? null : <TeamRouteView seed={{ kind: 'project', id }} identity={identity} />;
 }
 
 export function TeamViewHeader({ children }: { children: ReactNode }) {
@@ -154,7 +161,7 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
     } else if (seed.kind === 'projects') {
       if (seed.projects) entries.push(['projects', seed.projects]);
       if (seed.models) entries.push(['model-summary', seed.models]);
-      complete = Boolean(seed.projects && seed.models);
+      complete = Boolean(seed.projects);
     }
     cache.publishRoute(stamp, entries);
     if (current?.seed && complete && !current.seededRoute) updateSelection({ ...current, seededRoute: true });

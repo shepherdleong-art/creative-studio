@@ -138,9 +138,10 @@ export default function ProjectsHome({
 
   const [providerData, setProviderStatus] = useState(initialProviderStatus ?? { total: 0, configured: 0 });
   const modelVersion = cache?.modelVersion();
-  const businessVersion = cache?.mutationVersion();
+  const businessVersion = cache?.mutationVersion() ?? 0;
   const providerStatus = cache?.peek<ImageModelSummary>('model-summary') ?? providerData;
   const initialBusinessVersion = useRef(businessVersion);
+  const fallbackRequestedAt = useRef<number | null>(null);
   const initialModelVersion = useRef(modelVersion);
   const [loading, setLoading] = useState(initialProjects === undefined);
   const [loadError, setLoadError] = useState('');
@@ -169,7 +170,11 @@ export default function ProjectsHome({
   }, [cache]);
 
   useEffect(() => {
-    if (initialProjects === undefined || revalidate || initialBusinessVersion.current !== businessVersion) loadProjects();
+    if (fallbackRequestedAt.current === businessVersion) return;
+    if (initialProjects === undefined || revalidate || initialBusinessVersion.current !== businessVersion) {
+      fallbackRequestedAt.current = businessVersion;
+      loadProjects();
+    }
   }, [businessVersion, initialProjects, loadProjects, revalidate]);
 
   useEffect(() => {

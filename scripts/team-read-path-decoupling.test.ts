@@ -152,6 +152,16 @@ async function verifyTeamReadPaths() {
       console.log('PASS: 持续无法恢复上次实例的调用会停止生产启动');
       return;
     }
+    if (process.argv.includes('--recovery-unavailable')) {
+      const { markUsageSchemaUnavailable } = await import('../lib/usage-schema.ts');
+      markUsageSchemaUnavailable(db, new Error('test unavailable schema'));
+      const degraded = await startTeamServiceRuntime();
+      assert.equal(degraded.ready, true);
+      assert.equal((await projectsRoute.GET(request('/api/projects'))).status, 200);
+      assert.equal((await usageRoute.GET(request('/api/usage'))).status, 503);
+      console.log('PASS: 用量表结构不可用时保留业务读取，报表明确降级');
+      return;
+    }
     let recoveryAttempts = 0;
     db.function('test_recovery_blocked', () => Number(++recoveryAttempts === 1));
     db.exec("CREATE TRIGGER deny_recovery_once BEFORE UPDATE ON usage_call_events WHEN test_recovery_blocked() = 1 BEGIN SELECT RAISE(ABORT, 'test write failure'); END");

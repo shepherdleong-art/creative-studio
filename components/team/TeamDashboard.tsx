@@ -120,8 +120,9 @@ function EmployeeWorkbench({
   const cache = useTeamViewCache();
   const [dashboardData, setDashboard] = useState(initialDashboard ?? null);
   const data = cache?.peek<EmployeeDashboard>('dashboard') ?? dashboardData;
-  const revision = cache?.mutationVersion();
+  const revision = cache?.mutationVersion() ?? 0;
   const initialRevision = useRef(revision);
+  const fallbackRequestedAt = useRef<number | null>(null);
   const dashboard = data && cache ? { ...data, projects: data.projects.filter((project) => !cache.isRemoved(project.id)) } : data;
   const [error, setError] = useState('');
   const [upcomingFeature, setUpcomingFeature] = useState<string | null>(null);
@@ -139,7 +140,11 @@ function EmployeeWorkbench({
     }
   }, [cache]);
   useEffect(() => {
-    if (initialDashboard === undefined || revalidate || initialRevision.current !== revision) void Promise.resolve().then(refresh);
+    if (fallbackRequestedAt.current !== revision
+      && (initialDashboard === undefined || revalidate || initialRevision.current !== revision)) {
+      fallbackRequestedAt.current = revision;
+      void Promise.resolve().then(refresh);
+    }
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
   }, [initialDashboard, refresh, revalidate, revision]);

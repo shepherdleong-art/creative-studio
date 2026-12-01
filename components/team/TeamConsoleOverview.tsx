@@ -44,8 +44,9 @@ export default function TeamConsoleOverview({ role, displayName, initialOverview
   const refreshCounts = view?.refreshCounts;
   const [overviewData, setData] = useState(initialOverview ?? null);
   const data = cache?.peek<ConsoleOverviewView>('overview') ?? overviewData;
-  const revision = cache?.mutationVersion();
+  const revision = cache?.mutationVersion() ?? 0;
   const initialRevision = useRef(revision);
+  const fallbackRequestedAt = useRef<number | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -74,7 +75,11 @@ export default function TeamConsoleOverview({ role, displayName, initialOverview
   }, [cache, refreshCounts]);
 
   useEffect(() => {
-    if (initialOverview === undefined || revalidate || initialRevision.current !== revision) void Promise.resolve().then(() => refresh());
+    if (fallbackRequestedAt.current !== revision
+      && (initialOverview === undefined || revalidate || initialRevision.current !== revision)) {
+      fallbackRequestedAt.current = revision;
+      void Promise.resolve().then(() => refresh());
+    }
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
   }, [initialOverview, refresh, revalidate, revision]);
