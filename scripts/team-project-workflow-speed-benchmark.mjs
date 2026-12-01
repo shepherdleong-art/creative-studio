@@ -436,6 +436,7 @@ async function installNetworkLog(context, page) {
       method: event.request.method,
       status: null,
       failed: false,
+      failureReason: null,
       fromDiskCache: false,
       startEpoch: event.wallTime * 1000,
       startTimestamp: event.timestamp,
@@ -465,6 +466,7 @@ async function installNetworkLog(context, page) {
     if (!entry) return;
     entry.endEpoch = entry.startEpoch + (event.timestamp - entry.startTimestamp) * 1000;
     entry.failed = failed;
+    if (failed) entry.failureReason = event.errorText || (event.canceled ? 'ERR_ABORTED' : null);
     if (!failed) entry.encodedBytes = event.encodedDataLength;
     inFlight.delete(event.requestId);
   };
@@ -488,6 +490,7 @@ function requestEvidence(entries, startEpoch, endEpoch) {
         method: entry.method,
         status: entry.status,
         failed: entry.failed,
+        failureReason: entry.failureReason,
         fromDiskCache: entry.fromDiskCache,
         startMs: Math.round((entry.startEpoch - startEpoch) * 10) / 10,
         endMs: finished ? Math.round((entry.endEpoch - startEpoch) * 10) / 10 : null,
@@ -503,6 +506,7 @@ function requestEvidence(entries, startEpoch, endEpoch) {
     if (request.path === '/favicon.ico') return false;
     if (request.status !== null && request.status >= 400) return true;
     if (!request.failed) return false;
+    if (request.failureReason === 'net::ERR_ABORTED' || String(request.failureReason || '').includes('ERR_ABORTED')) return false;
     // Browsers abort stale range requests when preview media remounts; those
     // are transport cancellations, not failed business reads.
     return !['media', 'video', 'narration'].includes(request.category)
