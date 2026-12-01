@@ -583,7 +583,6 @@ export default function MixcutPanel({
     if (resolution === 'discard') {
       persistenceEpochRef.current += 1;
       saveAbortRef.current?.abort();
-      lastSavedVersionRef.current = persistVersionRef.current;
     }
     setPendingSwitch(null);
     if (activeShotSetId) {
@@ -765,13 +764,13 @@ export default function MixcutPanel({
   }, [activeShotSetId, projectId, scriptEditor.activeDraftId, scriptEditor.editedNarrationText, selectedIds, speed, ttsProviderId, visionProviderId, voice, setMessage]);
 
   useEffect(() => {
-    if (!active || loading || pendingTarget || persistVersion <= lastSavedVersionRef.current) return;
+    if (!active || loading || pendingTarget || failedSwitch || persistVersion <= lastSavedVersionRef.current) return;
     const timer = window.setTimeout(() => void persistCurrentState(persistVersion).catch(() => undefined), 600);
     return () => window.clearTimeout(timer);
-  }, [active, loading, pendingTarget, persistCurrentState, persistVersion]);
+  }, [active, loading, pendingTarget, failedSwitch, persistCurrentState, persistVersion]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || loading || failedSwitch) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       if (persistVersionRef.current <= lastSavedVersionRef.current) return;
       void persistCurrentState(persistVersionRef.current).catch(() => undefined);
@@ -780,7 +779,7 @@ export default function MixcutPanel({
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [active, persistCurrentState]);
+  }, [active, loading, failedSwitch, persistCurrentState]);
 
   const refreshWorkspace = async () => {
     try {
@@ -1101,7 +1100,9 @@ export default function MixcutPanel({
             <div role="status" className={styles.errorBanner}>{failedSwitch.error}</div>
             <div className={styles.emptyState}>
               <button type="button" disabled={loading} className={styles.btn} onClick={() => void loadContext(failedSwitch.target)}>重新读取分镜组</button>
-              <button type="button" disabled={loading} className={styles.btn} onClick={() => void loadContext(committedTargetRef.current ?? {})}>返回原分镜组</button>
+              <button type="button" disabled={loading} className={styles.btn} onClick={() => { setFailedSwitch(null); setMessage(''); }}>
+                继续编辑原分镜组
+              </button>
             </div>
           </main>
         ) : activeStep === 2 ? (

@@ -292,6 +292,14 @@ test('team warm views preserve role boundaries and click history against standal
           await page.evaluate(group => window.history.pushState(null, '', '?tab=final-edit&filmGroup=' + group), groupId);
           await expect(retry).toBeVisible();
           assert.equal(new URL(page.url()).searchParams.get('filmShotSet'), shotSetB);
+          const beforeReturn = contexts.length;
+          await page.getByRole('button', { name: '继续编辑原分镜组' }).click();
+          await expect(retry).toHaveCount(0);
+          assert.equal(groupRead, 1);
+          assert.equal(contexts.length, beforeReturn);
+          groupRead = 0;
+          await page.evaluate(group => window.history.pushState(null, '', '?tab=final-edit&filmGroup=' + group), groupId);
+          await expect(retry).toBeVisible();
           await retry.click();
           await expect(page.getByText('找不到指定的成片组，请重新选择或重试。')).toBeVisible();
           await retry.click();

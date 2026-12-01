@@ -8,7 +8,7 @@ import type { FilenameAnalysisProgress } from '@/lib/batch-production/filename-a
 import type { BatchPreparationResult } from '@/lib/batch-production/prepare';
 import type { BatchLutRow } from '@/lib/batch-production/lut-catalog';
 import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace';
-import type { BatchTasksView } from '@/lib/batch-production/tasks';
+import type { BatchTaskStatus, BatchTasksView } from '@/lib/batch-production/tasks';
 import {
   type AssetPrepareTaskView,
   BatchAssetSelectionCard,
@@ -57,7 +57,7 @@ export interface BatchStepMaterialsProps {
   /** 素材级代理请求(不要求批次存在/已确认),供素材卡按钮与播放器引导按钮使用 */
   onRequestAssetProxy: (assetId: string) => void;
   /** 本会话内代理任务的状态(spec B2 素材卡按钮进度/失败态来源) */
-  assetProxyStates: Record<string, { taskId: string; status: string; progressJson?: unknown }>;
+  assetProxyStates: Record<string, { taskId: string; status: BatchTaskStatus; progressJson?: unknown }>;
   /** 批次级代理任务(弹窗任务列表只显示 proxy_generate,不再混入分析任务) */
   proxyTasks: BatchTasksView['tasks'];
   /** 请求行 id → 素材 id(标签显示用;会话外丢失时回退) */
