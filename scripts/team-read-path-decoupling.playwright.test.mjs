@@ -156,10 +156,18 @@ test('总览手动刷新等待新的探针结果，30 秒自动刷新读取快�
         assert.deepEqual(requests, ['GET?refresh=1']);
         await expect.poll(() => Boolean(heldResponse)).toBe(true);
 
-        const cached = await api.raw(adminSession, overviewPath, { signal: AbortSignal.timeout(3_000) });
+        const [cached, streamedPage] = await Promise.all([
+          api.raw(adminSession, overviewPath, { signal: AbortSignal.timeout(3_000) }),
+          api.raw(adminSession, '/', { headers: { RSC: '1' }, signal: AbortSignal.timeout(3_000) }),
+        ]);
         assert.equal(cached.status, 200);
         assert.equal(proxyState(await cached.json()), 'action');
-        assert.equal(heldResponse.closed, false, '普通 GET 在探针放行之前即可返回上次状态');
+        assert.equal(streamedPage.status, 200);
+        assert.match(streamedPage.headers.get('content-type') ?? '', /text\/x-component/);
+        const flight = await streamedPage.text();
+        assert.match(flight, /公司模型代理/);
+        assert.match(flight, /未连接/);
+        assert.equal(heldResponse.closed, false, '普通 GET 和 RSC 在探针放行之前即可返回上次状态');
         healthStatus = 200;
         heldResponse.writeHead(healthStatus).end();
         await expect.poll(() => responses.length).toBe(1);
@@ -176,7 +184,8 @@ test('总览手动刷新等待新的探针结果，30 秒自动刷新读取快�
         assert.equal(proxyState(await automatic.json()), 'ok');
         assert.deepEqual(requests, ['GET?refresh=1', 'GET']);
         console.log(JSON.stringify({ buildId: service.buildId, requests,
-          browserClockAdvanceMs: 30_000, plainWhileProbePending: 'action', refreshed: 'ok', automatic: 'ok' }));
+          browserClockAdvanceMs: 30_000, plainWhileProbePending: 'action', rscWhileProbePending: 'action',
+          refreshed: 'ok', automatic: 'ok' }));
       } finally {
         await browser.close();
       }
