@@ -67,9 +67,12 @@ assert.match(css, /@media \(max-width: 760px\)/, '保留现有 760px 收图标�
 
 // ---- 7. 导航数据是唯一来源：侧栏不得自建入口清单 ----
 assert.match(sidebar, /buildWorkspaceNavigation/, '侧栏必须从导航数据取入口');
-// 品牌位固定回首页是唯一允许的硬编码 href；导航行必须全部来自数据。
-const hardcodedNavHrefs = [...sidebar.matchAll(/href="(\/[^"]*)"/g)].map((match) => match[1]).filter((href) => href !== '/');
-assert.deepEqual(hardcodedNavHrefs, [], '导航行不得硬编码 href（只允许品牌位回首页）');
+// 品牌位回首页和旧客户端安装包下载各有固定地址，导航行全部来自数据。
+const installerDownload = /href="\/client-updates\/client-latest-installer\.zip"\s+download(?=[\s>])/;
+assert.match(sidebar, installerDownload, '旧客户端安装包必须保留明确的下载入口');
+const hardcodedNavHrefs = [...sidebar.replace(installerDownload, 'download').matchAll(/href="(\/[^"]*)"/g)]
+  .map((match) => match[1]).filter((href) => href !== '/');
+assert.deepEqual(hardcodedNavHrefs, [], '导航行不得硬编码 href');
 // 标题由外壳统一解析（页面工具栏可选覆盖），两处都不得自带一份标题表。
 const pageHeader = read('components/team/WorkspacePageHeader.tsx');
 assert.match(pageHeader, /workspacePageTitle/, '外壳标题必须沿用导航名');
