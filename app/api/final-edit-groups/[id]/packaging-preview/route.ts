@@ -141,7 +141,9 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
         && pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
     if (group.packaging.layoutRuntimeBundleVersion === 2 && (cuesNeedRefresh || group.packaging.layoutResolution?.status !== 'resolved'
       || group.packaging.layoutResolution.outputWidth !== OUTPUT_PRESETS[variant.outputPreset].width
-      || group.packaging.layoutResolution.outputHeight !== OUTPUT_PRESETS[variant.outputPreset].height)) {
+      || group.packaging.layoutResolution.outputHeight !== OUTPUT_PRESETS[variant.outputPreset].height
+      || !variant.layoutInputHash
+      || group.packaging.layoutResolution.inputHash !== variant.layoutInputHash)) {
       return new Response('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body data-packaging-layout-pending style="margin:0;display:grid;place-items:center;background:transparent;color:#6e6e73;font:13px -apple-system,BlinkMacSystemFont,sans-serif">正在更新自动布局…</body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
     }
 

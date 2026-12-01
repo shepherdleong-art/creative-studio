@@ -403,7 +403,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     const expectedRevision = currentGroup.revision;
     const expectedPackaging = currentGroup.packaging;
     const presetSize = OUTPUT_PRESETS[selected.outputPreset];
-    if (!packagingLayoutNeedsRevalidation(expectedPackaging, presetSize)) {
+    if (!packagingLayoutNeedsRevalidation(expectedPackaging, presetSize, selected.layoutInputHash ?? '')) {
       layoutRevalidateRef.current = { key, generation };
       return;
     }

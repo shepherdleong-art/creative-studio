@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { PackagingStickerInstance } from '../lib/media-core/packaging-stickers.ts';
+import { packagingLayoutNeedsRevalidation } from '../lib/media-core/packaging-preview-state.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-stickers-workspace-'));
 process.env.CREATIVE_STUDIO_DATA_ROOT = root;
@@ -185,6 +186,66 @@ try {
   const clearedPoints = workspace.load(beforeFlagged.id).packaging;
   assert.deepEqual(clearedPoints.pointCues, [], '清空卖点需要保留显式空数组');
   assert.equal(clearedPoints.pointCuesEdited, true);
+
+  const hashBase = workspace.load(group.id);
+  const hashEnabled = workspace.apply({
+    scope: 'group', groupId: hashBase.id, expectedRevision: hashBase.revision,
+    type: 'set_packaging_config', variantId: hashBase.variants[0].id,
+    config: {
+      enabled: true, template: 'overlay-poster', varsOverrides: {},
+      layoutRuntimeBundleVersion: 2, layoutResolution: resolution,
+      pointCues: [{ id: 'layout_hash_point', text: '布局哈希卖点', startSec: 1, endSec: 2 }],
+    },
+  }).view as typeof hashBase;
+  const currentHash = hashEnabled.variants[0].layoutInputHash;
+  assert.match(currentHash ?? '', /^[a-f0-9]{64}$/, 'workspace view must expose the current canonical layout input hash');
+  assert.equal(hashEnabled.packaging.layoutResolution?.status, 'resolved');
+  db.prepare('UPDATE final_edit_groups SET packagingJson=? WHERE id=?').run(
+    JSON.stringify({
+      ...hashEnabled.packaging,
+      layoutResolution: { ...hashEnabled.packaging.layoutResolution!, inputHash: currentHash },
+    }),
+    hashEnabled.id,
+  );
+  const stableLayout = workspace.load(hashEnabled.id);
+  assert.equal(
+    packagingLayoutNeedsRevalidation(stableLayout.packaging, { width: 1080, height: 1440 }, stableLayout.variants[0].layoutInputHash!),
+    false,
+  );
+
+  const coverEdited = workspace.apply({
+    scope: 'group', groupId: stableLayout.id, expectedRevision: stableLayout.revision,
+    type: 'set_cover_title_part_text', part: 'primary', text: '新的封面主标题',
+  }).view as typeof stableLayout;
+  assert.notEqual(coverEdited.variants[0].layoutInputHash, currentHash, 'cover title edits must change the layout input hash');
+  assert.equal(coverEdited.packaging.layoutResolution?.status, 'stale', 'cover title edits must invalidate resolved geometry');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(coverEdited.packaging, { width: 1080, height: 1440 }, coverEdited.variants[0].layoutInputHash!),
+    true,
+  );
+
+  const subtitleEdited = workspace.apply({
+    scope: 'group', groupId: coverEdited.id, expectedRevision: coverEdited.revision,
+    type: 'set_cover_title_part_text', part: 'secondary', text: '新的封面副标题',
+  }).view as typeof coverEdited;
+  assert.notEqual(subtitleEdited.variants[0].layoutInputHash, coverEdited.variants[0].layoutInputHash,
+    'subtitle edits must change the layout input hash');
+  assert.equal(subtitleEdited.packaging.layoutResolution?.status, 'stale', 'subtitle edits must invalidate resolved geometry');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(subtitleEdited.packaging, { width: 1080, height: 1440 }, subtitleEdited.variants[0].layoutInputHash!),
+    true,
+  );
+  const cue = subtitleEdited.subtitleCues[0];
+  assert.ok(cue, 'fixture must have a subtitle cue');
+  const cueEdited = workspace.apply({
+    scope: 'group', groupId: subtitleEdited.id, expectedRevision: subtitleEdited.revision,
+    type: 'set_subtitle_cue_text', cueId: cue.id, text: '新的字幕内容',
+  }).view as typeof subtitleEdited;
+  assert.equal(cueEdited.packaging.layoutResolution?.status, 'stale', 'subtitle cue edits must invalidate resolved geometry');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(cueEdited.packaging, { width: 1080, height: 1440 }, cueEdited.variants[0].layoutInputHash!),
+    true,
+  );
   console.log('贴纸 workspace 测试通过：持久化、清空、独立历史恢复和正文边界。');
 } finally {
   db.close();

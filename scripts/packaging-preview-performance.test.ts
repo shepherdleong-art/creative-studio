@@ -187,6 +187,8 @@ try {
     const response = await sharedRead(hash, [...segments]);
     assert.equal(response.status, 200, `shared ${segments.join('/')}`);
     assert.equal(response.headers.get('Content-Type'), contentType);
+    assert.equal(response.headers.get('Cache-Control'), 'public, max-age=31536000, immutable');
+    assert.equal(response.headers.get('ETag'), `"${hash}"`);
   }
 
   // Only built-in fonts, stickers, replay.js and template gsap.min.js may be read.
@@ -297,21 +299,32 @@ try {
     varsOverrides: {},
     layoutRuntimeBundleVersion: 2,
     layoutResolution: resolution,
-  }, { width: 1080, height: 1440 }), false);
+  }, { width: 1080, height: 1440 }, resolution.inputHash), false);
   assert.equal(packagingLayoutNeedsRevalidation({
     enabled: true,
     template: 'overlay-poster',
     varsOverrides: {},
     layoutRuntimeBundleVersion: 2,
     layoutResolution: { ...resolution, status: 'stale' },
-  }, { width: 1080, height: 1440 }), true);
+  }, { width: 1080, height: 1440 }, resolution.inputHash), true);
   assert.equal(packagingLayoutNeedsRevalidation({
     enabled: true,
     template: 'overlay-poster',
     varsOverrides: {},
     layoutRuntimeBundleVersion: 2,
     layoutResolution: resolution,
-  }, { width: 1920, height: 1080 }), true);
+  }, { width: 1920, height: 1080 }, resolution.inputHash), true);
+  assert.equal(packagingLayoutNeedsRevalidation({
+    enabled: true,
+    template: 'overlay-poster',
+    varsOverrides: {},
+    layoutRuntimeBundleVersion: 2,
+    layoutResolution: resolution,
+  }, { width: 1080, height: 1440 }, 'b'.repeat(64)), true,
+  'a changed current layout input hash must revalidate even when resolution status is resolved');
+  const previewStepSource = fs.readFileSync(path.join(repoRoot, 'components/mixcut/PreviewStep.tsx'), 'utf8');
+  assert.match(previewStepSource, /packagingLayoutNeedsRevalidation\(expectedPackaging, presetSize, selected\.layoutInputHash/,
+    'PreviewStep must pass the current variant layout input hash into the skip decision');
 
   // Team mode: a valid session is required; successful shared responses are session-scoped immutable.
   Object.assign(process.env, {
