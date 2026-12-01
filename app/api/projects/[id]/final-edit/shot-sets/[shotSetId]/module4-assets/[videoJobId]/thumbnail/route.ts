@@ -9,6 +9,7 @@ import { mediaResponse } from '@/lib/final-edit/media-response';
 import { findModule4Video } from '@/lib/final-edit/module4-asset';
 import { resolveStoragePath } from '@/lib/final-edit/storage-path';
 import { materializeVideoFrame } from '@/lib/final-edit/video-frame';
+import { ResourceAccessError } from '@/lib/team-service/resource-scopes';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
@@ -45,7 +46,12 @@ async function __teamRouteGET(
       frameUs,
     });
     return mediaResponse(request, frame.relativePath, 'image/jpeg');
-  } catch {
+  } catch (error) {
+    if (error instanceof ResourceAccessError) {
+      return NextResponse.json({ error: 'not_found', message: '视频缩略图不存在或不可用。' }, {
+        status: 404, headers: { 'Cache-Control': 'no-store' },
+      });
+    }
     return NextResponse.json({ error: 'thumbnail_failed', message: '无法生成视频缩略图' }, { status: 500 });
   }
 }

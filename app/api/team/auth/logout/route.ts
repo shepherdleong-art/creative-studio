@@ -13,7 +13,7 @@ async function __teamRoutePOST(request: Request): Promise<Response> {
     assertTrustedWriteRequest(request);
     const principal = optionalPrincipal(request);
     if (principal) getTeamAuthService().logout(principal);
-    return authJson({ loggedOut: true }, { setCookie: clearSessionCookie() });
+    return authJson({ loggedOut: true }, { setCookie: clearSessionCookie(), clearSiteData: true });
   } catch (error) {
     return authError(error);
   }

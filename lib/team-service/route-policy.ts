@@ -48,6 +48,7 @@ export interface TeamRoutePolicy {
   method: TeamHttpMethod;
   category: TeamRouteCategory;
   csrf: boolean;
+  cachePolicy?: 'no-store' | 'private-revalidate' | 'session-immutable';
   resource?: string;
   action?: 'read' | 'write';
   allowMustChangePassword?: boolean;
@@ -411,6 +412,21 @@ const SERVER_DISABLED = new Set([
   '/api/batch-production/batches/[id]/exports/reveal POST',
 ]);
 
+const PRIVATE_REVALIDATE_ROUTES = new Set([
+  '/api/images/[...path] GET',
+  '/api/final-edit-groups/[id]/cover-frame GET',
+  '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
+  '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
+  '/api/batch-production/assets/[assetId]/thumbnail GET',
+  '/api/packaging/templates/[...path] GET',
+  '/api/packaging/stickers/[...path] GET',
+]);
+
+const SESSION_IMMUTABLE_ROUTES = new Set<string>([
+]);
+
 function categoryFor(route: string, method: TeamHttpMethod): TeamRouteCategory {
   const key = `${route} ${method}`;
   if (PUBLIC.has(key)) return 'public';
@@ -482,6 +498,8 @@ export const TEAM_ROUTE_POLICIES: TeamRoutePolicy[] = Object.entries(ROUTE_METHO
       csrf: key === '/api/team/operations/shutdown POST'
         ? false
         : !['GET', 'HEAD', 'OPTIONS'].includes(httpMethod),
+      ...(PRIVATE_REVALIDATE_ROUTES.has(key) ? { cachePolicy: 'private-revalidate' as const }
+        : SESSION_IMMUTABLE_ROUTES.has(key) ? { cachePolicy: 'session-immutable' as const } : {}),
       ...(category === 'resource' ? {
         resource: inferTeamResource(route, httpMethod),
         action: ['GET', 'HEAD', 'OPTIONS'].includes(httpMethod) ? 'read' as const : 'write' as const,

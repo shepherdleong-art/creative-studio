@@ -6,6 +6,13 @@ import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { authorizeManagedFileRead } from './access-context.ts';
 import { assertNoStorageSymlink } from './storage-path.ts';
 import { fileContentWitness, fileIdentityJson, fileIdentityMatches, readFileHandleWitness } from './file-identity.ts';
+import {
+  ifNoneMatchMatches,
+  managedMediaEtag,
+  mergeVaryCookie,
+  requestAllowsConditionalRead,
+  TEAM_PRIVATE_REVALIDATE,
+} from './conditional-cache.ts';
 
 const SIZES = [240, 480] as const;
 type ThumbnailSize = typeof SIZES[number];
@@ -271,6 +278,7 @@ async function localThumbnail(file: string, size: ThumbnailSize): Promise<Buffer
 
 /** Authorize the original on every read, including disk cache hits. */
 export async function imageThumbnailResponse(
+  request: Request,
   file: string,
   size: ThumbnailSize,
   storageRoot: string,
@@ -279,9 +287,21 @@ export async function imageThumbnailResponse(
   const bytes = grant
     ? await teamThumbnail({ storageRoot, absolutePath: file, fingerprint: grant.sha256 }, size)
     : await localThumbnail(file, size);
+  const etag = grant ? managedMediaEtag(grant, ['preview-thumbnail', size]) : null;
+  if (etag && requestAllowsConditionalRead(request)) {
+    const ifNoneMatch = request.headers.get('if-none-match');
+    if (ifNoneMatch !== null && ifNoneMatchMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers: {
+        'Cache-Control': TEAM_PRIVATE_REVALIDATE,
+        'ETag': etag,
+        'Vary': mergeVaryCookie(null),
+      } });
+    }
+  }
   return new Response(new Uint8Array(bytes), { headers: {
     'Content-Type': 'image/webp',
-    'Cache-Control': grant ? 'private, no-store' : 'private, max-age=3600',
+    'Cache-Control': grant ? TEAM_PRIVATE_REVALIDATE : 'private, max-age=3600',
+    ...(etag ? { 'ETag': etag, 'Vary': mergeVaryCookie(null) } : {}),
   } });
 }
 

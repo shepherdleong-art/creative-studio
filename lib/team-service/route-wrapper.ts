@@ -341,10 +341,14 @@ function softDeleteReference(
   return fallback ? { resourceType: target.resourceType, resourceId: fallback } : null;
 }
 
-function authorizationError(error: unknown): Response {
+function authorizationError(error: unknown, hideForbiddenResource = false): Response {
   if (error instanceof TeamAuthError || error instanceof ResourceAccessError) {
-    return Response.json({ error: error.code, message: error.message }, {
-      status: error.status,
+    const status = hideForbiddenResource && error instanceof ResourceAccessError && error.status === 403
+      ? 404 : error.status;
+    const code = status === 404 && error.status === 403 ? 'not_found' : error.code;
+    const message = status === 404 && error.status === 403 ? '资源不存在或不可用。' : error.message;
+    return Response.json({ error: code, message }, {
+      status,
       headers: { 'Cache-Control': 'no-store' },
     });
   }
@@ -352,6 +356,40 @@ function authorizationError(error: unknown): Response {
     status: 500,
     headers: { 'Cache-Control': 'no-store' },
   });
+}
+
+function forceNoStore(response: Response, preservePrivate: boolean): void {
+  response.headers.set('Cache-Control', preservePrivate ? 'private, no-store' : 'no-store');
+  response.headers.delete('ETag');
+}
+
+function varyIncludesCookie(value: string | null): boolean {
+  return (value ?? '').split(',').some((entry) => entry.trim().toLowerCase() === 'cookie');
+}
+
+function applyTeamResponseCachePolicy(response: Response, policy: TeamRoutePolicy, request?: Request): void {
+  const cachePolicy = policy.cachePolicy ?? 'no-store';
+  const cacheableStatus = response.status === 200 || response.status === 206 || response.status === 304;
+  const safeRead = request?.method === 'GET' || request?.method === 'HEAD';
+  if (cachePolicy === 'no-store' || !safeRead || !cacheableStatus) {
+    forceNoStore(response, (response.headers.get('Cache-Control') ?? '').toLowerCase().includes('private'));
+    return;
+  }
+
+  const cacheControl = (response.headers.get('Cache-Control') ?? '').toLowerCase();
+  const etag = response.headers.get('ETag');
+  const requiredControl = cachePolicy === 'private-revalidate'
+    ? cacheControl.includes('private') && cacheControl.includes('no-cache')
+    : cacheControl.includes('private') && cacheControl.includes('max-age=31536000') && cacheControl.includes('immutable');
+  if (!etag || !requiredControl) {
+    forceNoStore(response, true);
+    return;
+  }
+  response.headers.set('Cache-Control', cachePolicy === 'private-revalidate'
+    ? 'private, no-cache' : 'private, max-age=31536000, immutable');
+  if (!varyIncludesCookie(response.headers.get('Vary'))) {
+    response.headers.set('Vary', [response.headers.get('Vary'), 'Cookie'].filter(Boolean).join(', '));
+  }
 }
 
 export function withTeamRoute<T>(route: string, method: string, handler: T): T & ((...args: unknown[]) => Promise<Response>) {
@@ -421,7 +459,7 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
         }
       }
     } catch (error) {
-      return authorizationError(error);
+      return authorizationError(error, Boolean(policy.cachePolicy));
     }
     const invoke = () => runWithExecutionRequestVersions({
       clientVersion: request?.headers.get('x-creative-studio-client-version')?.slice(0, 64) || undefined,
@@ -430,6 +468,9 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
     try {
       response = await (context ? runWithAccessContext(context, invoke) : invoke()) as Response;
     } catch (error) {
+      if (policy.cachePolicy && (error instanceof ResourceAccessError || error instanceof TeamAuthError)) {
+        return authorizationError(error, true);
+      }
       if (!context || route.startsWith('/api/team/errors/')) throw error;
       const errorId = await captureRouteFailure({
         actorUserId: context.actor.userId, route, method, scope: diagnosticScope, taskId: diagnosticTaskId, error,
@@ -440,8 +481,7 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
       }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
     }
     if (response instanceof Response) {
-      const cacheControl = response.headers.get('Cache-Control') ?? '';
-      response.headers.set('Cache-Control', cacheControl.includes('private') ? 'private, no-store' : 'no-store');
+      applyTeamResponseCachePolicy(response, policy, request);
       if (context && response.status >= 500 && !route.startsWith('/api/team/errors/')) {
         let code = 'route_response_failed';
         try {

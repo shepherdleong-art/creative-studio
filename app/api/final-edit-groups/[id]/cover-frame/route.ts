@@ -5,6 +5,7 @@ import { dataRoot } from '@/lib/data-root';
 import { CoverFrameError, materializeCoverFrame } from '@/lib/final-edit/cover-frame';
 import { mediaResponse } from '@/lib/final-edit/media-response';
 import type { OutputPresetId } from '@/lib/final-edit/types';
+import { ResourceAccessError } from '@/lib/team-service/resource-scopes';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
@@ -26,6 +27,11 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     });
     return mediaResponse(request, frame.relativePath, 'image/jpeg');
   } catch (error) {
+    if (error instanceof ResourceAccessError) {
+      return NextResponse.json({ error: 'not_found', message: '封面帧不存在或不可用。' }, {
+        status: 404, headers: { 'Cache-Control': 'no-store' },
+      });
+    }
     if (error instanceof CoverFrameError) {
       return NextResponse.json({ error: error.code, message: error.message }, { status: error.status });
     }
