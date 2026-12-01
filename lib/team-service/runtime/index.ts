@@ -20,6 +20,7 @@ import { recoverInterruptedUsageCalls } from '../../usage-ledger.ts';
 import { hasTeamRestoreHold } from '../maintenance/hold.ts';
 import { startConsoleRuntimeHealth, stopConsoleRuntimeHealth } from './console-health.ts';
 import { startTeamUsageSweep, stopTeamUsageSweep } from './usage-sweep.ts';
+import { seedProviders } from '../../seed.ts';
 import {
   getTeamRuntimeState,
   initializeTeamRuntimeState,
@@ -80,6 +81,13 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
       await bootstrap.ensureSchemaReady();
       owner.assertActive();
       if (!draining && !hasTeamRestoreHold(config.dataRoot)) {
+        try {
+          seedProviders();
+        } catch {
+          // Provider presets may be refreshed through settings. Keep existing
+          // projects readable even if a preset cannot be saved at startup.
+          console.warn('[team-service] 图片模型预设初始化未完成');
+        }
         // This is the only team entry that can identify abandoned calls. No worker
         // has recovered or started yet, and the data root is exclusively owned.
         recoverInterruptedUsageCalls(db, owner.instanceId);

@@ -12,6 +12,7 @@ import PageToolbar from './PageToolbar';
 import TeamConsoleOverview from './TeamConsoleOverview';
 import ResolveErrorButton from './ResolveErrorButton';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
+import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 import { workbenchTabForStep } from '@/lib/project-progress';
 import { WORKSPACE_CREATE_ENTRIES, WORKSPACE_PROJECT_CREATE_ENTRIES, type WorkspaceRole } from '@/lib/workspace-navigation';
 
@@ -79,14 +80,18 @@ export default function TeamDashboard({
   displayName,
   canvasEnabled,
   role,
+  initialDashboard,
+  initialOverview,
 }: {
   admin: boolean;
   displayName: string;
   canvasEnabled: boolean;
   role: WorkspaceRole;
+  initialDashboard?: EmployeeDashboard;
+  initialOverview?: ConsoleOverviewView;
 }) {
-  if (admin) return <TeamConsoleOverview role={role} displayName={displayName} />;
-  return <EmployeeWorkbench displayName={displayName} canvasEnabled={canvasEnabled} role={role} />;
+  if (admin) return <TeamConsoleOverview role={role} displayName={displayName} initialOverview={initialOverview} />;
+  return <EmployeeWorkbench displayName={displayName} canvasEnabled={canvasEnabled} role={role} initialDashboard={initialDashboard} />;
 }
 
 /**
@@ -101,12 +106,14 @@ function EmployeeWorkbench({
   displayName,
   canvasEnabled,
   role,
+  initialDashboard,
 }: {
   displayName: string;
   canvasEnabled: boolean;
   role: WorkspaceRole;
+  initialDashboard?: EmployeeDashboard;
 }) {
-  const [dashboard, setDashboard] = useState<EmployeeDashboard | null>(null);
+  const [dashboard, setDashboard] = useState(initialDashboard ?? null);
   const [error, setError] = useState('');
   const [upcomingFeature, setUpcomingFeature] = useState<string | null>(null);
   const refresh = useCallback(async () => {
@@ -116,10 +123,10 @@ function EmployeeWorkbench({
     setError(results.some(result => result.status === 'rejected') ? '部分状态读取失败，下面保留上次成功读取的数据。请刷新重试。' : '');
   }, []);
   useEffect(() => {
-    void Promise.resolve().then(refresh);
+    if (initialDashboard === undefined) void Promise.resolve().then(refresh);
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [initialDashboard, refresh]);
 
   const greeting = useMemo(() => `${greetingForNow()}，${displayName}`, [displayName]);
   const runningTotal = dashboard?.running.total ?? 0;

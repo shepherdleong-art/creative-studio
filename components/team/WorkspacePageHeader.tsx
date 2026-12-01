@@ -29,6 +29,8 @@ export default function WorkspacePageHeader({ role }: { role: WorkspaceRole }) {
   const pathname = usePathname();
   const claimed = useSyncExternalStore(subscribePageToolbarClaim, readPageToolbarClaimed, readPageToolbarClaimedOnServer);
   if (claimed) return null;
+  // Both versions of the team home render their own toolbar on the server.
+  if (pathname === '/') return null;
   if (FULL_BLEED.some((pattern) => pattern.test(pathname))) return null;
   const title = workspacePageTitle(pathname, role);
   if (!title) return null;

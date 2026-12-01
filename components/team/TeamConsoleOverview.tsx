@@ -5,37 +5,15 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Icon, type IconName } from '@/components/ui/Icon';
 import PageToolbar from '@/components/team/PageToolbar';
-import { EmptyState, GroupList, GroupRow, StatusDot, Tag, ToolbarButton, type TagTone } from '@/components/ui/Appearance';
+import { EmptyState, GroupList, GroupRow, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import TeamProductionControl from './TeamProductionControl';
 import { teamError } from './client';
 import { consoleDefaultsView, type ConsoleDefaultsView } from '@/lib/team-console-overview';
 import s from './console.module.css';
 import type { WorkspaceRole } from '@/lib/workspace-navigation';
+import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 
-type Counts = { running: number; queued: number; completedToday: number; failed: number; total: number };
-type RecentRow = {
-  operationId: string; taskLabel: string; stepName: string; projectName: string;
-  actorName: string; employeeId: string; modelLabel: string;
-  status: string; statusLabel: string; occupancyLabel?: string; tone: TagTone; timeLabel: string; href: string;
-};
-type MemberRow = { actorUserId: string; displayName: string; employeeId: string; summary: string; running: number };
-type PoolRow = { poolKey: string; capacity: number; used: number; percent: number; hint: string; activeMembers: Array<{ actorId: string }> };
-type SetupItem = { key: string; label: string; state: 'ok' | 'action' | 'unknown'; detail: string; href: string; actionLabel: string; reasons: string[] };
-type Setup = { items: SetupItem[]; ready: boolean; pendingCount: number; title: string };
-type Overview = {
-  counts: Counts;
-  recent: RecentRow[];
-  members: MemberRow[];
-  pools: PoolRow[];
-  setup: Setup;
-  productionDefaults: unknown;
-  empty: boolean;
-  taskTotal: number;
-  errorTotal: number;
-  recentLimit: number;
-};
-
-const CARDS: Array<{ key: keyof Counts; label: string; icon: IconName; hint: string }> = [
+const CARDS: Array<{ key: keyof ConsoleOverviewView['counts']; label: string; icon: IconName; hint: string }> = [
   { key: 'running', label: '正在跑', icon: 'play-circle', hint: '已占名额，供应商正在处理' },
   { key: 'queued', label: '在排队', icon: 'logs', hint: '等名额或运行条件' },
   { key: 'completedToday', label: '今天已完成', icon: 'check-circle', hint: '按北京时间，成功结束的' },
@@ -55,9 +33,13 @@ async function read<T>(url: string): Promise<T> {
  * 开工前清单全在服务端按 `lib/team-console-overview.ts` 的口径算好，这里只渲染。
  * 点最近任务表的任意一行跳到 `/team/tasks?taskId=<operationId>` 打开那条详情。
  */
-export default function TeamConsoleOverview({ role, displayName }: { role: WorkspaceRole; displayName: string }) {
+export default function TeamConsoleOverview({ role, displayName, initialOverview }: {
+  role: WorkspaceRole;
+  displayName: string;
+  initialOverview?: ConsoleOverviewView;
+}) {
   const router = useRouter();
-  const [data, setData] = useState<Overview | null>(null);
+  const [data, setData] = useState(initialOverview ?? null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -68,7 +50,7 @@ export default function TeamConsoleOverview({ role, displayName }: { role: Works
     reading.current = true;
     setBusy(true);
     try {
-      setData(await read<Overview>(liveProbe ? '/api/team/console/overview?refresh=1' : '/api/team/console/overview'));
+      setData(await read<ConsoleOverviewView>(liveProbe ? '/api/team/console/overview?refresh=1' : '/api/team/console/overview'));
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '读取运行总览失败');
@@ -79,10 +61,10 @@ export default function TeamConsoleOverview({ role, displayName }: { role: Works
   }, []);
 
   useEffect(() => {
-    void Promise.resolve().then(() => refresh());
+    if (initialOverview === undefined) void Promise.resolve().then(() => refresh());
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [initialOverview, refresh]);
 
   const defaults: ConsoleDefaultsView = consoleDefaultsView(data?.productionDefaults);
   const counts = data?.counts;

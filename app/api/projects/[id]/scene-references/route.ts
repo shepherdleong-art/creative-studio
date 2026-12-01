@@ -4,6 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { referenceManagedFile, requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { buildDefaultSceneReferenceName } from '@/lib/workbench-shots';
+import { readProjectSceneReferences } from '@/lib/scene-references-query';
 
 
 async function __teamRouteGET(
@@ -12,20 +13,7 @@ async function __teamRouteGET(
 ) {
   try {
     const { id } = await params;
-    const db = getDb();
-    const lifecycle = requireAccessContext().kind === 'local' ? '' : `AND EXISTS (
-      SELECT 1 FROM team_resource_scopes scope
-      WHERE scope.resourceType = 'scene_reference' AND scope.resourceId = sr.id
-        AND scope.deletedAt IS NULL
-    )`;
-    const refs = db.prepare(`
-      SELECT sr.*, ia.filename as imageFilename
-      FROM scene_references sr
-      LEFT JOIN image_assets ia ON sr.imageAssetId = ia.id
-      WHERE sr.projectId = ? ${lifecycle}
-      ORDER BY sr.createdAt DESC
-    `).all(id);
-    return NextResponse.json(refs);
+    return NextResponse.json(readProjectSceneReferences(getDb(), id, requireAccessContext().kind === 'team'));
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

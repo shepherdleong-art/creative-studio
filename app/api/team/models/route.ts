@@ -8,10 +8,7 @@ import { describeVideoProvider, getVideoModelCapabilities } from '@/lib/video-mo
 import { getFinalEditTtsAdapter } from '@/lib/final-edit/adapters/tts-registry';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { readRuntimeConfig } from '@/lib/team-service/config';
-import {
-  unifiedImageProviderAvailability,
-} from '@/lib/media-core/unified-media/execution';
-import { projectTeamImageModels } from '@/lib/media-core/unified-media/model-list';
+import { readImageModels } from '@/lib/team-image-models-query';
 import {
   projectTeamVideoModels,
   unifiedKlingProviderAvailability,
@@ -28,16 +25,9 @@ async function __teamRouteGET(request: Request) {
   const kind = new URL(request.url).searchParams.get('kind') ?? '';
   const db = getDb();
   if (kind === 'image') {
-    seedProviders();
-    const rows = db.prepare(`SELECT id, name, model, type, enabled, apiKey, baseUrl FROM providers ORDER BY name`).all() as Array<{
-      id: string; name: string; model: string; type: string; enabled: number; apiKey: string; baseUrl: string;
-    }>;
-    if (readRuntimeConfig().mode === 'server') {
-      const available = unifiedImageProviderAvailability(db)
-        .some((channel) => channel.identityValid && channel.configured);
-      return NextResponse.json(projectTeamImageModels(rows, { mode: 'server', unifiedAvailable: available }));
-    }
-    return NextResponse.json(projectTeamImageModels(rows, { mode: 'local', unifiedAvailable: false }));
+    const mode = readRuntimeConfig().mode;
+    if (mode === 'local') seedProviders();
+    return NextResponse.json(readImageModels(db, mode));
   }
   if (kind === 'script') {
     return NextResponse.json(listScriptProviderMeta().filter((provider) => provider.enabled && provider.configured).map((provider) => ({
