@@ -13,29 +13,8 @@ import { ToastViewport, useToast } from '@/components/ui/Toast';
 import { teamError } from '@/components/team/client';
 import { Icon } from '@/components/ui/Icon';
 import { WORKSPACE_PROJECT_CREATE_ENTRIES } from '@/lib/workspace-navigation';
-
-interface Project {
-  id: string;
-  name: string;
-  workflowType?: string;
-  createdAt: string;
-  lastOpenedAt?: string | null;
-  providerId: string;
-  model: string;
-  status: string;
-  totalJobs: number;
-  completedJobs: number;
-  failedJobs: number;
-  totalCost: number;
-  // 全口径总成本（微元）：来自 usage ledger，无 ledger 记录时回退图片任务估算
-  totalUsageCostMicros: number;
-  thumbnailImageUrl?: string;
-}
-
-interface ProviderStatus {
-  total: number;
-  configured: number;
-}
+import type { ProjectListItem as Project } from '@/lib/projects-list-query';
+import { summarizeImageModels, type ImageModelSummary } from '@/lib/image-model-summary';
 
 const STATUS_LABELS: Record<string, string> = {
   draft: '草稿',
@@ -135,19 +114,24 @@ export default function ProjectsHome({
   team = false,
   canManageProviders = true,
   resumeTabs,
+  initialProjects,
+  initialProviderStatus,
 }: {
   team?: boolean;
   canManageProviders?: boolean;
   resumeTabs?: Partial<Record<string, WorkbenchTabId>>;
+  initialProjects?: Project[];
+  initialProviderStatus?: ImageModelSummary;
 }) {
   const projectHref = (id: string) => {
     const tab = resumeTabs?.[id];
     return tab ? `/projects/${id}?tab=${tab}` : `/projects/${id}`;
   };
   const router = useRouter();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [providerStatus, setProviderStatus] = useState<ProviderStatus>({ total: 0, configured: 0 });
-  const [loading, setLoading] = useState(true);
+  const [projects, setProjects] = useState(initialProjects ?? []);
+  const [providerStatus, setProviderStatus] = useState(initialProviderStatus ?? { total: 0, configured: 0 });
+  const [loading, setLoading] = useState(initialProjects === undefined);
+  const [loadError, setLoadError] = useState('');
   const viewMode = useSyncExternalStore(subscribeViewMode, readViewMode, readViewModeOnServer);
   const [query, setQuery] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('lastOpenedAt');
@@ -156,27 +140,27 @@ export default function ProjectsHome({
   const [deleting, setDeleting] = useState(false);
   const { notify, toasts, dismiss } = useToast();
 
-  const loadProjects = () => {
+  const loadProjects = useCallback(() => {
     fetch('/api/projects')
-      .then((r) => r.json())
-      .then(setProjects)
-      .catch(console.error)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(await teamError(response, '项目列表读取失败'));
+        setProjects(await response.json() as Project[]);
+        setLoadError('');
+      })
+      .catch(() => setLoadError('项目列表读取失败，请重试。'))
       .finally(() => setLoading(false));
-  };
+  }, []);
 
   useEffect(() => {
-    loadProjects();
+    if (initialProjects === undefined) loadProjects();
+    if (initialProviderStatus !== undefined) return;
     fetch('/api/team/models?kind=image')
       .then((r) => r.json())
       .then((data: Array<{ hasApiKey: boolean; enabled: number }>) => {
-        const enabled = data.filter((p) => p.enabled);
-        setProviderStatus({
-          total: enabled.length,
-          configured: enabled.filter((p) => p.hasApiKey).length,
-        });
+        setProviderStatus(summarizeImageModels(data));
       })
       .catch(() => {});
-  }, []);
+  }, [initialProjects, initialProviderStatus, loadProjects]);
 
   const closeDeleteDialog = useCallback(() => {
     if (!deleting) setDeleteTarget(null);
@@ -241,7 +225,7 @@ export default function ProjectsHome({
   };
 
   const hasProjects = projects.length > 0;
-  const isFirstUse = !team && !loading && !hasProjects && providerStatus.configured === 0;
+  const isFirstUse = !team && !loading && !loadError && !hasProjects && providerStatus.configured === 0;
   const noMatches = hasProjects && filteredProjects.length === 0;
 
   const steps = [
@@ -390,7 +374,11 @@ export default function ProjectsHome({
           </div>
         )}
 
-        {loading ? (
+        {loadError ? (
+          <div role="alert" className="py-10 text-center text-fail">
+            {loadError} <button type="button" className="link-accent" onClick={loadProjects}>重试</button>
+          </div>
+        ) : loading ? (
           <div className="py-10 text-center text-ink-tertiary">
             <div className="mx-auto mb-2 h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
             加载中…

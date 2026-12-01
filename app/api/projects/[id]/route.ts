@@ -19,10 +19,14 @@ import { deleteProjectRecords } from '@/lib/project-delete';
 import { syncShotPromptFromScene } from '@/lib/furniture-prompt';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
+import { getQueueStatus } from '@/lib/queue';
+import { readWorkbenchProgress } from '@/lib/project-progress-query';
+import { readProjectSceneReferences } from '@/lib/scene-references-query';
+import { getActiveSceneReferences } from '@/lib/result-gallery-jobs';
 
 
 async function __teamRouteGET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -41,11 +45,12 @@ async function __teamRouteGET(
     const project = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as Record<string, unknown>;
 
     // Get images with computed imageUrl
-    const imageLifecycle = requireAccessContext().kind === 'local' ? '' : `AND EXISTS (
+    const team = requireAccessContext().kind === 'team';
+    const imageLifecycle = team ? `AND EXISTS (
       SELECT 1 FROM team_resource_scopes scope
       WHERE scope.resourceType = 'image' AND scope.resourceId = image_assets.id
         AND scope.deletedAt IS NULL
-    )`;
+    )` : '';
     const images = (db.prepare(
       `SELECT * FROM image_assets WHERE projectId = ? ${imageLifecycle} ORDER BY role, createdAt`
     ).all(id) as Array<Record<string, unknown>>).map(projectImageForClient);
@@ -65,6 +70,11 @@ async function __teamRouteGET(
     const provider = db.prepare(`SELECT id, name, model, type, enabled, defaultCostPerImage, apiKey
       FROM providers WHERE id = ?`).get(project.providerId as string) as Record<string, unknown> | undefined;
 
+    const workbench = new URL(request.url).searchParams.get('include') === 'workbench' ? {
+      queueStatus: getQueueStatus(id),
+      workbenchProgress: readWorkbenchProgress(db, id, team),
+      sceneReferences: getActiveSceneReferences(readProjectSceneReferences(db, id, team)),
+    } : {};
     return NextResponse.json({
       ...project,
       images,
@@ -78,7 +88,8 @@ async function __teamRouteGET(
         defaultCostPerImage: provider.defaultCostPerImage,
         hasApiKey: !!(provider.apiKey as string),
       } : null,
-    });
+      ...workbench,
+    }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

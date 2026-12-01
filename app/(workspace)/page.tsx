@@ -5,6 +5,11 @@ import { canvasFeatureEnabled } from '@/lib/creative-canvas/config';
 import { getDb } from '@/lib/db';
 import { readProjectProgress } from '@/lib/project-progress-query';
 import { workbenchTabForStep } from '@/lib/project-progress';
+import { readEmployeeDashboard } from '@/lib/team-service/dashboard';
+import { readConsoleOverview } from '@/lib/team-service/console-overview';
+import { readProductionDefaults } from '@/lib/team-service/console-defaults';
+import { readConsoleRuntimeHealth } from '@/lib/team-service/runtime/console-health';
+import { waitForTeamReadTurn } from '@/lib/team-service/read-turn';
 
 export default async function HomePage() {
   const principal = await requireTeamPageAccess();
@@ -16,10 +21,30 @@ export default async function HomePage() {
     );
     return <ProjectsHome resumeTabs={resumeTabs} />;
   }
+  // withTeamRoute covers API reads. This RSC is its own read entry.
+  await waitForTeamReadTurn();
+  const viewer = { userId: principal.userId, role: principal.role };
+  const admin = principal.role === 'admin';
+  let initialDashboard;
+  let initialOverview;
+  try {
+    if (admin) {
+      initialOverview = readConsoleOverview(getDb(), viewer, {
+        runtime: readConsoleRuntimeHealth(),
+        productionDefaults: readProductionDefaults(),
+      });
+    } else {
+      initialDashboard = readEmployeeDashboard(getDb(), viewer);
+    }
+  } catch {
+    // Auth has already succeeded. Let the client retry the aggregate.
+  }
   return <TeamDashboard
-    admin={principal.role === 'admin'}
+    admin={admin}
     displayName={principal.displayName}
     canvasEnabled={canvasFeatureEnabled()}
     role={principal.role}
+    initialDashboard={initialDashboard}
+    initialOverview={initialOverview}
   />;
 }

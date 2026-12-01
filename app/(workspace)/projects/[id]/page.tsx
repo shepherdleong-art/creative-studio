@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
@@ -13,7 +13,8 @@ import { ProjectInfoDialog, type ProjectInfoValue } from '@/components/ProjectIn
 import { ToolbarButton } from '@/components/ui/Appearance';
 import { ToastViewport, useToast } from '@/components/ui/Toast';
 import PageToolbar from '@/components/team/PageToolbar';
-import { useTeamRole } from '@/components/team/useTeamRole';
+import { useProjectWorkbenchSession } from '@/components/workbench/ProjectWorkbenchSession';
+import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import type { WorkbenchProgress } from '@/lib/project-progress-query';
 
 import { StepEmptyBanner } from '@/components/workbench/StepEmpty';
@@ -35,11 +36,8 @@ const SceneStep = dynamic(() => import('@/components/workbench/SceneStep'));
 const ShotSetStep = dynamic(() => import('@/components/workbench/ShotSetStep'));
 const ReassembledReworkPanel = dynamic(() => import('@/components/mixcut/ReassembledReworkPanel').then(module => module.ReassembledReworkPanel));
 
-const subscribeDeployment = () => () => {};
-const readTeamDeployment = () => document.documentElement.dataset.deploymentMode === 'server';
-const readLocalDeployment = () => false;
-
 const EMPTY_SCENE_REFERENCES: SceneReferenceRecord[] = [];
+type QueueStatus = 'idle' | 'running' | 'paused';
 
 interface Project {
   id: string;
@@ -68,15 +66,10 @@ interface Project {
   provider: { id: string; name: string; model: string } | null;
 }
 
-function toWorkbenchProvider(provider: { id: string; name: string; model: string; type?: string; enabled?: number; hasApiKey?: boolean }): WorkbenchProvider {
-  return {
-    id: provider.id,
-    name: provider.name,
-    model: provider.model,
-    type: provider.type,
-    enabled: provider.enabled ?? 1,
-    hasApiKey: provider.hasApiKey ?? true,
-  };
+interface ProjectWorkbenchBundle extends Project {
+  queueStatus: QueueStatus;
+  workbenchProgress: WorkbenchProgress;
+  sceneReferences: SceneReferenceRecord[];
 }
 
 /**
@@ -95,13 +88,12 @@ export default function ProjectDetailPage() {
   const id = params.id as string;
   const activeTab = parseWorkbenchTab(searchParams.get('tab'));
 
-  type QueueStatus = 'idle' | 'running' | 'paused';
-
   const [project, setProject] = useState<Project | null>(null);
   const [providers, setProviders] = useState<WorkbenchProvider[]>([]);
   const [loading, setLoading] = useState(true);
-  const role = useTeamRole();
-  const team = useSyncExternalStore(subscribeDeployment, readTeamDeployment, readLocalDeployment);
+  const session = useProjectWorkbenchSession();
+  const role = session?.role;
+  const team = Boolean(session);
   const [queueStatus, setQueueStatus] = useState<QueueStatus>('idle');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [sceneRefList, setSceneRefList] = useState<SceneReferenceRecord[] | null>(null);
@@ -118,39 +110,65 @@ export default function ProjectDetailPage() {
   const [selectedSceneSeedIds, setSelectedSceneSeedIds] = useState<string[]>([]);
   const [progress, setProgress] = useState<{ projectId: string; counts: WorkbenchProgress }>();
   const progressRequest = useRef<AbortController | null>(null);
+  const projectRequest = useRef<AbortController | null>(null);
   const { notify, toasts, dismiss } = useToast();
 
   const running = queueStatus === 'running';
   const showImageQueue = activeTab === 'scene' || activeTab === 'storyboard';
+  const allowBackgroundProgress = !team || queueStatus === 'idle';
 
   const handleProjectInfoSaved = useCallback((nextProject: ProjectInfoValue) => {
+    projectRequest.current?.abort();
     setProject((current) => current ? { ...current, ...nextProject } : current);
   }, []);
 
-  const loadProject = useCallback(async () => {
+  const readProject = useCallback(async (workbench: boolean) => {
+    projectRequest.current?.abort();
+    const controller = new AbortController();
+    projectRequest.current = controller;
+    const options = { signal: controller.signal, cache: 'no-store' as const };
+    const url = `/api/projects/${id}`;
+    const readQueue = async () => {
+      const response = await fetch(`${url}/run`, options);
+      if (response.ok) return ((await response.json()) as { queueStatus: QueueStatus }).queueStatus;
+    };
     try {
-      const res = await fetch(`/api/projects/${id}`);
-      const data = await res.json();
-      if (data.error) {
-        console.error(data.error);
+      if (workbench) {
+        const response = await fetch(`${url}?include=workbench`, options);
+        if (!response.ok) throw new Error('项目工作台读取失败');
+        const { queueStatus, workbenchProgress, sceneReferences, ...details } = await response.json() as ProjectWorkbenchBundle;
+        if (!controller.signal.aborted) {
+          setProject(details);
+          setQueueStatus(queueStatus);
+          setProgress({ projectId: id, counts: workbenchProgress });
+          setSceneRefList(sceneReferences);
+        }
         return;
       }
-      setProject(data as Project);
-
-      const queueRes = await fetch(`/api/projects/${id}/run`);
-      const queueData = await queueRes.json();
-      setQueueStatus((queueData.queueStatus || 'idle') as QueueStatus);
+      // Polling and operation refreshes use the old detail and queue APIs.
+      const queue = team ? readQueue().catch(() => undefined) : undefined;
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error('项目读取失败');
+      const details = await response.json() as Project;
+      if (!controller.signal.aborted) setProject(details);
+      const status = await (queue ?? readQueue());
+      if (status && !controller.signal.aborted) setQueueStatus(status);
     } catch (err) {
-      console.error(err);
+      if (!controller.signal.aborted) console.error(err);
     } finally {
-      setLoading(false);
+      if (projectRequest.current === controller) projectRequest.current = null;
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [id]);
+  }, [id, team]);
+  const loadProject = useCallback(() => readProject(false), [readProject]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => { void loadProject(); }, 0);
-    return () => window.clearTimeout(timer);
-  }, [loadProject]);
+    const timer = window.setTimeout(() => { void readProject(team); }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      projectRequest.current?.abort();
+    };
+  }, [readProject, team]);
 
   const loadWorkbenchProgress = useCallback(async () => {
     progressRequest.current?.abort();
@@ -169,34 +187,34 @@ export default function ProjectDetailPage() {
   }, [id]);
 
   useEffect(() => {
-    const firstRefresh = window.setTimeout(() => { void loadWorkbenchProgress(); }, 0);
+    if (!allowBackgroundProgress) return;
+    const firstRefresh = team ? undefined : window.setTimeout(() => { void loadWorkbenchProgress(); }, 0);
     const refreshVisible = () => {
       if (document.visibilityState === 'visible' && !progressRequest.current) void loadWorkbenchProgress();
     };
     document.addEventListener('visibilitychange', refreshVisible);
     const timer = showImageQueue ? undefined : window.setInterval(refreshVisible, 5000);
     return () => {
-      window.clearTimeout(firstRefresh);
+      if (firstRefresh !== undefined) window.clearTimeout(firstRefresh);
       progressRequest.current?.abort();
       document.removeEventListener('visibilitychange', refreshVisible);
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [activeTab, showImageQueue, loadWorkbenchProgress]);
+  }, [activeTab, showImageQueue, loadWorkbenchProgress, allowBackgroundProgress, team]);
 
   useEffect(() => {
     let active = true;
-    fetch('/api/team/models?kind=image')
-      .then((res) => res.json())
-      .then((data: Array<{ id: string; name: string; model: string; type?: string; enabled?: number; hasApiKey?: boolean }>) => {
-        if (active && Array.isArray(data)) setProviders(data.map(toWorkbenchProvider));
+    readWorkbenchImageModels(session?.scope)
+      .then((models) => {
+        if (active) setProviders(models);
       })
       .catch(console.error);
     return () => { active = false; };
-  }, []);
+  }, [session?.scope]);
 
   useEffect(() => {
     if (queueStatus === 'idle') return;
-    const interval = setInterval(loadProject, 2000);
+    const interval = setInterval(() => { if (!projectRequest.current) void loadProject(); }, 2000);
     return () => clearInterval(interval);
   }, [queueStatus, loadProject]);
 
@@ -369,9 +387,10 @@ export default function ProjectDetailPage() {
   }, [id]);
 
   useEffect(() => {
+    if (team) return;
     const timer = window.setTimeout(() => { void loadSceneRefs(); }, 0);
     return () => window.clearTimeout(timer);
-  }, [loadSceneRefs]);
+  }, [loadSceneRefs, team]);
 
   const submitSceneRefUpdate = async (errorLabel: string, update: () => Promise<void>) => {
     if (sceneRefSubmission.current) return;
@@ -379,6 +398,7 @@ export default function ProjectDetailPage() {
     setSceneRefSubmitting(true);
     try {
       await update();
+      if (team) void loadWorkbenchProgress();
     } catch (error) {
       notify(`${errorLabel}：${error instanceof Error ? error.message : String(error)}`, 'fail');
     } finally {
