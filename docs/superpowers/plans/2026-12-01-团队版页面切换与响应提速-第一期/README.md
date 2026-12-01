@@ -97,4 +97,4 @@
 
 `node scripts/team-server/acceptance.mjs --level ui` 指向最终生产构建，选择本期涉及的 18 个屏幕。用 Chromium 单分片和 WebKit 三档尺寸分片覆盖 1536×864、1280×720、1024×720 与浅深两主题。四个分片均退出 0，共 216 个基础状态，每项尺寸检查各通过 300 次（含弹窗）。1024×720 四种混剪状态在双内核浅深主题共 16 个组合，全部通过。真实付费调用 0，四个隔离数据根都已清理。见 [覆盖校验与命令](../../../../outputs/2026-12-01-team-page-speed-after/ui-c66f17c3/coverage.json)。
 
-独立音色试听的暂停有注入 Audio 的单测证据，生产浏览器记录了合成响应迟到时没有启动播放。`05` 保留待核对的逐场景条目，见 [验证记录](05-窗口短时记忆与步骤切换保活.md#comments)。
+补充生产浏览器通过实际 9 项目窗口淘汰、媒体 DOM 释放、存储键检查及独立音色试听播放后暂停。迟到的合成响应也未启动播放。见 [缓存淘汰](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/cache-lru/navigation.json) 与 [独立试听](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/independent-voice-playback.log)。
