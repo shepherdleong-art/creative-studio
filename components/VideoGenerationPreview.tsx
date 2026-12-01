@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 
 interface VideoJob {
@@ -11,6 +11,7 @@ interface VideoJob {
 }
 
 interface Props {
+  active?: boolean;
   videoUrl: string | null;
   posterUrl?: string | null;
   placeholderText: string;
@@ -30,13 +31,15 @@ function formatTime(s: number): string {
   return `${m}:${sec.toString().padStart(2, '0')}`;
 }
 
-export default function VideoGenerationPreview({ videoUrl, posterUrl, placeholderText, videoJobs, currentJobId, playSignal, onNavigate, onClose }: Props) {
+export default function VideoGenerationPreview({ active = true, videoUrl, posterUrl, placeholderText, videoJobs, currentJobId, playSignal, onNavigate, onClose }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
+  const lastPlayRequest = useRef<{ videoUrl: string | null; currentJobId: string | null; playSignal: number } | null>(null);
+  const pausedPlaySignal = useRef<number | undefined>(undefined);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -47,6 +50,7 @@ export default function VideoGenerationPreview({ videoUrl, posterUrl, placeholde
   const currentIndex = currentJobId ? succeededJobs.findIndex((j) => j.id === currentJobId) : -1;
 
   const applyStageSize = useCallback(() => {
+    if (!active) return;
     const shell = shellRef.current;
     const player = playerRef.current;
     const stage = stageRef.current;
@@ -83,10 +87,24 @@ export default function VideoGenerationPreview({ videoUrl, posterUrl, placeholde
     video.style.width = `${Math.floor(w)}px`;
     video.style.height = `${Math.floor(h)}px`;
     video.style.margin = '0 auto';
-  }, []);
+  }, [active]);
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!active) video?.pause();
+    return () => video?.pause();
+  }, [active, videoUrl]);
 
   useEffect(() => {
-    if (!videoUrl || !videoRef.current) return;
+    const previous = lastPlayRequest.current;
+    lastPlayRequest.current = { videoUrl, currentJobId, playSignal };
+    if (!active) {
+      pausedPlaySignal.current = playSignal;
+      return;
+    }
+    if (!videoUrl || !videoRef.current || pausedPlaySignal.current === playSignal) return;
+    pausedPlaySignal.current = undefined;
+    if (previous?.videoUrl === videoUrl && previous.currentJobId === currentJobId && previous.playSignal === playSignal) return;
     const video = videoRef.current;
     video.currentTime = 0;
     setCurrentTime(0);
@@ -95,23 +113,26 @@ export default function VideoGenerationPreview({ videoUrl, posterUrl, placeholde
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch(() => {});
     }
-  }, [videoUrl, currentJobId, playSignal]);
+  }, [active, videoUrl, currentJobId, playSignal]);
 
   useEffect(() => {
-    if (!shellRef.current) return;
+    if (!active || !shellRef.current) return;
     applyStageSize();
     const ro = new ResizeObserver(applyStageSize);
     ro.observe(shellRef.current);
     if (controlsRef.current) ro.observe(controlsRef.current);
     return () => ro.disconnect();
-  }, [videoUrl, applyStageSize]);
+  }, [active, videoUrl, applyStageSize]);
 
   const handlePlayPause = useCallback(() => {
     const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) video.play().catch(() => {});
+    if (!active || !video) return;
+    if (video.paused) {
+      pausedPlaySignal.current = undefined;
+      video.play().catch(() => {});
+    }
     else video.pause();
-  }, []);
+  }, [active]);
 
   const handleSeek = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const video = videoRef.current;
@@ -174,7 +195,10 @@ export default function VideoGenerationPreview({ videoUrl, posterUrl, placeholde
                 setIsMuted(false);
               }}
               onLoadedMetadata={applyStageSize}
-              onPlay={() => setIsPlaying(true)}
+              onPlay={(event) => {
+                if (!active) event.currentTarget.pause();
+                else setIsPlaying(true);
+              }}
               onPause={() => setIsPlaying(false)}
               onTimeUpdate={() => setCurrentTime(videoRef.current?.currentTime ?? 0)}
               onDurationChange={() => setDuration(videoRef.current?.duration ?? 0)}

@@ -17,6 +17,7 @@ import mixcutStyles from '@/components/mixcut/mixcut-content.module.css';
 const INTRO_SEC = FINAL_EDIT_INTRO_FRAMES / FINAL_EDIT_FPS;
 
 export interface BatchReviewPreviewDockProps {
+  active?: boolean;
   packagingEditable?: boolean;
   coverPreviewRequest?: number;
   sourceSession?: SourceMonitorSession | null;
@@ -44,6 +45,7 @@ export interface BatchReviewPreviewDockProps {
 }
 
 export default function BatchReviewPreviewDock({
+  active = true,
   packagingEditable = false,
   coverPreviewRequest = 0,
   sourceSession,
@@ -235,11 +237,12 @@ export default function BatchReviewPreviewDock({
       <div className={styles.previewStageArea}>
         {sourceSession && onSourceApply ? (
           <BatchSourceMonitor key={`${sourceSession.view.outputVersionId}:${sourceSession.view.editRevision}:${sourceSession.clipId}`}
-            session={sourceSession} projectId={projectId} onApply={onSourceApply} onClose={onClearPreviewAsset} />
+            active={active} session={sourceSession} projectId={projectId} onApply={onSourceApply} onClose={onClearPreviewAsset} />
         ) : previewAsset ? (
           <div className="flex h-full w-full flex-col items-center justify-center p-2">
             {previewAsset.previewUrl ? (
               <LutVideoPlayer
+                active={active}
                 key={`preview-asset-${previewAsset.assetId}-${proxyPlayback ? 'proxy' : 'orig'}`}
                 src={
                   proxyPlayback
@@ -290,7 +293,7 @@ export default function BatchReviewPreviewDock({
           <div ref={previewScreenRef} className={styles.previewScreen} onPointerDownCapture={probeStickerHit}>
             <BatchTimelinePreview
               key={`${previewFilm.planId}:${coverPreviewRequest}`}
-              overlay={arrangement.packaging?.enabled || draggedStickerChoice ? <>
+              overlay={active && (arrangement.packaging?.enabled || draggedStickerChoice) ? <>
                 {arrangement.packaging?.enabled && <BatchPackagingOverlay
                   key={`${previewFilm.planId}:${arrangement.outputVersionId}`}
                   view={arrangement}
@@ -340,7 +343,7 @@ export default function BatchReviewPreviewDock({
               outputPreset={outputPreset}
               playheadSec={playheadSec + INTRO_SEC}
               onSeek={handlePreviewSeek}
-              active={true}
+              active={active}
               compact={true}
             />
           </div>

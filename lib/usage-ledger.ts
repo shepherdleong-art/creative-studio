@@ -1,6 +1,7 @@
 import { readQiniuKling4JobUsage, videoJobUsageMeasurement } from './usage-video-measurement.ts';
 import { QINIU_KLING_4_MODEL } from './company-qiniu-kling-4.ts';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import type Database from 'better-sqlite3';
 import {
   BILLING_MODEL_PRICES,
@@ -20,8 +21,17 @@ import { optionalAccessContext } from './media-core/access-context.ts';
 import { currentExecutionAttemptId } from './media-core/execution/context.ts';
 import { parseUsageSnapshot, type ParsedSnapshot } from './usage-snapshot.ts';
 
-/** One process-wide owner id used to distinguish interrupted call evidence. */
-export const USAGE_INSTANCE_ID = `usage-${randomUUID()}`;
+const OWNER_KEY = Symbol.for('creative-studio.usage-owner');
+const scope = globalThis as typeof globalThis & {
+  [OWNER_KEY]?: { local: string; exclusive?: string };
+};
+const usageOwner = scope[OWNER_KEY] ??= { local: `usage-${randomUUID()}` };
+export const USAGE_INSTANCE_ID = usageOwner.local;
+
+/** The composition root binds its exclusive owner before recovering production. */
+export function bindUsageInstanceOwner(instanceId?: string) {
+  usageOwner.exclusive = instanceId;
+}
 
 export type UsageCallStatus = 'started' | 'billable' | 'recorded' | 'uncertain';
 
@@ -50,6 +60,7 @@ export interface UsageRecordInput {
   refType?: string;
   refId?: string;
   createdAt?: string;
+  actorUserId?: string;
   executionAttemptId?: string | null;
 }
 
@@ -264,7 +275,7 @@ function usageLedgerFields(
   eventKey: string,
   parsed: ParsedSnapshot,
   measurement: NormalizedMeasurement,
-  input: Pick<UsageRecordInput, 'projectId' | 'refType' | 'refId' | 'createdAt' | 'executionAttemptId'>,
+  input: Pick<UsageRecordInput, 'projectId' | 'refType' | 'refId' | 'createdAt' | 'actorUserId' | 'executionAttemptId'>,
 ): {
   id: string;
   eventKey: string;
@@ -329,8 +340,8 @@ function usageLedgerFields(
     refType: input.refType ?? usageSnapshot.refType,
     refId: input.refId ?? usageSnapshot.refId,
     createdAt: input.createdAt ?? new Date().toISOString(),
-    actorUserId: optionalAccessContext()?.actor.userId ?? '',
-    executionAttemptId: input.executionAttemptId ?? currentExecutionAttemptId(),
+    actorUserId: input.actorUserId ?? optionalAccessContext()?.actor.userId ?? '',
+    executionAttemptId: input.executionAttemptId ?? (input.actorUserId === undefined ? currentExecutionAttemptId() : null),
   };
 }
 
@@ -416,7 +427,7 @@ export function beginUsageCall(db: Database.Database, input: BeginUsageCallInput
       VALUES (?, 'started', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.eventKey,
-      input.ownerInstanceId || USAGE_INSTANCE_ID,
+      input.ownerInstanceId || usageOwner.exclusive || USAGE_INSTANCE_ID,
       snapshotJson,
       projectId,
       refType,
@@ -487,21 +498,29 @@ function parseUsageJson(value: string): UsageMeasurement | null {
   }
 }
 
-/** Move billable evidence into the immutable ledger, one event at a time. */
-export function drainBillableUsageCalls(db: Database.Database): UsageDrainResult {
+const CALL_EVIDENCE_COLUMNS = 'eventKey, status, snapshotJson, usageJson, projectId, refType, refId, actorUserId, executionAttemptId';
+
+/** The personal workbench drains all available evidence. Team return paths supply one event key. */
+export function drainBillableUsageCalls(db: Database.Database, eventKey?: string): UsageDrainResult {
   if (!schemaAvailable(db)) return { ok: false, recorded: 0, uncertain: 0, failed: 0, reason: 'schema_unavailable' };
-  let rows: UsageCallRow[];
   try {
-    rows = db.prepare(`
-      SELECT eventKey, status, snapshotJson, usageJson, projectId, refType, refId, actorUserId, executionAttemptId
-      FROM usage_call_events
-      WHERE status = 'billable'
-      ORDER BY updatedAt, eventKey
-    `).all() as UsageCallRow[];
+    const rows = eventKey === undefined
+      ? db.prepare(`
+        SELECT ${CALL_EVIDENCE_COLUMNS} FROM usage_call_events
+        WHERE status = 'billable' ORDER BY updatedAt, eventKey
+      `).all() as UsageCallRow[]
+      : db.prepare(`
+        SELECT ${CALL_EVIDENCE_COLUMNS} FROM usage_call_events
+        WHERE eventKey = ? AND status = 'billable'
+      `).all(eventKey) as UsageCallRow[];
+    return drainUsageRows(db, rows);
   } catch {
     console.error('[usage-ledger] read failed; usage accounting skipped');
     return { ok: false, recorded: 0, uncertain: 0, failed: 1, reason: 'write_failed' };
   }
+}
+
+function drainUsageRows(db: Database.Database, rows: UsageCallRow[]): UsageDrainResult {
   let recorded = 0;
   let uncertain = 0;
   let failed = 0;
@@ -648,7 +667,7 @@ function queryReconcileVideoJobs(db: Database.Database): { rows: ReconcileVideoJ
   }
 }
 
-function replayImageJob(db: Database.Database, row: ReconcileImageJobRow):
+function replayImageJob(db: Database.Database, row: ReconcileImageJobRow, teamActor?: string):
   { inserted: boolean; invalidSnapshot: boolean; failed: boolean } {
   const eventKey = `image-job:${row.id}:succeeded`;
   const parsed = parseUsageSnapshot(row.usageSnapshotJson ?? '');
@@ -656,7 +675,13 @@ function replayImageJob(db: Database.Database, row: ReconcileImageJobRow):
     console.warn(`[usage-ledger] image job ${row.id} usage snapshot ignored: ${parsed.error}`);
     return { inserted: false, invalidSnapshot: true, failed: false };
   }
-  const quantity = positiveAttempt(row.attempt);
+  if (teamActor !== undefined && parsed.parsed.category !== 'image') {
+    return { inserted: false, invalidSnapshot: true, failed: false };
+  }
+  // A successful unified channel attempt is billed as one image on the live path.
+  const quantity = teamActor !== undefined && parsed.parsed.snapshot.refType === 'channel_attempt'
+    ? 1
+    : positiveAttempt(row.attempt);
   const result = recordUsage(db, {
     eventKey,
     snapshot: parsed.parsed.snapshot,
@@ -665,6 +690,7 @@ function replayImageJob(db: Database.Database, row: ReconcileImageJobRow):
     refType: 'job',
     refId: row.id,
     createdAt: preferredLedgerTimestamp(row.finishedAt, row.startedAt),
+    ...(teamActor === undefined ? {} : { actorUserId: teamActor }),
   });
   if (!result.ok && result.reason === 'invalid_snapshot') {
     console.warn(`[usage-ledger] image job ${row.id} usage snapshot ignored: ${result.error ?? 'invalid snapshot'}`);
@@ -673,12 +699,15 @@ function replayImageJob(db: Database.Database, row: ReconcileImageJobRow):
   return { inserted: result.ok && result.inserted === true, invalidSnapshot: false, failed: !result.ok };
 }
 
-function replayVideoJob(db: Database.Database, row: ReconcileVideoJobRow):
+function replayVideoJob(db: Database.Database, row: ReconcileVideoJobRow, teamActor?: string):
   { inserted: boolean; invalidSnapshot: boolean; failed: boolean } {
   const eventKey = `video-job:${row.id}:succeeded`;
   const parsed = parseUsageSnapshot(row.usageSnapshotJson ?? '');
   if (!parsed.ok) {
     console.warn(`[usage-ledger] video job ${row.id} usage snapshot ignored: ${parsed.error}`);
+    return { inserted: false, invalidSnapshot: true, failed: false };
+  }
+  if (teamActor !== undefined && parsed.parsed.category !== 'video') {
     return { inserted: false, invalidSnapshot: true, failed: false };
   }
   const measurement = videoJobUsageMeasurement(parsed.parsed.snapshot, row.durationSec);
@@ -691,6 +720,7 @@ function replayVideoJob(db: Database.Database, row: ReconcileVideoJobRow):
     refType: 'video-job',
     refId: row.id,
     createdAt: preferredLedgerTimestamp(row.finishedAt, row.startedAt),
+    ...(teamActor === undefined ? {} : { actorUserId: teamActor }),
   });
   if (!result.ok && result.reason === 'invalid_snapshot') {
     console.warn(`[usage-ledger] video job ${row.id} usage snapshot ignored: ${result.error ?? 'invalid snapshot'}`);
@@ -1003,6 +1033,15 @@ function backfillNewBillingModels(db: Database.Database): { ok: boolean; inserte
   }
 }
 
+/** Preserve estimates for legacy tasks with neither a frozen snapshot nor an entry. */
+export function backfillLegacyUsage(db: Database.Database) {
+  if (!schemaAvailable(db)) return { ok: false, reason: 'schema_unavailable' as const };
+  const image = runLegacyImageBackfill(db);
+  const video = runLegacyVideoBackfill(db);
+  const billing = backfillNewBillingModels(db);
+  return image.ok && video.ok && billing.ok ? { ok: true } : { ok: false, reason: 'write_failed' as const };
+}
+
 /**
  * Recover abandoned call evidence, drain billable calls, replay successful
  * async jobs from their frozen snapshots, and perform the one-time legacy
@@ -1077,4 +1116,99 @@ export function reconcileUsageLedger(db: Database.Database, currentOwner = USAGE
     uncertain,
     ...(failed > 0 ? { reason: 'write_failed' as const } : {}),
   };
+}
+
+// Bound the raw primary-key traversal as well as the work on eligible rows.
+// In particular, a sparse backlog must not force a single filtered scan over all history.
+const TEAM_SCAN_BATCH = 32;
+// Allow admitted reads and filesystem stream callbacks to complete between write batches.
+const TEAM_SCAN_PAUSE_MS = 15;
+
+async function visitUsageWindows<Row extends { scanRowId: number }>(
+  db: Database.Database,
+  table: 'usage_call_events' | 'jobs' | 'video_jobs',
+  columns: string,
+  signal: AbortSignal,
+  visit: (rows: Row[]) => void,
+): Promise<void> {
+  const lastRowId = db.prepare(`SELECT MAX(rowid) FROM ${table}`).pluck().get() as number | null;
+  if (lastRowId === null) return;
+  const scan = db.prepare(`
+    SELECT rowid AS scanRowId, ${columns}
+    FROM ${table} NOT INDEXED
+    WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?
+  `);
+  let cursor = 0;
+  while (!signal.aborted && cursor < lastRowId) {
+    try {
+      await wait(TEAM_SCAN_PAUSE_MS, undefined, { signal });
+    } catch (error) {
+      if (signal.aborted) return;
+      throw error;
+    }
+    const rows = scan.all(cursor, lastRowId, TEAM_SCAN_BATCH) as Row[];
+    if (rows.length === 0) return;
+    visit(rows);
+    cursor = rows[rows.length - 1].scanRowId;
+  }
+}
+
+/**
+ * While team production is live, only replay persisted billing evidence.
+ * Started calls are owned by production and are never changed by a sweep.
+ */
+export async function replayTeamUsageEvidence(db: Database.Database, signal: AbortSignal): Promise<UsageDrainResult> {
+  const counts = { recorded: 0, uncertain: 0, failed: 0 };
+  if (!schemaAvailable(db)) return { ok: false, ...counts, reason: 'schema_unavailable' };
+  try {
+    await visitUsageWindows<UsageCallRow & { scanRowId: number }>(db, 'usage_call_events', `
+      eventKey, status, projectId, refType, refId, actorUserId, executionAttemptId,
+      CASE WHEN status = 'billable' THEN snapshotJson END AS snapshotJson,
+      CASE WHEN status = 'billable' THEN usageJson END AS usageJson
+    `, signal, (rows) => {
+      const billable = rows.filter((row) => row.status === 'billable');
+      if (billable.length === 0) return;
+      const batch = db.transaction(() => drainUsageRows(db, billable))();
+      counts.recorded += batch.recorded;
+      counts.uncertain += batch.uncertain;
+      counts.failed += batch.failed;
+    });
+
+    if (!signal.aborted) {
+      const taskActor = db.prepare('SELECT actorUserId FROM team_task_principals WHERE module = ? AND taskId = ?').pluck();
+      for (const kind of ['image', 'video'] as const) {
+        if (signal.aborted) break;
+        const table = kind === 'image' ? 'jobs' : 'video_jobs';
+        const quantityColumn = kind === 'image' ? 'attempt' : 'durationSec';
+        const outputColumn = kind === 'image' ? 'outputImageId' : 'localVideoPath';
+        const lateSuccess = requiredColumnsExist(db, table, ['unifiedModel', 'cancelRequestedAt', 'providerStatus', outputColumn])
+          ? `(status = 'canceled' AND unifiedModel IS NOT NULL AND cancelRequestedAt IS NOT NULL
+              AND providerStatus = 'succeeded' AND finishedAt IS NOT NULL AND COALESCE(${outputColumn}, '') <> '')`
+          : '0';
+        type JobRow = ReconcileImageJobRow & ReconcileVideoJobRow & { scanRowId: number };
+        await visitUsageWindows<JobRow>(db, table, `
+          id, projectId, ${quantityColumn}, finishedAt, startedAt,
+          CASE WHEN (status = 'succeeded' OR ${lateSuccess}) AND NOT EXISTS (
+            SELECT 1 FROM usage_ledger WHERE eventKey = '${kind}-job:' || ${table}.id || ':succeeded'
+          ) THEN usageSnapshotJson END AS usageSnapshotJson
+        `, signal, (rows) => {
+          const candidates = rows.filter((row) => row.usageSnapshotJson?.trim());
+          if (candidates.length === 0) return;
+          db.transaction(() => {
+            for (const row of candidates) {
+              // Without an accepted principal, usage queries fall back to the project scope.
+              const actor = taskActor.get(kind, row.id) as string | undefined ?? '';
+              const replay = kind === 'image' ? replayImageJob(db, row, actor) : replayVideoJob(db, row, actor);
+              if (replay.inserted) counts.recorded += 1;
+              if (replay.failed) counts.failed += 1;
+            }
+          })();
+        });
+      }
+    }
+  } catch {
+    counts.failed += 1;
+    console.error('[usage-ledger] team evidence replay failed; retry on the next sweep');
+  }
+  return { ok: counts.failed === 0, ...counts, ...(counts.failed > 0 ? { reason: 'write_failed' as const } : {}) };
 }

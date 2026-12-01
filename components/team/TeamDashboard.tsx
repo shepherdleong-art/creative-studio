@@ -1,7 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { TeamViewLink as Link, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Icon } from '@/components/ui/Icon';
 import { EmptyState, GroupHeading, GroupList, Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -10,11 +12,12 @@ import PageToolbar from './PageToolbar';
 import TeamConsoleOverview from './TeamConsoleOverview';
 import ResolveErrorButton from './ResolveErrorButton';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
+import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 import { workbenchTabForStep } from '@/lib/project-progress';
 import { WORKSPACE_CREATE_ENTRIES, WORKSPACE_PROJECT_CREATE_ENTRIES, type WorkspaceRole } from '@/lib/workspace-navigation';
 
-async function read<T>(url: string): Promise<T> {
-  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+async function read<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
   if (!response.ok) throw new Error(await teamError(response, '读取工作台状态失败'));
   return response.json() as Promise<T>;
 }
@@ -77,14 +80,20 @@ export default function TeamDashboard({
   displayName,
   canvasEnabled,
   role,
+  initialDashboard,
+  initialOverview,
+  revalidate = false,
 }: {
   admin: boolean;
   displayName: string;
   canvasEnabled: boolean;
   role: WorkspaceRole;
+  initialDashboard?: EmployeeDashboard;
+  initialOverview?: ConsoleOverviewView;
+  revalidate?: boolean;
 }) {
-  if (admin) return <TeamConsoleOverview role={role} displayName={displayName} />;
-  return <EmployeeWorkbench displayName={displayName} canvasEnabled={canvasEnabled} role={role} />;
+  if (admin) return <TeamConsoleOverview role={role} displayName={displayName} initialOverview={initialOverview} revalidate={revalidate} />;
+  return <EmployeeWorkbench displayName={displayName} canvasEnabled={canvasEnabled} role={role} initialDashboard={initialDashboard} revalidate={revalidate} />;
 }
 
 /**
@@ -99,25 +108,46 @@ function EmployeeWorkbench({
   displayName,
   canvasEnabled,
   role,
+  initialDashboard,
+  revalidate,
 }: {
   displayName: string;
   canvasEnabled: boolean;
   role: WorkspaceRole;
+  initialDashboard?: EmployeeDashboard;
+  revalidate: boolean;
 }) {
-  const [dashboard, setDashboard] = useState<EmployeeDashboard | null>(null);
+  const cache = useTeamViewCache();
+  const [dashboardData, setDashboard] = useState(initialDashboard ?? null);
+  const data = cache?.peek<EmployeeDashboard>('dashboard') ?? dashboardData;
+  const revision = cache?.mutationVersion() ?? 0;
+  const initialRevision = useRef(revision);
+  const fallbackRequestedAt = useRef<number | null>(null);
+  const dashboard = data && cache ? { ...data, projects: data.projects.filter((project) => !cache.isRemoved(project.id)) } : data;
   const [error, setError] = useState('');
   const [upcomingFeature, setUpcomingFeature] = useState<string | null>(null);
   const refresh = useCallback(async () => {
-    const results = await Promise.allSettled([
-      read<EmployeeDashboard>('/api/team/dashboard').then(setDashboard),
-    ]);
-    setError(results.some(result => result.status === 'rejected') ? '部分状态读取失败，下面保留上次成功读取的数据。请刷新重试。' : '');
-  }, []);
+    const request = cache?.beginRead('dashboard');
+    try {
+      const dashboard = await read<EmployeeDashboard>('/api/team/dashboard', request?.signal);
+      if (request && !cache?.write(request, dashboard)) return;
+      setDashboard(dashboard);
+      setError('');
+    } catch {
+      if (!request || cache?.accepts(request)) {
+        setError('部分状态读取失败，下面保留上次成功读取的数据。请刷新重试。');
+      }
+    }
+  }, [cache]);
   useEffect(() => {
-    void Promise.resolve().then(refresh);
+    if (fallbackRequestedAt.current !== revision
+      && (initialDashboard === undefined || revalidate || initialRevision.current !== revision)) {
+      fallbackRequestedAt.current = revision;
+      void Promise.resolve().then(refresh);
+    }
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [initialDashboard, refresh, revalidate, revision]);
 
   const greeting = useMemo(() => `${greetingForNow()}，${displayName}`, [displayName]);
   const runningTotal = dashboard?.running.total ?? 0;
@@ -188,7 +218,7 @@ function EmployeeWorkbench({
             >
               <div className="grid aspect-[4/3] place-items-center overflow-hidden bg-group text-ink-secondary">
                 {project.thumbnailImageUrl
-                  ? <img src={project.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                  ? <img src={toPreviewThumbnailUrl(project.thumbnailImageUrl)} alt="" className="h-full w-full object-cover" loading="lazy" />
                   : <Icon name="image" size={26} />}
               </div>
               <div className="p-3">

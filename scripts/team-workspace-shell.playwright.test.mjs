@@ -35,10 +35,12 @@ let passwordByEmployee = new Map();
 let canvasFeatureEnabled = true;
 /** 本地版验收阶段会临时切到 local 模式重启服务。 */
 let localMode = false;
+let localDataRoot;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function sanitize(text) {
   let safe = String(text).split(root).join('[isolated-data-root]');
+  if (localDataRoot) safe = safe.split(localDataRoot).join('[isolated-local-data-root]');
   for (const secret of secrets) if (secret) safe = safe.split(secret).join('[redacted]');
   return safe;
 }
@@ -54,7 +56,7 @@ function environment() {
     ...process.env,
     NEXT_TELEMETRY_DISABLED: '1',
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${path.join(repoRoot, 'scripts', 'team-server', 'no-external-network.cjs').replaceAll('\\', '/')}"`,
-    CREATIVE_STUDIO_DATA_ROOT: root,
+    CREATIVE_STUDIO_DATA_ROOT: localDataRoot ?? root,
     CREATIVE_STUDIO_DEPLOYMENT_MODE: localMode ? 'local' : 'server',
     CREATIVE_STUDIO_PORT: String(port),
     CREATIVE_STUDIO_DEPLOYMENT_ID: 'deployment-workspace-shell-test',
@@ -74,8 +76,15 @@ function environment() {
 }
 function startServer() {
   const nextBinary = fileURLToPath(import.meta.resolve('next/dist/bin/next'));
-  server = spawn(process.execPath, [nextBinary, 'dev', '--hostname', '127.0.0.1', '--port', String(port)], {
-    cwd: repoRoot, env: environment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  const standalone = process.env.TEAM_ACCEPTANCE_STANDALONE_DIR;
+  const args = standalone
+    ? [path.resolve(standalone, 'server.js')]
+    : [nextBinary, 'dev', '--hostname', '127.0.0.1', '--port', String(port)];
+  const env = standalone
+    ? { ...environment(), NODE_ENV: 'production', PORT: String(port), HOSTNAME: '127.0.0.1' }
+    : environment();
+  server = spawn(process.execPath, args, {
+    cwd: standalone ? path.resolve(standalone) : repoRoot, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
   });
   const log = fs.createWriteStream(path.join(evidenceDirectory, 'server.log'), { flags: 'a' });
@@ -228,6 +237,7 @@ async function waitForHydration(page, timeout = 180_000) {
 }
 
 async function loginViaUi(page, employeeId, password) {
+  await page.bringToFront();
   // 首屏路由编译可能超过 1 分钟；domcontentloaded 就够表单可交互。
   await page.goto(`${baseUrl}/team/login`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
   // 登录表单的可用性比 networkidle 更可靠：按钮可点即视为就绪。
@@ -349,6 +359,7 @@ async function runCanvasDisabledPhase(employeeId, employeePassword, adminPasswor
  */
 async function runLocalModePhase() {
   await stopServer();
+  localDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-workspace-shell-local-'));
   localMode = true;
   port = await availablePort();
   baseUrl = `http://127.0.0.1:${port}`;
@@ -368,7 +379,8 @@ async function runLocalModePhase() {
     const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1536, height: 864 } });
     const page = await context.newPage();
     page.on('pageerror', recordPageError('local'));
-    await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
+    const response = await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
+    assert.equal(response.status(), 200, '个人版必须从独立数据根打开首页');
     await page.locator('body > header').waitFor({ timeout: 180_000 });
     const observed = await page.evaluate(() => {
       const header = document.querySelector('body > header');
@@ -465,11 +477,7 @@ async function runBrowser(name, launcher, credentials) {
     await page.getByTestId('workspace-sidebar').waitFor({ timeout: 60_000 });
 
     for (const theme of ['light', 'dark']) {
-      await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 120_000 });
-      await page.getByTestId('workspace-sidebar').waitFor({ timeout: 60_000 });
-      // 主题必须在导航**之后**设：整页 goto 会跑 layout.tsx 的水合前脚本，它按
-      // localStorage 重新决定 data-theme，导航前设的值会被冲掉（截图就变回浅色，
-      // 对比度检查也会把同一套颜色验两遍）。这里两份都写，模拟真实用户选择。
+      // 登录已经打开首页。同文档切换主题，让首页的在途预取完成。
       await page.evaluate((value) => {
         localStorage.setItem('creative-studio-theme', value);
         document.documentElement.dataset.theme = value;
@@ -623,15 +631,19 @@ async function runBrowser(name, launcher, credentials) {
     const pageTitles = [];
     const overflow = [];
     for (const [pathname, expected] of [
-      ['/', '工作台'], ['/projects', '我的项目'], ['/team/tasks', '我的任务'],
+      ['/', /^(夜深了|早上好|中午好|下午好|晚上好)，外壳员工$/], ['/projects', '我的项目'], ['/team/tasks', '我的任务'],
       ['/team/downloads', '下载与交付'], ['/team/errors', '出错的任务'], ['/usage', '我的用量'],
       ['/canvas', '创作画布'], ['/projects/new', '新建项目'],
     ]) {
       await page.goto(`${baseUrl}${pathname}`, { waitUntil: 'domcontentloaded', timeout: 120_000 });
       await page.getByTestId('workspace-sidebar').waitFor({ timeout: 60_000 });
       const title = (await page.getByTestId('page-toolbar-title').first().textContent({ timeout: 30_000 }))?.trim() ?? null;
-      pageTitles.push([pathname, title, expected]);
-      assert.equal(title, expected, `${name} ${pathname} 工具栏标题应为「${expected}」，实际「${title}」`);
+      pageTitles.push([pathname, title, String(expected)]);
+      if (typeof expected === 'string') {
+        assert.equal(title, expected, `${name} ${pathname} 工具栏标题应为「${expected}」，实际「${title}」`);
+      } else {
+        assert.match(title ?? '', expected, `${name} ${pathname} 工具栏应向当前员工问好`);
+      }
       const metrics = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth }));
       if (metrics.scrollWidth > metrics.clientWidth + 1) overflow.push([pathname, metrics]);
       // 每页截一张深色图；主题在导航之后设，否则被水合前脚本按 localStorage 冲掉。
@@ -654,6 +666,8 @@ async function runBrowser(name, launcher, credentials) {
     run.assertions.push('画布开关关闭时无画布入口由 scripts/workspace-navigation.test.ts 覆盖');
 
     // 退出登录回登录页（放在所有需要登录的断言之后）
+    // 新建页的取消链接会预取 /projects，等该文档的网络读取结束再离开。
+    await page.waitForLoadState('networkidle');
     await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 120_000 });
     await page.getByTestId('workspace-sidebar').waitFor({ timeout: 60_000 });
     await page.getByTestId('workspace-user-button').click();
@@ -662,6 +676,7 @@ async function runBrowser(name, launcher, credentials) {
     await menuAfter.getByRole('menuitem', { name: '退出登录' }).click();
     await page.waitForURL((url) => url.pathname === '/team/login', { timeout: 60_000 });
     run.assertions.push('退出登录回到登录页');
+    await employeeContext.close();
 
     // ---------- 管理员 ----------
     const adminContext = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1536, height: 864 } });
@@ -698,7 +713,6 @@ async function runBrowser(name, launcher, credentials) {
     }
     run.assertions.push('管理员侧栏五组与规格一致；管理员每页工具栏标题正确', adminTitles);
     await adminContext.close();
-    await employeeContext.close();
     run.result = 'passed';
     return run;
   } catch (error) {
@@ -824,9 +838,11 @@ try {
   fs.writeFileSync(path.join(evidenceDirectory, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
   // Windows 上 SQLite 的 -wal/-lock 文件在进程刚退出时可能还被占用一瞬；
   // 清理失败不得改写测试结论，留一个待下次回收的临时目录即可。
-  try {
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (cleanupError) {
-    console.warn(`临时数据根清理延后：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+  for (const dataRoot of [root, localDataRoot].filter(Boolean)) {
+    try {
+      fs.rmSync(dataRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch (cleanupError) {
+      console.warn(`临时数据根清理延后：${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`);
+    }
   }
 }

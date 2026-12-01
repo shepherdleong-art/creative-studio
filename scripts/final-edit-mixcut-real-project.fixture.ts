@@ -32,13 +32,16 @@ const sourceImage = path.join(fixtureDir, 'source.png');
 const videoAPaths = ids.videosA.map((_, index) => path.join(fixtureDir, `真实组A-素材${index + 1}.mp4`));
 const videoBPath = path.join(fixtureDir, '真实组B-专属.mp4');
 const narrationSource = path.join(fixtureDir, 'narration.wav');
+const audibleFixture = process.env.TEAM_PAGE_SPEED_AUDIBLE_FIXTURE === '1';
 
 await sharp({ create: { width: 96, height: 128, channels: 3, background: '#f4eee5' } }).png().toFile(sourceImage);
 for (let index = 0; index < videoAPaths.length; index += 1) {
   await runFfmpeg([
     '-f', 'lavfi', '-i', 'testsrc2=size=360x480:rate=24:duration=5',
+    ...(audibleFixture && index === 0 ? ['-f', 'lavfi', '-i', 'sine=frequency=523:sample_rate=48000:duration=5'] : []),
     '-vf', `hue=h=${index * 45}`,
-    '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', videoAPaths[index],
+    ...(audibleFixture && index === 0 ? ['-c:a', 'aac'] : ['-an']),
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-y', videoAPaths[index],
   ], { timeoutMs: 60_000 });
 }
 await runFfmpeg([

@@ -70,15 +70,14 @@ async function __teamRouteGET(request: Request) {
     );
   }
 
-  const reconciliation = reconcileUsageLedger(db);
-  if (reconciliation.reason === 'schema_unavailable') {
+  const access = requireAccessContext();
+  if (access.kind === 'local' && reconcileUsageLedger(db).reason === 'schema_unavailable') {
     return NextResponse.json(
       { error: 'usage_unavailable', message: '消耗统计暂不可用，其他工作台功能不受影响。' },
       { status: 503, headers: NO_STORE_HEADERS },
     );
   }
   try {
-    const access = requireAccessContext();
     return NextResponse.json(listUsageRecords(db, {
       ...query,
       actorUserId: access.kind === 'team' && access.actor.role !== 'admin' ? access.actor.userId : undefined,

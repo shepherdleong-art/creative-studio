@@ -1,6 +1,7 @@
 import './accepted-access.ts';
 import type { AuthPrincipal } from './auth/types.ts';
 import { TeamAuthError } from './auth/types.ts';
+import { teamViewSessionScope } from './auth/view-scope.ts';
 import { assertTrustedWriteRequest, requirePrincipal } from './auth/request.ts';
 import { readRuntimeConfig } from './config.ts';
 import { getDb } from '../db.ts';
@@ -386,9 +387,17 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
       if (policy.category !== 'public') {
         if (!request) throw new TeamAuthError('session_invalid', '请先登录。', 401);
         const principal = requirePrincipal(request, {
-          admin: policy.category === 'admin',
           allowMustChangePassword: policy.allowMustChangePassword,
         });
+        const windowScope = request.headers.get('x-creative-studio-view-scope');
+        if (windowScope && windowScope !== teamViewSessionScope(principal)) {
+          return Response.json({ error: 'session_invalid', message: '账号身份已更改，请重新打开工作台。' }, {
+            status: 401, headers: { 'Cache-Control': 'no-store', 'x-creative-studio-view-changed': '1' },
+          });
+        }
+        if (policy.category === 'admin' && principal.role !== 'admin') {
+          throw new TeamAuthError('admin_required', '需要管理员权限。', 403);
+        }
         context = createTeamAccessContext({ db: getDb(), principal });
         if (policy.category === 'resource') {
           const authorized = await authorizeResource(request, args[1] as RouteHandlerContext | undefined, policy, principal);

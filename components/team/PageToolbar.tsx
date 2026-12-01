@@ -1,6 +1,6 @@
 'use client';
 
-import { usePathname } from 'next/navigation';
+import { useTeamNavigate, useTeamPathname, useTeamView } from './TeamViewContext';
 import { PageToolbar as SharedPageToolbar } from '@/components/ui/Appearance';
 import { workspacePageTitle, type WorkspaceRole } from '@/lib/workspace-navigation';
 import { usePageToolbarClaim } from './WorkspacePageHeader';
@@ -12,7 +12,7 @@ import { usePageToolbarClaim } from './WorkspacePageHeader';
  * 视觉与按钮全部复用 02 号票的共用部件（`@/components/ui/Appearance` 的
  * `PageToolbar` / `ToolbarButton`），本文件只补三件 05 该管的事：
  *   1. 标题默认由外壳按当前路径 + 角色从 `lib/workspace-navigation.ts` 解析（= 导航名）；
- *   2. 「返回」渲染成真链接（可中键新开、可预取），不是只能点的按钮；
+ *   2. 「返回」沿用可聚焦的共用按钮，团队项目返回项目空间时复用窗口导航；
  *   3. 挂载即登记占用，让外壳那条只带标题的自动让位（见 `page-toolbar-claim.ts`）。
  *
  * 06 / 07 / 12 / 13 / 14 只需要：
@@ -46,7 +46,9 @@ export default function PageToolbar({
   /** @deprecated 用 title 即可；保留旧签名避免调用方一次性改名。 */
   ariaLabel?: string;
 }) {
-  const pathname = usePathname();
+  const pathname = useTeamPathname();
+  const view = useTeamView();
+  const navigate = useTeamNavigate();
   // 页面一旦渲染自己的工具栏，外壳那条只带标题的自动撤下（避免两条工具栏）。
   usePageToolbarClaim(claim);
   const resolved = title ?? workspacePageTitle(pathname, role) ?? '';
@@ -67,7 +69,10 @@ export default function PageToolbar({
           ? {
               back: {
                 label: back.label,
-                onClick: () => { window.location.assign(back.href); },
+                onClick: () => {
+                  if (view && back.href === '/projects') navigate(back.href);
+                  else window.location.assign(back.href);
+                },
               },
             }
           : {})}

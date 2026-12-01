@@ -29,6 +29,7 @@ export interface WorkspaceRefreshCoordinator {
   setActiveBatch(batchId: string): void;
   /** 发起一次刷新；同类请求最多一个在途，后到请求合并为一次尾随刷新。 */
   refresh(batchId: string): Promise<void>;
+  clearPending(): void;
 }
 
 /**
@@ -115,6 +116,13 @@ export function createRefreshCoordinator(
       if (batchId !== activeBatchId()) return Promise.resolve();
       if (!inFlight) return start(batchId);
       return enqueueTrailing(batchId);
+    },
+    clearPending(): void {
+      pendingBatchId = null;
+      pendingPromise = null;
+      const resolve = pendingResolve;
+      pendingResolve = null;
+      resolve?.();
     },
   };
 }

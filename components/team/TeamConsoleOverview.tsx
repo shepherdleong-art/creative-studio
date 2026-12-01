@@ -1,49 +1,26 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { TeamViewLink as Link, useTeamNavigate, useTeamView, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Icon, type IconName } from '@/components/ui/Icon';
 import PageToolbar from '@/components/team/PageToolbar';
-import { EmptyState, GroupList, GroupRow, StatusDot, Tag, ToolbarButton, type TagTone } from '@/components/ui/Appearance';
+import { EmptyState, GroupList, GroupRow, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import TeamProductionControl from './TeamProductionControl';
 import { teamError } from './client';
 import { consoleDefaultsView, type ConsoleDefaultsView } from '@/lib/team-console-overview';
 import s from './console.module.css';
 import type { WorkspaceRole } from '@/lib/workspace-navigation';
+import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 
-type Counts = { running: number; queued: number; completedToday: number; failed: number; total: number };
-type RecentRow = {
-  operationId: string; taskLabel: string; stepName: string; projectName: string;
-  actorName: string; employeeId: string; modelLabel: string;
-  status: string; statusLabel: string; occupancyLabel?: string; tone: TagTone; timeLabel: string; href: string;
-};
-type MemberRow = { actorUserId: string; displayName: string; employeeId: string; summary: string; running: number };
-type PoolRow = { poolKey: string; capacity: number; used: number; percent: number; hint: string; activeMembers: Array<{ actorId: string }> };
-type SetupItem = { key: string; label: string; state: 'ok' | 'action' | 'unknown'; detail: string; href: string; actionLabel: string; reasons: string[] };
-type Setup = { items: SetupItem[]; ready: boolean; pendingCount: number; title: string };
-type Overview = {
-  counts: Counts;
-  recent: RecentRow[];
-  members: MemberRow[];
-  pools: PoolRow[];
-  setup: Setup;
-  productionDefaults: unknown;
-  empty: boolean;
-  taskTotal: number;
-  errorTotal: number;
-  recentLimit: number;
-};
-
-const CARDS: Array<{ key: keyof Counts; label: string; icon: IconName; hint: string }> = [
+const CARDS: Array<{ key: keyof ConsoleOverviewView['counts']; label: string; icon: IconName; hint: string }> = [
   { key: 'running', label: '正在跑', icon: 'play-circle', hint: '已占名额，供应商正在处理' },
   { key: 'queued', label: '在排队', icon: 'logs', hint: '等名额或运行条件' },
   { key: 'completedToday', label: '今天已完成', icon: 'check-circle', hint: '按北京时间，成功结束的' },
   { key: 'failed', label: '出错', icon: 'alert', hint: '失败或提交结果待核查' },
 ];
 
-async function read<T>(url: string): Promise<T> {
-  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+async function read<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
   if (!response.ok) throw new Error(await teamError(response, '读取运行总览失败'));
   return response.json() as Promise<T>;
 }
@@ -55,30 +32,57 @@ async function read<T>(url: string): Promise<T> {
  * 开工前清单全在服务端按 `lib/team-console-overview.ts` 的口径算好，这里只渲染。
  * 点最近任务表的任意一行跳到 `/team/tasks?taskId=<operationId>` 打开那条详情。
  */
-export default function TeamConsoleOverview({ role, displayName }: { role: WorkspaceRole; displayName: string }) {
-  const router = useRouter();
-  const [data, setData] = useState<Overview | null>(null);
+export default function TeamConsoleOverview({ role, displayName, initialOverview, revalidate = false }: {
+  role: WorkspaceRole;
+  displayName: string;
+  initialOverview?: ConsoleOverviewView;
+  revalidate?: boolean;
+}) {
+  const navigate = useTeamNavigate();
+  const view = useTeamView();
+  const cache = useTeamViewCache();
+  const refreshCounts = view?.refreshCounts;
+  const [overviewData, setData] = useState(initialOverview ?? null);
+  const data = cache?.peek<ConsoleOverviewView>('overview') ?? overviewData;
+  const revision = cache?.mutationVersion() ?? 0;
+  const initialRevision = useRef(revision);
+  const fallbackRequestedAt = useRef<number | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
 
-  const refresh = useCallback(async () => {
-    setBusy(true);
+  const reading = useRef<(() => boolean) | null>(null);
+  const refresh = useCallback(async (liveProbe = false) => {
+    if (reading.current?.() && !liveProbe) return;
+    if (liveProbe) refreshCounts?.(true);
+    const request = cache?.beginRead('overview');
+    const canCommit = () => !request || cache?.accepts(request) === true;
+    reading.current = canCommit;
+    if (liveProbe) setBusy(true);
     try {
-      setData(await read<Overview>('/api/team/console/overview'));
+      const overview = await read<ConsoleOverviewView>(
+        liveProbe ? '/api/team/console/overview?refresh=1' : '/api/team/console/overview', request?.signal,
+      );
+      if (request && !cache?.write(request, overview)) return;
+      setData(overview);
       setError('');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '读取运行总览失败');
+      if (canCommit()) setError(cause instanceof Error ? cause.message : '读取运行总览失败');
     } finally {
-      setBusy(false);
+      if (reading.current === canCommit) reading.current = null;
+      if (liveProbe) setBusy(false);
     }
-  }, []);
+  }, [cache, refreshCounts]);
 
   useEffect(() => {
-    void Promise.resolve().then(refresh);
+    if (fallbackRequestedAt.current !== revision
+      && (initialOverview === undefined || revalidate || initialRevision.current !== revision)) {
+      fallbackRequestedAt.current = revision;
+      void Promise.resolve().then(() => refresh());
+    }
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [initialOverview, refresh, revalidate, revision]);
 
   const defaults: ConsoleDefaultsView = consoleDefaultsView(data?.productionDefaults);
   const counts = data?.counts;
@@ -92,7 +96,7 @@ export default function TeamConsoleOverview({ role, displayName }: { role: Works
         actions={
           <>
             <TeamProductionControl onStateChange={setPaused} />
-            <ToolbarButton icon="retry" onClick={() => void refresh()} disabled={busy} label="刷新状态">
+            <ToolbarButton icon="retry" onClick={() => void refresh(true)} disabled={busy} label="刷新状态">
               {busy ? '读取中…' : '刷新'}
             </ToolbarButton>
             <Link className="cap" href="/team/tasks"><Icon name="search" size={15} />找任务</Link>
@@ -151,11 +155,11 @@ export default function TeamConsoleOverview({ role, displayName }: { role: Works
                       data-testid="recent-task-row"
                       data-operation-id={row.operationId}
                       aria-label={`打开任务 ${row.taskLabel} ${row.stepName} 的详情`}
-                      onClick={() => router.push(row.href)}
+                      onClick={() => navigate(row.href)}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault();
-                          router.push(row.href);
+                          navigate(row.href);
                         }
                       }}
                     >

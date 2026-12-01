@@ -1,5 +1,7 @@
 'use client';
 
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Segmented, Tag } from '@/components/ui/Appearance';
 import { Icon } from '@/components/ui/Icon';
@@ -54,6 +56,8 @@ function markTone(mark: string): 'ok' | 'warn' | 'idle' {
  */
 export default function SceneStep({
   projectId,
+  team = false,
+  active = true,
   imageSize,
   seedImages,
   selectedSeedId,
@@ -77,6 +81,8 @@ export default function SceneStep({
   loadProject,
 }: {
   projectId: string;
+  team?: boolean;
+  active?: boolean;
   imageSize?: string;
   seedImages: WorkbenchImage[];
   selectedSeedId: string;
@@ -149,6 +155,7 @@ export default function SceneStep({
 
   // 左右键切候选、不翻页：焦点在输入框/文本域里时不抢键。
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -163,7 +170,7 @@ export default function SceneStep({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [candidates.length, stepCandidate]);
+  }, [active, candidates.length, stepCandidate]);
 
   const selectedSeed = seedImages.find((image) => image.id === selectedSeedId) ?? null;
   const selectedResultUrl = getJobResultUrl(selectedJob ?? undefined, imageById);
@@ -326,7 +333,7 @@ export default function SceneStep({
                   onClick={() => onSelectSeed(image.id)}
                 >
                   {image.imageUrl
-                    ? <img src={image.imageUrl} alt={image.filename} />
+                    ? <img src={team ? toPreviewThumbnailUrl(image.imageUrl) : image.imageUrl} alt={image.filename} />
                     : <span className={s.itemThumb}><Icon name="image" size={15} /></span>}
                   <span className={s.itemBody}>
                     <b title={image.filename}>{image.filename}</b>
@@ -367,7 +374,7 @@ export default function SceneStep({
                   onClick={() => setSelectedJobId(job.id)}
                 >
                   {url
-                    ? <img src={url} alt={getJobDisplayName(job, `候选 ${index + 1}`)} />
+                    ? <img src={team ? toPreviewThumbnailUrl(url) : url} alt={getJobDisplayName(job, `候选 ${index + 1}`)} />
                     : <span className={s.itemThumb}><Icon name={kind === 'failed' ? 'alert' : 'logs'} size={15} /></span>}
                   <span className={s.itemBody}>
                     <b>{kind === 'succeeded' ? '候选' : kind === 'failed' ? '失败' : '生成中'} {index + 1}</b>
@@ -433,7 +440,7 @@ export default function SceneStep({
                   >
                     <span className={s.cardBox}>
                       {url
-                        ? <img src={url} alt={getJobDisplayName(job, `候选 ${index + 1}`)} loading="lazy" />
+                        ? <img src={team ? toPreviewThumbnailUrl(url) : url} alt={getJobDisplayName(job, `候选 ${index + 1}`)} loading="lazy" />
                         : <span className={`${s.placeholder} ${kind === 'failed' ? s.placeholderFail : ''}`}>
                             {kind === 'failed'
                               ? <><b>这张没生成出来</b><span>{job.errorMessage || '可以重新生成'}</span></>
@@ -456,7 +463,7 @@ export default function SceneStep({
               <figure className={s.figure}>
                 <div className={s.frameBox}>
                   {selectedSeed?.imageUrl
-                    ? <ImagePreview src={selectedSeed.imageUrl} alt="原始场景图" />
+                    ? <ImagePreview active={active} src={selectedSeed.imageUrl} alt="原始场景图" />
                     : <span className={s.placeholder}><Icon name="image" size={22} /><span>原图不可用</span></span>}
                 </div>
                 <figcaption className={s.caption}>
@@ -468,7 +475,7 @@ export default function SceneStep({
                 <div className={s.frameBox}>
                   {selectedJob ? (
                     selectedResultUrl
-                      ? <ImagePreview src={selectedResultUrl} alt="候选结果" />
+                      ? <ImagePreview active={active} src={selectedResultUrl} alt="候选结果" />
                       : <span className={`${s.placeholder} ${selectedKind === 'failed' ? s.placeholderFail : ''}`}>
                           {selectedKind === 'failed'
                             ? <><b>这张没生成出来</b><span>{selectedJob.errorMessage || '可以重新生成'}</span>
@@ -518,7 +525,7 @@ export default function SceneStep({
                     aria-label={`候选 ${index + 1}`}
                     onClick={() => setSelectedJobId(job.id)}
                   >
-                    {url ? <img src={url} alt={`候选 ${index + 1}`} /> : <span className={s.thumbBox} />}
+                    {url ? <img src={team ? toPreviewThumbnailUrl(url) : url} alt={`候选 ${index + 1}`} /> : <span className={s.thumbBox} />}
                     <figcaption>
                       <b>{index + 1}</b>
                       <i className={`status-dot-${kind === 'failed' ? 'fail' : job.reviewMark === 'available' ? 'ok' : job.reviewMark === 'rework' ? 'warn' : 'idle'}`} />

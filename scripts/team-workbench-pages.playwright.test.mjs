@@ -14,6 +14,8 @@
 // 环境变量：
 //   TEAM_WORKBENCH_BROWSERS=chromium,webkit
 //   TEAM_WORKBENCH_EVIDENCE_DIR=<证据目录>
+//   TEAM_WORKBENCH_FIRST_PAINT_ONLY=1 （只跑首页、项目空间、详情首屏和轮询）
+//   CREATIVE_STUDIO_SERVER_RELEASE_ID=local-preview （worktree 的 node_modules 指向主仓库时）
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -29,10 +31,14 @@ const evidenceDirectory = process.env.TEAM_WORKBENCH_EVIDENCE_DIR
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-workbench-pages-'));
 const engines = (process.env.TEAM_WORKBENCH_BROWSERS ?? 'chromium,webkit')
   .split(',').map((value) => value.trim()).filter(Boolean);
+const firstPaintOnly = process.env.TEAM_WORKBENCH_FIRST_PAINT_ONLY === '1';
+const readTrace = path.join(root, 'workbench-read-trace.jsonl');
 fs.mkdirSync(evidenceDirectory, { recursive: true });
 
 const result = { schemaVersion: 1, assertions: [], evidence: [], pageErrors: [], browserRuns: [] };
 const secrets = new Set();
+const providerSecret = ['page-acceptance-fixture', 'secret-sentinel'].join('-');
+secrets.add(providerSecret);
 let server = null;
 let baseUrl = '';
 let port = 0;
@@ -51,16 +57,18 @@ async function availablePort() {
   return address.port;
 }
 function environment() {
+  const preload = path.join(repoRoot, 'scripts', 'team-server', 'workbench-read-trace.cjs').replaceAll('\\', '/');
   return {
     ...process.env,
     NEXT_TELEMETRY_DISABLED: '1',
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${path.join(repoRoot, 'scripts', 'team-server', 'no-external-network.cjs').replaceAll('\\', '/')}"`,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${preload}"`,
+    TEAM_WORKBENCH_READ_TRACE: readTrace,
     CREATIVE_STUDIO_DATA_ROOT: root,
     CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
     CREATIVE_STUDIO_PORT: String(port),
     CREATIVE_STUDIO_DEPLOYMENT_ID: 'deployment-workbench-pages-test',
     CREATIVE_STUDIO_TRUSTED_ORIGIN: baseUrl,
-    CREATIVE_STUDIO_SERVER_RELEASE_ID: 'workbench-pages-test',
+    CREATIVE_STUDIO_SERVER_RELEASE_ID: process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID ?? 'workbench-pages-test',
     CREATIVE_STUDIO_CANVAS_ENABLE: '1',
     CREATIVE_STUDIO_CANVAS_EXECUTOR: 'disabled',
     CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0',
@@ -142,12 +150,12 @@ async function login(employeeId, password) {
 }
 
 /** 与 05 采用同一套「等水合 + 填稳」的手法：WebKit 在 dev 模式下这两步都必须等。 */
-async function waitForHydration(page, timeout = 180_000) {
-  await page.waitForFunction(() => {
-    const form = document.querySelector('form');
-    if (!form) return false;
-    return Object.keys(form).some((key) => key.startsWith('__reactProps$') || key.startsWith('__reactFiber$'));
-  }, undefined, { timeout });
+async function waitForHydration(page, selector = 'form') {
+  await page.waitForFunction((selector) => {
+    const element = document.querySelector(selector);
+    if (!element) return false;
+    return Object.keys(element).some((key) => key.startsWith('__reactProps$') || key.startsWith('__reactFiber$'));
+  }, selector, { timeout: 180_000 });
 }
 async function fillStable(locator, value, attempts = 5) {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -168,6 +176,13 @@ async function loginViaUi(page, employeeId, password) {
     page.getByRole('button', { name: '登录', exact: true }).click(),
   ]);
   await page.getByTestId('workspace-sidebar').waitFor({ timeout: 180_000 });
+}
+
+async function addSessionCookies(context, session) {
+  await context.addCookies(session.cookies.map(cookie => {
+    const split = cookie.indexOf('=');
+    return { name: cookie.slice(0, split), value: cookie.slice(split + 1), url: baseUrl };
+  }));
 }
 
 async function readDashboard(page) {
@@ -211,18 +226,120 @@ function recordPageError(label) {
   };
 }
 
-async function runEmployeePages(engineName, employee, project, oneClickProject) {
+async function verifyDetailReads(page, project) {
+  const api = `/api/projects/${project.id}`;
+  const tracked = [];
+  function record(request) {
+    if (request.method() !== 'GET') return;
+    const { pathname, search } = new URL(request.url());
+    if (pathname === api || [`${api}/run`, `${api}/workbench-progress`, `${api}/scene-references`].includes(pathname)) {
+      tracked.push(pathname.slice(api.length) + search);
+    }
+  }
+  page.on('request', record);
+  try {
+    // Keep each queue state stable across real GETs. The route contract test
+    // separately exercises the running/paused states of the real queue.
+    for (const status of ['idle', 'running', 'paused']) {
+      await page.goto('about:blank');
+      const match = (url) => (url.pathname === api && url.searchParams.get('include') === 'workbench') || url.pathname === `${api}/run`;
+      const overrideStatus = async (route) => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        await route.fulfill({ response, json: { ...await response.json(), queueStatus: status } });
+      };
+      if (status !== 'idle') await page.route(match, overrideStatus);
+      tracked.length = 0;
+      await page.goto(`${baseUrl}/projects/${project.id}`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
+      await page.getByTestId('page-toolbar-title').filter({ hasText: project.name }).waitFor({ timeout: 60_000 });
+      assert.deepEqual(tracked, ['?include=workbench'], `队列 ${status} 首屏详情读取`);
+      if (status !== 'idle') {
+        const label = status === 'running' ? '队列运行中' : '队列已暂停';
+        await page.getByText(label, { exact: true }).waitFor();
+        for (let cycle = 0; cycle < 2; cycle++) {
+          const isRun = (response) => new URL(response.url()).pathname === `${api}/run`;
+          const isDetail = (response) => new URL(response.url()).pathname === api && !new URL(response.url()).search;
+          const responses = await Promise.all([page.waitForResponse(isRun), page.waitForResponse(isDetail)]);
+          assert.ok(responses.every(response => response.ok()));
+        }
+        assert.equal(tracked.filter(item => item === '').length, 2);
+        assert.equal(tracked.filter(item => item === '/run').length, 2);
+        assert.equal(tracked.length, 5, '两个轮询周期只读默认详情和队列');
+        await page.unroute(match, overrideStatus);
+      }
+    }
+  } finally {
+    page.off('request', record);
+  }
+}
+
+async function verifyDashboardFallback(browser, employee, project) {
+  const context = await browser.newContext({ extraHTTPHeaders: { 'x-workbench-fixture-failure': 'dashboard' } });
+  try {
+    await addSessionCookies(context, employee);
+    const page = await context.newPage();
+    const [fallback, initial] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/dashboard', { timeout: 60_000 }),
+      page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 180_000 }),
+    ]);
+    assert.equal(initial.status(), 200);
+    const html = await initial.text();
+    assert.match(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ''), /正在读取工作台/);
+    assert.equal(fallback.status(), 200);
+    await page.getByTestId('dashboard-project').filter({ hasText: project.name }).waitFor();
+  } finally {
+    await context.close();
+  }
+}
+
+async function runEmployeePages(engineName, { admin, employee, emptyEmployee, project, oneClickProject }) {
   const launcher = engineName === 'webkit' ? webkit : chromium;
   const browser = await launcher.launch({ headless: true });
   const phase = { engine: engineName, assertions: [] };
   try {
+    await verifyDashboardFallback(browser, employee, project);
+    phase.assertions.push(`${engineName} 首页聚合失败后沿用客户端请求`);
+    for (const [session, pathname, selector, endpoint] of [
+      [admin, '/', 'count-running', '/api/team/console/overview'],
+      [emptyEmployee, '/projects', '暂无项目', '/api/projects'],
+    ]) {
+      const context = await browser.newContext();
+      try {
+        await addSessionCookies(context, session);
+        const page = await context.newPage();
+        const mounted = [];
+        page.on('pageerror', recordPageError(`${engineName}/${session.employeeId}`));
+        page.on('request', request => {
+          const path = new URL(request.url()).pathname;
+          if (request.method() === 'GET' && [endpoint, '/api/team/models'].includes(path)) mounted.push(path);
+        });
+        await Promise.all([
+          page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/auth/session', { timeout: 60_000 }),
+          page.goto(`${baseUrl}${pathname}`, { waitUntil: 'domcontentloaded', timeout: 180_000 }),
+        ]);
+        await (pathname === '/' ? page.getByTestId(selector) : page.getByText(selector, { exact: true })).waitFor();
+        assert.deepEqual(mounted, [], `服务端已直出 ${pathname}，挂载后不再发首屏请求`);
+      } finally {
+        await context.close();
+      }
+    }
     for (const [label, width, height] of [['1536x864', 1536, 864], ['1024x720', 1024, 720]]) {
       const context = await browser.newContext({ locale: 'zh-CN', viewport: { width, height } });
       const page = await context.newPage();
       page.on('pageerror', recordPageError(`${engineName}/${label}`));
+      const mountedReads = [];
+      page.on('request', (request) => {
+        if (request.method() === 'GET') {
+          const url = new URL(request.url());
+          if (['/api/team/dashboard', '/api/projects'].includes(url.pathname)
+            || (url.pathname === '/api/team/models' && url.searchParams.get('kind') === 'image')) mountedReads.push(url.pathname);
+        }
+      });
 
       // ── 首页 ──
-      await loginViaUi(page, employee.employeeId, employee.password);
+      if (firstPaintOnly) await addSessionCookies(context, employee);
+      else await loginViaUi(page, employee.employeeId, employee.password);
+      mountedReads.length = 0;
       await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
       await page.getByTestId('workbench-production-line').waitFor({ timeout: 180_000 });
       await page.getByText('接着做', { exact: true }).first().waitFor({ timeout: 60_000 });
@@ -258,10 +375,19 @@ async function runEmployeePages(engineName, employee, project, oneClickProject) 
       await page.goto(`${baseUrl}/projects`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
       await page.locator(`a[href="/projects/${project.id}"]`).getByText('常规项目', { exact: true }).waitFor();
       await page.locator(`a[href="/projects/${oneClickProject.id}"]`).getByText('一键成片', { exact: true }).waitFor();
+      await waitForHydration(page, 'button[title="表格视图"]');
       await page.getByRole('button', { name: '表格', exact: true }).click();
       const table = page.getByRole('table');
       await table.getByRole('row').filter({ hasText: project.name }).getByText('常规项目', { exact: true }).waitFor();
       await table.getByRole('row').filter({ hasText: oneClickProject.name }).getByText('一键成片', { exact: true }).waitFor();
+      assert.deepEqual(mountedReads, [], '服务端已直出首页与项目空间，挂载后不再发首屏请求');
+
+      if (label === '1536x864') await verifyDetailReads(page, project);
+      phase.assertions.push(`${label} 首页/项目空间首屏直出及详情请求计数`);
+      if (firstPaintOnly) {
+        await context.close();
+        continue;
+      }
 
       // ── 新建项目页 ──
       await page.goto(`${baseUrl}/projects/new`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
@@ -335,8 +461,8 @@ async function runEmployeePages(engineName, employee, project, oneClickProject) 
 
       await context.close();
     }
-    phase.assertions.push(`${engineName}：首页五块内容与数据一致、非渲染不显示百分比、新建项目页无四控件、项目名实时预览、打字不丢焦点、缺项提示在按钮旁、创建后进第 1 步`);
-    result.assertions.push(phase.assertions.at(-1));
+    if (!firstPaintOnly) phase.assertions.push(`${engineName}：首页五块内容与数据一致、非渲染不显示百分比、新建项目页无四控件、项目名实时预览、打字不丢焦点、缺项提示在按钮旁、创建后进第 1 步`);
+    result.assertions.push(...phase.assertions);
   } finally {
     await browser.close();
     result.browserRuns.push(phase);
@@ -376,7 +502,7 @@ async function prepareFixtures() {
 
   // Provider + 项目（员工本人名下），首页「接着做」才有内容。
   const provider = await jsonRequest(admin, '/api/providers', {
-    method: 'POST', json: { name: '页面验收 fixture 供应商', baseUrl: 'http://127.0.0.1:9', apiKey: 'fixture-not-a-real-key', model: 'gpt-image-2', type: 'openai-compatible' },
+    method: 'POST', json: { name: '页面验收 fixture 供应商', baseUrl: 'http://127.0.0.1:9', apiKey: providerSecret, model: 'gpt-image-2', type: 'openai-compatible' },
   }, 200);
   const project = await jsonRequest(employee, '/api/projects', {
     method: 'POST', json: {
@@ -392,13 +518,99 @@ async function prepareFixtures() {
       productionType: 'AI种草', editorName: '界面验收员工',
     },
   }, 200);
+  const adminProject = await jsonRequest(admin, '/api/projects', {
+    method: 'POST', json: {
+      storeCode: 'B店', productCode: 'ADMIN-SCOPE-FIXTURE', productionType: 'AI种草',
+      editorName: '页面验收管理员', providerId: provider.body.id, model: 'gpt-image-2', size: '1024x1024',
+    },
+  }, 200);
+  const emptyAccount = await jsonRequest(admin, '/api/team/users', {
+    method: 'POST', json: { employeeId: '9200', displayName: '空项目员工', role: 'employee' },
+  }, 201);
+  secrets.add(emptyAccount.body.credential);
+  const emptyInitial = await login('9200', emptyAccount.body.credential);
+  const emptyPassword = 'empty-employee-page-fixture';
+  await jsonRequest(emptyInitial, '/api/team/auth/change-password', {
+    method: 'POST', json: { currentPassword: emptyAccount.body.credential, newPassword: emptyPassword },
+  }, 200);
 
   return {
     admin,
     employee: { ...employee, password: 'employee-workbench-password', displayName: '界面验收员工' },
     project: project.body,
     oneClickProject: oneClickProject.body,
+    adminProject: adminProject.body,
+    emptyEmployee: await login('9200', emptyPassword),
   };
+}
+
+async function verifyServerContent({ admin, employee, project, adminProject, emptyEmployee }) {
+  const cases = [
+    { session: employee, url: '/', expected: project.name, excluded: [adminProject.name, 'count-running'] },
+    { session: employee, url: '/projects', expected: project.name, excluded: [adminProject.name] },
+    { session: admin, url: '/', expected: 'count-running', excluded: ['workbench-production-line'] },
+    { session: admin, url: '/projects', expected: adminProject.name, excluded: [] },
+    { session: emptyEmployee, url: '/projects', expected: '暂无项目', excluded: [project.name, adminProject.name] },
+  ];
+  for (const { session, url, expected, excluded } of cases) {
+    const [htmlResponse, flightResponse] = await Promise.all([
+      request(session, url),
+      request(session, url, { headers: { RSC: '1' } }),
+    ]);
+    assert.equal(htmlResponse.status, 200);
+    assert.equal(flightResponse.status, 200);
+    assert.match(flightResponse.headers.get('content-type') ?? '', /text\/x-component/);
+    const [html, flight] = await Promise.all([htmlResponse.text(), flightResponse.text()]);
+    const markup = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+    assert.ok(markup.includes(expected), `首屏 HTML 缺少 ${expected}`);
+    if (url === '/') assert.equal((markup.match(/data-testid="page-toolbar"/g) ?? []).length, 1);
+    for (const payload of [html, flight]) {
+      for (const text of excluded) assert.ok(!payload.includes(text), `页面泄露了 ${text}`);
+      assert.doesNotMatch(payload, /"apiKey"\s*:/, 'HTML 和 RSC 不得下发供应商密钥字段');
+      assert.ok(!payload.includes(providerSecret), 'HTML 和 RSC 不得下发供应商密钥值');
+    }
+  }
+  result.assertions.push('员工首页、项目空间、管理员总览和空列表均直出 HTML，且 RSC 与 HTML 保持权限隔离');
+}
+
+async function verifyReadBurst({ admin, employee }) {
+  const paths = [
+    [employee, '/', true, ['readEmployeeDashboard']],
+    [admin, '/', true, ['readConsoleOverview']],
+    [employee, '/projects', true, ['readProjectsList', 'readImageModels']],
+    [employee, '/api/team/dashboard', false, ['readEmployeeDashboard']],
+    [admin, '/api/team/console/overview', false, ['readConsoleOverview']],
+    [employee, '/api/projects', false, ['readProjectsList']],
+    [employee, '/api/team/models?kind=image', false, ['readImageModels']],
+  ];
+  const expected = new Map();
+  let remaining = paths.length * 4;
+  const loads = Array.from({ length: 4 }, (_, index) => paths.map(async ([session, pathname, rsc, aggregations], position) => {
+    const id = `${index}-${position}`;
+    expected.set(id, ['admitted', ...aggregations]);
+    try {
+      const response = await request(session, pathname, {
+        headers: { 'x-workbench-fixture-read': id, ...(rsc ? { RSC: '1' } : {}) },
+      });
+      assert.equal(response.status, 200);
+      await response.arrayBuffer();
+    } finally {
+      remaining--;
+    }
+  })).flat();
+  const range = await request(employee, '/fonts/lins-sans-ui-1.woff2', { headers: { Range: 'bytes=0-127' } });
+  assert.equal(range.status, 206);
+  assert.equal((await range.arrayBuffer()).byteLength, 128);
+  const pendingAtRange = remaining;
+  await Promise.all(loads);
+  assert.ok(pendingAtRange > 0, '范围读取须在所有 RSC/API 聚合结束前完成');
+  const actual = new Map(fs.readFileSync(readTrace, 'utf8').trim().split('\n').map((line) => {
+    const { id, events } = JSON.parse(line);
+    return [id, events];
+  }));
+  assert.deepEqual(actual, expected, '每次 RSC/API 聚合前恰好通过一次读取准入');
+  result.readBurst = { pendingAtRange, admissions: Object.fromEntries(actual) };
+  result.assertions.push('28 次并发受保护 RSC/API 聚合各取得一个读取准入，Range 静态响应在读批结束前完成');
 }
 
 try {
@@ -407,6 +619,8 @@ try {
   startServer();
   await waitReady();
   const fixtures = await prepareFixtures();
+  await verifyServerContent(fixtures);
+  await verifyReadBurst(fixtures);
 
   // 接口级同时确认「团队版用服务器默认值」：服务器默认并发被改成 6、超时 720000。
   const projectRow = await jsonRequest(fixtures.employee, `/api/projects/${fixtures.project.id}`, {}, 200);
@@ -414,7 +628,7 @@ try {
   assert.equal(projectRow.body.timeoutMs, 720_000, `团队版建项目必须用服务器默认超时 720000，实际 ${projectRow.body.timeoutMs}`);
   result.assertions.push('接口：请求里带 concurrency=1/timeoutMs=1000，团队版落库仍是服务器默认 6 / 720000');
 
-  for (const engineName of engines) await runEmployeePages(engineName, fixtures.employee, fixtures.project, fixtures.oneClickProject);
+  for (const engineName of engines) await runEmployeePages(engineName, fixtures);
 
   assert.deepEqual(result.pageErrors, [], `浏览器不得有未处理异常：${result.pageErrors.slice(0, 3).join(' | ')}`);
   fs.writeFileSync(path.join(evidenceDirectory, 'result.json'), JSON.stringify({

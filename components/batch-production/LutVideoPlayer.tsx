@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createLutRenderer, loadCubeLutFromEndpoint, type ParsedCubeLut } from './lut-3d';
 
 import type { LutFileSource } from './lut-3d';
@@ -18,6 +18,7 @@ export type LutVideoSource = LutFileSource;
  *   直通模式保留原生 controls。
  */
 export function LutVideoPlayer({
+  active = true,
   src,
   poster,
   ariaLabel,
@@ -27,6 +28,7 @@ export function LutVideoPlayer({
   onError,
   className,
 }: {
+  active?: boolean;
   src: string;
   poster?: string;
   ariaLabel?: string;
@@ -52,6 +54,12 @@ export function LutVideoPlayer({
 
   const webgl2Available = typeof WebGL2RenderingContext !== 'undefined';
   const glActive = Boolean(lut && webgl2Available && lutState?.status === 'ready' && lutState.id === lut.lutId);
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    const video = resolveVideo();
+    return () => video?.pause();
+  }, [active, resolveVideo]);
 
   // LUT 文本加载(fetch + parse;跨组件按 lutId 缓存解析结果)
   useEffect(() => {
@@ -102,7 +110,7 @@ export function LutVideoPlayer({
 
   // 逐帧绘制:requestVideoFrameCallback 优先,退化 rAF
   useEffect(() => {
-    if (!glActive) return;
+    if (!active || !glActive) return;
     const videoElement = resolveVideo();
     const renderer = rendererRef.current;
     if (!videoElement || !renderer) return;
@@ -130,7 +138,7 @@ export function LutVideoPlayer({
       cancelAnimationFrame(frameHandle);
       videoWithFrameCallback.cancelVideoFrameCallback?.(frameHandle);
     };
-  }, [glActive, lutState, videoRef, resolveVideo]);
+  }, [active, glActive, lutState, videoRef, resolveVideo]);
 
   // 播放器状态(自绘控件用)
   useEffect(() => {

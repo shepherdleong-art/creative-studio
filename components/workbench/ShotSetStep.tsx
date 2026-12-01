@@ -1,6 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Segmented, Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
@@ -8,6 +10,7 @@ import type { ToastNotify } from '@/components/ui/Toast';
 import ImagePickerGrid, { type ImagePickerItem } from '@/components/ImagePickerGrid';
 import HoverZoomImage from '@/components/HoverZoomImage';
 import ImagePreview from '@/components/media/ImagePreview';
+import { useTeamStepPreview } from '@/components/team/TeamViewContext';
 import { MAX_SHOTS_PER_SET } from '@/lib/shot-set-domain';
 import { parseRedoReferenceIds } from '@/lib/shot-redo-state';
 import { UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY } from '@/lib/media-core/unified-media/catalog';
@@ -113,6 +116,37 @@ interface ShotSetDetail {
 interface ShotSetRead {
   detail?: ShotSetDetail;
   error?: string;
+  preview?: boolean;
+}
+
+function shotSetPreview(detail: ShotSetDetail): ShotSetDetail {
+  return {
+    status: detail.status,
+    sceneRefName: detail.sceneRefName,
+    sceneRefImageUrl: detail.sceneRefImageUrl,
+    shots: detail.shots.map((shot) => ({
+      id: shot.id,
+      indexNum: shot.indexNum,
+      sourceImageId: shot.sourceImageId,
+      sourceFilename: shot.sourceFilename,
+      sourceImageUrl: shot.sourceImageUrl,
+      latestGeneratedImageId: shot.latestGeneratedImageId,
+      generatedFilename: shot.generatedFilename,
+      generatedImageUrl: shot.generatedImageUrl,
+      latestJobId: shot.latestJobId,
+      jobStatus: shot.jobStatus,
+      reviewMark: shot.reviewMark,
+      resultCandidates: shot.resultCandidates?.map((candidate) => ({
+        shotId: candidate.shotId,
+        jobId: candidate.jobId,
+        imageAssetId: candidate.imageAssetId,
+        createdAt: candidate.createdAt,
+        filename: candidate.filename,
+        imageUrl: candidate.imageUrl,
+        jobStatus: candidate.jobStatus,
+      })),
+    })),
+  };
 }
 
 const STATUS_LABELS: Record<string, string> = {
@@ -153,6 +187,8 @@ function markTone(state: ShotResultState): 'ok' | 'warn' | 'fail' | 'run' | 'idl
  */
 export default function ShotSetStep({
   projectId,
+  team = false,
+  active = true,
   providerOptions,
   shotSourceImages,
   images,
@@ -170,6 +206,8 @@ export default function ShotSetStep({
   onDeleteAsset,
 }: {
   projectId: string;
+  team?: boolean;
+  active?: boolean;
   providerOptions: WorkbenchProvider[];
   shotSourceImages: WorkbenchImage[];
   images: WorkbenchImage[];
@@ -186,12 +224,20 @@ export default function ShotSetStep({
   onShotChanged: () => void | Promise<void>;
   onDeleteAsset: (assetId: string) => void | Promise<void>;
 }) {
-  const [sets, setSets] = useState<ShotSet[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [selectedSetId, setSelectedSetId] = useState<string | null>(null);
-  const [shotReads, setShotReads] = useState(() => new Map<string, ShotSetRead>());
+  const [initialSets, publishSets] = useTeamStepPreview<ShotSet[]>(team ? projectId : undefined, 'storyboard-sets');
+  const [initialShots, publishShots] = useTeamStepPreview<{ setId: string; detail: ShotSetDetail }>(
+    team ? projectId : undefined, 'storyboard-shots',
+  );
+  const previewPublishers = useRef({ publishSets, publishShots });
+  const [sets, setSets] = useState<ShotSet[]>(() => initialSets ?? []);
+  const [loading, setLoading] = useState(initialSets === undefined);
+  const [selectedSetId, setSelectedSetId] = useState<string | null>(() => initialShots?.setId ?? null);
+  const [shotReads, setShotReads] = useState(() => new Map<string, ShotSetRead>(
+    initialShots ? [[initialShots.setId, { detail: initialShots.detail, preview: true }]] : [],
+  ));
   const shotRequests = useRef(new Map<string, { controller: AbortController; promise: Promise<void> }>());
   const setsRequest = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null);
+  const activeRef = useRef(active);
   const [shotIndex, setShotIndex] = useState(0);
   const [view, setView] = useState<SceneViewMode>('compare');
   const [versionBusy, setVersionBusy] = useState(false);
@@ -221,15 +267,40 @@ export default function ShotSetStep({
   const unifiedSelection = selectedProvider?.type === 'unified-image'
     && selectedProvider.model === UNIFIED_IMAGE_MODEL_KEY;
 
+  useLayoutEffect(() => {
+    activeRef.current = active;
+    const requests = shotRequests.current;
+    return () => {
+      activeRef.current = false;
+      setsRequest.current?.controller.abort();
+      setsRequest.current = null;
+      for (const request of requests.values()) request.controller.abort();
+      requests.clear();
+    };
+  }, [active, projectId]);
+
+  useLayoutEffect(() => {
+    previewPublishers.current = { publishSets, publishShots };
+  }, [publishSets, publishShots]);
+
   const loadSets = useCallback((afterWrite = false) => {
+    if (!activeRef.current) return Promise.resolve();
     if (setsRequest.current && !afterWrite) return setsRequest.current.promise;
     setsRequest.current?.controller.abort();
     const controller = new AbortController();
+    const { publishSets } = previewPublishers.current;
     const promise = (async () => {
       try {
         const response = await fetch(`/api/projects/${projectId}/shot-sets`, { signal: controller.signal });
         const data = await response.json();
-        if (!controller.signal.aborted && Array.isArray(data)) setSets((data as ShotSet[]).filter((set) => set.kind !== 'free'));
+        if (controller.signal.aborted || !Array.isArray(data)) return;
+        const nextSets = (data as ShotSet[]).filter((set) => set.kind !== 'free');
+        setSets(nextSets);
+        publishSets(nextSets.map((set) => ({
+          id: set.id, name: set.name, shotCount: set.shotCount, generatedCount: set.generatedCount,
+          approvedCount: set.approvedCount, status: set.status, kind: set.kind,
+          sceneReferenceId: set.sceneReferenceId, createdAt: set.createdAt,
+        })));
       } catch { /* 列表读不到就保持现状，等下一次刷新 */ }
       finally { if (setsRequest.current?.controller === controller) setsRequest.current = null; }
     })();
@@ -238,39 +309,41 @@ export default function ShotSetStep({
   }, [projectId]);
 
   useEffect(() => {
-    let active = true;
+    if (!active) return;
+    let cancelled = false;
     (async () => {
       await loadSets();
-      if (active) setLoading(false);
+      if (!cancelled) setLoading(false);
     })();
-    return () => {
-      active = false;
-      setsRequest.current?.controller.abort();
-      setsRequest.current = null;
-    };
-  }, [loadSets]);
+    return () => { cancelled = true; };
+  }, [active, loadSets]);
 
   // 当前分镜组是**派生**的：用户点过哪个就记哪个，它被删掉时自动回到第一组。
   const selectSet = (id: string | null) => { setSelectedSetId(id); setShotIndex(0); };
   const activeSetId = sets.some((set) => set.id === selectedSetId)
     ? selectedSetId
     : (sets[0]?.id ?? null);
+  const activeSetIdRef = useRef(activeSetId);
+  useLayoutEffect(() => { activeSetIdRef.current = activeSetId; }, [activeSetId]);
 
   const loadShots = useCallback((setId: string, afterWrite = false) => {
+    if (!activeRef.current) return Promise.resolve();
     const requests = shotRequests.current;
     const pending = requests.get(setId);
     if (pending && !afterWrite) return pending.promise;
     pending?.controller.abort();
     const controller = new AbortController();
+    const { publishShots } = previewPublishers.current;
     const promise = (async () => {
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
         const response = await fetch(`/api/shot-sets/${encodeURIComponent(setId)}`, { signal });
         const data = (await response.json()) as ShotSetDetail & { error?: string };
         if (!response.ok) throw new Error(data.error || '分镜组读取失败');
-        if (!controller.signal.aborted) setShotReads((reads) => new Map(reads).set(setId, {
-          detail: { status: data.status, shots: data.shots || [], sceneRefName: data.sceneRefName, sceneRefImageUrl: data.sceneRefImageUrl },
-        }));
+        if (controller.signal.aborted) return;
+        const detail = { status: data.status, shots: data.shots || [], sceneRefName: data.sceneRefName, sceneRefImageUrl: data.sceneRefImageUrl };
+        setShotReads((reads) => new Map(reads).set(setId, { detail }));
+        if (setId === activeSetIdRef.current) publishShots({ setId, detail: shotSetPreview(detail) });
       } catch (cause) {
         if (!controller.signal.aborted) setShotReads((reads) => new Map(reads).set(setId, {
           ...reads.get(setId), error: cause instanceof Error && cause.name === 'TimeoutError' ? '读取超时，请重试。'
@@ -286,15 +359,8 @@ export default function ShotSetStep({
 
   // 每组独立保留上次读取结果。切换和轮询共用读取，旧组回包只能更新自己的分镜。
   useEffect(() => {
-    if (activeSetId) void loadShots(activeSetId);
-  }, [activeSetId, loadShots]);
-  useEffect(() => {
-    const requests = shotRequests.current;
-    return () => {
-      for (const request of requests.values()) request.controller.abort();
-      requests.clear();
-    };
-  }, []);
+    if (active && activeSetId) void loadShots(activeSetId);
+  }, [active, activeSetId, loadShots]);
 
   const currentRead = activeSetId ? shotReads.get(activeSetId) : undefined;
   const currentDetail = currentRead?.detail;
@@ -306,19 +372,19 @@ export default function ShotSetStep({
   );
   const lastJobsFingerprint = useRef(jobsFingerprint);
   useEffect(() => {
-    if (lastJobsFingerprint.current === jobsFingerprint) return;
+    if (!active || lastJobsFingerprint.current === jobsFingerprint) return;
     lastJobsFingerprint.current = jobsFingerprint;
     void loadSets();
     if (activeSetId) void loadShots(activeSetId);
-  }, [jobsFingerprint, activeSetId, loadSets, loadShots]);
+  }, [active, jobsFingerprint, activeSetId, loadSets, loadShots]);
 
   // 生成中的分镜自动轮询，直到全部出结果。
-  const hasActiveShot = (currentDetail?.shots || []).some((shot) => ['pending', 'running', 'retrying', 'needs_check'].includes(shot.jobStatus || ''));
+  const hasActiveShot = (currentDetail?.shots || []).some((shot) => ['pending', 'running', 'retrying', 'deferred', 'needs_check'].includes(shot.jobStatus || ''));
   useEffect(() => {
-    if (!activeSetId || !hasActiveShot) return;
+    if (!active || !activeSetId || !hasActiveShot) return;
     const timer = window.setInterval(() => { void loadShots(activeSetId); void loadSets(); }, 2500);
     return () => window.clearInterval(timer);
-  }, [activeSetId, hasActiveShot, loadShots, loadSets]);
+  }, [active, activeSetId, hasActiveShot, loadShots, loadSets]);
 
   const shots = currentDetail?.shots || [];
   const activeSet = sets.find((set) => set.id === activeSetId) ?? null;
@@ -371,16 +437,17 @@ export default function ShotSetStep({
   // 切分镜时按「这一张的提示词/供应商」重置重做表单，同一个分镜不覆盖用户输入。
   const redoKey = currentShot ? `${currentShot.id}:${currentShot.latestJobId || ''}` : '';
   useEffect(() => {
-    if (!redoKey || redoInitKeyRef.current === redoKey) return;
+    if (!redoKey || currentRead?.preview || redoInitKeyRef.current === redoKey) return;
     redoInitKeyRef.current = redoKey;
     setRedoPrompt(currentShot?.jobPrompt || '');
     setRedoProviderId(currentShot?.providerId || '');
     setRedoReferenceIds(null);
     setReferencePickerOpen(false);
-  }, [redoKey, currentShot]);
+  }, [redoKey, currentShot, currentRead?.preview]);
 
   // 左右键切分镜、不翻页。
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -394,7 +461,7 @@ export default function ShotSetStep({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [shots.length]);
+  }, [active, shots.length]);
 
   /** 切历史版本：服务端记住选中，刷新后仍以服务端选用为准；失败不假装切换。 */
   const selectVersion = async (imageAssetId: string) => {
@@ -644,7 +711,7 @@ export default function ShotSetStep({
                     {shotSourceImages.map((asset) => (
                       <div key={asset.id} className={s.onboardingAssetTile}>
                         {asset.imageUrl
-                          ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
+                          ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
                           : <span className={s.pickEmpty}><Icon name="image" size={14} /></span>}
                         <button
                           type="button"
@@ -710,6 +777,8 @@ export default function ShotSetStep({
             </div>
           ) : (
             <InlineCreateShotSet
+              active={active}
+              team={team}
               projectId={projectId}
               assets={shotSourceImages}
               sceneReferences={sceneReferenceItems}
@@ -757,7 +826,7 @@ export default function ShotSetStep({
           {activeSet?.sceneReferenceId ? (
             <div className={s.referenceCard}>
               {currentDetail?.sceneRefImageUrl
-                ? <HoverZoomImage src={currentDetail.sceneRefImageUrl} alt={currentDetail.sceneRefName || '参考场景'} className={s.referenceThumb} />
+                ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(currentDetail.sceneRefImageUrl) : currentDetail.sceneRefImageUrl} zoomSrc={currentDetail.sceneRefImageUrl} alt={currentDetail.sceneRefName || '参考场景'} className={s.referenceThumb} />
                 : <span className={s.itemThumb}><Icon name="image" size={15} /></span>}
               <div>
                 <b>{currentDetail?.sceneRefName || '场景参考图'}</b>
@@ -828,11 +897,11 @@ export default function ShotSetStep({
                   >
                     <span className={s.pairImgs}>
                       <span className={s.pairBox}>
-                        {shot.sourceImageUrl ? <img src={shot.sourceImageUrl} alt={`分镜 ${shot.indexNum} 原图`} loading="lazy" /> : null}
+                        {shot.sourceImageUrl ? <img src={team ? toPreviewThumbnailUrl(shot.sourceImageUrl) : shot.sourceImageUrl} alt={`分镜 ${shot.indexNum} 原图`} loading="lazy" /> : null}
                       </span>
                       <span className={s.pairBox}>
                         {url
-                          ? <img src={url} alt={`分镜 ${shot.indexNum} 结果`} loading="lazy" />
+                          ? <img src={team ? toPreviewThumbnailUrl(url) : url} alt={`分镜 ${shot.indexNum} 结果`} loading="lazy" />
                           : <span className={`${s.placeholder} ${state === 'failed' ? s.placeholderFail : ''}`}>
                               {state === 'empty'
                                 ? <><Icon name="image" size={22} /><span>未生成</span></>
@@ -865,7 +934,7 @@ export default function ShotSetStep({
                 <figure className={s.figure}>
                   <div className={s.frameBox}>
                     {currentShot.sourceImageUrl
-                      ? <ImagePreview src={currentShot.sourceImageUrl} alt="原图" />
+                      ? <ImagePreview active={active} src={currentShot.sourceImageUrl} alt="原图" />
                       : <span className={s.placeholder}><Icon name="image" size={22} /><span>原图不可用</span></span>}
                   </div>
                   <figcaption className={s.caption}>
@@ -877,7 +946,7 @@ export default function ShotSetStep({
                   <div className={s.frameBox}>
                     {resultUrl ? (
                       <>
-                        <ImagePreview src={resultUrl} alt="结果" />
+                        <ImagePreview active={active} src={resultUrl} alt="结果" />
                         {currentShot.indexNum === 1 ? <span className={s.refBadge} title="这张产品全景图将用于视频开头">开场：产品全景图</span> : null}
                       </>
                     ) : (
@@ -972,7 +1041,7 @@ export default function ShotSetStep({
                       onClick={() => setShotIndex(index)}
                     >
                       {url
-                        ? <HoverZoomImage src={url} alt={`分镜 ${shot.indexNum}`} className={s.thumbImage} />
+                        ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(url) : url} zoomSrc={url} alt={`分镜 ${shot.indexNum}`} className={s.thumbImage} />
                         : <span className={s.thumbBox} />}
                       <figcaption>
                         <b>{shot.indexNum}</b>
@@ -1069,7 +1138,7 @@ export default function ShotSetStep({
               <div className={s.settingsBody}>
                 <div className={s.contextRow}>
                   <figure>
-                    {currentShot.sourceImageUrl ? <HoverZoomImage src={currentShot.sourceImageUrl} alt="图1 底图" className={s.contextImage} /> : null}
+                    {currentShot.sourceImageUrl ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(currentShot.sourceImageUrl) : currentShot.sourceImageUrl} zoomSrc={currentShot.sourceImageUrl} alt="图1 底图" className={s.contextImage} /> : null}
                     <figcaption>图1 底图</figcaption>
                   </figure>
                   {selectedReferenceIds.map((id, index) => {
@@ -1077,7 +1146,7 @@ export default function ShotSetStep({
                     const label = `图${index + 2} ${reference?.label || '参考图'}`;
                     return <figure key={id}>
                       {reference?.imageUrl
-                        ? <HoverZoomImage src={reference.imageUrl} alt={label} className={s.contextImage} />
+                        ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(reference.imageUrl) : reference.imageUrl} zoomSrc={reference.imageUrl} alt={label} className={s.contextImage} />
                         : <span className={s.contextImageEmpty}>暂无预览</span>}
                       <figcaption title={label}>{label}</figcaption>
                     </figure>;
@@ -1134,7 +1203,7 @@ export default function ShotSetStep({
       )}
 
       {referencePickerOpen && currentShot ? (
-        <Dialog open title="选择本张参考图" description="可多选，再点一次取消；关闭后保留选择，重新生成时生效。" onClose={() => setReferencePickerOpen(false)}
+        <Dialog open={active} title="选择本张参考图" description="可多选，再点一次取消；关闭后保留选择，重新生成时生效。" onClose={() => setReferencePickerOpen(false)}
           footer={<>
             <button type="button" className="cap" onClick={() => setRedoReferenceIds([])}>清空参考图</button>
             <button type="button" className="cap" onClick={() => setRedoReferenceIds(null)}>恢复原任务参考图</button>
@@ -1146,7 +1215,7 @@ export default function ShotSetStep({
               return <div key={candidate.id} className={s.pickWrap}>
                 <button type="button" className={s.pick} aria-label={candidate.label} aria-pressed={index >= 0}
                   onClick={() => setRedoReferenceIds(togglePickedId(selectedReferenceIds, candidate.id, referenceCandidates.length))}>
-                  {candidate.imageUrl ? <img src={candidate.imageUrl} alt={candidate.label} /> : <span className={s.pickEmpty}>暂无预览</span>}
+                  {candidate.imageUrl ? <img src={team ? toPreviewThumbnailUrl(candidate.imageUrl) : candidate.imageUrl} alt={candidate.label} /> : <span className={s.pickEmpty}>暂无预览</span>}
                   {index >= 0 ? <span className={s.pickNumber}>{`图${index + 2}`}</span> : null}
                 </button>
                 <p className={s.note}>{candidate.label}</p>
@@ -1159,6 +1228,8 @@ export default function ShotSetStep({
 
       {createOpen ? (
         <CreateShotSetDialog
+          active={active}
+          team={team}
           projectId={projectId}
           assets={shotSourceImages}
           sceneReferences={sceneReferenceItems}
@@ -1172,7 +1243,7 @@ export default function ShotSetStep({
       ) : null}
 
       <Dialog
-        open={Boolean(deleteTarget)}
+        open={active && Boolean(deleteTarget)}
         title="删除这个分镜组？"
         description="分镜、结果版本和它们对应的任务关联会一起删掉，删除后不能恢复。"
         onClose={() => { if (!deleting) setDeleteTarget(null); }}
@@ -1258,6 +1329,8 @@ async function createShotSetBatch({
  * 悬停「设为开场」把任意一张移到第一位；场景参考图支持多选一键建多组。
  */
 function CreateShotSetDialog({
+  active,
+  team,
   projectId,
   assets,
   sceneReferences,
@@ -1268,6 +1341,8 @@ function CreateShotSetDialog({
   onDeleteAsset,
   onCreated,
 }: {
+  active: boolean;
+  team: boolean;
   projectId: string;
   assets: WorkbenchImage[];
   sceneReferences: ImagePickerItem[];
@@ -1333,7 +1408,7 @@ function CreateShotSetDialog({
 
   return (
     <Dialog
-      open
+      open={active}
       title="新建分镜组"
       description={`按点选顺序排镜头；第 1 张是开场图，对应视频优先用于单条混剪和批量生产的开头（最多 ${MAX_SHOTS_PER_SET} 张）。`}
       width="wide"
@@ -1409,7 +1484,7 @@ function CreateShotSetDialog({
                     onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
                   >
                     {asset.imageUrl
-                      ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
                       : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
                     {selected ? <span className={s.pickNumber}>{index + 1}</span> : null}
                     {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}
@@ -1457,6 +1532,7 @@ function CreateShotSetDialog({
               ) : null}
             </div>
             <ImagePickerGrid
+              team={team}
               items={sceneReferences}
               selectedIds={selectedSceneRefIds}
               onSelect={(id) => setSceneRefSelections(toggleSceneReferenceId(selectedSceneRefIds, id))}
@@ -1484,6 +1560,8 @@ function CreateShotSetDialog({
  * 直接在中间栏按顺序点选图片、设开场图，并支持多选场景参考图一键建多组。
  */
 function InlineCreateShotSet({
+  active,
+  team,
   projectId,
   assets,
   sceneReferences,
@@ -1492,6 +1570,8 @@ function InlineCreateShotSet({
   onDeleteAsset,
   onCreated,
 }: {
+  active: boolean;
+  team: boolean;
   projectId: string;
   assets: WorkbenchImage[];
   sceneReferences: ImagePickerItem[];
@@ -1592,7 +1672,7 @@ function InlineCreateShotSet({
                     onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
                   >
                     {asset.imageUrl
-                      ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
                       : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
                     {selected ? <span className={`${s.pickNumber} tnum`}>{index + 1}</span> : null}
                     {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}
@@ -1652,6 +1732,7 @@ function InlineCreateShotSet({
                 ) : null}
               </div>
               <ImagePickerGrid
+                team={team}
                 items={sceneReferences}
                 selectedIds={selectedSceneRefIds}
                 onSelect={(id) => setSceneRefSelections(toggleSceneReferenceId(selectedSceneRefIds, id))}

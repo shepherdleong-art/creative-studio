@@ -34,6 +34,7 @@ interface VideoJob {
 }
 
 interface Props {
+  active?: boolean;
   videoJobs: VideoJob[];
   onPreview: (jobId: string) => void;
   /**
@@ -67,7 +68,7 @@ function videoWaitDescription(message?: string): string {
     .filter(Boolean).join('；') || '等待运行条件';
 }
 
-export default function VideoGenerationResults({ videoJobs, onPreview, onSelect, onRetry, onResumePoll, onCancel, onReject, onUnreject, activePreviewJobId }: Props) {
+export default function VideoGenerationResults({ active = true, videoJobs, onPreview, onSelect, onRetry, onResumePoll, onCancel, onReject, onUnreject, activePreviewJobId }: Props) {
   const [showRejected, setShowRejected] = useState(false);
   const [rejectingJobId, setRejectingJobId] = useState<string | null>(null);
   const [rejectReasonDraft, setRejectReasonDraft] = useState('');
@@ -357,7 +358,7 @@ export default function VideoGenerationResults({ videoJobs, onPreview, onSelect,
           </div>
         );
       })}
-      {errorDetail && createPortal(
+      {active && errorDetail && createPortal(
         <Dialog open title="视频任务报错详情" onClose={closeErrorDetail}>
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-ink">{errorDetail}</p>
         </Dialog>,

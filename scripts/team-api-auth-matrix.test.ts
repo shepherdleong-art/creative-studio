@@ -303,6 +303,65 @@ try {
   const adminProject = await projectItemRoute.GET(get('https://studio.example.test/api/projects/project-b', admin.cookie), params('project-b'));
   assert.equal(adminProject.status, 200);
 
+  const bundleUrl = (id: string) => `https://studio.example.test/api/projects/${id}?include=workbench`;
+  assert.equal((await projectItemRoute.GET(get(bundleUrl('project-b'), userA.cookie), params('project-b'))).status, 403);
+  assert.equal((await projectItemRoute.GET(get(bundleUrl('missing'), userA.cookie), params('missing'))).status, 404);
+  db.prepare(`INSERT INTO projects (id, name, providerId, model, prompt)
+    SELECT 'bundle-removed', 'bundle-removed', providerId, model, prompt FROM projects WHERE id = 'project-a'`).run();
+  registerRootScope(db, { resourceType: 'project', resourceId: 'bundle-removed', ownerUserId: userA.principal.userId });
+  db.prepare("UPDATE team_resource_scopes SET deletedAt = '2026-10-05' WHERE resourceType = 'project' AND resourceId = 'bundle-removed'").run();
+  assert.equal((await projectItemRoute.GET(get(bundleUrl('bundle-removed'), userA.cookie), params('bundle-removed'))).status, 404);
+  assert.equal((await projectItemRoute.GET(get(bundleUrl('bundle-removed'), admin.cookie), params('bundle-removed'))).status, 404);
+  for (const projectId of ['project-a', 'project-b']) {
+    const imageId = `bundle-image-${projectId}`;
+    db.prepare("INSERT INTO image_assets (id, projectId, role, filename, path) VALUES (?, ?, 'output', 'scene.png', ?)").run(
+      imageId, projectId, path.join(fixtureRoot, 'storage', `${imageId}.png`),
+    );
+    registerInheritedScope(db, { resourceType: 'image', resourceId: imageId, parent: { resourceType: 'project', resourceId: projectId } });
+    for (const [name, status, createdAt] of [
+      ['earlier-active', 'active', '2026-10-01'],
+      ['visible-history', 'archived', '2026-10-02'],
+      ['latest-active', 'active', '2026-10-03'],
+      ['deleted-reference', 'active', '2026-10-04'],
+    ]) {
+      const id = `${projectId}-${name}`;
+      db.prepare('INSERT INTO scene_references (id, projectId, imageAssetId, name, status, createdAt) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(id, projectId, imageId, name, status, createdAt);
+      registerInheritedScope(db, { resourceType: 'scene_reference', resourceId: id, parent: { resourceType: 'project', resourceId: projectId } });
+      if (name === 'deleted-reference') {
+        db.prepare("UPDATE team_resource_scopes SET deletedAt = '2026-10-05' WHERE resourceType = 'scene_reference' AND resourceId = ?").run(id);
+      }
+    }
+  }
+  const referenceRoute = await import('../app/api/projects/[id]/scene-references/route.ts');
+  const progressRoute = await import('../app/api/projects/[id]/workbench-progress/route.ts');
+  const bundleResponse = await projectItemRoute.GET(get(bundleUrl('project-a'), userA.cookie), params('project-a'));
+  assert.equal(bundleResponse.status, 200);
+  const bundle = await bundleResponse.json();
+  const references = await (await referenceRoute.GET(get('https://studio.example.test/api/projects/project-a/scene-references', userA.cookie), params('project-a'))).json();
+  assert.deepEqual(references.map((row: { id: string }) => row.id), [
+    'project-a-latest-active', 'project-a-visible-history', 'project-a-earlier-active',
+  ]);
+  assert.deepEqual(bundle.sceneReferences, [references[0], references[2]]);
+  assert.deepEqual(bundle.workbenchProgress, await (await progressRoute.GET(get('https://studio.example.test/api/projects/project-a/workbench-progress', userA.cookie), params('project-a'))).json());
+  const refId = 'project-a-latest-active';
+  const referenceItemRoute = await import('../app/api/scene-references/[id]/route.ts');
+  const archiveReference = new Request(write(`https://studio.example.test/api/scene-references/${refId}`, userA.cookie, {
+    status: 'archived',
+  }), { method: 'PATCH' });
+  assert.equal((await referenceItemRoute.PATCH(archiveReference, params(refId))).status, 200);
+  const updatedBundle = await (await projectItemRoute.GET(get(bundleUrl('project-a'), userA.cookie), params('project-a'))).json();
+  assert.deepEqual(updatedBundle.sceneReferences, [references[2]]);
+  const updatedReferences = await (await referenceRoute.GET(get('https://studio.example.test/api/projects/project-a/scene-references', userA.cookie), params('project-a'))).json();
+  assert.deepEqual(updatedReferences[0], { ...references[0], status: 'archived' });
+  assert.equal(updatedBundle.workbenchProgress.sceneRefs, bundle.workbenchProgress.sceneRefs - 1);
+  const canceled = new AbortController();
+  db.prepare("UPDATE projects SET lastOpenedAt = '2026-01-01' WHERE id = 'project-a'").run();
+  const canceledRead = projectItemRoute.GET(new Request(bundleUrl('project-a'), { signal: canceled.signal, headers: { Cookie: userA.cookie } }), params('project-a'));
+  canceled.abort();
+  assert.equal((await canceledRead).status, 499);
+  assert.equal(db.prepare("SELECT lastOpenedAt FROM projects WHERE id = 'project-a'").pluck().get(), '2026-01-01');
+
   const canvasesA = await canvasRoute.GET(get('https://studio.example.test/api/canvas', userA.cookie));
   assert.equal(canvasesA.status, 200);
   const employeeList = (await canvasesA.json()).canvases as Array<{ id: string; ownerDisplayName?: string }>;

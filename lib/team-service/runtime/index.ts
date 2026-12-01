@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { dataRoot } from '../../data-root.ts';
 import { getDb } from '../../db.ts';
 import '../../media-core/adapters/volc-asr.ts';
@@ -16,6 +17,11 @@ import { createFinalEditExecutionLifecycle } from '../../final-edit/lifecycle.ts
 import { createBatchProductionLifecycle } from '../../batch-production/bootstrap.ts';
 import { createScriptStudioExecutionLifecycle } from '../../script-studio/bootstrap.ts';
 import { createFilmCoverGenerationLifecycle } from '../../one-click-film/cover-generation-worker.ts';
+import { backfillLegacyUsage, bindUsageInstanceOwner, recoverInterruptedUsageCalls } from '../../usage-ledger.ts';
+import { hasTeamRestoreHold } from '../maintenance/hold.ts';
+import { startConsoleRuntimeHealth, stopConsoleRuntimeHealth } from './console-health.ts';
+import { startTeamUsageSweep, stopTeamUsageSweep } from './usage-sweep.ts';
+import { seedProviders } from '../../seed.ts';
 import {
   getTeamRuntimeState,
   initializeTeamRuntimeState,
@@ -48,6 +54,7 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
       instanceId: process.env.CREATIVE_STUDIO_INSTANCE_ID || randomUUID(),
     });
     initializeTeamRuntimeState(owner);
+    bindUsageInstanceOwner(owner.instanceId);
     try {
       const db = getDb();
       execution = createTeamExecutionRuntime({ config, db });
@@ -74,6 +81,30 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
         },
       });
       await bootstrap.ensureSchemaReady();
+      owner.assertActive();
+      if (!draining && !hasTeamRestoreHold(config.dataRoot)) {
+        try {
+          seedProviders();
+        } catch {
+          // Provider presets may be refreshed through settings. Keep existing
+          // projects readable even if a preset cannot be saved at startup.
+          console.warn('[team-service] 图片模型预设初始化未完成');
+        }
+        // This is the only team entry that can identify abandoned calls. No worker
+        // has recovered or started yet, and the data root is exclusively owned.
+        for (const delay of [0, 40, 120]) {
+          if (delay) await wait(delay);
+          owner.assertActive();
+          if (draining) throw new Error('团队服务正在停机，停止用量恢复');
+          const recovery = recoverInterruptedUsageCalls(db, owner.instanceId);
+          if (recovery.ok || recovery.reason === 'schema_unavailable') break;
+          if (delay === 120) throw Object.assign(new Error('上次实例的用量恢复写入失败'), { code: 'usage_recovery_write_failed' });
+        }
+        const legacy = backfillLegacyUsage(db);
+        if (legacy.reason === 'write_failed') {
+          console.warn('[team-service] 历史用量补录未完成，已入账用量仍可读取');
+        }
+      }
       await bootstrap.registerRecovery();
       await bootstrap.recover();
       setExecutionModuleRuntime({
@@ -82,6 +113,10 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
         fence: owner.fence,
       });
       await bootstrap.start();
+      if (!draining && getTeamRuntimeState().ready) {
+        startTeamUsageSweep(db);
+        startConsoleRuntimeHealth();
+      }
     } catch (error) {
       clearExecutionModuleRuntime();
       execution?.closeNewWork();
@@ -98,6 +133,7 @@ export async function drainTeamRuntime(timeoutMs: number): Promise<number> {
   if (process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE !== 'server') return 0;
   draining = true;
   setTeamRuntimePhase('draining', { ready: false, maintenance: true });
+  await Promise.all([stopTeamUsageSweep(), stopConsoleRuntimeHealth()]);
   if (starting) await starting.catch(() => getTeamRuntimeState());
   if (!bootstrap) {
     setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
@@ -116,13 +152,17 @@ export async function drainTeamRuntime(timeoutMs: number): Promise<number> {
 
 export function releaseTeamRuntimeOwner(): void {
   draining = true;
+  const server = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server';
+  if (server) {
+    void stopTeamUsageSweep();
+    void stopConsoleRuntimeHealth();
+  }
   clearExecutionModuleRuntime();
   execution?.closeNewWork();
   execution = null;
   setLegacyMediaExecutionRuntime(null);
+  if (owner) bindUsageInstanceOwner();
   owner?.release();
   owner = null;
-  if (process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server') {
-    setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
-  }
+  if (server) setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
 }

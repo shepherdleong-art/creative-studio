@@ -27,6 +27,7 @@ export function humanizeBatchWarning(warning: string): string {
 }
 
 export interface BatchStepReviewProps {
+  active?: boolean;
   workspace: BatchWorkspaceView;
   cardFilter: CardFilter;
   onCardFilterChange: (filter: CardFilter) => void;
@@ -58,6 +59,7 @@ export default function BatchStepReview(props: BatchStepReviewProps) {
   return (
     <div className="flex w-full min-h-0 flex-1" data-testid="batch-unified-review-screen">
       <BatchUnifiedReviewWorkspace
+        active={props.active}
         key={props.selectedBatchId}
         projectId={props.projectId}
         batchId={props.selectedBatchId}

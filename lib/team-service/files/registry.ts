@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { assertNoStorageSymlink } from '../../media-core/storage-path.ts';
+import { schedulePreviewThumbnailWarmup } from '../../media-core/image-thumbnail.ts';
 import {
   fileIdentityJson,
   fileIdentityMatches,
@@ -188,5 +189,28 @@ export function registerReadyTeamFile(
     }
   });
   publish.immediate();
-  return readFile(db, id)!;
+  const file = readFile(db, id)!;
+  schedulePublishedTeamImagePreview(db, input.storageRoot, file);
+  return file;
+}
+
+export function schedulePublishedTeamImagePreview(db: Database.Database, storageRoot: string, file: TeamFileRecord): void {
+  if (process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE?.trim() !== 'server'
+    || !['image/png', 'image/jpeg', 'image/webp'].includes(file.mimeType)) return;
+  // Registry publication can be a savepoint inside the business transaction.
+  // Check the committed row after the caller's synchronous transaction has exited.
+  setImmediate(() => {
+    if (!db.open || db.inTransaction) return;
+    let published: TeamFileRecord | undefined;
+    try {
+      published = readFile(db, file.id);
+    } catch {
+      return;
+    }
+    if (published?.state === 'ready' && published.sha256 === file.sha256) {
+      schedulePreviewThumbnailWarmup({
+        storageRoot, absolutePath: path.join(storageRoot, published.relativePath), fingerprint: published.sha256,
+      });
+    }
+  });
 }

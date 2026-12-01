@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 
 /** 首尾内容见证每端最多参与哈希的字节数。 */
 export const FILE_IDENTITY_WITNESS_BYTES = 64 * 1024;
@@ -53,6 +54,29 @@ function buildWitness(head: Buffer, headBytes: number, tail: Buffer, tailBytes: 
     head: createHash('sha256').update(head.subarray(0, headBytes)).digest('hex'),
     tail: createHash('sha256').update(tail.subarray(0, tailBytes)).digest('hex'),
   };
+}
+
+export function fileContentWitness(bytes: Buffer): FileIdentityWitness {
+  const count = Math.min(bytes.length, FILE_IDENTITY_WITNESS_BYTES);
+  return buildWitness(bytes, count, bytes.subarray(bytes.length - count), count);
+}
+
+/** Read bounded ranges from the same open file used for authorization verification. */
+export async function readFileHandleWitness(handle: FileHandle, size: number): Promise<FileIdentityWitness> {
+  const count = Math.min(size, FILE_IDENTITY_WITNESS_BYTES);
+  const readRange = async (position: number) => {
+    const buffer = Buffer.allocUnsafe(count);
+    let offset = 0;
+    while (offset < count) {
+      const { bytesRead } = await handle.read(buffer, offset, count - offset, position + offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return { buffer, offset };
+  };
+  const head = await readRange(0);
+  const tail = count === size ? head : await readRange(size - count);
+  return buildWitness(head.buffer, head.offset, tail.buffer, tail.offset);
 }
 
 /**

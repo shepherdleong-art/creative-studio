@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useId, useSyncExternalStore } from 'react';
-import { usePathname } from 'next/navigation';
+import { useTeamPathname } from './TeamViewContext';
 import { PageToolbar as SharedPageToolbar } from '@/components/ui/Appearance';
 import { workspacePageTitle, type WorkspaceRole } from '@/lib/workspace-navigation';
 import {
@@ -26,9 +26,11 @@ const FULL_BLEED = [/^\/canvas\/[^/]+$/, /^\/projects\/(?!new$)[^/]+$/];
  * 见 `page-toolbar-claim.ts`，所以过渡期不会出现「两条工具栏」。
  */
 export default function WorkspacePageHeader({ role }: { role: WorkspaceRole }) {
-  const pathname = usePathname();
+  const pathname = useTeamPathname();
   const claimed = useSyncExternalStore(subscribePageToolbarClaim, readPageToolbarClaimed, readPageToolbarClaimedOnServer);
   if (claimed) return null;
+  // Both versions of the team home render their own toolbar on the server.
+  if (pathname === '/') return null;
   if (FULL_BLEED.some((pattern) => pattern.test(pathname))) return null;
   const title = workspacePageTitle(pathname, role);
   if (!title) return null;

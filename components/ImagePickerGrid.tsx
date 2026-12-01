@@ -1,5 +1,7 @@
 'use client';
 
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
 import { useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 
@@ -13,13 +15,14 @@ export interface ImagePickerItem {
 
 interface Props {
   items: ImagePickerItem[];
+  team?: boolean;
   selectedId?: string;
   selectedIds?: string[];
   onSelect: (id: string) => void;
   emptyText: string;
 }
 
-export default function ImagePickerGrid({ items, selectedId, selectedIds, onSelect, emptyText }: Props) {
+export default function ImagePickerGrid({ items, team = false, selectedId, selectedIds, onSelect, emptyText }: Props) {
   const [preview, setPreview] = useState<{ item: ImagePickerItem; x: number; y: number } | null>(null);
   const multiSelect = Array.isArray(selectedIds);
 
@@ -54,7 +57,7 @@ export default function ImagePickerGrid({ items, selectedId, selectedIds, onSele
             >
               <div className="relative aspect-square bg-surface-subtle">
                 {item.imageUrl ? (
-                  <img src={item.imageUrl} alt={item.label} className="w-full h-full object-cover" />
+                  <img src={team ? toPreviewThumbnailUrl(item.imageUrl) : item.imageUrl} alt={item.label} className="w-full h-full object-cover" />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center text-xs text-ink-tertiary">
                     无预览

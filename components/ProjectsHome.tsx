@@ -1,39 +1,20 @@
 'use client';
 
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
 import type { WorkbenchTabId } from '@/lib/project-progress';
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { TeamViewLink as Link, useTeamNavigate, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { ToastViewport, useToast } from '@/components/ui/Toast';
 import { teamError } from '@/components/team/client';
 import { Icon } from '@/components/ui/Icon';
 import { WORKSPACE_PROJECT_CREATE_ENTRIES } from '@/lib/workspace-navigation';
-
-interface Project {
-  id: string;
-  name: string;
-  workflowType?: string;
-  createdAt: string;
-  lastOpenedAt?: string | null;
-  providerId: string;
-  model: string;
-  status: string;
-  totalJobs: number;
-  completedJobs: number;
-  failedJobs: number;
-  totalCost: number;
-  // 全口径总成本（微元）：来自 usage ledger，无 ledger 记录时回退图片任务估算
-  totalUsageCostMicros: number;
-  thumbnailImageUrl?: string;
-}
-
-interface ProviderStatus {
-  total: number;
-  configured: number;
-}
+import { projectListItem, type ProjectListItem as Project } from '@/lib/project-list-item';
+import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
+import { summarizeImageModels, type ImageModelSummary } from '@/lib/image-model-summary';
 
 const STATUS_LABELS: Record<string, string> = {
   draft: '草稿',
@@ -133,19 +114,37 @@ export default function ProjectsHome({
   team = false,
   canManageProviders = true,
   resumeTabs,
+  initialProjects,
+  initialProviderStatus,
+  revalidate = false,
 }: {
   team?: boolean;
   canManageProviders?: boolean;
   resumeTabs?: Partial<Record<string, WorkbenchTabId>>;
+  initialProjects?: Project[];
+  initialProviderStatus?: ImageModelSummary;
+  revalidate?: boolean;
 }) {
   const projectHref = (id: string) => {
     const tab = resumeTabs?.[id];
     return tab ? `/projects/${id}?tab=${tab}` : `/projects/${id}`;
   };
-  const router = useRouter();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [providerStatus, setProviderStatus] = useState<ProviderStatus>({ total: 0, configured: 0 });
-  const [loading, setLoading] = useState(true);
+  const navigate = useTeamNavigate();
+  const store = useTeamViewCache();
+  const cache = team ? store : undefined;
+  const [projectData, setProjects] = useState(initialProjects ?? []);
+  const sharedProjects = cache?.peek<Project[]>('projects') ?? projectData;
+  const projects = cache ? sharedProjects.filter((project) => !cache.isRemoved(project.id)) : sharedProjects;
+
+  const [providerData, setProviderStatus] = useState(initialProviderStatus ?? { total: 0, configured: 0 });
+  const modelVersion = cache?.modelVersion();
+  const businessVersion = cache?.mutationVersion() ?? 0;
+  const providerStatus = cache?.peek<ImageModelSummary>('model-summary') ?? providerData;
+  const initialBusinessVersion = useRef(businessVersion);
+  const fallbackRequestedAt = useRef<number | null>(null);
+  const initialModelVersion = useRef(modelVersion);
+  const [loading, setLoading] = useState(initialProjects === undefined);
+  const [loadError, setLoadError] = useState('');
   const viewMode = useSyncExternalStore(subscribeViewMode, readViewMode, readViewModeOnServer);
   const [query, setQuery] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('lastOpenedAt');
@@ -154,27 +153,39 @@ export default function ProjectsHome({
   const [deleting, setDeleting] = useState(false);
   const { notify, toasts, dismiss } = useToast();
 
-  const loadProjects = () => {
-    fetch('/api/projects')
-      .then((r) => r.json())
-      .then(setProjects)
-      .catch(console.error)
-      .finally(() => setLoading(false));
-  };
+  const loadProjects = useCallback(() => {
+    const read = cache?.beginRead('projects');
+    const canCommit = () => !read || cache?.accepts(read);
+    fetch('/api/projects', { signal: read?.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error(await teamError(response, '项目列表读取失败'));
+        const projects = (await response.json() as Project[]).map(projectListItem);
+        if (!canCommit()) return;
+        if (read && !cache?.write(read, projects)) return;
+        setProjects(projects);
+        setLoadError('');
+      })
+      .catch(() => { if (canCommit()) setLoadError('项目列表读取失败，请重试。'); })
+      .finally(() => { if (canCommit()) setLoading(false); });
+  }, [cache]);
 
   useEffect(() => {
-    loadProjects();
-    fetch('/api/team/models?kind=image')
-      .then((r) => r.json())
-      .then((data: Array<{ hasApiKey: boolean; enabled: number }>) => {
-        const enabled = data.filter((p) => p.enabled);
-        setProviderStatus({
-          total: enabled.length,
-          configured: enabled.filter((p) => p.hasApiKey).length,
-        });
-      })
+    if (fallbackRequestedAt.current === businessVersion) return;
+    if (initialProjects === undefined || revalidate || initialBusinessVersion.current !== businessVersion) {
+      fallbackRequestedAt.current = businessVersion;
+      loadProjects();
+    }
+  }, [businessVersion, initialProjects, loadProjects, revalidate]);
+
+  useEffect(() => {
+    if (cache?.peek('model-summary') || (initialProviderStatus !== undefined
+      && initialModelVersion.current === modelVersion)) return;
+    let active = true;
+    void readWorkbenchImageModels(cache)
+      .then((models) => { if (active) setProviderStatus(summarizeImageModels(models)); })
       .catch(() => {});
-  }, []);
+    return () => { active = false; };
+  }, [cache, initialProviderStatus, modelVersion]);
 
   const closeDeleteDialog = useCallback(() => {
     if (!deleting) setDeleteTarget(null);
@@ -239,7 +250,7 @@ export default function ProjectsHome({
   };
 
   const hasProjects = projects.length > 0;
-  const isFirstUse = !team && !loading && !hasProjects && providerStatus.configured === 0;
+  const isFirstUse = !team && !loading && !loadError && !hasProjects && providerStatus.configured === 0;
   const noMatches = hasProjects && filteredProjects.length === 0;
 
   const steps = [
@@ -388,7 +399,11 @@ export default function ProjectsHome({
           </div>
         )}
 
-        {loading ? (
+        {loadError ? (
+          <div role="alert" className="py-10 text-center text-fail">
+            {loadError} <button type="button" className="link-accent" onClick={loadProjects}>重试</button>
+          </div>
+        ) : loading ? (
           <div className="py-10 text-center text-ink-tertiary">
             <div className="mx-auto mb-2 h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
             加载中…
@@ -431,14 +446,14 @@ export default function ProjectsHome({
                   {tableProjects.map((p) => (
                     <tr
                       key={p.id}
-                      onClick={() => router.push(projectHref(p.id))}
+                      onClick={() => navigate(projectHref(p.id))}
                       className="cursor-pointer border-b border-hairline-soft transition-colors last:border-b-0 hover:bg-surface-subtle"
                     >
                       <td className="max-w-[22rem] px-4 py-2.5">
                         <div className="flex items-center gap-2.5">
                           <div className="grid h-8 w-8 shrink-0 place-items-center overflow-hidden rounded-lg bg-surface-subtle text-ink-tertiary">
                             {p.thumbnailImageUrl ? (
-                              <img src={p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                              <img src={team ? toPreviewThumbnailUrl(p.thumbnailImageUrl) : p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
                             ) : (
                               <Icon name="image" size={14} />
                             )}
@@ -513,7 +528,7 @@ export default function ProjectsHome({
                   <Link href={projectHref(p.id)} className="block">
                     <div className="relative aspect-[4/3] overflow-hidden rounded-xl bg-surface-subtle ring-1 ring-hairline transition-shadow group-hover:shadow-[0_10px_30px_rgba(0,0,0,.14)]">
                       {p.thumbnailImageUrl ? (
-                        <img src={p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                        <img src={team ? toPreviewThumbnailUrl(p.thumbnailImageUrl) : p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
                       ) : (
                         <div className="grid h-full w-full place-items-center text-ink-tertiary">
                           <Icon name="image" size={28} />

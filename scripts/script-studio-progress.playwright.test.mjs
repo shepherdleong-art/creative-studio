@@ -16,9 +16,11 @@ await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));
 const port = socket.address().port;
 await new Promise((resolve) => socket.close(resolve));
 const baseUrl = `http://127.0.0.1:${port}`;
-const server = spawn(process.execPath, [path.resolve('.next/standalone/server.js')], {
+const server = spawn(process.execPath, [
+  path.resolve(process.env.SCRIPT_STUDIO_STANDALONE ?? '.next/standalone', 'server.js'),
+], {
   env: { ...process.env, PORT: String(port), HOSTNAME: '127.0.0.1', NODE_ENV: 'production',
-    CREATIVE_STUDIO_DATA_ROOT: root, CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0' },
+    CREATIVE_STUDIO_DEPLOYMENT_MODE: 'local', CREATIVE_STUDIO_DATA_ROOT: root, CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0' },
   stdio: 'ignore',
 });
 let browser;
@@ -42,6 +44,7 @@ try {
   const painOpportunity = { version: 'pain-solving-v1', path: 'direct', audience: '靠坐看剧的人', scenario: '晚上看剧', problem: '头颈缺少承托',
     main: { label: '高靠背承托', factIds: ['point-1'] }, support: null, proposition: '靠坐看剧时高靠背承托头颈', matchReason: '高靠背事实对应承托需求' };
   let polls = 0;
+  let pauseTaskRead;
   let distillRequests = 0;
   let savedSelection;
   let library = { id: 'library-1', revisionNumber: 1, productName: '测试沙发', sellingPoints: [
@@ -79,6 +82,7 @@ try {
       state = { ...state, status: 'cancelled' }; body = { task: snapshot() };
     } else if (pathname.endsWith('/script-studio/tasks/task-fixture')) {
       polls++; body = { task: snapshot() };
+      if (pauseTaskRead) await pauseTaskRead;
     } else if (pathname.endsWith('/script-studio/tasks')) {
       if (route.request().method() === 'POST') {
         submitted = route.request().postDataJSON();
@@ -121,6 +125,36 @@ try {
   await expect(page.getByText('已保存 2 / 3 条，其他方案仍在生成')).toBeVisible();
   await expect(page.getByRole('heading', { name: /已完成的脚本2/ })).toBeVisible();
   assert.ok(polls > firstPolls, '显示结果后必须继续轮询');
+
+  // 05 号票：隐藏时已经发出的脚本状态读取可以迟到，但不得继续轮询。
+  const materialStep = page.getByRole('button', { name: '1 上传详情页', exact: true });
+  const resultStep = page.getByRole('button', { name: '3 脚本方案', exact: true });
+  const briefInput = page.getByPlaceholder('例如：面向 25-35 岁女性，风格自然可信，避免夸张功效，前三秒强调真实使用场景');
+  await materialStep.click();
+  await page.getByLabel('生产模式', { exact: true }).selectOption('standard');
+  await briefInput.fill('切步骤期间保留这条创作要求');
+  await resultStep.click();
+  let releaseTaskRead;
+  pauseTaskRead = new Promise((resolve) => { releaseTaskRead = resolve; });
+  const taskGet = (request) => request.method() === 'GET' && request.url().endsWith('/script-studio/tasks/task-fixture');
+  await page.waitForRequest(taskGet);
+  const sceneTab = page.getByRole('tab', { name: '场景图', exact: true });
+  const scriptTab = page.getByRole('tab', { name: '脚本', exact: true });
+  await sceneTab.click();
+  await expect(sceneTab).toHaveAttribute('aria-selected', 'true');
+  const beforeRelease = polls;
+  pauseTaskRead = undefined;
+  releaseTaskRead();
+  await page.waitForTimeout(2500);
+  assert.equal(polls, beforeRelease, '隐藏脚本经过两个周期没有新轮询');
+  await Promise.all([page.waitForRequest(taskGet), scriptTab.click()]);
+  await expect(page.getByRole('heading', { name: /已完成的脚本2/ })).toBeVisible();
+  await page.waitForTimeout(500);
+  assert.equal(polls, beforeRelease + 1, '脚本恢复后只轻刷一次');
+  await materialStep.click();
+  await expect(briefInput).toHaveValue('切步骤期间保留这条创作要求');
+  await resultStep.click();
+
   await page.getByRole('button', { name: '停止任务', exact: true }).click();
   await expect(page.getByText('任务已停止，已保存的脚本仍可使用。', { exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: /已完成的脚本1/ })).toBeVisible();

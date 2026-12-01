@@ -9,6 +9,7 @@ import { registerManagedFile, runWithAccessContext, type AccessActor } from '../
 import { assertNoStorageSymlink, resolveStoragePath } from '../../media-core/storage-path.ts';
 import { createTeamAccessContext, requireResourceAccess } from '../resource-scopes.ts';
 import { teamFileEtag, type TeamFileRecord } from '../files/index.ts';
+import { schedulePublishedTeamImagePreview } from '../files/registry.ts';
 import { assertTeamPublicationAllowed } from '../lifecycle/barrier.ts';
 import { TransferError, transferError } from './errors.ts';
 import type { TeamTransferSpace } from './space.ts';
@@ -628,6 +629,7 @@ function publishReadyFile(
   db: Database.Database,
   upload: TeamUploadRow,
   prepared: PreparedBusinessPublication | null,
+  storageRoot: string,
 ): TeamFileManifest {
   const at = now();
   db.transaction(() => {
@@ -668,6 +670,7 @@ function publishReadyFile(
     );
   }).immediate();
   const file = db.prepare('SELECT * FROM team_files WHERE id = ?').get(upload.fileId) as TeamFileRecord;
+  schedulePublishedTeamImagePreview(db, storageRoot, file);
   return fileManifest(file, upload.relativeName);
 }
 
@@ -721,7 +724,7 @@ async function performComplete(
     moveIntoManagedLocation(upload, input.storageRoot, assembled, digest);
     if (input.failAfterMoveForTest) throw new Error('injected after move');
     const prepared = await prepareBusinessPublication(upload, finalPath(input.storageRoot, upload));
-    const file = publishReadyFile(db, upload, prepared);
+    const file = publishReadyFile(db, upload, prepared, input.storageRoot);
     fs.rmSync(stagingRoot(input.storageRoot, upload.id), { recursive: true, force: true });
     const ready = readUpload(db, upload.id)!;
     return { ...uploadView(db, ready, input.storageRoot), file };

@@ -1,14 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { syncShotPromptFromScene } from '@/lib/furniture-prompt';
 import { getDb } from '@/lib/db';
+import { readProjectsList } from '@/lib/projects-list-query';
 import { v4 as uuidv4 } from 'uuid';
 import { isValidImageGenerationSize, resolveImageGenerationSize, validateImageAspectRatio, validateImageResolution, validateImagePresetSize } from '@/lib/image-generation-settings';
 import { isPlaceholderValue } from '@/lib/video-auth';
-import { toStorageImageUrl } from '@/lib/storage-url';
 import { normalizeShotImageIds } from '@/lib/shot-set-domain';
-import { getUsageSchemaReadiness } from '@/lib/usage-schema';
-import { reconcileUsageLedger } from '@/lib/usage-ledger';
-import { sumUsageCostByProject } from '@/lib/usage-query';
 import {
   parseProductionIdentityInput,
   buildProjectBaseName,
@@ -63,73 +60,8 @@ function bindProjectImage(
 async function __teamRouteGET() {
   try {
     const db = getDb();
-    // 项目总成本以 usage ledger 为准（覆盖图片/视频/脚本/TTS 的核心模型用量）；
-    // ledger 不可用或项目无 ledger 记录时回退旧的 jobs.estimatedCost 图片成本，
-    // 消耗统计故障不得拖垮项目列表。
-    let usageCostByProject: Map<string, number> | null = null;
-    try {
-      if (getUsageSchemaReadiness(db).available && reconcileUsageLedger(db).reason !== 'schema_unavailable') {
-        usageCostByProject = sumUsageCostByProject(db);
-      }
-    } catch {
-      usageCostByProject = null;
-    }
     const access = requireAccessContext();
-    const visibility = access.kind === 'local'
-      ? { sql: '', params: [] }
-      : {
-          sql: `WHERE EXISTS (
-            SELECT 1 FROM team_resource_scopes scope
-            WHERE scope.resourceType = 'project' AND scope.resourceId = p.id
-              AND scope.deletedAt IS NULL ${access.actor.role === 'admin' ? '' : 'AND scope.ownerUserId = ?'}
-          )`,
-          params: access.actor.role === 'admin' ? [] : [access.actor.userId],
-        };
-    const thumbnailLifecycle = access.kind === 'local' ? '' : `AND EXISTS (
-      SELECT 1 FROM team_resource_scopes scope
-      WHERE scope.resourceType = 'image' AND scope.resourceId = image_assets.id
-        AND scope.deletedAt IS NULL
-    )`;
-    const projects = (db.prepare(`
-      SELECT p.*,
-        -- 任务计数 = 图片任务 + 视频任务，与下方金额的全口径（usage ledger 含视频/LLM/TTS）保持一致
-        (SELECT COUNT(*) FROM jobs WHERE projectId = p.id)
-          + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id) as totalJobs,
-        (SELECT COUNT(*) FROM jobs WHERE projectId = p.id AND status = 'succeeded')
-          + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id AND status = 'succeeded') as completedJobs,
-        (SELECT COUNT(*) FROM jobs WHERE projectId = p.id AND status = 'failed')
-          + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id AND status = 'failed') as failedJobs,
-        (SELECT COALESCE(SUM(estimatedCost), 0) FROM jobs WHERE projectId = p.id) as totalCost,
-        thumb.path as thumbnailPath
-      FROM projects p
-      LEFT JOIN (
-        SELECT projectId, path
-        FROM (
-          SELECT
-            projectId,
-            path,
-            ROW_NUMBER() OVER (PARTITION BY projectId ORDER BY createdAt ASC) as rn
-          FROM image_assets
-          WHERE role = 'output' AND usage = 'scene_gen'
-          ${thumbnailLifecycle}
-        )
-        WHERE rn = 1
-      ) thumb ON thumb.projectId = p.id
-      ${visibility.sql}
-      ORDER BY COALESCE(p.lastOpenedAt, p.createdAt) DESC
-    `).all(...visibility.params) as Array<Record<string, unknown>>).map((project) => {
-      const thumbnailPath = typeof project.thumbnailPath === 'string' ? project.thumbnailPath : '';
-      const legacyCostMicros = Math.round(Number(project.totalCost || 0) * 1_000_000);
-      const usageCostMicros = usageCostByProject?.get(String(project.id)) ?? 0;
-      const rest = { ...project };
-      delete rest.thumbnailPath;
-      return {
-        ...rest,
-        totalUsageCostMicros: usageCostMicros > 0 ? usageCostMicros : legacyCostMicros,
-        thumbnailImageUrl: toStorageImageUrl(thumbnailPath),
-      };
-    });
-    return NextResponse.json(projects);
+    return NextResponse.json(readProjectsList(db, access));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status = message.startsWith('Image asset is not available for this project:') ? 400 : 500;

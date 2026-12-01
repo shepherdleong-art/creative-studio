@@ -37,10 +37,13 @@ try {
     let loading = false;
     let releaseGroups!: (response: Response) => void;
     const groups = new Promise<Response>(resolve => { releaseGroups = resolve; });
-    const requestRef: { current: { sequence: number; controller: AbortController } | null } = { current: null };
+    const requestRef: { current: AbortController | null } = { current: null };
     const load = vm.runInNewContext(compiled, {
       AbortController, DOMException, Error,
       projectId: 'project-test', requestRef,
+      publishPreviewRef: { current: () => {} },
+      committedTargetRef: { current: null },
+      addressIsCurrent: () => true,
       setLoading: (value: boolean) => { loading = value; },
       setMessage: (value: string) => { message = value; },
       fetch: async (url: string) => {
@@ -54,8 +57,8 @@ try {
         if (url.startsWith('/api/team/models?')) return Response.json([]);
         throw new Error(`Unexpected request: ${url}`);
       },
-    }) as () => Promise<void>;
-    const pending = load();
+    }) as (target: { shotSetId?: string; groupId?: string }) => Promise<void>;
+    const pending = load({});
     // A full event-loop turn exposes the unhandled rejection in the old code.
     await new Promise(resolve => setTimeout(resolve, 25));
     releaseGroups(Response.json({ groups: [] }));

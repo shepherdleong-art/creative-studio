@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { drawFramedImage } from '@/lib/final-edit/cover-framing';
 import { audioAudibleAt, videoPlaybackRate } from '@/lib/final-edit/clip-edit';
 import { OUTPUT_PRESETS, type FinalEditAssetView, type FinalEditGroupView, type FinalEditVariantView } from '@/lib/final-edit/types';
@@ -180,6 +180,11 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
     setPlaying(false);
   }, [pauseAllMedia]);
 
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => pauseAllMedia();
+  }, [active, pauseAllMedia]);
+
   const emitPlayhead = useCallback((timeSec: number) => {
     emittedPlayheadsRef.current.push(timeSec);
     if (emittedPlayheadsRef.current.length > 8) emittedPlayheadsRef.current.shift();
@@ -245,6 +250,7 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
 
   // 常驻 seeked 监听:seek 在途期间被跳过的最新目标,在 seeked 后补一次赋值,实现「最新目标获胜」。
   useEffect(() => {
+    if (!active) return;
     const videos = [videoARef.current, videoBRef.current] as const;
     const listeners = videos.map((video, slot) => {
       const onSeeked = () => {
@@ -262,9 +268,10 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       return () => video?.removeEventListener('seeked', onSeeked);
     });
     return () => listeners.forEach((cleanup) => cleanup());
-  }, []);
+  }, [active]);
 
   useEffect(() => {
+    if (!active) return;
     const videos = [videoARef.current, videoBRef.current] as const;
     const cleanups: Array<() => void> = [];
     videos.forEach((video, slot) => {
@@ -287,7 +294,7 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
           return;
         }
         if (!activeAsset || showSelectedMaterial) { video.pause(); return; }
-        if (!playing) {
+        if (!playing || !playingRef.current) {
           lastStartedClipRef.current = '';
           video.pause();
           if (shouldIssueSeek(video, expected, 1 / FPS)) video.currentTime = expected;
@@ -310,11 +317,12 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       videoBRef.current?.pause();
     }
     return () => cleanups.forEach((cleanup) => cleanup());
-  }, [activeAsset, activeClip, activeSlot, bodyFrame, frozenVideoTail, playing, showSelectedMaterial, slotAClipId, slotASourceInFrame, slotBClipId, slotBSourceInFrame, slotClips]);
+  }, [active, activeAsset, activeClip, activeSlot, bodyFrame, frozenVideoTail, playing, showSelectedMaterial, slotAClipId, slotASourceInFrame, slotBClipId, slotBSourceInFrame, slotClips]);
 
   // 帧上屏:优先 requestVideoFrameCallback——只在解码器提交新帧时画,且暂停态 seek 完成时也会触发,
   // 拖动进度条画面能持续跟随;回退到 rAF 循环 + seeked/loadeddata 补帧。多画一次无害,少画一次是黑屏。
   useEffect(() => {
+    if (!active) return;
     const canvas = foregroundCanvasRef.current;
     if (!canvas) return;
     const context = canvas.getContext('2d');
@@ -352,13 +360,14 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       video?.removeEventListener('loadeddata', paint);
       video?.removeEventListener('seeked', paint);
     };
-  }, [activeAsset, activeFramingOffsetX, activeFramingOffsetY, activeFramingScale, activeSlot, bodyFrame, playing, variant.outputPreset]);
+  }, [active, activeAsset, activeFramingOffsetX, activeFramingOffsetY, activeFramingScale, activeSlot, bodyFrame, playing, variant.outputPreset]);
 
   useEffect(() => {
-    if (!playing) return;
+    if (!active || !playing) return;
     const context = audioContextRef.current;
     if (!context) return;
     const tick = () => {
+      if (!playingRef.current) return;
       const next = clockOffsetRef.current + (context.currentTime - clockStartRef.current);
       if (next >= totalSec) {
         emitPlayhead(totalSec);
@@ -371,18 +380,18 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
     };
     animationRef.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(animationRef.current);
-  }, [emitPlayhead, playing, setAudioLevels, stopPlayback, totalSec]);
+  }, [active, emitPlayhead, playing, setAudioLevels, stopPlayback, totalSec]);
 
   useEffect(() => {
-    playingRef.current = playing;
-    if (playing) return;
+    playingRef.current = active && playing;
+    if (active && playing) return;
     pauseAllMedia();
-  }, [pauseAllMedia, playing]);
+  }, [active, pauseAllMedia, playing]);
 
   // 播放状态统一上报：start/pause/stop/播完自然结束都经 playing state 收敛，此处单点覆盖
   useEffect(() => {
-    onPlayingChange?.(playing);
-  }, [playing, onPlayingChange]);
+    onPlayingChange?.(active && playing);
+  }, [active, playing, onPlayingChange]);
 
   useEffect(() => {
     if (active) return;

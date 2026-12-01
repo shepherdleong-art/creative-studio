@@ -50,6 +50,7 @@ function formatBytes(bytes: number): string {
 }
 
 export interface BatchStepExportProps {
+  active?: boolean;
   workspace: BatchWorkspaceView;
   selectedPlanIds: string[];
   onTogglePlan: (planId: string, checked: boolean) => void;
@@ -567,7 +568,7 @@ export default function BatchStepExport(props: BatchStepExportProps) {
       {workspace.cards.length === 0 && <div className="tile p-6 text-sm text-ink-secondary">还没有成片，请先完成前面步骤。</div>}
 
       <FilmPreviewDialog
-        open={previewOpen && previewItems.length > 0}
+        open={props.active !== false && previewOpen && previewItems.length > 0}
         items={previewItems}
         index={previewIndex}
         onIndexChange={setPreviewIndex}

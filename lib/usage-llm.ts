@@ -211,7 +211,7 @@ export function finishLlmUsageCall(
     });
     if (!mark.ok) return;
     try {
-      drainBillableUsageCalls(attempt.db);
+      drainBillableUsageCalls(attempt.db, process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server' ? attempt.eventKey : undefined);
     } catch {
       // A later reconciliation can drain the durable billable evidence.
     }

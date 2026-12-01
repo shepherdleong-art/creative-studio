@@ -239,7 +239,10 @@ try {
   assert.equal(teamBody.totals.estimatedMinor, 25);
   assert.equal(teamBody.teamQuota.chargedMinor, 25);
   assert.equal(teamBody.teamQuota.heldMinor, 25);
-  assert.equal(teamBody.teamQuota.accountingPeriod, '2026-11');
+  const currentMonth = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit',
+  }).format(new Date());
+  assert.equal(teamBody.teamQuota.accountingPeriod, currentMonth);
   assert.equal(teamBody.models[0].model, 'image-test');
   assert.equal(teamBody.models[0].chargedMinor, 25);
   assert.deepEqual(teamBody.counts, {
