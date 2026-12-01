@@ -72,6 +72,12 @@ interface ProjectWorkbenchBundle extends Project {
   sceneReferences: SceneReferenceRecord[];
 }
 
+async function readWorkbenchBundle(projectId: string): Promise<ProjectWorkbenchBundle> {
+  const response = await fetch(`/api/projects/${projectId}?include=workbench`, { cache: 'no-store' });
+  if (!response.ok) throw new Error('项目工作台读取失败');
+  return response.json() as Promise<ProjectWorkbenchBundle>;
+}
+
 /**
  * 项目工作台（07 号票）：工具栏 + 五步分段按钮 + 三步容器。
  *
@@ -111,6 +117,7 @@ export default function ProjectDetailPage() {
   const [progress, setProgress] = useState<{ projectId: string; counts: WorkbenchProgress }>();
   const progressRequest = useRef<AbortController | null>(null);
   const projectRequest = useRef<AbortController | null>(null);
+  const initialWorkbench = useRef<{ projectId: string; pending: Promise<ProjectWorkbenchBundle> } | null>(null);
   const { notify, toasts, dismiss } = useToast();
 
   const running = queueStatus === 'running';
@@ -122,7 +129,7 @@ export default function ProjectDetailPage() {
     setProject((current) => current ? { ...current, ...nextProject } : current);
   }, []);
 
-  const readProject = useCallback(async (workbench: boolean) => {
+  const loadProject = useCallback(async () => {
     projectRequest.current?.abort();
     const controller = new AbortController();
     projectRequest.current = controller;
@@ -133,18 +140,6 @@ export default function ProjectDetailPage() {
       if (response.ok) return ((await response.json()) as { queueStatus: QueueStatus }).queueStatus;
     };
     try {
-      if (workbench) {
-        const response = await fetch(`${url}?include=workbench`, options);
-        if (!response.ok) throw new Error('项目工作台读取失败');
-        const { queueStatus, workbenchProgress, sceneReferences, ...details } = await response.json() as ProjectWorkbenchBundle;
-        if (!controller.signal.aborted) {
-          setProject(details);
-          setQueueStatus(queueStatus);
-          setProgress({ projectId: id, counts: workbenchProgress });
-          setSceneRefList(sceneReferences);
-        }
-        return;
-      }
       // Polling and operation refreshes use the old detail and queue APIs.
       const queue = team ? readQueue().catch(() => undefined) : undefined;
       const response = await fetch(url, options);
@@ -160,15 +155,34 @@ export default function ProjectDetailPage() {
       if (!controller.signal.aborted) setLoading(false);
     }
   }, [id, team]);
-  const loadProject = useCallback(() => readProject(false), [readProject]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => { void readProject(team); }, 0);
-    return () => {
-      window.clearTimeout(timer);
-      projectRequest.current?.abort();
-    };
-  }, [readProject, team]);
+    if (team) return;
+    const timer = window.setTimeout(() => { void loadProject(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadProject, team]);
+
+  useEffect(() => () => projectRequest.current?.abort(), []);
+
+  useEffect(() => {
+    if (!team) return;
+    // Effect replay during hydration should subscribe to the same request.
+    if (initialWorkbench.current?.projectId !== id) {
+      initialWorkbench.current = { projectId: id, pending: readWorkbenchBundle(id) };
+    }
+    let active = true;
+    void initialWorkbench.current.pending
+      .then(({ queueStatus, workbenchProgress, sceneReferences, ...details }) => {
+        if (!active) return;
+        setProject(details);
+        setQueueStatus(queueStatus);
+        setProgress({ projectId: id, counts: workbenchProgress });
+        setSceneRefList(sceneReferences);
+      })
+      .catch((error) => { if (active) console.error(error); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [id, team]);
 
   const loadWorkbenchProgress = useCallback(async () => {
     progressRequest.current?.abort();
