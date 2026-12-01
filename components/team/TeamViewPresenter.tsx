@@ -9,10 +9,10 @@ import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 import type { ProjectListItem } from '@/lib/projects-list-query';
 import type { ImageModelSummary } from '@/lib/image-model-summary';
 import type { ProjectWorkbenchBundle } from '@/components/workbench/ProjectDetailPage';
+import TeamDashboard from './TeamDashboard';
 import { TeamViewContext, useTeamView, type TeamBadgeCounts, type TeamViewIdentity } from './TeamViewContext';
 import { workspaceBadgeCounts } from '@/lib/workspace-navigation';
 
-const TeamDashboard = dynamic(() => import('./TeamDashboard'));
 const ProjectsHome = dynamic(() => import('@/components/ProjectsHome'));
 const ProjectDetailPage = dynamic(() => import('@/components/workbench/ProjectDetailPage'));
 
