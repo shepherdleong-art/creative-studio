@@ -230,6 +230,6 @@ export async function prepareFixtures(service, secrets) {
     assert.ok(info.width && info.height, name + '的受管原件无法识别');
     media.push({ name, usage, width: info.width, height: info.height, sourceBytes, servedBytes: served.length });
   }
-  return { a, b, oneClick, mixcut, admin, employee, media, provider, employeeSession,
+  return { a, b, oneClick, regularProjects: [a, ...projects.slice(2)], mixcut, admin, employee, media, provider, employeeSession,
     projectCount: projects.length, historyCount: 500 };
 }

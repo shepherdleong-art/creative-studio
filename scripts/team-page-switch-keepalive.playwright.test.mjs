@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium, expect } from '@playwright/test';
+import sharp from 'sharp';
 import { withLocalService, prepareFixtures } from './team-server/page-speed-fixtures.mjs';
 import { createUiAcceptanceApi } from './team-server/ui-acceptance-fixtures.mjs';
 
@@ -84,8 +85,141 @@ function clickStamp(page) {
   });
 }
 
+async function browserPersistence(page) {
+  return page.evaluate(async () => ({
+    localStorage: Object.keys(localStorage).sort(),
+    sessionStorage: Object.keys(sessionStorage).sort(),
+    indexedDB: (await indexedDB.databases()).map(database => database.name).sort(),
+    caches: (await caches.keys()).sort(),
+  }));
+}
+
+async function verifyProjectCache(browser, origin, api, { a, b, regularProjects, employeeSession, mixcut }) {
+  const bytes = await sharp({ create: { width: 80, height: 80, channels: 3, background: '#52787a' } }).png().toBuffer();
+  const additional = [];
+  for (const candidate of regularProjects.slice(-8, -1)) {
+    const asset = `窗口缓存-${additional.length + 3}-场景图.png`;
+    await api.uploadProjectImage(employeeSession, candidate.id, { bytes, name: asset });
+    additional.push({ ...candidate, asset });
+  }
+
+  const context = await contextFor(browser, origin, employeeSession);
+  try {
+    await context.addInitScript(() => {
+      const activeUrls = new Set();
+      window.__projectCacheActiveUrls = activeUrls;
+      const create = URL.createObjectURL;
+      const revoke = URL.revokeObjectURL;
+      URL.createObjectURL = (object) => {
+        const url = create(object);
+        activeUrls.add(url);
+        return url;
+      };
+      URL.revokeObjectURL = (url) => {
+        revoke(url);
+        activeUrls.delete(url);
+      };
+    });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const open = (target) => link(page, projectPath(target)).click();
+    const returnedFromProject = async () => {
+      await page.getByRole('button', { name: '返回', exact: true }).click();
+      await page.waitForURL(origin + '/projects');
+      await title(page, '项目空间');
+    };
+    const openProject = async (target) => {
+      await open(target);
+      await page.waitForURL(origin + projectPath(target));
+      await project(page, target);
+    };
+    const visit = async (target) => {
+      await openProject(target);
+      await returnedFromProject();
+    };
+    const revisit = async (target, cached) => {
+      const flight = await holdResponse(page, request => request.headers().rsc === '1'
+        && new URL(request.url()).pathname === projectPath(target));
+      try {
+        await open(target);
+        assert.equal((await flight.arrived).status(), 200);
+        assert.equal(new URL(page.url()).pathname, '/projects', '真实项目 RSC 应仍未提交');
+        if (cached) await project(page, target);
+        else {
+          await sleep(250);
+          assert.equal(await page.getByRole('heading', { name: target.name, exact: true }).count(), 0,
+            '淘汰的项目在真实 RSC 返回前不能呈现项目名称');
+          assert.equal(await page.locator(`img[alt=${JSON.stringify(target.asset)}]`).count(), 0,
+            '淘汰的项目在真实 RSC 返回前不能呈现场景图');
+        }
+      } finally {
+        await flight.release();
+      }
+      await page.waitForURL(origin + projectPath(target));
+      await project(page, target);
+      await returnedFromProject();
+    };
+
+    await page.goto(origin + '/projects');
+    await title(page, '项目空间');
+    const before = await browserPersistence(page);
+    await openProject(a);
+    const image = page.locator(`img[alt=${JSON.stringify(a.asset)}]`);
+    await expect.poll(() => image.first().evaluate(element => element.naturalWidth), { timeout }).toBeGreaterThan(0);
+    await page.getByRole('tab', { name: '视频', exact: true }).click();
+    await page.locator(`[data-testid="video-result-card"][data-job-id=${JSON.stringify(mixcut.videosA[0])}] .result-thumb`).click({ timeout });
+    const video = page.locator('.video-stage video');
+    await expect.poll(() => video.evaluate(element => element.videoWidth), { timeout }).toBeGreaterThan(0);
+    await page.getByRole('tab', { name: '混剪', exact: true }).click();
+    await page.getByRole('button', { name: /预览调整/ }).click({ timeout });
+    const canvas = page.locator('main[aria-label="成片预览"] canvas[aria-label="封面预览"]');
+    await expect(canvas).toBeAttached({ timeout });
+    await expect(video).toBeAttached({ timeout });
+    await expect(image.first()).toBeAttached({ timeout });
+    await returnedFromProject();
+    await expect(video).toHaveCount(0);
+    await expect(canvas).toHaveCount(0);
+    await expect(image).toHaveCount(0);
+
+    await revisit(a, true);
+    await openProject(b);
+    await expect(video).toHaveCount(0);
+    await expect(canvas).toHaveCount(0);
+    await expect(image).toHaveCount(0);
+    await returnedFromProject();
+
+    const ninth = additional.at(-1);
+    const third = additional[0];
+    await visit(third);
+    await revisit(third, true);
+    for (const target of additional.slice(1, -1)) await visit(target);
+    await revisit(b, true);
+    await visit(ninth);
+    await revisit(a, false);
+    await revisit(b, true);
+    await revisit(third, false);
+
+    const after = await browserPersistence(page);
+    // 真实播放器与混剪面板会自动写入这些既有界面偏好。
+    const knownPreferences = new Set([
+      `creative-studio:video-shot-set:${a.id}`, 'mixcut-layout-v2',
+      'creative-studio-font-favorites-v1', 'packaging-font-favorites-v1', 'packaging-font-recent-v1',
+    ]);
+    const withoutPreferences = ({ localStorage, ...otherStores }) => ({
+      ...otherStores, localStorage: localStorage.filter(key => !knownPreferences.has(key)),
+    });
+    assert.deepEqual(withoutPreferences(after), withoutPreferences(before), '项目缓存不写入新的浏览器持久化键');
+    assert.equal(await page.evaluate(() => window.__projectCacheActiveUrls.size), 0, '离开项目后不保留媒体对象 URL');
+    assert.deepEqual(errors, [], '缓存验收期间不出现未捕获的浏览器错误');
+  } finally {
+    await context.close();
+  }
+}
+
 await withLocalService(async ({ origin, ...service }) => {
-  const { a, b, employeeSession, admin } = await prepareFixtures({ origin, ...service }, []);
+  const fixtures = await prepareFixtures({ origin, ...service }, []);
+  const { a, b, employeeSession, admin } = fixtures;
   const api = createUiAcceptanceApi(origin);
   const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking'] });
   try {
@@ -94,6 +228,9 @@ await withLocalService(async ({ origin, ...service }) => {
       `[data-testid="dashboard-project"][href^=${JSON.stringify(projectPath(a))}] img`);
     await verifyServerHome(browser, origin, adminSession, '运行总览', '[data-testid="count-running"] strong');
     evidence.push('员工首页和管理员运行总览首屏直接呈现已授权的业务内容，无需客户端脚本');
+
+    await verifyProjectCache(browser, origin, api, fixtures);
+    evidence.push('同一窗口访问 9 个常规项目。挂起真实 RSC 时，最近访问项目命中，第 1 个和下一最久未访问项目淘汰。切走后视频、画布、大图 DOM 已卸载，浏览器持久化键无新增，媒体对象 URL 无残留');
 
     const context = await contextFor(browser, origin, employeeSession);
     const page = await context.newPage();
