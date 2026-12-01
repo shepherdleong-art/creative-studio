@@ -63,4 +63,28 @@ reads[1]('superseded-refresh'); await tick();
 reads[2]('latest-saved-view');
 assert.equal(await afterEdit, 'latest-saved-view', 'Workspace invalidation must preserve the awaited post-edit snapshot for undo');
 editing.dispose();
+
+const pausedReads: Array<{ id: string; signal: AbortSignal; resolve: (value: string) => void }> = [];
+const appliedWhileVisible: string[] = [];
+const paused = createArrangementLoader<string>({
+  concurrency: 1,
+  load: (id, signal) => new Promise(resolve => pausedReads.push({ id, signal, resolve })),
+  apply: (_, value) => { appliedWhileVisible.push(value); },
+});
+paused.update('same-revision', ['a', 'b', 'c']);
+pausedReads[0].resolve('already-visible');
+await tick();
+const pendingEdit = paused.refresh('b');
+paused.pause();
+assert.equal(pausedReads[1].signal.aborted, true);
+pausedReads[1].resolve('response-after-hide');
+await tick();
+assert.equal(pausedReads.length, 2, 'hidden review must not drain its queued arrangement reads');
+assert.deepEqual(appliedWhileVisible, ['already-visible']);
+paused.update('same-revision', ['a', 'b', 'c']);
+assert.equal(pausedReads[2].id, 'b', 'resume should reuse the arrangement that already loaded');
+pausedReads[2].resolve('post-edit-view');
+assert.equal(await pendingEdit, 'post-edit-view', 'resume should complete an awaited edit refresh');
+paused.dispose();
+
 console.log('PASS: 100 films, three requests, progressive first film, polling reuse, revision roundtrip, edit race, post-edit waiter and unmount');

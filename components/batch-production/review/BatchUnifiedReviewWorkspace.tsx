@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '@/lib/media-core/render-contract';
 import { audioClips } from '@/lib/media-core/audio-edit';
@@ -57,6 +57,7 @@ function buildRestoreSnapshot(view: BatchOutputClipEditView): Record<string, unk
 }
 
 export interface BatchUnifiedReviewWorkspaceProps {
+  active?: boolean;
   projectId: string;
   batchId: string;
   workspace: BatchWorkspaceView;
@@ -82,6 +83,7 @@ const MIN_UPPER = 200;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 
 export default function BatchUnifiedReviewWorkspace({
+  active = true,
   projectId,
   batchId,
   workspace,
@@ -186,6 +188,15 @@ export default function BatchUnifiedReviewWorkspace({
   useEffect(() => { selectedPlanIdRef.current = selectedPlanId; }, [selectedPlanId]);
 
   const arrangementLoaderRef = useRef<ReturnType<typeof createArrangementLoader<BatchOutputClipEditView>> | null>(null);
+  const activeRef = useRef(active);
+  useLayoutEffect(() => {
+    activeRef.current = active;
+    if (!active) return;
+    return () => {
+      activeRef.current = false;
+      arrangementLoaderRef.current?.pause();
+    };
+  }, [active]);
 
   // 详情中的素材使用次数跨成片共享；实际内容变化时整体失效，进度轮询不失效。
   const arrangementRevision = JSON.stringify([
@@ -216,10 +227,11 @@ export default function BatchUnifiedReviewWorkspace({
       priority: [workspace.cards.find(card => eyeMap[card.planId] !== false)?.planId, selectedPlanId].filter((id): id is string => Boolean(id)),
     };
     arrangementTargetsRef.current = targets;
-    arrangementLoaderRef.current?.update(targets.revision, targets.plans, targets.priority);
-  }, [arrangementRevision, eyeMap, selectedPlanId, workspace.cards]);
+    if (active) arrangementLoaderRef.current?.update(targets.revision, targets.plans, targets.priority);
+  }, [active, arrangementRevision, eyeMap, selectedPlanId, workspace.cards]);
 
   const loadAllArrangements = useCallback(async () => {
+    if (!activeRef.current) return;
     const { revision, plans, priority } = arrangementTargetsRef.current;
     arrangementLoaderRef.current?.update(revision, plans, priority, true);
   }, []);
@@ -771,6 +783,7 @@ export default function BatchUnifiedReviewWorkspace({
 
   // Global Keyboard Shortcuts (PRD T-06)
   useEffect(() => {
+    if (!active) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (coverEditorOpen || sourceSession || stickerCopySourceId || e.defaultPrevented || e.isComposing) return;
       // Ignore if focus is in input / textarea
@@ -883,7 +896,7 @@ export default function BatchUnifiedReviewWorkspace({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [coverEditorOpen, sourceSession, stickerCopySourceId, selection, selectedPlanId, films, playheadSec, handleMediaEdit, handleDeleteSticker, handleUndo, handleRedo]);
+  }, [active, coverEditorOpen, sourceSession, stickerCopySourceId, selection, selectedPlanId, films, playheadSec, handleMediaEdit, handleDeleteSticker, handleUndo, handleRedo]);
 
   const approvedCount = films.filter((f) => f.approved).length;
 
@@ -946,6 +959,7 @@ export default function BatchUnifiedReviewWorkspace({
         {/* Zone 2: Video Preview Dock (Upper Middle) */}
         <div style={{ gridColumn: 2, gridRow: 1 }} className="min-h-0 min-w-0">
           <BatchReviewPreviewDock
+            active={active}
             projectId={projectId}
             batchId={batchId}
             outputPreset={outputPreset}
@@ -976,6 +990,7 @@ export default function BatchUnifiedReviewWorkspace({
         {/* Zone 3: Inspector Dock (Right, spanning rows 1 & 2) */}
         <div style={{ gridColumn: 3, gridRow: '1 / 3' }} className="min-h-0 min-w-0">
           <BatchReviewInspectorDock
+            active={active}
             commandPending={historyPending}
             onAddSticker={handleAddSticker}
             onStickerDragStart={(planId, choice) => setDraggedSticker({ planId, choice })}
@@ -1065,7 +1080,7 @@ export default function BatchUnifiedReviewWorkspace({
           />
         </div>
 
-        {stickerCopySource && <BatchStickerCopyDialog
+        {active && stickerCopySource && <BatchStickerCopyDialog
           key={stickerCopySource.planId}
           source={stickerCopySource}
           films={films}

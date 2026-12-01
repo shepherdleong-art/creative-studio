@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Icon, type IconName } from '@/components/ui/Icon';
 import styles from './mixcut-shell.module.css';
 
@@ -20,6 +20,7 @@ export interface MixcutShellPreviewControls {
 }
 
 export interface MixcutShellProps {
+  active?: boolean;
   steps: MixcutStepDef[];
   activeStep: number;
   onStepSelect: (index: number) => void;
@@ -86,6 +87,7 @@ const readTeamDeployment = () => document.documentElement.dataset.deploymentMode
  * 单条与批量向导共用;内容与步骤组件全部由调用方注入。
  */
 export default function MixcutShell({
+  active = true,
   steps,
   activeStep,
   onStepSelect,
@@ -159,6 +161,7 @@ export default function MixcutShell({
   // 顶部导航模式的四个步骤使用同一工作区高度与滚动锚点。
   const pageScroll = activeStep === pageScrollOnStep;
   const fitViewport = !focusMode && !pageScroll && (stepsInTopbar || (fitViewportOnStep !== undefined && activeStep === fitViewportOnStep));
+  const canLayout = useEffectEvent(() => active);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const [viewportFitH, setViewportFitH] = useState<number | null>(null);
   const previousViewportMode = useRef({ activeStep, focusMode });
@@ -171,12 +174,14 @@ export default function MixcutShell({
     // 滚动余量是多少就扣多少，底部固定留 12px 呼吸位，不在窗口底部留死白边。
     // 小视口保留可用最小高度，允许页面滚动，不裁掉编辑操作。
     const measure = () => {
+      if (!canLayout()) return;
       const el = shellRef.current;
       if (!el) return;
       const top = Math.max(0, el.getBoundingClientRect().top);
       setViewportFitH(Math.max(860, Math.round(window.innerHeight - top - 12)));
     };
     const raf = window.requestAnimationFrame(() => {
+      if (!canLayout()) return;
       if (leavingFocus) window.scrollTo({ top: 0 });
       else shellRef.current?.scrollIntoView({ block: 'start' });
       measure();
@@ -230,7 +235,9 @@ export default function MixcutShell({
   useEffect(() => {
     if (!teamSingle || !previewActive) return;
     // 预览独占一屏：把项目与模式栏滚出视野，给完整画面和时间轴让出高度。
-    const raf = window.requestAnimationFrame(() => shellRef.current?.scrollIntoView({ block: 'start' }));
+    const raf = window.requestAnimationFrame(() => {
+      if (canLayout()) shellRef.current?.scrollIntoView({ block: 'start' });
+    });
     return () => window.cancelAnimationFrame(raf);
   }, [teamSingle, previewActive]);
   const topSteps = teamSingle || stepsInTopbar || (fitViewportOnStep !== undefined && activeStep === fitViewportOnStep);
@@ -263,7 +270,7 @@ export default function MixcutShell({
   return (
     <div
       ref={shellRef}
-      className={`${styles.shell} ${topSteps ? styles.topStepsShell : ''} ${teamSingle ? styles.teamSingleShell : ''} ${pageScroll ? styles.pageScrollShell : ''} ${focusMode ? styles.reviewFocusShell : ''}`}
+      className={`${styles.shell} ${topSteps ? styles.topStepsShell : ''} ${teamSingle ? styles.teamSingleShell : ''} ${active && pageScroll ? styles.pageScrollShell : ''} ${active && focusMode ? styles.reviewFocusShell : ''}`}
       data-active-step={activeStep}
       data-testid="mixcut-shell"
       style={fitViewport && viewportFitH != null ? { height: viewportFitH, maxHeight: viewportFitH } : undefined}

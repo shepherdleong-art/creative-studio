@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import { createRefreshCoordinator, type WorkspaceRefreshRequest } from './workspace-refresh';
 import { Tag, Segmented } from '@/components/ui/Appearance';
@@ -95,6 +95,7 @@ interface TtsProviderView {
 
 interface BatchPreparationPanelProps {
   projectId: string;
+  active?: boolean;
 }
 
 interface Feedback {
@@ -169,13 +170,24 @@ function serverPageVisibilitySnapshot(): boolean {
   return true;
 }
 
-export default function BatchPreparationPanel({ projectId }: BatchPreparationPanelProps) {
+export default function BatchPreparationPanel({ projectId, active = true }: BatchPreparationPanelProps) {
   const [preparation, setPreparation] = useState<BatchPreparationResult | null>(null);
   const [batches, setBatches] = useState<BatchSidebarItem[]>([]);
   const [selectedBatchId, setSelectedBatchId] = useState('');
   /** 协调器在响应回来时需要同步读到最新活动批次；render 中更新，避免 effect 滞后。 */
   const selectedBatchIdRef = useRef('');
   const selectedBatchEpochRef = useRef(0);
+  const activityRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    activityRef.current = controller;
+    return () => {
+      activityRef.current = null;
+      selectedBatchEpochRef.current += 1;
+      controller.abort();
+    };
+  }, [active]);
   const previousSelectedBatchIdRef = useRef(selectedBatchId);
   if (previousSelectedBatchIdRef.current !== selectedBatchId) {
     previousSelectedBatchIdRef.current = selectedBatchId;
@@ -306,27 +318,29 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
   // 能力端点,不可用时直接隐藏按钮,而不是摆一个点了必然失败的按钮。
   const [revealAvailable, setRevealAvailable] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError('');
     try {
-      const readiness = await readJson<ReadinessResponse>(await fetch('/api/batch-production/readiness', { cache: 'no-store' }));
+      const readiness = await readJson<ReadinessResponse>(await fetch('/api/batch-production/readiness', { cache: 'no-store', signal }));
+      if (signal?.aborted) return;
       if (!readiness.available) throw new Error(readiness.message || '批量生产暂不可用');
       const [result, batchResult, providerResult, ttsResult] = await Promise.all([
         fetch(
           `/api/batch-production/prepare?projectId=${encodeURIComponent(projectId)}`,
-          { cache: 'no-store' },
+          { cache: 'no-store', signal },
         ).then(readJson<BatchPreparationResult>),
         // 归档显示由侧栏本地筛选，刷新时也必须保留可恢复的记录。
         fetch(
           `/api/batch-production/batches?projectId=${encodeURIComponent(projectId)}&includeArchived=1`,
-          { cache: 'no-store' },
+          { cache: 'no-store', signal },
         ).then(readJson<BatchListResponse>),
-        fetch('/api/team/models?kind=script', { cache: 'no-store' })
+        fetch('/api/team/models?kind=script', { cache: 'no-store', signal })
           .then(readJson<VisionProviderView[]>).catch(() => []),
-        fetch('/api/team/models?kind=tts', { cache: 'no-store' })
+        fetch('/api/team/models?kind=tts', { cache: 'no-store', signal })
           .then(readJson<TtsProviderView[]>).catch(() => []),
       ]);
+      if (signal?.aborted) return;
       setPreparation(result);
       setBatches(batchResult.batches);
       setVisionProviders(providerResult);
@@ -360,11 +374,12 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
           : batchResult.batches.find((batch) => !batch.archivedAt)?.id ?? ''
       ));
     } catch (loadError) {
+      if (signal?.aborted) return;
       setPreparation(null);
       setBatches([]);
       setError(loadError instanceof Error ? loadError.message : '无法读取批量准备区');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [projectId]);
 
@@ -388,7 +403,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     }
   }, [projectId]);
 
-  const loadBatchDetail = useCallback(async (batchId: string) => {
+  const loadBatchDetail = useCallback(async (batchId: string, signal?: AbortSignal) => {
     const batch = batches.find(({ id }) => id === batchId);
     setBatchStatus(batch?.status ?? 'draft');
     if (!batch?.currentVersionId) {
@@ -404,8 +419,9 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     try {
       const detail = await readJson<BatchSnapshotDetail>(await fetch(
         `/api/batch-production/batches/${encodeURIComponent(batchId)}?projectId=${encodeURIComponent(projectId)}`,
-        { cache: 'no-store' },
+        { cache: 'no-store', signal },
       ));
+      if (signal?.aborted || selectedBatchIdRef.current !== batchId) return;
       setBatchStatus(detail.batch.status);
       setBatchInputState(detail.version.inputState);
       setOutputPlans(detail.outputPlans);
@@ -434,6 +450,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
       // 用户随后任何修改都会通过 markInputChanged 取消该标记。
       setInputConfirmed(true);
     } catch (detailError) {
+      if (signal?.aborted || selectedBatchIdRef.current !== batchId) return;
       setOutputPlans([]);
       setInputConfirmed(false);
       setFeedback({
@@ -470,6 +487,8 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
   // 代理任务、素材分析任务与批次生产任务来自同一个 /tasks 端点,合并为一次拉取,
   // 派生三种视图,避免同一接口重复轮询。
   const loadTasksWorker = useCallback(async (request: WorkspaceRefreshRequest) => {
+    const activity = activityRef.current?.signal;
+    if (!activity || !request.isCurrent()) return;
     const { batchId } = request;
     if (!batchId) {
       if (request.isCurrent()) {
@@ -482,7 +501,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     try {
       const view = await readJson<BatchTasksView>(await fetch(
         `/api/batch-production/batches/${encodeURIComponent(batchId)}/tasks?projectId=${encodeURIComponent(projectId)}`,
-        { cache: 'no-store', signal: AbortSignal.timeout(15_000) },
+        { cache: 'no-store', signal: AbortSignal.any([activity, AbortSignal.timeout(15_000)]) },
       ));
       // 切批次后到达的旧响应不得覆盖新批次的任务视图。
       if (!request.isCurrent()) return;
@@ -520,6 +539,8 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
   );
 
   const loadWorkspaceWorker = useCallback(async (request: WorkspaceRefreshRequest) => {
+    const activity = activityRef.current?.signal;
+    if (!activity || !request.isCurrent()) return;
     const { batchId } = request;
     if (!batchId) {
       if (request.isCurrent()) setWorkspace(null);
@@ -528,7 +549,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     try {
       const view = await readJson<BatchWorkspaceView>(await fetch(
         `/api/batch-production/batches/${encodeURIComponent(batchId)}/workspace?projectId=${encodeURIComponent(projectId)}`,
-        { cache: 'no-store', signal: AbortSignal.timeout(15_000) },
+        { cache: 'no-store', signal: AbortSignal.any([activity, AbortSignal.timeout(15_000)]) },
       ));
       // 切批次后到达的旧响应不得覆盖当前批次的选择/卡片状态。
       if (!request.isCurrent()) return;
@@ -581,11 +602,19 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     [workspaceRefresher],
   );
 
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => {
+      tasksRefresher.clearPending();
+      workspaceRefresher.clearPending();
+    };
+  }, [active, tasksRefresher, workspaceRefresher]);
+
   // 同页会话内:渲染中的导出条目全部成功后自动再调一次导出接口完成发布。
   // 关闭/刷新页面后服务端任务继续,但需要用户回到导出页再点一次「导出」。
   useEffect(() => {
     const pending = pendingAutoExportRef.current;
-    if (pending.length === 0 || phaseEBusy !== null || !workspace) return;
+    if (!active || pending.length === 0 || phaseEBusy !== null || !workspace) return;
     const cards = workspace.cards.filter((card) => pending.includes(card.planId));
     if (cards.length === 0) {
       pendingAutoExportRef.current = [];
@@ -600,9 +629,9 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
       pendingAutoExportRef.current = [];
       void publishPlansRef.current(pending);
     }
-  }, [workspace, phaseEBusy]);
+  }, [active, workspace, phaseEBusy]);
 
-  const loadPreviewInfos = useCallback(async (batchId: string, versionId: string | null, assetIds: string[]) => {
+  const loadPreviewInfos = useCallback(async (batchId: string, versionId: string | null, assetIds: string[], signal?: AbortSignal) => {
     if (!versionId || assetIds.length === 0) {
       setPreviewInfos({});
       return;
@@ -612,14 +641,14 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
         const info = await readJson<PreviewInfo>(await fetch(
           `/api/batch-production/preview/${encodeURIComponent(assetId)}?projectId=${encodeURIComponent(projectId)}`
           + `&batchId=${encodeURIComponent(batchId)}&batchVersionId=${encodeURIComponent(versionId)}&previewInfo=1`,
-          { cache: 'no-store' },
+          { cache: 'no-store', signal },
         ));
         return [assetId, info] as const;
       } catch {
         return [assetId, { kind: 'unavailable', originalOnline: false, warning: '预览信息读取失败' }] as const;
       }
     }));
-    setPreviewInfos(Object.fromEntries(entries));
+    if (!signal?.aborted && selectedBatchIdRef.current === batchId) setPreviewInfos(Object.fromEntries(entries));
   }, [projectId]);
 
   const loadBgmLibrary = useCallback(async () => {
@@ -658,10 +687,18 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     }
   }, []);
 
+  const startedInitialLoadRef = useRef(false);
   useEffect(() => {
-    const timer = window.setTimeout(() => { void load(); void loadLuts(); void loadCacheUsage(); void loadBgmLibrary(); }, 0);
+    if (!active || startedInitialLoadRef.current) return;
+    const signal = activityRef.current?.signal;
+    const timer = window.setTimeout(() => {
+      void load(signal).then(() => {
+        if (!signal?.aborted) startedInitialLoadRef.current = true;
+      });
+      void loadLuts(); void loadCacheUsage(); void loadBgmLibrary();
+    }, 0);
     return () => window.clearTimeout(timer);
-  }, [load, loadLuts, loadCacheUsage, loadBgmLibrary]);
+  }, [active, load, loadLuts, loadCacheUsage, loadBgmLibrary]);
 
   useEffect(() => {
     void (async () => {
@@ -690,10 +727,10 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
 
   // 任务轮询:进入/切批次时各拉一次(与周期轮询彻底分开)。
   useEffect(() => {
-    if (!selectedBatchId) return;
+    if (!active || !selectedBatchId) return;
     const timer = window.setTimeout(() => void loadTasks(selectedBatchId), 0);
     return () => window.clearTimeout(timer);
-  }, [selectedBatchId, loadTasks]);
+  }, [active, selectedBatchId, loadTasks]);
 
   useEffect(() => {
     startBatchRef.current = startBatch;
@@ -701,7 +738,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
 
   // 开跑被语义匹配/口播门禁延迟时:相关任务全部进入终态后自动续跑(PUT /start 幂等)。
   useEffect(() => {
-    if (!selectedBatchId || !autoStartAfterGatesRef.current) return;
+    if (!active || !selectedBatchId || !autoStartAfterGatesRef.current) return;
     const incomplete = batchTasks.filter((task) => (
       (task.workType === 'semantic_score' || task.workType === 'narration')
       && (task.status === 'queued' || task.status === 'running')
@@ -709,32 +746,33 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     if (incomplete > 0) return;
     autoStartAfterGatesRef.current = false;
     void startBatchRef.current();
-  }, [batchTasks, selectedBatchId]);
+  }, [active, batchTasks, selectedBatchId]);
 
   // 有活跃任务、或批次仍自称 running 时才周期轮询,全部结束后立即停止。
   // 页面隐藏时暂停;恢复可见由下面的 visibilitychange 监听立即补一次。
   useEffect(() => {
-    if (!selectedBatchId || !shouldPollBatch || !pageVisible) return;
+    if (!active || !selectedBatchId || !shouldPollBatch || !pageVisible) return;
     const interval = window.setInterval(() => void loadTasks(selectedBatchId), 3_000);
     return () => window.clearInterval(interval);
-  }, [selectedBatchId, loadTasks, shouldPollBatch, pageVisible]);
+  }, [active, selectedBatchId, loadTasks, shouldPollBatch, pageVisible]);
 
   // workspace 轮询:与任务轮询同条件、同结构,依赖里只出现布尔量。
   useEffect(() => {
-    if (!selectedBatchId) return;
+    if (!active || !selectedBatchId) return;
     const timer = window.setTimeout(() => void loadWorkspace(selectedBatchId), 0);
     return () => window.clearTimeout(timer);
-  }, [selectedBatchId, loadWorkspace]);
+  }, [active, selectedBatchId, loadWorkspace]);
 
   useEffect(() => {
-    if (!selectedBatchId || !shouldPollBatch || !pageVisible) return;
+    if (!active || !selectedBatchId || !shouldPollBatch || !pageVisible) return;
     const interval = window.setInterval(() => void loadWorkspace(selectedBatchId), 3_000);
     return () => window.clearInterval(interval);
-  }, [selectedBatchId, loadWorkspace, shouldPollBatch, pageVisible]);
+  }, [active, selectedBatchId, loadWorkspace, shouldPollBatch, pageVisible]);
 
   // 恢复可见立即刷新一次;隐藏期间不叠加轮询,避免后台空转。
   // 可见性状态本身由 useSyncExternalStore 维护,这里只做外部副作用。
   useEffect(() => {
+    if (!active) return;
     const handleVisibilityChange = () => {
       if (!document.hidden && selectedBatchId) {
         void loadTasks(selectedBatchId);
@@ -743,13 +781,19 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [selectedBatchId, loadTasks, loadWorkspace]);
+  }, [active, selectedBatchId, loadTasks, loadWorkspace]);
 
+  const loadedDetailRef = useRef<{ batchId: string; load: typeof loadBatchDetail } | null>(null);
   useEffect(() => {
-    if (!selectedBatchId) return;
-    const timer = window.setTimeout(() => void loadBatchDetail(selectedBatchId), 0);
-    return () => window.clearTimeout(timer);
-  }, [loadBatchDetail, selectedBatchId]);
+    if (!active || !selectedBatchId || (loadedDetailRef.current?.batchId === selectedBatchId && loadedDetailRef.current.load === loadBatchDetail)) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void loadBatchDetail(selectedBatchId, controller.signal).then(() => {
+        if (!controller.signal.aborted) loadedDetailRef.current = { batchId: selectedBatchId, load: loadBatchDetail };
+      });
+    }, 0);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [active, loadBatchDetail, selectedBatchId]);
 
   // 计时 tick:只在有活跃任务且批次未被停止时每秒跳动一次,终态后不再更新。
   // 已停止批次里可能残留 expectedState=running 的 queued 任务(停止前排队的),
@@ -757,10 +801,10 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
   const [nowMs, setNowMs] = useState(() => Date.now());
   const batchStopped = workspace?.batch.controlState === 'stopped';
   useEffect(() => {
-    if (!hasActiveBatchTask || batchStopped) return;
+    if (!active || !hasActiveBatchTask || batchStopped) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [hasActiveBatchTask, batchStopped]);
+  }, [active, hasActiveBatchTask, batchStopped]);
 
   const progressView = useMemo<BatchProgressView | null>(() => {
     // 语义匹配/口播排队期间，服务端批次状态还不是 running，但生产任务已经
@@ -837,13 +881,13 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
   // 开跑后滚到进度卡。progressView 只在 setBatchStatus('running') 之后才非空,
   // 所以不能在 startBatch 里同步滚(那时元素还不存在);等它出现再用 rAF 滚。
   useEffect(() => {
-    if (!scrollToProgressRef.current || !progressView) return;
+    if (!active || !scrollToProgressRef.current || !progressView) return;
     scrollToProgressRef.current = false;
     const frame = window.requestAnimationFrame(() => {
       document.getElementById(BATCH_PROGRESS_ANCHOR_ID)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [progressView]);
+  }, [active, progressView]);
 
   const currentBatch = batches.find(({ id }) => id === selectedBatchId);
   const currentVersionId = currentBatch?.currentVersionId ?? null;
@@ -891,6 +935,8 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
 
   // 代理任务状态变化后刷新各素材的预览来源信息(代理就绪/未应用 LUT 警告/原片离线等)
   useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       if (!selectedBatchId || !currentVersionId) {
         setPreviewInfos({});
@@ -901,10 +947,10 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
         setPreviewInfos({});
         return;
       }
-      void loadPreviewInfos(selectedBatchId, currentVersionId, assetIds);
+      void loadPreviewInfos(selectedBatchId, currentVersionId, assetIds, controller.signal);
     }, 0);
-    return () => window.clearTimeout(timer);
-  }, [selectedBatchId, currentVersionId, selectedAssets, proxyTasks, loadPreviewInfos]);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [active, selectedBatchId, currentVersionId, selectedAssets, proxyTasks, loadPreviewInfos]);
 
   const selectedScriptEntries = useMemo(() => Object.entries(selectedScripts), [selectedScripts]);
   const analysisTaskByAsset = useMemo(() => {
@@ -953,7 +999,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
   }
 
   useEffect(() => {
-    if (!previewAsset) return;
+    if (!active || !previewAsset) return;
     const timer = window.setTimeout(() => previewCloseButtonRef.current?.focus(), 0);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setPreviewAsset(null);
@@ -963,7 +1009,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [previewAsset]);
+  }, [active, previewAsset]);
 
   /** 播放器解析路由 URL:有批次+版本走批次级(素材必须在该版本池),否则素材级模式——两条路径都经 resolvePreviewSource,不直连原片。 */
   function watchPreviewUrl(assetId: string): string {
@@ -2067,6 +2113,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
       )}
       stepsAriaLabel="批量生产步骤"
       collapseSidebarOnStep={2}
+      active={active}
       focusMode={reviewFocused}
       stepsInTopbar
       dataAttributes={{ 'data-batch': '1' }}
@@ -2349,6 +2396,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
         if (activeStep === 1) {
           return commonMain(
             <BatchStepScripts
+              active={active}
               batchSelected={Boolean(selectedBatchId)}
               prep={prep}
               selectedScripts={selectedScripts}
@@ -2458,6 +2506,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
           }
           return commonMain(
             <BatchStepReview
+              active={active}
               workspace={workspace}
               cardFilter={cardFilter}
               onCardFilterChange={setCardFilter}
@@ -2494,6 +2543,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
         }
         return commonMain(
           <BatchStepExport
+            active={active}
             workspace={workspace ?? { batch: { id: selectedBatchId, name: '', status: 'draft', controlState: 'stopped', currentVersionId: null }, phase: 'prepare_materials', exportDirName: '', counts: { total: 0, reviewable: 0, approvable: 0, approved: 0, processing: 0, needsAttention: 0, failed: 0 }, cards: [], exclusions: [], allocationReport: null }}
             selectedPlanIds={selectedPlanIds}
             onTogglePlan={(planId, checked) => {
@@ -2525,7 +2575,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
         );
       }}
     >
-      {previewAsset && (
+      {active && previewAsset && (
         <div
           role="dialog"
           aria-modal="true"
@@ -2568,6 +2618,7 @@ export default function BatchPreparationPanel({ projectId }: BatchPreparationPan
               const assetLutId = selectedAssets[previewAsset.id]?.lutId ?? null;
               return (
                 <LutVideoPlayer
+                  active={active}
                   key={previewAsset.url}
                   src={previewAsset.url}
                   ariaLabel={`素材预览：${previewAsset.title}`}

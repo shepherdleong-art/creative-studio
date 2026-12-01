@@ -1,0 +1,243 @@
+/** 用生产构建、隔离账号及真实工具栏导航验收窗口快照。 */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { chromium, expect } from '@playwright/test';
+import { withLocalService, prepareFixtures } from './team-server/page-speed-fixtures.mjs';
+import { createUiAcceptanceApi } from './team-server/ui-acceptance-fixtures.mjs';
+
+const timeout = 12_000;
+const evidence = [];
+const selectors = {
+  sidebar: '[data-testid="workspace-sidebar"]',
+  title: '[data-testid="page-toolbar-title"]',
+};
+const projectPath = (project) => '/projects/' + project.id;
+const link = (page, href) => page.locator('a[href=' + JSON.stringify(href) + ']').first();
+const sidebar = (page, href) => page.locator(selectors.sidebar).locator('[data-testid="workspace-nav-item"][href=' + JSON.stringify(href) + ']');
+const title = (page, value) => {
+  const container = value === '项目空间' ? page.locator('main section') : page.locator('main');
+  return expect(container.getByRole('heading', { level: 1 }).filter({ hasText: value })).toBeVisible({ timeout });
+};
+const project = (page, { name, asset }) => Promise.all([
+  title(page, name), expect(page.getByRole('img', { name: asset, exact: true }).first()).toBeVisible({ timeout }),
+]);
+
+async function contextFor(browser, origin, session) {
+  const context = await browser.newContext({ viewport: { width: 1536, height: 864 } });
+  await context.addCookies(session.cookies.map((cookie) => {
+    const separator = cookie.indexOf('=');
+    return { url: origin, name: cookie.slice(0, separator), value: cookie.slice(separator + 1) };
+  }));
+  await context.route('**/*', (route) => new URL(route.request().url()).origin === origin
+    ? route.continue() : route.abort('blockedbyclient'));
+  return context;
+}
+
+function holdResponse(page, match) {
+  let seen;
+  let release;
+  const arrived = new Promise(resolve => { seen = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const handler = async (route) => {
+    if (!match(route.request())) return route.fallback();
+    const response = await route.fetch({ maxRedirects: 0 });
+    const body = await response.body();
+    seen(response);
+    await gate;
+    await route.fulfill({ response, body }).catch(() => undefined);
+  };
+  return page.route('**/*', handler).then(() => ({
+    arrived: Promise.race([arrived, sleep(timeout, null, { ref: false }).then(() => {
+      throw new Error('等待拦截的请求未发送');
+    })]),
+    release: async () => {
+      release();
+      await page.unroute('**/*', handler);
+    },
+  }));
+}
+
+function clickStamp(page) {
+  return page.evaluate(() => {
+    window.addEventListener('click', (event) => {
+      if (event.isTrusted) window.__teamClick = performance.now();
+    }, { capture: true, once: true });
+  });
+}
+
+await withLocalService(async ({ origin, ...service }) => {
+  const { a, b, employeeSession, admin } = await prepareFixtures({ origin, ...service }, []);
+  const api = createUiAcceptanceApi(origin);
+  const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking'] });
+  try {
+    const context = await contextFor(browser, origin, employeeSession);
+    const page = await context.newPage();
+    const counts = [];
+    page.on('request', request => {
+      if (new URL(request.url()).pathname === '/api/team/workspace-counts') counts.push(request);
+    });
+    await page.goto(origin);
+    await title(page, '切页基准员工');
+    await expect(page.locator(selectors.sidebar)).toHaveAttribute('data-badges-ready', 'true');
+    await sidebar(page, '/projects').click();
+    await title(page, '项目空间');
+    await link(page, projectPath(a)).click();
+    await project(page, a);
+    await page.getByRole('button', { name: '返回', exact: true }).click();
+    await title(page, '项目空间');
+    await link(page, projectPath(b)).click();
+    await project(page, b);
+    await page.getByRole('button', { name: '返回', exact: true }).click();
+    await title(page, '项目空间');
+
+    const flight = await holdResponse(page, request => request.headers().rsc === '1'
+      && new URL(request.url()).pathname === projectPath(a));
+    try {
+      await clickStamp(page);
+      await link(page, projectPath(a)).click();
+      await project(page, a);
+      const received = await flight.arrived;
+      assert.equal(received.status(), 200);
+      assert.equal(await page.locator(`img[alt=${JSON.stringify(b.asset)}]`).count(), 0);
+      evidence.push('已有项目 A 的业务内容在 RSC 释放前呈现，项目 B 的图片 DOM 已卸载');
+    } finally {
+      await flight.release();
+    }
+    await page.waitForURL(origin + projectPath(a));
+
+    await clickStamp(page);
+    await page.getByRole('button', { name: '返回', exact: true }).click();
+    await title(page, '项目空间');
+    assert.equal(await page.evaluate(() => window.__teamClick !== undefined), true, '项目工具栏返回须在同窗口');
+    assert.equal(counts.length, 1, '15 秒内切页只读取一次角标');
+    evidence.push('工具栏返回保留窗口，15 秒内普通切换复用角标');
+
+    await sidebar(page, '/').click();
+    await title(page, '切页基准员工');
+    const delayedHome = await holdResponse(page, request => request.method() === 'GET'
+      && new URL(request.url()).pathname === '/api/team/dashboard');
+    const delayedList = await holdResponse(page, request => request.method() === 'GET'
+      && new URL(request.url()).pathname === '/api/projects');
+    let staleProjectFlight;
+    try {
+      await sidebar(page, '/projects').click();
+      await title(page, '项目空间');
+      await delayedList.arrived;
+      await sidebar(page, '/').click();
+      await title(page, '切页基准员工');
+      await delayedHome.arrived;
+      await sidebar(page, '/projects').click();
+      await title(page, '项目空间');
+      staleProjectFlight = await holdResponse(page, (request) => request.headers().rsc === '1'
+        && new URL(request.url()).pathname === projectPath(a));
+      await link(page, projectPath(a)).click();
+      await project(page, a);
+      assert.equal((await staleProjectFlight.arrived).status(), 200);
+      await page.getByRole('button', { name: '返回', exact: true }).click();
+      await title(page, '项目空间');
+      const card = link(page, projectPath(a));
+      await card.locator('..').getByRole('button', { name: /删除/ }).click();
+      await page.getByRole('button', { name: '确认删除', exact: true }).click();
+      await expect(link(page, projectPath(a))).toHaveCount(0, { timeout });
+    } finally {
+      await staleProjectFlight?.release();
+      await delayedList.release();
+      await delayedHome.release();
+    }
+    await sidebar(page, '/').click();
+    await title(page, '切页基准员工');
+    await expect(page.locator(`[data-testid="dashboard-project"][href^=${JSON.stringify(projectPath(a))}]`)).toHaveCount(0);
+    await page.goto(origin + projectPath(a));
+    await page.waitForURL(origin + '/');
+    await title(page, '切页基准员工');
+    evidence.push('删除同时从项目空间、接着做和详情守卫生效，释放旧聚合结果和旧项目 RSC 后仍保持删除');
+
+    const adminSession = await api.login(admin.id, admin.password);
+    await sidebar(page, '/projects').click();
+    await title(page, '项目空间');
+    await link(page, projectPath(b)).click();
+    await project(page, b);
+    await page.getByRole('button', { name: '返回', exact: true }).click();
+    await title(page, '项目空间');
+
+    await sidebar(page, '/').click();
+    await title(page, '切页基准员工');
+    const recentB = page.locator(`[data-testid="dashboard-project"][href^=${JSON.stringify(projectPath(b))}]`);
+    await expect(recentB).toBeVisible({ timeout });
+
+    const beforeRevoke = await holdResponse(page, request => new URL(request.url()).pathname === '/api' + projectPath(b)
+      && new URL(request.url()).searchParams.get('include') === 'workbench');
+    let authorizeFlight;
+    const canAuthorize = new Promise((resolve) => { authorizeFlight = resolve; });
+    const heldRsc = async (route) => {
+      if (route.request().headers().rsc !== '1' || new URL(route.request().url()).pathname !== projectPath(b)) return route.fallback();
+      await canAuthorize;
+      await route.continue();
+    };
+    await page.route('**/*', heldRsc);
+    try {
+      await recentB.click();
+      await project(page, b);
+      assert.equal((await beforeRevoke.arrived).status(), 200);
+      await api.json(adminSession, '/api' + projectPath(b), 'DELETE');
+      authorizeFlight();
+      await title(page, '切页基准员工');
+      await page.waitForURL(origin + '/');
+    } finally {
+      authorizeFlight();
+      await beforeRevoke.release();
+      await page.unroute('**/*', heldRsc);
+    }
+    await sidebar(page, '/projects').click();
+    await title(page, '项目空间');
+    await expect(link(page, projectPath(b))).toHaveCount(0);
+    evidence.push('他人软删的路由守卫撤下已呈现的旧项目，先前已拿到的成功工作台 GET 释放后无法回写');
+
+    await page.getByTestId('workspace-user-button').click();
+    await page.getByRole('menuitem', { name: '退出登录' }).click();
+    await page.waitForURL(url => url.pathname === '/team/login');
+    await page.locator('input[autocomplete="username"]').fill(admin.id);
+    await page.locator('input[autocomplete="current-password"]').fill(admin.password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await title(page, '运行总览');
+    await expect(page.locator(selectors.title).filter({ hasText: '切页基准员工' })).toHaveCount(0);
+    evidence.push('同窗口登出员工再登录管理员，首屏显示管理员真实业务数据');
+
+    const managerContext = await contextFor(browser, origin, adminSession);
+    const manager = await managerContext.newPage();
+    try {
+      await manager.goto(origin);
+      await title(manager, '运行总览');
+      await sidebar(manager, '/projects').click();
+      await title(manager, '项目空间');
+      await sidebar(manager, '/').click();
+      await title(manager, '运行总览');
+      const refreshedCounts = manager.waitForRequest(request => new URL(request.url()).pathname === '/api/team/workspace-counts');
+      await manager.getByRole('button', { name: '刷新状态' }).click();
+      await refreshedCounts;
+      evidence.push('管理员回到运行总览，手动刷新主动读取角标');
+
+      await managerContext.clearCookies();
+      const unauthorized = manager.waitForResponse(response => response.status() === 401);
+      await manager.getByRole('button', { name: '刷新状态' }).click();
+      await unauthorized;
+      await manager.waitForURL(url => url.pathname === '/team/login');
+      await expect(manager.locator(selectors.title).filter({ hasText: '运行总览' })).toHaveCount(0);
+      evidence.push('会话失效后清空画面和窗口数据并退出到登录页');
+    } finally {
+      await managerContext.close();
+    }
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+const out = process.env.TEAM_PAGE_SWITCH_EVIDENCE_DIR;
+if (out) {
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'navigation.json'), JSON.stringify({ evidence }, null, 2) + '\n');
+}
+console.log(evidence.join('\n'));

@@ -5,6 +5,8 @@ import { projectListItem, readProjectsList } from '@/lib/projects-list-query';
 import { readImageModels } from '@/lib/team-image-models-query';
 import { summarizeImageModels } from '@/lib/image-model-summary';
 import { waitForTeamReadTurn } from '@/lib/team-service/read-turn';
+import { TeamRouteView } from '@/components/team/TeamViewPresenter';
+import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
 
 export default async function ProjectsPage() {
   const principal = await requireTeamPageAccess();
@@ -21,10 +23,8 @@ export default async function ProjectsPage() {
   } catch {
     // Keep any data already loaded. The missing reads retry after hydration.
   }
-  return <ProjectsHome
-    team
-    canManageProviders={principal.role === 'admin'}
-    initialProjects={initialProjects}
-    initialProviderStatus={initialProviderStatus}
+  return <TeamRouteView
+    identity={{ scope: teamViewSessionScope(principal), role: principal.role, expiresAt: principal.absoluteExpiresAt }}
+    seed={{ kind: 'projects', projects: initialProjects, models: initialProviderStatus }}
   />;
 }

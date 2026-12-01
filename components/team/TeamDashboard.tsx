@@ -3,7 +3,7 @@
 import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import Link from 'next/link';
+import { TeamViewLink as Link, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Icon } from '@/components/ui/Icon';
 import { EmptyState, GroupHeading, GroupList, Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -16,8 +16,8 @@ import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 import { workbenchTabForStep } from '@/lib/project-progress';
 import { WORKSPACE_CREATE_ENTRIES, WORKSPACE_PROJECT_CREATE_ENTRIES, type WorkspaceRole } from '@/lib/workspace-navigation';
 
-async function read<T>(url: string): Promise<T> {
-  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+async function read<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
   if (!response.ok) throw new Error(await teamError(response, '读取工作台状态失败'));
   return response.json() as Promise<T>;
 }
@@ -82,6 +82,7 @@ export default function TeamDashboard({
   role,
   initialDashboard,
   initialOverview,
+  revalidate = false,
 }: {
   admin: boolean;
   displayName: string;
@@ -89,9 +90,10 @@ export default function TeamDashboard({
   role: WorkspaceRole;
   initialDashboard?: EmployeeDashboard;
   initialOverview?: ConsoleOverviewView;
+  revalidate?: boolean;
 }) {
-  if (admin) return <TeamConsoleOverview role={role} displayName={displayName} initialOverview={initialOverview} />;
-  return <EmployeeWorkbench displayName={displayName} canvasEnabled={canvasEnabled} role={role} initialDashboard={initialDashboard} />;
+  if (admin) return <TeamConsoleOverview role={role} displayName={displayName} initialOverview={initialOverview} revalidate={revalidate} />;
+  return <EmployeeWorkbench displayName={displayName} canvasEnabled={canvasEnabled} role={role} initialDashboard={initialDashboard} revalidate={revalidate} />;
 }
 
 /**
@@ -107,26 +109,37 @@ function EmployeeWorkbench({
   canvasEnabled,
   role,
   initialDashboard,
+  revalidate,
 }: {
   displayName: string;
   canvasEnabled: boolean;
   role: WorkspaceRole;
   initialDashboard?: EmployeeDashboard;
+  revalidate: boolean;
 }) {
-  const [dashboard, setDashboard] = useState(initialDashboard ?? null);
+  const cache = useTeamViewCache();
+  const [data, setDashboard] = useState(initialDashboard ?? null);
+  const dashboard = data && cache ? { ...data, projects: data.projects.filter((project) => !cache.isRemoved(project.id)) } : data;
   const [error, setError] = useState('');
   const [upcomingFeature, setUpcomingFeature] = useState<string | null>(null);
   const refresh = useCallback(async () => {
-    const results = await Promise.allSettled([
-      read<EmployeeDashboard>('/api/team/dashboard').then(setDashboard),
-    ]);
-    setError(results.some(result => result.status === 'rejected') ? '部分状态读取失败，下面保留上次成功读取的数据。请刷新重试。' : '');
-  }, []);
+    const request = cache?.beginRead('dashboard');
+    try {
+      const dashboard = await read<EmployeeDashboard>('/api/team/dashboard', request?.signal);
+      if (request && !cache?.write(request, dashboard)) return;
+      setDashboard(dashboard);
+      setError('');
+    } catch {
+      if (!request || cache?.accepts(request)) {
+        setError('部分状态读取失败，下面保留上次成功读取的数据。请刷新重试。');
+      }
+    }
+  }, [cache]);
   useEffect(() => {
-    if (initialDashboard === undefined) void Promise.resolve().then(refresh);
+    if (initialDashboard === undefined || revalidate) void Promise.resolve().then(refresh);
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [initialDashboard, refresh]);
+  }, [initialDashboard, refresh, revalidate]);
 
   const greeting = useMemo(() => `${greetingForNow()}，${displayName}`, [displayName]);
   const runningTotal = dashboard?.running.total ?? 0;

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { readFilmRework, ReworkCommand } from '@/lib/final-edit/reassembled/rework';
 import { videoDurationOptions } from '@/lib/video-duration';
 
@@ -16,7 +16,7 @@ async function read<T>(response: Response): Promise<T> {
   return body;
 }
 
-export function ReassembledReworkPanel({ groupId, clipId, step }: { groupId: string; clipId: string; step: 'storyboard' | 'video' }) {
+export function ReassembledReworkPanel({ groupId, clipId, step, active = true }: { groupId: string; clipId: string; step: 'storyboard' | 'video'; active?: boolean }) {
   const [view, setView] = useState<View | null>(null);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerId, setProviderId] = useState('');
@@ -33,18 +33,73 @@ export function ReassembledReworkPanel({ groupId, clipId, step }: { groupId: str
   const [message, setMessage] = useState('');
   const [editingRevision, setEditingRevision] = useState(0);
   const pending = useRef<ReworkCommand | null>(null);
+  const initialized = useRef(false);
+  const activationRef = useRef<AbortController | null>(null);
+  const readRequest = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null);
+  const acceptNextRevision = useRef(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const attachVideo = useCallback((video: HTMLVideoElement | null) => {
+    videoRef.current?.pause();
+    videoRef.current = video;
+  }, []);
   const url = `/api/final-edit-groups/${encodeURIComponent(groupId)}/rework/${encodeURIComponent(clipId)}`;
-  const reload = useCallback(async (acceptRevision = false) => {
-    const next = await read<View>(await fetch(url, { cache: 'no-store' }));
-    setView(next);
-    if (acceptRevision) setEditingRevision(next.revision);
+
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!active) {
+      video?.pause();
+      return;
+    }
+    const activation = new AbortController();
+    activationRef.current = activation;
+    return () => {
+      activationRef.current = null;
+      activation.abort();
+      readRequest.current?.controller.abort();
+      readRequest.current = null;
+    };
+  }, [active, url, step]);
+
+  const reload = useCallback((acceptRevision = false) => {
+    if (acceptRevision) acceptNextRevision.current = true;
+    if (!activationRef.current) return Promise.resolve();
+    if (readRequest.current && !acceptRevision) return readRequest.current.promise;
+    readRequest.current?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const promise = (async () => {
+      try {
+        const next = await read<View>(await fetch(url, { cache: 'no-store', signal }));
+        if (signal.aborted) return;
+        setView(next);
+        if (acceptNextRevision.current) {
+          setEditingRevision(next.revision);
+          acceptNextRevision.current = false;
+        }
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      } finally {
+        if (readRequest.current?.controller === controller) readRequest.current = null;
+      }
+    })();
+    readRequest.current = { controller, promise };
+    return promise;
   }, [url]);
   useEffect(() => {
-    let cancelled = false;
+    const signal = activationRef.current?.signal;
+    if (!active || !signal) return;
     const load = async () => {
       try {
-        const [next, choices] = await Promise.all([fetch(url).then(r => read<View>(r)), fetch(step === 'storyboard' ? '/api/team/models?kind=image' : '/api/team/models?kind=video').then(r => read<Provider[]>(r))]);
-        if (cancelled) return;
+        if (initialized.current) {
+          await reload();
+          return;
+        }
+        const [next, choices] = await Promise.all([
+          fetch(url, { signal }).then(r => read<View>(r)),
+          fetch(step === 'storyboard' ? '/api/team/models?kind=image' : '/api/team/models?kind=video', { signal }).then(r => read<Provider[]>(r)),
+        ]);
+        if (signal.aborted) return;
+        initialized.current = true;
         setView(next); setEditingRevision(next.revision);
         // In team mode the API exposes the unified model anchors. New team
         // rework tasks must stay on those anchors; local mode has no anchors
@@ -65,16 +120,16 @@ export function ReassembledReworkPanel({ groupId, clipId, step }: { groupId: str
         setPrompt(last?.prompt || (step === 'storyboard' ? original.provenance.imagePrompt : original.prompt));
         setInputId(last?.inputImageId || next.sourceImageId); setReferences(last?.referenceImageIds || []);
         setSize(last?.size || '1024x1024'); setQuality(last?.quality || 'standard'); setDuration(last?.durationSec || 5);
-      } catch (error) { if (!cancelled) setMessage(String(error)); }
+      } catch (error) { if (!signal.aborted) setMessage(String(error)); }
     };
     void load();
-    return () => { cancelled = true; };
-  }, [url, step]);
+  }, [active, url, step, reload]);
+  const hasActiveJobs = Boolean(view && [...view.imageJobs, ...view.videoJobs].some(j => ['pending', 'retrying', 'running', 'deferred', 'needs_check'].includes(j.status)));
   useEffect(() => {
-    if (!view || ![...view.imageJobs, ...view.videoJobs].some(j => ['pending', 'retrying', 'running', 'needs_check'].includes(j.status))) return;
+    if (!active || !hasActiveJobs) return;
     const timer = setInterval(() => void reload().catch(error => setMessage(String(error))), 1800);
     return () => clearInterval(timer);
-  }, [view, reload]);
+  }, [active, hasActiveJobs, reload]);
   const send = async (input: Omit<ReworkCommand, 'requestId' | 'expectedRevision'>) => {
     if (!view) return;
     setBusy(true); setMessage('');
@@ -153,7 +208,7 @@ export function ReassembledReworkPanel({ groupId, clipId, step }: { groupId: str
         <label>生成时长 <select aria-label="返工视频时长" value={duration} onChange={e => setDuration(Number(e.target.value))}>{[...new Set([duration, ...durations])].map(value => <option key={value} value={value}>{value} 秒</option>)}</select></label>
         <button className="btn-primary" disabled={busy || !provider || !prompt.trim() || !durations.includes(duration)} onClick={() => void send({ type: 'generate_video', providerId, model, prompt, imageId: view.currentImageId, durationSec: duration })}>用当前分镜图生成视频候选</button>
         <label>视频候选 <select aria-label="返工视频候选" value={videoId} onChange={e => { setVideoId(e.target.value); const job = view.videoJobs.find(j => j.id === e.target.value); setStart(0); setEnd(job?.durationSec || 5); }}><option value="">选择任务查看</option>{view.videoJobs.map(j => <option key={j.id} value={j.id}>{j.status} · {j.id.slice(0, 8)}{view.registeredVideoIds.includes(j.id) ? ' · 已登记' : ''}</option>)}</select></label>
-        {selectedVideo && <><p>{selectedVideo.prompt} · {selectedVideo.errorMessage}</p>{selectedVideo.cancelRequestedAt ? <p role="status">已停止后续生成；已提交任务仍在收尾，晚到结果保留在任务记录。</p> : null}{['pending', 'running', 'needs_check'].includes(selectedVideo.status) && !selectedVideo.cancelRequestedAt && <button className="btn-secondary" disabled={busy} onClick={() => void resume(selectedVideo.id)}>继续原视频任务</button>}{Boolean(selectedVideo.unifiedModel) && ['pending', 'running', 'deferred', 'needs_check'].includes(selectedVideo.status) && !selectedVideo.cancelRequestedAt && <button className="btn-secondary" disabled={busy} onClick={() => void cancelJob('video', selectedVideo.id)}>停止后续生成</button>}{selectedVideo.previewUrl && <video controls src={selectedVideo.previewUrl} style={{ height: 260, width: '100%' }} />}
+        {selectedVideo && <><p>{selectedVideo.prompt} · {selectedVideo.errorMessage}</p>{selectedVideo.cancelRequestedAt ? <p role="status">已停止后续生成；已提交任务仍在收尾，晚到结果保留在任务记录。</p> : null}{['pending', 'running', 'needs_check'].includes(selectedVideo.status) && !selectedVideo.cancelRequestedAt && <button className="btn-secondary" disabled={busy} onClick={() => void resume(selectedVideo.id)}>继续原视频任务</button>}{Boolean(selectedVideo.unifiedModel) && ['pending', 'running', 'deferred', 'needs_check'].includes(selectedVideo.status) && !selectedVideo.cancelRequestedAt && <button className="btn-secondary" disabled={busy} onClick={() => void cancelJob('video', selectedVideo.id)}>停止后续生成</button>}{selectedVideo.previewUrl && <video ref={attachVideo} controls src={selectedVideo.previewUrl} onPlay={(event) => { if (!active) event.currentTarget.pause(); }} style={{ height: 260, width: '100%' }} />}
           <label>已审核起点（秒）<input type="number" min={0} step={1 / 24} value={start} onChange={e => setStart(Number(e.target.value))} /></label>
           <label>已审核终点（秒）<input type="number" min={0} step={1 / 24} value={end} onChange={e => setEnd(Number(e.target.value))} /></label>
           <button className="btn-secondary" disabled={busy || !['succeeded', 'canceled'].includes(selectedVideo.status) || view.registeredVideoIds.includes(videoId)} onClick={() => void send({ type: 'register_video', videoJobId: videoId, approvedRangeSec: [start, end] })}>明确登记到第五步候选</button>

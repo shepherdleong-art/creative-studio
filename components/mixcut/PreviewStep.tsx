@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { packagingDocumentConfig, usePackagingPreviewGeometry } from '@/components/packaging/usePackagingPreviewGeometry';
 import { Icon } from '@/components/ui/Icon';
 import { Dialog } from '@/components/ui/Dialog';
@@ -196,7 +196,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     return () => { mountedRef.current = false; };
   }, []);
   useEffect(() => {
-    if (!statusErrorOpen) return;
+    if (!active || !statusErrorOpen) return;
     const closeOnOutside = (event: MouseEvent) => {
       if (statusErrorWrapRef.current && !statusErrorWrapRef.current.contains(event.target as Node)) {
         setStatusErrorOpen(false);
@@ -211,7 +211,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
       window.removeEventListener('mousedown', closeOnOutside);
       window.removeEventListener('keydown', closeOnEscape);
     };
-  }, [statusErrorOpen]);
+  }, [active, statusErrorOpen]);
 
   const publishGroup = (next: FinalEditGroupView) => {
     groupRef.current = next;
@@ -236,7 +236,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     const controller = new AbortController();
     let refreshing = false;
     const refreshAssets = async () => {
-      if (refreshing || pendingRef.current || document.hidden) return;
+      if (controller.signal.aborted || refreshing || pendingRef.current || document.hidden) return;
       refreshing = true;
       try {
         const next = await responseBody<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${group.id}`, { signal: controller.signal }));
@@ -558,10 +558,16 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
       }, 33 - elapsed);
     }
   }, []);
-  useEffect(() => () => {
-    const s = playheadCommitRef.current;
-    if (s.timer) window.clearTimeout(s.timer);
-  }, []);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const video = materialVideoRef.current;
+    const playheadCommit = playheadCommitRef.current;
+    return () => {
+      window.clearTimeout(playheadCommit.timer);
+      playheadCommit.timer = 0;
+      video?.pause();
+    };
+  }, [active, previewMaterial?.previewUrl, previewMode]);
 
   const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
   const [packagingPreviewError, setPackagingPreviewError] = useState('');
@@ -625,7 +631,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   // 桥内 Esc 只覆盖 iframe 聚焦场景，这里兜底；blur 一并放下输入框焦点。
   // 包装文字浮框打开时 Esc 归浮框自己（取消编辑），不清卖点选中。
   useEffect(() => {
-    if (!timelineSelectedPointId || diagnosticsOpen) return;
+    if (!active || !timelineSelectedPointId || diagnosticsOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (packagingTextEditRef.current) return;
@@ -634,7 +640,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [diagnosticsOpen, timelineSelectedPointId]);
+  }, [active, diagnosticsOpen, timelineSelectedPointId]);
   // 卖点块单击（含拖动手势起始）：选中；新选中时 seek 到弹出中点（自动暂停，§5）
   const handleSelectPoint = (pointId: string) => {
     const previous = selectedPointIdRef.current;

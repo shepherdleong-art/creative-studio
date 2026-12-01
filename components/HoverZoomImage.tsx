@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 interface HoverZoomImageProps {
   src: string;
   alt: string;
+  active?: boolean;
   /** Tailwind classes for the thumbnail img element */
   className?: string;
   /** Use a different (usually higher-res) URL for the zoomed image */
@@ -27,6 +28,7 @@ interface HoverZoomImageProps {
 export default function HoverZoomImage({
   src,
   alt,
+  active = true,
   className,
   zoomSrc,
   useThumbnail = false,
@@ -85,7 +87,7 @@ export default function HoverZoomImage({
 
   const overlaySrc = zoomSrc || src;
   // Suppress overlay when src is empty (avoids broken-image icon)
-  const showOverlay = pos && overlaySrc.length > 0;
+  const showOverlay = active && pos && overlaySrc.length > 0;
   // 留出边框、内边距和单行说明，不能只按图片高度夹紧浮层。
   const imageMaxWidth = showOverlay ? Math.min(zoomMaxWidth, Math.max(1, window.innerWidth - 42)) : zoomMaxWidth;
   const imageMaxHeight = showOverlay ? Math.min(zoomMaxHeight, Math.max(1, window.innerHeight - 66)) : zoomMaxHeight;

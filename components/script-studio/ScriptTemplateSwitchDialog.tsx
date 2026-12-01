@@ -5,9 +5,10 @@ import type { ScriptStudioTaskSnapshot } from '@/lib/script-studio/types';
 import TemplateRewritePicker from './TemplateRewritePicker';
 
 export default function ScriptTemplateSwitchDialog({
-  projectId, scriptId, targetDurationSec, libraryRevisionId, providerId, onClose, onCreated,
+  projectId, active = true, scriptId, targetDurationSec, libraryRevisionId, providerId, onClose, onCreated,
 }: {
   projectId: string;
+  active?: boolean;
   scriptId: string;
   targetDurationSec: number;
   libraryRevisionId: string;
@@ -78,7 +79,7 @@ export default function ScriptTemplateSwitchDialog({
           <p className="mt-1 text-xs text-ink-secondary">选择一个模板，复用当前卖点库，为这条脚本生成新版本。原版本可在版本历史中查看。</p>
         </div>
         <div className="overflow-y-auto p-5">
-          <TemplateRewritePicker projectId={projectId} libraryRevisionId={libraryRevisionId} selectedIds={selectedIds} onChange={setSelectedIds} maxCount={1} disabled={submitting || pending} />
+          <TemplateRewritePicker active={active} projectId={projectId} libraryRevisionId={libraryRevisionId} selectedIds={selectedIds} onChange={setSelectedIds} maxCount={1} disabled={submitting || pending} />
         </div>
         <div className="space-y-3 border-t border-hairline p-5">
           {error && <p role="alert" className="text-sm text-fail">{error}</p>}

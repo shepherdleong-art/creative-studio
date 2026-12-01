@@ -928,6 +928,38 @@ try {
   await page.goto(`${baseUrl}/projects/${PROJECT_ID}?tab=storyboard`, { waitUntil: 'domcontentloaded' });
   const settings = page.getByTestId('workbench-storyboard').getByRole('complementary', { name: '设置' });
   await settings.getByText('生成中', { exact: true }).waitFor();
+
+  // 05 号票：生成中的分镜组切走后停止轮询，回来保留选中镜头和重做草稿。
+  const isShotPoll = (request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/shot-sets/set-1';
+  const shotPollTimes = [];
+  const trackShotPoll = (request) => { if (isShotPoll(request)) shotPollTimes.push(Date.now()); };
+  page.on('request', trackShotPoll);
+  await page.waitForRequest(isShotPoll);
+  await page.waitForRequest(isShotPoll);
+  const redoDraft = settings.getByLabel('重做提示词');
+  const shotOneOriginal = page.getByTestId('workbench-storyboard').getByAltText('原图', { exact: true });
+  const original = await shotOneOriginal.getAttribute('src');
+  await redoDraft.fill('保活验收的重做草稿');
+  const storyboardTab = page.getByRole('tab', { name: '分镜', exact: true });
+  const sceneTab = page.getByRole('tab', { name: '场景图', exact: true });
+  await sceneTab.click();
+  const scenePanel = page.getByTestId('workbench-scene');
+  await scenePanel.waitFor({ state: 'visible' });
+  const sceneResult = scenePanel.getByAltText('候选结果', { exact: true });
+  const sceneBefore = await sceneResult.getAttribute('src');
+  await page.keyboard.press('ArrowRight');
+  assert.notEqual(await sceneResult.getAttribute('src'), sceneBefore, '可见场景接收方向键');
+  const hiddenPollCount = shotPollTimes.length;
+  await page.waitForTimeout(5200);
+  assert.equal(shotPollTimes.length, hiddenPollCount, '经过两个周期后隐藏分镜仍没有发出读取');
+
+  await Promise.all([page.waitForRequest(isShotPoll), storyboardTab.click()]);
+  await redoDraft.waitFor({ state: 'visible' });
+  assert.equal(await redoDraft.inputValue(), '保活验收的重做草稿', '切回分镜保留未提交草稿');
+  assert.equal(await shotOneOriginal.getAttribute('src'), original, '方向键只改变可见面板的选择');
+  await page.waitForTimeout(1100);
+  assert.equal(shotPollTimes.length, hiddenPollCount + 1, '恢复后只轻刷一次');
+  page.off('request', trackShotPoll);
   groupGenerationState = 'complete';
   await settings.getByText('已完成', { exact: true }).waitFor({ timeout: 10_000 });
 

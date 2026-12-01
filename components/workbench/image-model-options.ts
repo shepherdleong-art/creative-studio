@@ -4,6 +4,8 @@ type ImageModel = Omit<WorkbenchProvider, 'enabled' | 'hasApiKey'> & { enabled?:
 
 let current: { scope: string; options: Promise<WorkbenchProvider[]> } | undefined;
 
+export function clearWorkbenchImageModels() { current = undefined; }
+
 export function readWorkbenchImageModels(scope?: string): Promise<WorkbenchProvider[]> {
   if (scope && current?.scope === scope) return current.options;
   if (!scope) current = undefined;

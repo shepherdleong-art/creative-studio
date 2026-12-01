@@ -57,6 +57,7 @@ function markTone(mark: string): 'ok' | 'warn' | 'idle' {
 export default function SceneStep({
   projectId,
   team = false,
+  active = true,
   imageSize,
   seedImages,
   selectedSeedId,
@@ -81,6 +82,7 @@ export default function SceneStep({
 }: {
   projectId: string;
   team?: boolean;
+  active?: boolean;
   imageSize?: string;
   seedImages: WorkbenchImage[];
   selectedSeedId: string;
@@ -153,6 +155,7 @@ export default function SceneStep({
 
   // 左右键切候选、不翻页：焦点在输入框/文本域里时不抢键。
   useEffect(() => {
+    if (!active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -167,7 +170,7 @@ export default function SceneStep({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [candidates.length, stepCandidate]);
+  }, [active, candidates.length, stepCandidate]);
 
   const selectedSeed = seedImages.find((image) => image.id === selectedSeedId) ?? null;
   const selectedResultUrl = getJobResultUrl(selectedJob ?? undefined, imageById);
@@ -460,7 +463,7 @@ export default function SceneStep({
               <figure className={s.figure}>
                 <div className={s.frameBox}>
                   {selectedSeed?.imageUrl
-                    ? <ImagePreview src={selectedSeed.imageUrl} alt="原始场景图" />
+                    ? <ImagePreview active={active} src={selectedSeed.imageUrl} alt="原始场景图" />
                     : <span className={s.placeholder}><Icon name="image" size={22} /><span>原图不可用</span></span>}
                 </div>
                 <figcaption className={s.caption}>
@@ -472,7 +475,7 @@ export default function SceneStep({
                 <div className={s.frameBox}>
                   {selectedJob ? (
                     selectedResultUrl
-                      ? <ImagePreview src={selectedResultUrl} alt="候选结果" />
+                      ? <ImagePreview active={active} src={selectedResultUrl} alt="候选结果" />
                       : <span className={`${s.placeholder} ${selectedKind === 'failed' ? s.placeholderFail : ''}`}>
                           {selectedKind === 'failed'
                             ? <><b>这张没生成出来</b><span>{selectedJob.errorMessage || '可以重新生成'}</span>

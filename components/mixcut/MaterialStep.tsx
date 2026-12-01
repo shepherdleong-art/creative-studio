@@ -34,6 +34,7 @@ function isSupportedVideoFile(file: File): boolean {
 // V2 素材池语义（规格 §5 第 1 步）：默认全部参与混剪，点击卡片=排除/恢复。
 // selectedMaterialKeys 是「将参与」的集合，卡片为排除态 ⇔ ready 且不在集合内。
 export function MaterialStep({
+  active = true,
   shotSetName,
   materials,
   selectedMaterialKeys,
@@ -44,7 +45,9 @@ export function MaterialStep({
   onContinue,
   importDisabledReason,
   loading,
+  quietLoading,
 }: {
+  active?: boolean;
   shotSetName: string;
   materials: MaterialCardView[];
   selectedMaterialKeys: string[];
@@ -55,6 +58,7 @@ export function MaterialStep({
   onContinue?: () => void;
   importDisabledReason?: string;
   loading?: boolean;
+  quietLoading?: boolean;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -66,13 +70,17 @@ export function MaterialStep({
   const importEnabled = Boolean(onImportFiles) && !loading;
 
   useEffect(() => {
-    if (!previewMaterial) return;
+    if (!active || !previewMaterial) return;
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') setPreviewMaterial(null);
     };
     window.addEventListener('keydown', closeOnEscape);
     return () => window.removeEventListener('keydown', closeOnEscape);
-  }, [previewMaterial]);
+  }, [active, previewMaterial]);
+
+  useEffect(() => {
+    if (active) return () => setPreviewMaterial(null);
+  }, [active]);
 
   const submitFiles = (files: File[]) => {
     const supported = files.filter(isSupportedVideoFile);
@@ -122,7 +130,7 @@ export function MaterialStep({
         </div>
         <div className={styles.stepActions}>
           <button type="button" className={styles.btn} onClick={onRefresh} disabled={loading}>
-            <Icon name="retry" size={14} />{loading ? '同步中' : '同步第 4 步视频'}
+            <Icon name="retry" size={14} />{loading && !quietLoading ? '同步中' : '同步第 4 步视频'}
           </button>
           <button
             type="button"
@@ -131,7 +139,7 @@ export function MaterialStep({
             disabled={!importEnabled}
             title={importDisabledReason}
           >
-            <Icon name="plus" size={14} />{loading ? '正在处理' : '选择视频'}
+            <Icon name="plus" size={14} />{loading && !quietLoading ? '正在处理' : '选择视频'}
           </button>
           <input
             ref={fileInputRef}
@@ -254,7 +262,7 @@ export function MaterialStep({
         )}
       </div>
 
-      {previewMaterial?.previewUrl && (
+      {active && previewMaterial?.previewUrl && (
         <div
           className={styles.matPreviewDialogBackdrop}
           role="presentation"

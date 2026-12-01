@@ -11,6 +11,9 @@ import { applicationTitle, BRAND_SUBTITLE } from "@/lib/brand";
 import { readRuntimeConfig } from "@/lib/team-service/config";
 import { TEAM_SESSION_COOKIE } from "@/lib/team-service/auth/request";
 import { getTeamAuthService } from "@/lib/team-service/auth/runtime";
+import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
+import TeamViewPresenter, { TeamViewHeader, TeamViewOutlet } from '@/components/team/TeamViewPresenter';
+import type { TeamViewIdentity } from '@/components/team/TeamViewContext';
 import "./globals.css";
 
 // 标题按端区分：员工端「林视创作台」、管理员端「林视控制台」、个人本地版与
@@ -49,16 +52,23 @@ export async function generateMetadata(): Promise<Metadata> {
 // data-theme，避免夜间模式首帧白闪。与 components/ThemeToggle.tsx 用同一份 key。
 const themeInitScript = `(function(){try{var p=localStorage.getItem('creative-studio-theme');var d=p==='light'||p==='dark'?p:(window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.dataset.theme=d;}catch(e){}})();`;
 
-async function RuntimeHeader() {
+async function RuntimeWorkspace({ children }: { children: React.ReactNode }) {
   // Read the server's runtime flag so standalone builds can enable the entry at launch.
   await connection();
   const config = readRuntimeConfig();
-  if (config.mode === 'local') return <Header canvasEnabled={canvasFeatureEnabled()} />;
+  if (config.mode === 'local') return <>
+    <Header canvasEnabled={canvasFeatureEnabled()} />
+    {children}
+  </>;
   let principal: HeaderPrincipal | null = null;
+  let identity: TeamViewIdentity | null = null;
   try {
     const token = (await cookies()).get(TEAM_SESSION_COOKIE)?.value;
     const resolved = token ? getTeamAuthService().resolveSession(token) : null;
     if (resolved) {
+      if (!resolved.mustChangePassword) identity = {
+        scope: teamViewSessionScope(resolved), role: resolved.role, expiresAt: resolved.absoluteExpiresAt,
+      };
       principal = {
         employeeId: resolved.employeeId,
         displayName: resolved.displayName,
@@ -69,7 +79,11 @@ async function RuntimeHeader() {
   } catch {
     // 身份结构不可用时使用无权限 Header，业务入口由运行时 readiness 继续关闭。
   }
-  return <Header canvasEnabled={canvasFeatureEnabled()} deploymentMode="server" principal={principal} />;
+  return <TeamViewPresenter identity={identity} key={identity?.scope}>
+    <TeamFetchBridge />
+    <TeamViewHeader><Header canvasEnabled={canvasFeatureEnabled()} deploymentMode="server" principal={principal} /></TeamViewHeader>
+    {children}
+  </TeamViewPresenter>;
 }
 
 export default function RootLayout({
@@ -84,31 +98,31 @@ export default function RootLayout({
     <html lang="zh-CN" className="h-full antialiased" suppressHydrationWarning data-deployment-mode={deploymentMode}>
       <body className="min-h-full flex flex-col bg-surface text-ink">
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
-        <TeamFetchBridge />
         <ClientDiagnostics />
-        <Suspense fallback={<Header deploymentMode={process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server' ? 'server' : 'local'} />}>
-          <RuntimeHeader />
+        <Suspense fallback={<Header deploymentMode={deploymentMode} />}>
+          <RuntimeWorkspace>
+            <main
+              data-workspace-shell={team ? 'team' : undefined}
+              className={team
+                ? 'flex-1 flex min-h-0 w-full min-w-0 flex-col'
+                : 'flex-1 w-full max-w-[980px] mx-auto px-6 py-10'}
+            >
+              {/* 团队版：每页标题一次接全（含 app/team/** 这条路由树）。本地版不渲染。 */}
+              {team && (
+                <Suspense fallback={null}>
+                  <WorkspacePageChrome />
+                </Suspense>
+              )}
+              <Suspense fallback={
+                <div className="flex items-center justify-center py-20">
+                  <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+                </div>
+              }>
+                {team ? <TeamViewOutlet>{children}</TeamViewOutlet> : children}
+              </Suspense>
+            </main>
+          </RuntimeWorkspace>
         </Suspense>
-        <main
-          data-workspace-shell={team ? 'team' : undefined}
-          className={team
-            ? 'flex-1 flex min-h-0 w-full min-w-0 flex-col'
-            : 'flex-1 w-full max-w-[980px] mx-auto px-6 py-10'}
-        >
-          {/* 团队版：每页标题一次接全（含 app/team/** 这条路由树）。本地版不渲染。 */}
-          {team && (
-            <Suspense fallback={null}>
-              <WorkspacePageChrome />
-            </Suspense>
-          )}
-          <Suspense fallback={
-            <div className="flex items-center justify-center py-20">
-              <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-            </div>
-          }>
-            {children}
-          </Suspense>
-        </main>
       </body>
     </html>
   );

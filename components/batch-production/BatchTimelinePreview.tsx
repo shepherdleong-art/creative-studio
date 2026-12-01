@@ -1,7 +1,7 @@
 'use client';
 
 import { audioAudibleAt, type AudioEdits } from '@/lib/media-core/audio-edit';
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type Ref, type ReactNode } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Ref, type ReactNode } from 'react';
 import {
   activeClipIndexAtBodyFrame,
   expectedVideoTimeSec,
@@ -282,8 +282,19 @@ export default function BatchTimelinePreview({
     setPlaying(false);
   }, [pauseAllMedia]);
 
+  const pausedAudioSeekTimerRef = useRef(0);
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => {
+      pauseAllMedia();
+      window.clearTimeout(pausedAudioSeekTimerRef.current);
+      pausedAudioSeekTimerRef.current = 0;
+    };
+  }, [active, pauseAllMedia]);
+
   // 常驻 seeked 监听:seek 在途期间被跳过的最新目标,在 seeked 后补一次赋值,实现「最新目标获胜」。
   useEffect(() => {
+    if (!active) return;
     const videos = [videoARef.current, videoBRef.current] as const;
     const listeners = videos.map((video, slot) => {
       const onSeeked = () => {
@@ -301,7 +312,7 @@ export default function BatchTimelinePreview({
       return () => video?.removeEventListener('seeked', onSeeked);
     });
     return () => listeners.forEach((cleanup) => cleanup());
-  }, []);
+  }, [active]);
 
   // 双 slot 同步:活跃 slot 按源区间期望时间播放,备用 slot 预停在自身入点。
   // seek 写入经 shouldIssueSeek 合流:在途 seek 期间只更新 seekTargetRef,不打断在途 seek。
@@ -310,6 +321,7 @@ export default function BatchTimelinePreview({
   // 让换源后走完整的「seek 到播放头 + 恢复播放/暂停」路径。
   const previousPreviewSourcesRef = useRef<{ a: string | undefined; b: string | undefined } | null>(null);
   useEffect(() => {
+    if (!active) return;
     const previous = previousPreviewSourcesRef.current;
     if (previous && (previous.a !== videoASrc || previous.b !== videoBSrc)) {
       lastStartedClipRef.current = '';
@@ -327,7 +339,7 @@ export default function BatchTimelinePreview({
       const synchronize = () => {
         video.playbackRate = clip.playbackRate ?? (clip.sourceEndUs - clip.sourceStartUs) / (clip.timelineEndUs - clip.timelineStartUs);
         seekTargetRef.current[slot] = expected;
-        if (slot !== activeSlot || frozenVideoTail || !playing) {
+        if (slot !== activeSlot || frozenVideoTail || !playing || !playingRef.current) {
           video.pause();
           if (shouldIssueSeek(video, expected, 1 / FPS)) video.currentTime = expected;
           if (!playing) lastStartedClipRef.current = '';
@@ -350,7 +362,7 @@ export default function BatchTimelinePreview({
       videoBRef.current?.pause();
     }
     return () => cleanups.forEach((cleanup) => cleanup());
-  }, [activeClip, activeSlot, bodyFrame, frozenVideoTail, playing, slotClips, videoASrc, videoBSrc]);
+  }, [active, activeClip, activeSlot, bodyFrame, frozenVideoTail, playing, slotClips, videoASrc, videoBSrc]);
 
   // C3:按 slot 当前 clip 的素材 LUT 加载/换纹理;无 LUT 的 slot 保持直通(不建 GL)。
   useEffect(() => {
@@ -436,6 +448,7 @@ export default function BatchTimelinePreview({
   // C3:每个 slot 的帧先过该 clip 素材 LUT(离屏 WebGL,复用 C1 渲染器)再进 2D 合成管线;
   // 无 LUT 的 slot 直通 video 源(不创建 GL,零成本);所有 clip 无 LUT 时整体零 GL。
   useEffect(() => {
+    if (!active) return;
     const canvas = frameCanvasRef.current;
     const context = canvas?.getContext('2d');
     if (!canvas || !context) return;
@@ -500,7 +513,7 @@ export default function BatchTimelinePreview({
       video?.removeEventListener('loadeddata', onFrameReady);
       video?.removeEventListener('seeked', onFrameReady);
     };
-  }, [activeClip, activeSlot, bodyFrame, outputPreset, playing]);
+  }, [active, activeClip, activeSlot, bodyFrame, outputPreset, playing]);
 
   // 播放时钟:performance.now() 推进播放头,同时驱动口播/BGM 音量包络。
   const audioLevels = useCallback((input: Parameters<typeof previewAudioLevelsAtTime>[0]) => {
@@ -512,8 +525,9 @@ export default function BatchTimelinePreview({
   const bgmFadeInSec = bgm?.fadeInSec ?? 0;
   const bgmFadeOutSec = bgm?.fadeOutSec ?? 0;
   useEffect(() => {
-    if (!playing) return;
+    if (!active || !playing) return;
     const tick = () => {
+      if (!playingRef.current) return;
       const next = clockOffsetRef.current + (performance.now() - clockStartRef.current) / 1000;
       if (next >= totalSec) {
         drivePlayhead(totalSec);
@@ -545,7 +559,7 @@ export default function BatchTimelinePreview({
     };
     animationRef.current = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(animationRef.current);
-  }, [audioLevels, bgm, bgmFadeInSec, bgmFadeOutSec, bgmGainDb, bodyDurationSec, drivePlayhead, narrationGainDb, narrationUrl, playing, setNarrationOutputGain, stopPlayback, totalSec]);
+  }, [active, audioLevels, bgm, bgmFadeInSec, bgmFadeOutSec, bgmGainDb, bodyDurationSec, drivePlayhead, narrationGainDb, narrationUrl, playing, setNarrationOutputGain, stopPlayback, totalSec]);
 
   useEffect(() => {
     if (active) return;
@@ -633,11 +647,6 @@ export default function BatchTimelinePreview({
   }, [audioLevels, bgm, bgmFadeInSec, bgmFadeOutSec, bgmGainDb, bodyDurationSec, narrationGainDb, narrationUrl, setNarrationOutputGain]);
 
   /** 暂停态音频 seek debounce:拖动每格都 seek 口播/BGM 是无用功(暂停的音频不发声),~120ms 内只做最后一次。 */
-  const pausedAudioSeekTimerRef = useRef(0);
-  useEffect(() => () => {
-    if (pausedAudioSeekTimerRef.current) window.clearTimeout(pausedAudioSeekTimerRef.current);
-  }, []);
-
   /**
    * BGM 换源媒体同步：曲目 fileUrl 变化时保留播放头与播放状态——
    * 暂停时载入新源并定位当前播放头；播放中载入新源、定位正文偏移并按当前
@@ -722,6 +731,7 @@ export default function BatchTimelinePreview({
   // 外部 seek（时间轴）与自有时钟驱动的区分:时钟驱动会先写 lastDrivenSecRef,差值≈0;
   // 外部 seek 差值大,暂停时对齐音频,播放中时基重置并对齐口播/BGM。
   useEffect(() => {
+    if (!active) return;
     if (Math.abs(playheadSec - lastDrivenSecRef.current) <= 1 / FPS) return;
     lastDrivenSecRef.current = playheadSec;
     if (playing) {
@@ -732,7 +742,7 @@ export default function BatchTimelinePreview({
     } else {
       synchronizePausedAudio(playheadSec);
     }
-  }, [playheadSec, playing, syncAudioStart, synchronizePausedAudio]);
+  }, [active, playheadSec, playing, syncAudioStart, synchronizePausedAudio]);
 
   // 编辑后总长变短时把播放头收回新总长;drivePlayhead 走握手,同步 effect 自动早退。
   useEffect(() => {
