@@ -214,15 +214,18 @@ await withLocalService(async ({ origin, ...service }) => {
       await title(manager, '项目空间');
       await sidebar(manager, '/').click();
       await title(manager, '运行总览');
-      const refreshedCounts = manager.waitForRequest(request => new URL(request.url()).pathname === '/api/team/workspace-counts');
-      await manager.getByRole('button', { name: '刷新状态' }).click();
-      await refreshedCounts;
+      const refresh = manager.getByRole('button', { name: /^刷新(?:状态)?$/ });
+      await Promise.all([
+        manager.waitForRequest(request => new URL(request.url()).pathname === '/api/team/workspace-counts'),
+        refresh.click(),
+      ]);
       evidence.push('管理员回到运行总览，手动刷新主动读取角标');
 
       await managerContext.clearCookies();
-      const unauthorized = manager.waitForResponse(response => response.status() === 401);
-      await manager.getByRole('button', { name: '刷新状态' }).click();
-      await unauthorized;
+      await Promise.all([
+        manager.waitForResponse(response => response.status() === 401),
+        refresh.click(),
+      ]);
       await manager.waitForURL(url => url.pathname === '/team/login');
       await expect(manager.locator(selectors.title).filter({ hasText: '运行总览' })).toHaveCount(0);
       evidence.push('会话失效后清空画面和窗口数据并退出到登录页');
