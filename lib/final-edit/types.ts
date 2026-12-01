@@ -130,6 +130,8 @@ export interface FinalEditVariantView {
   lastRenderedRevision: number | null;
   renderStatus: string | null;
   previewUrl?: string | null;
+  /** Current canonical auto-layout input hash for this variant; compared with layoutResolution.inputHash before skipping revalidation. */
+  layoutInputHash?: string;
 }
 
 export interface FinalEditGroupView {

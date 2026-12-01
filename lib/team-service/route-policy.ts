@@ -187,6 +187,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/jobs/[id]': 'PATCH',
   '/api/packaging/system-fonts': 'GET',
   '/api/packaging/system-fonts/select': 'POST',
+  '/api/packaging/shared-assets/[hash]/[...path]': 'GET',
   '/api/packaging/stickers/[...path]': 'GET',
   '/api/packaging/templates/[...path]': 'GET',
   '/api/packaging/user-font': 'DELETE GET POST',
@@ -354,6 +355,7 @@ const PUBLIC = new Set([
 ]);
 const AUTHENTICATED = new Set([
   '/api/packaging/stickers/[...path] GET',
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
   '/api/packaging/templates/[...path] GET',
   '/api/team/auth/change-password POST', '/api/team/auth/logout POST',
   '/api/team/recycle-bin GET', '/api/team/recycle-bin/restore POST',
@@ -422,9 +424,12 @@ const PRIVATE_REVALIDATE_ROUTES = new Set([
   '/api/batch-production/assets/[assetId]/thumbnail GET',
   '/api/packaging/templates/[...path] GET',
   '/api/packaging/stickers/[...path] GET',
+  '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-layout-resources/[...path] GET',
 ]);
 
 const SESSION_IMMUTABLE_ROUTES = new Set<string>([
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
 ]);
 
 function categoryFor(route: string, method: TeamHttpMethod): TeamRouteCategory {

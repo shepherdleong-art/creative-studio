@@ -15,6 +15,7 @@ import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES, FINAL_EDIT_MIN_CLIP_FRAMES, OU
 import { NARRATION_GAIN_DB_DEFAULT } from '@/lib/media-core/audio-gain';
 import type { PackagingLayoutsPatch, PackagingPointLayout, PackagingVars } from '@/lib/final-edit/packaging-vars';
 import type { PointCue } from '@/lib/final-edit/packaging-cues';
+import { packagingLayoutNeedsRevalidation } from '@/lib/media-core/packaging-preview-state';
 import { MixcutTimeline } from './MixcutTimeline';
 import { NarrationPlaybackRateControl } from './NarrationPlaybackRateControl';
 import { NarrationGainControl } from './NarrationGainControl';
@@ -96,6 +97,9 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const [playheadSec, setPlayheadSec] = useState(0);
   const [seekRequestId, setSeekRequestId] = useState(0);
   const [message, setMessage] = useState('已从本地草稿恢复');
+  const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
+  const [packagingPreviewError, setPackagingPreviewError] = useState('');
+  const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
   const closeDiagnostics = useCallback(() => {
@@ -402,29 +406,12 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     const expectedRevision = currentGroup.revision;
     const expectedPackaging = currentGroup.packaging;
     const presetSize = OUTPUT_PRESETS[selected.outputPreset];
-    const alreadyResolvedForVariant = expectedPackaging.layoutResolution?.status === 'resolved'
-      && expectedPackaging.layoutResolution.outputWidth === presetSize.width
-      && expectedPackaging.layoutResolution.outputHeight === presetSize.height;
-    const controller = new AbortController();
-    let shownPending = false;
-    let pendingMessageTimer: number | null = null;
-    if (!alreadyResolvedForVariant) {
-      shownPending = true;
-      setMessage('正在更新自动布局…');
-    } else {
-      pendingMessageTimer = window.setTimeout(() => {
-        if (!controller.signal.aborted && layoutRevalidateRef.current.generation === generation) {
-          shownPending = true;
-          setMessage('正在更新自动布局…');
-        }
-      }, 300);
+    if (!packagingLayoutNeedsRevalidation(expectedPackaging, presetSize, selected.layoutInputHash ?? '')) {
+      layoutRevalidateRef.current = { key, generation };
+      return;
     }
-    const clearPendingTimer = () => {
-      if (pendingMessageTimer !== null) {
-        window.clearTimeout(pendingMessageTimer);
-        pendingMessageTimer = null;
-      }
-    };
+    const controller = new AbortController();
+    setMessage('正在更新自动布局…');
     void (async () => {
       try {
         const result = await responseBody<{ status: string; view?: FinalEditGroupView; message?: string }>(await fetch(`/api/final-edit-groups/${currentGroup.id}/packaging-layout`, {
@@ -433,32 +420,22 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
           signal: controller.signal,
           body: JSON.stringify({ operation: 'revalidate', expectedRevision, expectedPackaging, variantId: previewVariantId }),
         }));
-        clearPendingTimer();
         if (controller.signal.aborted || layoutRevalidateRef.current.generation !== generation) return;
         if (result.status === 'resolved' && result.view && groupRef.current.revision === expectedRevision) {
-          const nextResolution = result.view.packaging.layoutResolution;
-          const changed = !alreadyResolvedForVariant
-            || nextResolution?.inputHash !== expectedPackaging.layoutResolution?.inputHash
-            || nextResolution?.geometryManifestHash !== expectedPackaging.layoutResolution?.geometryManifestHash;
-          if (changed) {
-            publishGroupRef.current(result.view);
-            setMessage('自动布局已更新');
-          } else if (shownPending) {
-            setMessage('');
-          }
+          publishGroupRef.current(result.view);
+          setPackagingPreviewRefreshId((value) => value + 1);
+          setMessage('自动布局已更新');
         } else if (result.status !== 'resolved') {
           layoutRevalidateRef.current.key = '';
           setMessage(result.message || '自动布局未完成，请调整后重试');
         }
       } catch (error) {
-        clearPendingTimer();
         if (layoutRevalidateRef.current.generation !== generation || controller.signal.aborted) return;
         layoutRevalidateRef.current.key = '';
         setMessage(`自动布局更新失败：${error instanceof Error ? error.message : String(error)}`);
       }
     })();
     return () => {
-      clearPendingTimer();
       controller.abort();
       if (layoutRevalidateRef.current.generation === generation) layoutRevalidateRef.current.key = '';
     };
@@ -569,9 +546,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     };
   }, [active, previewMaterial?.previewUrl, previewMode]);
 
-  const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
-  const [packagingPreviewError, setPackagingPreviewError] = useState('');
-  const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
   // §B 画面内文字直改：桥 dblclick 上报打开的浮框状态（rect=元素在 iframe 内的视口 rect，frame=iframe 自身视口左上）
   const [packagingTextEdit, setPackagingTextEdit] = useState<{
     pointId: string;

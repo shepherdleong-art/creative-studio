@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 1,
+  "fonts": [
+    {
+      "source": "NotoSansCJKsc-Black.otf",
+      "woff2": "NotoSansCJKsc-Black.woff2",
+      "sourceSha256": "2267c4a0312d267dff8c0d1609948f7d949a3da8be3e126f5e2690cb9cc883b4",
+      "woff2Sha256": "90c333a721212d5acae3d540f0510a5d12e433da84d9378637ef834a21a8820c",
+      "sourceBytes": 17797908,
+      "woff2Bytes": 12369348,
+      "glyphCount": 65535,
+      "codePointCount": 44810,
+      "verticalMetrics": {
+        "unitsPerEm": 1000,
+        "hheaAscender": 1160,
+        "hheaDescender": -288,
+        "hheaLineGap": 0,
+        "os2TypoAscender": 880,
+        "os2TypoDescender": -120,
+        "os2TypoLineGap": 0,
+        "os2WinAscent": 1160,
+        "os2WinDescent": 288
+      }
+    },
+    {
+      "source": "SourceHanSerifCN-Bold.otf",
+      "woff2": "SourceHanSerifCN-Bold.woff2",
+      "sourceSha256": "4ee555ae58b3d22f6a95c2c494f2c36b7cccfc1d2224635f6461a03756f0e3c1",
+      "woff2Sha256": "45ac121d43412da054e89e65fd2bb4175b76f22fa2c80d99bc7296111e3f0f3a",
+      "sourceBytes": 12094680,
+      "woff2Bytes": 9017444,
+      "glyphCount": 31058,
+      "codePointCount": 30930,
+      "verticalMetrics": {
+        "unitsPerEm": 1000,
+        "hheaAscender": 1151,
+        "hheaDescender": -286,
+        "hheaLineGap": 0,
+        "os2TypoAscender": 880,
+        "os2TypoDescender": -120,
+        "os2TypoLineGap": 0,
+        "os2WinAscent": 1151,
+        "os2WinDescent": 286
+      }
+    },
+    {
+      "source": "SourceHanSerifCN-Regular.otf",
+      "woff2": "SourceHanSerifCN-Regular.woff2",
+      "sourceSha256": "3754ea669c530e2473354f8f6d9f79680a44d7e26ec7d00eeabee4a7e0753c5d",
+      "woff2Sha256": "46fe81586efda7bbd0d9b5a92092495ecd20597a0571a0734f291ddfdea6fd9c",
+      "sourceBytes": 11626108,
+      "woff2Bytes": 8439912,
+      "glyphCount": 31058,
+      "codePointCount": 30930,
+      "verticalMetrics": {
+        "unitsPerEm": 1000,
+        "hheaAscender": 1151,
+        "hheaDescender": -286,
+        "hheaLineGap": 0,
+        "os2TypoAscender": 880,
+        "os2TypoDescender": -120,
+        "os2TypoLineGap": 0,
+        "os2WinAscent": 1151,
+        "os2WinDescent": 286
+      }
+    },
+    {
+      "source": "FZY4JW.TTF",
+      "woff2": "FZY4JW.woff2",
+      "sourceSha256": "6bcffd107d85c475e12825698e7c48c6290cb1f80ad2d82e4d48b2d5d65110ab",
+      "woff2Sha256": "84da81edd769f29c7f2360a313d5e9b02e2181570ec3553cbdbc963625f1e72b",
+      "sourceBytes": 3397112,
+      "woff2Bytes": 1710312,
+      "glyphCount": 8148,
+      "codePointCount": 8497,
+      "verticalMetrics": {
+        "unitsPerEm": 1000,
+        "hheaAscender": 951,
+        "hheaDescender": -288,
+        "hheaLineGap": 0,
+        "os2TypoAscender": 850,
+        "os2TypoDescender": -150,
+        "os2TypoLineGap": 105,
+        "os2WinAscent": 951,
+        "os2WinDescent": 288
+      }
+    },
+    {
+      "source": "FZLTKHJW.TTF",
+      "woff2": "FZLTKHJW.woff2",
+      "sourceSha256": "8d61113831a951346e3ae9ad7c47f419aee81add4a6b686d565d4131ee5b3b1b",
+      "woff2Sha256": "9cb89c2312c5248c52a1a054f816749b2661fd9c1351993d103ffd2eb93b64b6",
+      "sourceBytes": 2405844,
+      "woff2Bytes": 965196,
+      "glyphCount": 8097,
+      "codePointCount": 8089,
+      "verticalMetrics": {
+        "unitsPerEm": 256,
+        "hheaAscender": 228,
+        "hheaDescender": -67,
+        "hheaLineGap": 0,
+        "os2TypoAscender": 228,
+        "os2TypoDescender": -67,
+        "os2TypoLineGap": 25,
+        "os2WinAscent": 228,
+        "os2WinDescent": 67
+      }
+    },
+    {
+      "source": "FZZDHJW.TTF",
+      "woff2": "FZZDHJW.woff2",
+      "sourceSha256": "fe1a7fcb446f39b99613ef1ecd1c4fc433866b9daba070d476df840748fbc645",
+      "woff2Sha256": "a7393eba3c8e199c3762501a905d937b7d232fea9e4c4aaf8b54cbc498c98428",
+      "sourceBytes": 2069544,
+      "woff2Bytes": 1006968,
+      "glyphCount": 8148,
+      "codePointCount": 8497,
+      "verticalMetrics": {
+        "unitsPerEm": 1000,
+        "hheaAscender": 919,
+        "hheaDescender": -299,
+        "hheaLineGap": 0,
+        "os2TypoAscender": 850,
+        "os2TypoDescender": -150,
+        "os2TypoLineGap": 103,
+        "os2WinAscent": 919,
+        "os2WinDescent": 299
+      }
+    }
+  ]
+}

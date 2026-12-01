@@ -1140,6 +1140,27 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       gainDb: normalizeNarrationGainDb(parsedNarrationConfig.gainDb),
     };
     const reassembled = filmView(db, groupId);
+    const coverTitleView = parseCoverTitleState(String(group.coverTitleJson), script.coverTitleParts || splitCoverTitle(script.title || ''));
+    const subtitleCuesView: SubtitleCue[] = reassembled
+      ? reassembled.content.subtitles.map((cue, i) => ({
+        id: `line-${i}`, segmentId: `line-${i}`, text: cue.text,
+        startUs: Math.round((cue.startFrame - 20) / 24 * 1e6),
+        endUs: Math.round((cue.endFrame - 20) / 24 * 1e6),
+        textSource: 'manual' as const, timingSource: 'manual' as const,
+      }))
+      : parseJson<SubtitleCue[]>(String(group.subtitleStateJson), []);
+    const totalDurationUs = reassembled && variants[0]
+      ? Math.round((variants[0].timeline.bodyFrames + FINAL_EDIT_INTRO_FRAMES) / FINAL_EDIT_FPS * 1e6)
+      : FINAL_EDIT_INTRO_DURATION_US + Number(group.narrationDurationUs) / playbackRate;
+    const packagingView = parsePackagingConfig(group.packagingJson);
+    const layoutVars = packagingView.enabled && packagingView.layoutRuntimeBundleVersion === 2
+      ? buildPackagingVars({
+        coverTitle: { primary: coverTitleView.primary.text, secondary: coverTitleView.secondary.text },
+        subtitleCues: subtitleCuesView,
+        project: loadProjectPackagingData(db, String(group.projectId)),
+        overrides: packagingView.varsOverrides,
+      })
+      : null;
     return {
       id: String(group.id), projectId: String(group.projectId), scriptDraftId: String(group.scriptDraftId), shotSetId: String(group.shotSetId),
       status: String(group.status), phase: String(group.phase), revision: Number(group.revision),
@@ -1158,19 +1179,29 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         selectedMaterialKeys: selectedKeys,
       },
       narrationDurationUs: Number(group.narrationDurationUs),
-      totalDurationUs: reassembled && variants[0] ? Math.round((variants[0].timeline.bodyFrames + FINAL_EDIT_INTRO_FRAMES) / FINAL_EDIT_FPS * 1e6) : FINAL_EDIT_INTRO_DURATION_US + Number(group.narrationDurationUs) / playbackRate,
+      totalDurationUs,
       durationGate: parseDurationGateState(group.durationGateJson),
-      coverTitle: parseCoverTitleState(String(group.coverTitleJson), script.coverTitleParts || splitCoverTitle(script.title || '')),
-      subtitleCues: reassembled ? reassembled.content.subtitles.map((cue, i) => ({ id: `line-${i}`, segmentId: `line-${i}`, text: cue.text, startUs: Math.round((cue.startFrame - 20) / 24 * 1e6), endUs: Math.round((cue.endFrame - 20) / 24 * 1e6), textSource: 'manual' as const, timingSource: 'manual' as const })) : parseJson<SubtitleCue[]>(String(group.subtitleStateJson), []),
+      coverTitle: coverTitleView,
+      subtitleCues: subtitleCuesView,
       textStyles: normalizeTextStyles(parseJson(String(group.textStylesJson), buildStyles())),
       variants: variants.map((variant) => {
         const firstClip = [...variant.timeline.clips].sort((a, b) => a.timelineInFrame - b.timelineInFrame)[0];
+        const outputSize = OUTPUT_PRESETS[variant.outputPreset];
         return { ...variant, productionCodes: {
           scriptCode,
           openingCode: firstClip ? resolveVideoOpeningCode(db, String(group.projectId), firstClip.videoJobId, String(group.shotSetId)) : '',
-          packagingCode: packagingCode(parsePackagingConfig(group.packagingJson)),
-        } };
-      }), assets, packaging: parsePackagingConfig(group.packagingJson), bgmTracks,
+          packagingCode: packagingCode(packagingView),
+        }, ...(layoutVars ? {
+          layoutInputHash: packagingAutoLayoutInputHash({
+            config: packagingView,
+            vars: layoutVars,
+            totalSec: totalDurationUs / 1e6,
+            coverSec: FINAL_EDIT_INTRO_DURATION_US / 1e6,
+            outputWidth: outputSize.width,
+            outputHeight: outputSize.height,
+          }),
+        } : {}) };
+      }), assets, packaging: packagingView, bgmTracks,
       coverCandidates: [
         ...imageCoverCandidates.map((candidate) => ({ kind: 'storyboard_image' as const, coverKey: `image:${candidate.id}`, sourceUrl: `/api/final-edit-groups/${String(group.id)}/cover-candidates/${encodeURIComponent(`image:${candidate.id}`)}` })),
         ...videoCoverCandidates.map((candidate) => {
@@ -2524,8 +2555,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         ?? (command.config.forceReextract === true ? 2 : packagingConfig.pointCuesLayoutVersion);
       const layoutRuntimeBundleVersion = command.config.layoutRuntimeBundleVersion
         ?? resolveLayoutRuntimeBundleVersion({ previous: packagingConfig.layoutRuntimeBundleVersion, pointCuesLayoutVersion, stickers });
-      const layoutResolution = command.config.layoutResolution
-        ?? (packagingConfig.layoutResolution ? { ...packagingConfig.layoutResolution, status: 'stale' as const } : undefined);
+      const layoutResolution = command.config.layoutResolution ?? packagingConfig.layoutResolution;
       packagingConfig = {
         enabled: command.config.enabled === true,
         template,
