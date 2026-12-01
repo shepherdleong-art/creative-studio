@@ -4,8 +4,7 @@ import {
   useCallback, useEffect, useRef, useState, useSyncExternalStore,
   type FocusEvent as ReactFocusEvent, type PointerEvent as ReactPointerEvent,
 } from 'react';
-import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { TeamViewLink as Link, useTeamPathname, useTeamView } from './TeamViewContext';
 import { Icon } from '@/components/ui/Icon';
 import { Segmented } from '@/components/ui/Appearance';
 import type { HeaderPrincipal } from '@/components/Header';
@@ -53,12 +52,14 @@ type Flyout = { label: string; top: number } | null;
  * 本组件只负责渲染与交互，不再自带一份入口清单。
  */
 export default function TeamWorkspaceNavigation({ principal, canvasEnabled }: { principal: HeaderPrincipal; canvasEnabled: boolean }) {
-  const pathname = usePathname();
+  const pathname = useTeamPathname();
+  const view = useTeamView();
+  const refreshCounts = view?.refreshCounts;
   const admin = principal.role === 'admin';
   const productName = workspaceProductName(principal.role);
   const groups = buildWorkspaceNavigation({ role: principal.role, canvasEnabled });
-  const [counts, setCounts] = useState<BadgeCounts>(EMPTY_COUNTS);
-  const [countsReady, setCountsReady] = useState(false);
+  const counts = view?.counts ?? EMPTY_COUNTS;
+  const countsReady = view?.counts !== undefined;
   const [menuOpen, setMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
@@ -102,18 +103,7 @@ export default function TeamWorkspaceNavigation({ principal, canvasEnabled }: { 
   };
 
   // 切页只读取全可见范围的两个计数，避免为角标重复加载任务/错误明细。
-  useEffect(() => {
-    const controller = new AbortController();
-    let active = true;
-    void fetch('/api/team/workspace-counts', {
-      credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
-    })
-      .then((response) => response.ok ? response.json() : null)
-      .then((body) => { if (active) setCounts(workspaceBadgeCounts(body)); })
-      .catch(() => { if (active) setCounts(EMPTY_COUNTS); })
-      .finally(() => { if (active) setCountsReady(true); });
-    return () => { active = false; controller.abort(); };
-  }, [pathname]);
+  useEffect(() => { refreshCounts?.(); }, [pathname, refreshCounts]);
 
   // 客户端版本过旧提示：沿用现有 bridge 探针（与旧顶栏同一入口）。
   useEffect(() => {

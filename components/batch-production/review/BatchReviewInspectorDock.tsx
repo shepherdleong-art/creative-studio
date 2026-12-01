@@ -2,7 +2,7 @@
 import BatchPackagingEditor from '../BatchPackagingEditor';
 import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult } from '../BatchStickerPanel';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import type { OutputPresetId, TextStyle } from '@/lib/media-core/cover-types';
 import { defaultTextStyle } from '@/lib/media-core/cover-domain';
@@ -18,6 +18,7 @@ import type { StickerAssetChoice } from '@/components/mixcut/StickerPanel';
 import styles from './batch-unified-review.module.css';
 
 export interface BatchReviewInspectorDockProps {
+  active?: boolean;
   projectId: string;
   batchId: string;
   outputPreset: OutputPresetId;
@@ -42,6 +43,7 @@ export interface BatchReviewInspectorDockProps {
 }
 
 export default function BatchReviewInspectorDock({
+  active = true,
   projectId,
   batchId,
   outputPreset,
@@ -143,24 +145,29 @@ export default function BatchReviewInspectorDock({
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const toggleAudition = (trackId: string) => {
+    if (!active) return;
     if (auditioning) {
       auditionAudioRef.current?.pause();
       setAuditioning(false);
     } else {
       if (!auditionAudioRef.current) auditionAudioRef.current = new Audio();
       auditionAudioRef.current.src = `/api/final-edit-bgm/${encodeURIComponent(trackId)}/file`;
-      auditionAudioRef.current.play().catch(() => {});
-      auditionAudioRef.current.onended = () => setAuditioning(false);
+      const audio = auditionAudioRef.current;
+      const finish = () => { if (auditionAudioRef.current === audio) setAuditioning(false); };
+      void audio.play().catch(finish);
+      audio.onended = finish;
       setAuditioning(true);
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!active) return;
     return () => {
       auditionAudioRef.current?.pause();
       auditionAudioRef.current = null;
+      setAuditioning(false);
     };
-  }, []);
+  }, [active]);
 
   if (!film || !arrangement) {
     return (
@@ -406,7 +413,7 @@ export default function BatchReviewInspectorDock({
 
             <BatchCoverEditorDrawer
               key={film.planId}
-              active={coverEditorOpen}
+              active={active && coverEditorOpen}
               assets={poolAssets}
               initialAssetId={arrangement.coverAssetId}
               initialTimeUs={arrangement.coverTimeUs}

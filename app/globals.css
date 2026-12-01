@@ -1606,8 +1606,8 @@ body:has(> header[data-team-shell='A']) .video-generation-section { width: 100%;
 body:has(> header[data-team-shell='A']) > main:has(> [data-testid='canvas-editor']) { max-width: none; padding: 0; }
 /* 视频定稿：分镜列表 / 预览与本镜头结果 / 生成参数。 */
 @media (min-width: 761px) {
-  body:has(.video-workspace-prototype) { height: 100dvh; min-height: 0; overflow: hidden; }
-  body:has(.video-workspace-prototype) > main { display: flex; flex-direction: column; min-height: 0; padding-bottom: 16px; }
+  body:has(.video-workspace-prototype:not([data-workbench-inactive] *)) { height: 100dvh; min-height: 0; overflow: hidden; }
+  body:has(.video-workspace-prototype:not([data-workbench-inactive] *)) > main { display: flex; flex-direction: column; min-height: 0; padding-bottom: 16px; }
 }
 .video-workspace-prototype {
   grid-template-columns: 176px minmax(260px, 1fr) 280px;

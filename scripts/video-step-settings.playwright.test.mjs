@@ -30,7 +30,7 @@ const imageFixture = await sharp({ create: { width: 480, height: 640, channels: 
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'video-step-settings-'));
 const clipPath = path.join(root, 'preview.mp4');
-execFileSync(ffmpeg, ['-y', '-f', 'lavfi', '-i', 'color=c=tan:s=360x480:r=24', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', clipPath], { windowsHide: true, stdio: 'ignore' });
+execFileSync(ffmpeg, ['-y', '-f', 'lavfi', '-i', 'color=c=tan:s=360x480:r=24', '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '10', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', clipPath], { windowsHide: true, stdio: 'ignore' });
 const videoFixture = fs.readFileSync(clipPath);
 const socket = net.createServer();
 await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));
@@ -153,6 +153,9 @@ try {
   const rejectedReasons = [];
   const unrejectedJobIds = [];
   let heldVideoJobsResponse;
+  let videoJobReads = 0;
+  let reworkReads = 0;
+  const reworkPath = '/api/final-edit-groups/rework-group/rework/clip-1';
 
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1536, height: 900 } });
@@ -205,8 +208,23 @@ try {
     } else if (pathname === '/api/shot-sets/set-1') {
       body = { shots: shots.map(shot => ({ ...shot, imageUrl: shot.sourceImageUrl })) };
     } else if (pathname === '/api/shot-sets/set-1/video-jobs') {
+      videoJobReads++;
       if (heldVideoJobsResponse) await heldVideoJobsResponse;
       body = { jobs: videoJobs };
+    } else if (pathname === reworkPath && method === 'GET') {
+      reworkReads++;
+      body = {
+        projectId: 'p1', shotSetId: 'set-1', revision: 3,
+        sourceImageId: 'rework-image', currentImageId: 'rework-image', importedImageId: 'rework-image',
+        images: [{ id: 'rework-image', name: '返工原图', url: '/api/images/uploads/shot-1.png' }],
+        imageJobs: [{ id: 'rework-image-job', status: 'running', prompt: '返工图片', model: 'fixture' }],
+        videoJobs: [
+          { id: 'rework-job-succeeded', status: 'succeeded', prompt: '返工视频候选', previewUrl: '/api/videos/outputs/a.mp4', durationSec: 10 },
+          { id: 'rework-job-running', status: 'running', prompt: '生成中的候选' },
+        ],
+        history: [], registeredVideoIds: [],
+        provenance: { provenance: { imageProvider: 'fixture', imageModel: 'fixture', imagePrompt: '分镜原提示词' }, providerId: 'prov-kling25', model: 'fixture', prompt: '视频原提示词' },
+      };
     } else if (pathname === '/api/shot-sets/set-1/video-jobs/batch') {
       submittedBatches.push(route.request().postDataJSON());
       body = { videoJobIds: ['job-new'] };
@@ -272,6 +290,37 @@ try {
   const waitingCard = page.locator('[data-job-id="job-deferred-only"]');
   await expect(waitingCard).toContainText('等待公平共享名额');
   await expect(waitingCard.getByRole('button', { name: '查看报错详情' })).toHaveCount(0);
+
+  // 05 号票：真实播放器先播放，活跃视频任务先轮询两次，再切去场景。
+  const isVideoJobRead = (request) => request.method() === 'GET' && request.url().endsWith('/set-1/video-jobs');
+  await page.waitForRequest(isVideoJobRead);
+  await page.waitForRequest(isVideoJobRead);
+  const player = page.locator('.video-player');
+  const playButton = page.locator('.stage-controls').getByRole('button', { name: '播放', exact: true });
+  await player.evaluate((video) => video.pause());
+  await page.getByRole('slider', { name: '视频进度' }).press('Home');
+  await playButton.click();
+  await expect.poll(() => player.evaluate((video) => !video.paused && video.currentTime > 0.2)).toBe(true);
+  const sceneTab = page.getByRole('tab', { name: '场景图', exact: true });
+  const videoTab = page.getByRole('tab', { name: '视频', exact: true });
+  await sceneTab.click();
+  await expect(sceneTab).toHaveAttribute('aria-selected', 'true');
+  await expect(player).toBeAttached();
+  await expect.poll(() => player.evaluate((video) => video.paused)).toBe(true);
+  const pausedAt = await player.evaluate((video) => video.currentTime);
+  const hiddenVideoReads = videoJobReads;
+  await page.waitForTimeout(6200);
+  assert.equal(videoJobReads, hiddenVideoReads, '隐藏视频经过两个周期没有新轮询');
+  assert.equal(await player.evaluate((video) => video.currentTime), pausedAt, '隐藏视频的播放头保持静止');
+  await Promise.all([page.waitForRequest(isVideoJobRead), videoTab.click()]);
+  await expect(player).toBeVisible();
+  await expect.poll(() => player.evaluate((video) => video.paused)).toBe(true);
+  assert.equal(await player.evaluate((video) => video.currentTime), pausedAt, '视频切回保持暂停位置');
+  await page.waitForTimeout(1300);
+  assert.equal(videoJobReads, hiddenVideoReads + 1, '视频切回只轻刷一次');
+  await playButton.click();
+  await expect.poll(() => player.evaluate((video) => video.currentTime)).toBeGreaterThan(pausedAt);
+
   const videoPoll = page.waitForRequest((request) => request.url().endsWith('/set-1/video-jobs'));
   const releasePoll = Promise.withResolvers();
   heldVideoJobsResponse = releasePoll.promise;
@@ -549,6 +598,18 @@ try {
   await page.keyboard.press('Escape');
   await expect(errorDialog).toHaveCount(0);
   await expect(errorButton).toBeFocused();
+  await sceneTab.click();
+  await videoTab.click();
+  await errorButton.click();
+  await expect(errorDialog).toBeVisible();
+  await page.goBack();
+  await expect(sceneTab).toHaveAttribute('aria-selected', 'true');
+  await expect(errorDialog).toHaveCount(0);
+  await page.goForward();
+  await expect(videoTab).toHaveAttribute('aria-selected', 'true');
+  await expect(errorDialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(errorDialog).toHaveCount(0);
   await expect(promptInput).toHaveValue(videoJobs[1].prompt);
   const mixcutContext = page.waitForRequest((request) => {
     const url = new URL(request.url());
@@ -597,6 +658,34 @@ try {
   await setDeleteDialog.getByRole('button', { name: '删除', exact: true }).click();
   await expect(emptyTitle).toBeVisible();
   assert.deepEqual(deleteRequests, ['free-shot', 'free-set']);
+
+  // 同一返工目标以深链接打开，常规切步骤保留当前候选及未提交提示词。
+  await page.goto(`${baseUrl}/projects/p1?tab=video&filmGroup=rework-group&filmShotSet=set-1&filmClip=clip-1`);
+  const rework = page.getByTestId('film-rework');
+  await rework.getByLabel('返工视频候选').selectOption('rework-job-succeeded');
+  const reworkPrompt = rework.getByLabel('返工提示词');
+  await reworkPrompt.fill('同一个返工目标的草稿');
+  const isReworkRead = (request) => request.method() === 'GET' && new URL(request.url()).pathname === reworkPath;
+  await page.waitForRequest(isReworkRead);
+  await page.waitForRequest(isReworkRead);
+  const reworkPreview = rework.locator('video');
+  await reworkPreview.evaluate((video) => video.play());
+  await expect.poll(() => reworkPreview.evaluate((video) => !video.paused && video.currentTime > 0.2)).toBe(true);
+  await sceneTab.click();
+  await expect(sceneTab).toHaveAttribute('aria-selected', 'true');
+  await expect(reworkPreview).toBeAttached();
+  await expect.poll(() => reworkPreview.evaluate((video) => video.paused)).toBe(true);
+  const reworkPosition = await reworkPreview.evaluate((video) => video.currentTime);
+  const hiddenReworkReads = reworkReads;
+  await page.waitForTimeout(3700);
+  assert.equal(reworkReads, hiddenReworkReads, '隐藏返工跨过两个周期无读取');
+  assert.equal(await reworkPreview.evaluate((video) => video.currentTime), reworkPosition, '返工播放头保持静止');
+  await Promise.all([page.waitForRequest(isReworkRead), videoTab.click()]);
+  await expect(reworkPrompt).toHaveValue('同一个返工目标的草稿');
+  await expect.poll(() => reworkPreview.evaluate((video) => video.paused)).toBe(true);
+  await page.waitForTimeout(500);
+  assert.equal(reworkReads, hiddenReworkReads + 1, '重新进入返工只轻刷一次');
+
   assert.deepEqual(pageErrors, [], '页面不应出现运行时异常');
   assert.deepEqual(projectPatches, [], '视频页不得再提交并发设置等生产参数');
   console.log('video-step-settings.playwright.test.mjs: ok (saved settings follow the selected clip, direct editing, intersection durations + provider switch, editable prompts without focus loss, fill-empty-only, generate-missing-only, reject with reason + restore + hide-rejected, no concurrency control, default and remembered set, job status, empty state, free asset deletion and mixcut navigation)');

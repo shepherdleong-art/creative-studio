@@ -1,5 +1,4 @@
 import ProjectsHome from '@/components/ProjectsHome';
-import TeamDashboard from '@/components/team/TeamDashboard';
 import { requireTeamPageAccess } from '@/lib/team-service/page-guard';
 import { canvasFeatureEnabled } from '@/lib/creative-canvas/config';
 import { getDb } from '@/lib/db';
@@ -10,6 +9,8 @@ import { readConsoleOverview } from '@/lib/team-service/console-overview';
 import { readProductionDefaults } from '@/lib/team-service/console-defaults';
 import { readConsoleRuntimeHealth } from '@/lib/team-service/runtime/console-health';
 import { waitForTeamReadTurn } from '@/lib/team-service/read-turn';
+import { TeamRouteView } from '@/components/team/TeamViewPresenter';
+import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
 
 export default async function HomePage() {
   const principal = await requireTeamPageAccess();
@@ -39,12 +40,9 @@ export default async function HomePage() {
   } catch {
     // Auth has already succeeded. Let the client retry the aggregate.
   }
-  return <TeamDashboard
-    admin={admin}
-    displayName={principal.displayName}
-    canvasEnabled={canvasFeatureEnabled()}
-    role={principal.role}
-    initialDashboard={initialDashboard}
-    initialOverview={initialOverview}
+  return <TeamRouteView
+    identity={{ scope: teamViewSessionScope(principal), role: principal.role, expiresAt: principal.absoluteExpiresAt }}
+    seed={{ kind: 'home', displayName: principal.displayName, canvasEnabled: canvasFeatureEnabled(),
+    dashboard: initialDashboard, overview: initialOverview }}
   />;
 }

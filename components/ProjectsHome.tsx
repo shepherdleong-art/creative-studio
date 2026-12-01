@@ -5,8 +5,7 @@ import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 import type { WorkbenchTabId } from '@/lib/project-progress';
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { TeamViewLink as Link, useTeamNavigate, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { ToastViewport, useToast } from '@/components/ui/Toast';
@@ -116,19 +115,25 @@ export default function ProjectsHome({
   resumeTabs,
   initialProjects,
   initialProviderStatus,
+  revalidate = false,
 }: {
   team?: boolean;
   canManageProviders?: boolean;
   resumeTabs?: Partial<Record<string, WorkbenchTabId>>;
   initialProjects?: Project[];
   initialProviderStatus?: ImageModelSummary;
+  revalidate?: boolean;
 }) {
   const projectHref = (id: string) => {
     const tab = resumeTabs?.[id];
     return tab ? `/projects/${id}?tab=${tab}` : `/projects/${id}`;
   };
-  const router = useRouter();
-  const [projects, setProjects] = useState(initialProjects ?? []);
+  const navigate = useTeamNavigate();
+  const store = useTeamViewCache();
+  const cache = team ? store : undefined;
+  const [projectData, setProjects] = useState(initialProjects ?? []);
+  const projects = cache ? projectData.filter((project) => !cache.isRemoved(project.id)) : projectData;
+
   const [providerStatus, setProviderStatus] = useState(initialProviderStatus ?? { total: 0, configured: 0 });
   const [loading, setLoading] = useState(initialProjects === undefined);
   const [loadError, setLoadError] = useState('');
@@ -141,26 +146,34 @@ export default function ProjectsHome({
   const { notify, toasts, dismiss } = useToast();
 
   const loadProjects = useCallback(() => {
-    fetch('/api/projects')
+    const read = cache?.beginRead('projects');
+    const canCommit = () => !read || cache?.accepts(read);
+    fetch('/api/projects', { signal: read?.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(await teamError(response, '项目列表读取失败'));
-        setProjects(await response.json() as Project[]);
+        const projects = await response.json() as Project[];
+        if (!canCommit()) return;
+        if (read && !cache?.write(read, projects)) return;
+        setProjects(projects);
         setLoadError('');
       })
-      .catch(() => setLoadError('项目列表读取失败，请重试。'))
-      .finally(() => setLoading(false));
-  }, []);
+      .catch(() => { if (canCommit()) setLoadError('项目列表读取失败，请重试。'); })
+      .finally(() => { if (canCommit()) setLoading(false); });
+  }, [cache]);
 
   useEffect(() => {
-    if (initialProjects === undefined) loadProjects();
+    if (initialProjects === undefined || revalidate) loadProjects();
     if (initialProviderStatus !== undefined) return;
-    fetch('/api/team/models?kind=image')
+    const read = cache?.beginRead('model-summary');
+    fetch('/api/team/models?kind=image', { signal: read?.signal })
       .then((r) => r.json())
       .then((data: Array<{ hasApiKey: boolean; enabled: number }>) => {
-        setProviderStatus(summarizeImageModels(data));
+        const models = summarizeImageModels(data);
+        if (read && !cache?.write(read, models)) return;
+        setProviderStatus(models);
       })
       .catch(() => {});
-  }, [initialProjects, initialProviderStatus, loadProjects]);
+  }, [cache, initialProjects, initialProviderStatus, loadProjects, revalidate]);
 
   const closeDeleteDialog = useCallback(() => {
     if (!deleting) setDeleteTarget(null);
@@ -421,7 +434,7 @@ export default function ProjectsHome({
                   {tableProjects.map((p) => (
                     <tr
                       key={p.id}
-                      onClick={() => router.push(projectHref(p.id))}
+                      onClick={() => navigate(projectHref(p.id))}
                       className="cursor-pointer border-b border-hairline-soft transition-colors last:border-b-0 hover:bg-surface-subtle"
                     >
                       <td className="max-w-[22rem] px-4 py-2.5">

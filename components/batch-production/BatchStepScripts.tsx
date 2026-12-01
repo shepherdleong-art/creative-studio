@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import { Tag } from '@/components/ui/Appearance';
 import { playTtsVoicePreview } from '@/components/media/play-tts-voice-preview';
@@ -86,6 +86,7 @@ async function readJson<T>(response: Response): Promise<T> {
 export const BATCH_PROGRESS_ANCHOR_ID = 'batch-production-progress';
 
 export interface BatchStepScriptsProps {
+  active?: boolean;
   batchSelected: boolean;
   prep: BatchPreparationResult;
   selectedScripts: Record<string, number>;
@@ -164,6 +165,7 @@ function defaultConfigFor(provider: BatchTtsProviderView | undefined): Narration
  */
 export default function BatchStepScripts(props: BatchStepScriptsProps) {
   const {
+    active = true,
     prep,
     selectedScripts,
     onToggleScript,
@@ -229,6 +231,19 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
   const [bgmListOpen, setBgmListOpen] = useState(false);
   const [auditioningTrackId, setAuditioningTrackId] = useState<string | null>(null);
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voicePreviewRef = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => {
+      voicePreviewRef.current?.abort();
+      voicePreviewRef.current = null;
+      const audio = auditionAudioRef.current;
+      auditionAudioRef.current = null;
+      audio?.pause();
+      setAuditioningTrackId(null);
+      setPreviewing({});
+    };
+  }, [active]);
   const saveQueueRef = useRef<Record<string, Promise<void>>>({});
   const [coverPresets, setCoverPresets] = useState<CoverPresetView[]>([]);
   const [presetName, setPresetName] = useState('');
@@ -290,8 +305,10 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
   }
 
   function auditionBgm(trackId: string): void {
+    if (!active) return;
     if (auditioningTrackId === trackId) {
       auditionAudioRef.current?.pause();
+      auditionAudioRef.current = null;
       setAuditioningTrackId(null);
       return;
     }
@@ -299,9 +316,14 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
     const audio = new Audio(`/api/final-edit-bgm/${encodeURIComponent(trackId)}/file`);
     auditionAudioRef.current = audio;
     setAuditioningTrackId(trackId);
-    audio.addEventListener('ended', () => setAuditioningTrackId(null), { once: true });
-    audio.addEventListener('error', () => setAuditioningTrackId(null), { once: true });
-    void audio.play();
+    const finish = () => {
+      if (auditionAudioRef.current !== audio) return;
+      auditionAudioRef.current = null;
+      setAuditioningTrackId(null);
+    };
+    audio.addEventListener('ended', finish, { once: true });
+    audio.addEventListener('error', finish, { once: true });
+    void audio.play().catch(finish);
   }
 
   function renderBgmSection() {
@@ -498,15 +520,20 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
   }
 
   async function auditionVoice(scriptId: string, providerId: string, voice: TtsVoice, speed: number): Promise<void> {
-    if (previewing[scriptId]) return;
-    setPreviewing((current) => ({ ...current, [scriptId]: voice.id }));
+    if (!active || previewing[scriptId]) return;
+    voicePreviewRef.current?.abort();
+    const controller = new AbortController();
+    voicePreviewRef.current = controller;
+    setPreviewing({ [scriptId]: voice.id });
     setPreviewErrors((current) => ({ ...current, [scriptId]: '' }));
     try {
-      await playTtsVoicePreview(providerId, voice, speed);
+      await playTtsVoicePreview(providerId, voice, speed, controller.signal);
     } catch (error) {
-      setPreviewErrors((current) => ({ ...current, [scriptId]: error instanceof Error ? error.message : '音色试听失败' }));
+      if (!controller.signal.aborted && voicePreviewRef.current === controller) {
+        setPreviewErrors((current) => ({ ...current, [scriptId]: error instanceof Error ? error.message : '音色试听失败' }));
+      }
     } finally {
-      setPreviewing((current) => ({ ...current, [scriptId]: null }));
+      if (voicePreviewRef.current === controller) setPreviewing({});
     }
   }
 
@@ -1549,7 +1576,7 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
         </div>
       )}
       <BatchScriptImportDialog
-        open={scriptDialogOpen}
+        open={active && scriptDialogOpen}
         projectId={prep.project.id}
         editScript={editingScript}
         onClose={() => setScriptDialogOpen(false)}

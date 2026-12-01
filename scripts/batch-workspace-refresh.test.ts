@@ -177,11 +177,31 @@ const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(applied, ['b1', 'b2'], '旧 batchId 的迟到刷新不得把活动批次改回去,也不得落旧状态');
 }
 
-// 面板里的两个刷新 fetch 必须带超时,否则一次永不 settle 的请求会锁死协调器。
+// 隐藏面板清理尾随读取，重新显示后可正常刷新。
+{
+  const first = deferred();
+  let calls = 0;
+  const coordinator = createRefreshCoordinator(async () => {
+    calls += 1;
+    if (calls === 1) await first.promise;
+  });
+  coordinator.setActiveBatch('b1');
+  const current = coordinator.refresh('b1');
+  const waiting = coordinator.refresh('b1');
+  coordinator.clearPending();
+  await waiting;
+  first.resolve();
+  await current;
+  assert.equal(calls, 1, '离开面板前排队的尾随刷新不能执行');
+  await coordinator.refresh('b1');
+  assert.equal(calls, 2, '重新显示后应能刷新');
+}
+
+// 面板里的两个刷新 fetch 都随面板隐藏取消，并保留超时。
 {
   const panelSource = fs.readFileSync('components/batch-production/BatchPreparationPanel.tsx', 'utf8');
-  const timeouts = panelSource.match(/signal: AbortSignal\.timeout\(15_000\)/g) ?? [];
-  assert.equal(timeouts.length, 2, 'tasks 与 workspace 两个 fetch 都必须带 15 秒超时');
+  const signals = panelSource.match(/signal: AbortSignal\.any\(\[activity, AbortSignal\.timeout\(15_000\)\]\)/g) ?? [];
+  assert.equal(signals.length, 2, 'tasks 与 workspace 两个 fetch 都必须随面板取消并带 15 秒超时');
   assert.match(panelSource, /createRefreshCoordinator\(\s*\(request\) => loadTasksWorkerRef\.current\(request\),\s*\(\) => selectedBatchIdRef\.current,\s*\(\) => selectedBatchEpochRef\.current,/, 'tasks 协调器必须同步读取当前批次 ref 与代次');
   assert.match(panelSource, /createRefreshCoordinator\(\s*\(request\) => loadWorkspaceWorkerRef\.current\(request\),\s*\(\) => selectedBatchIdRef\.current,\s*\(\) => selectedBatchEpochRef\.current,/, 'workspace 协调器必须同步读取当前批次 ref 与代次');
   assert.doesNotMatch(panelSource, /Refresher\.setActiveBatch\(selectedBatchId\)/, '不得保留滞后的 setActiveBatch effect');

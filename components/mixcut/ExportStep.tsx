@@ -609,7 +609,7 @@ export function ExportStep({ project, group, initialVariantId, active, onBack, o
       </div>
 
       <FilmPreviewDialog
-        open={previewOpen}
+        open={active && previewOpen}
         onClose={() => setPreviewOpen(false)}
         items={previewItem ? [previewItem] : []}
         title="成片预览"
@@ -617,7 +617,7 @@ export function ExportStep({ project, group, initialVariantId, active, onBack, o
       />
 
       <ProjectInfoDialog
-        open={projectInfoIntent !== null}
+        open={active && projectInfoIntent !== null}
         project={project}
         intent={projectInfoIntent || 'edit'}
         onClose={() => setProjectInfoIntent(null)}

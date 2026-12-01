@@ -4,18 +4,29 @@ import { useState } from 'react';
 import BatchPreparationPanel from '@/components/batch-production/BatchPreparationPanel';
 import { Segmented } from '@/components/ui/Appearance';
 import type { ProjectInfoValue } from '@/components/ProjectInfoDialog';
-import MixcutPanel from './MixcutPanel';
+import MixcutPanel, { type MixcutTarget } from './MixcutPanel';
 import styles from './mixcut-shell.module.css';
+
+export type { MixcutTarget } from './MixcutPanel';
 
 interface MixcutWorkspaceProps {
   projectId: string;
   projectName: string;
   projectInfo: ProjectInfoValue;
   onProjectInfoChange: (project: ProjectInfoValue) => void;
+  active?: boolean;
+  target?: MixcutTarget;
+  onTargetChange?: (target: MixcutTarget) => void;
 }
 
-export default function MixcutWorkspace(props: MixcutWorkspaceProps) {
+export default function MixcutWorkspace({ active = true, ...props }: MixcutWorkspaceProps) {
   const [mode, setMode] = useState<'single' | 'batch'>('single');
+  const requestedTarget = JSON.stringify([props.target?.shotSetId, props.target?.groupId, props.target?.clipId]);
+  const [lastTarget, setLastTarget] = useState(requestedTarget);
+  if (active && lastTarget !== requestedTarget) {
+    setLastTarget(requestedTarget);
+    if (props.target?.shotSetId || props.target?.groupId) setMode('single');
+  }
   return (
     <div className={`${styles.workspace} space-y-4`}>
       {/* 第 5 步顶部分段按钮（09 号票）：用 02 的共用件 Segmented（原型 .seg）。
@@ -44,9 +55,9 @@ export default function MixcutWorkspace(props: MixcutWorkspaceProps) {
           Tailwind 的 hidden 工具类会被未分层全局样式压过,导致批量模式下
           单条内容仍参与排版、把统一审片同屏工作台顶出视口(实测页面溢出 171px)。 */}
       <div style={{ display: mode === 'single' ? undefined : 'none' }} aria-hidden={mode !== 'single'}>
-        <MixcutPanel {...props} />
+        <MixcutPanel {...props} active={active && mode === 'single'} />
       </div>
-      {mode === 'batch' && <BatchPreparationPanel projectId={props.projectId} />}
+      {mode === 'batch' && <BatchPreparationPanel projectId={props.projectId} active={active} />}
     </div>
   );
 }

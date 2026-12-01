@@ -116,6 +116,7 @@ function TemplateCard({
 
 export default function TemplateRewritePicker({
   projectId,
+  active = true,
   libraryRevisionId,
   selectedIds,
   onChange,
@@ -123,6 +124,7 @@ export default function TemplateRewritePicker({
   maxCount = 6,
 }: {
   projectId: string;
+  active?: boolean;
   libraryRevisionId: string;
   selectedIds: string[];
   onChange: (ids: string[]) => void;
@@ -137,7 +139,7 @@ export default function TemplateRewritePicker({
   const [searchResults, setSearchResults] = useState<ViralTemplateEntryView[] | null>(null);
   const [expandBeyond, setExpandBeyond] = useState(false);
 
-  const loadRecommend = useCallback(async (expand: boolean) => {
+  const loadRecommend = useCallback(async (expand: boolean, signal: AbortSignal) => {
     setLoading(true);
     setError('');
     try {
@@ -145,24 +147,30 @@ export default function TemplateRewritePicker({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expandBeyondCategory: expand, limit: 12 }),
+        signal,
       });
       const body = (await res.json().catch(() => ({}))) as { message?: string; recommendations?: RecommendationView[]; usableCount?: number };
+      if (signal.aborted) return;
       if (!res.ok) throw new Error(body.message || `推荐加载失败：HTTP ${res.status}`);
       setRecommendations(Array.isArray(body.recommendations) ? body.recommendations : []);
       setUsableCount(Number(body.usableCount ?? 0));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [projectId]);
 
   useEffect(() => {
-    if (!libraryRevisionId) return;
+    if (!active || !libraryRevisionId) return;
+    const controller = new AbortController();
     // 延迟到宏任务执行，避免 effect 内同步 setState 触发级联渲染。
-    const timer = window.setTimeout(() => { void loadRecommend(expandBeyond); }, 0);
-    return () => window.clearTimeout(timer);
-  }, [libraryRevisionId, expandBeyond, loadRecommend]);
+    const timer = window.setTimeout(() => { void loadRecommend(expandBeyond, controller.signal); }, 0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [active, libraryRevisionId, expandBeyond, loadRecommend]);
 
   const search = useCallback(async (q: string) => {
     if (!q.trim()) {

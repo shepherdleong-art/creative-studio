@@ -1,8 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { TeamViewLink as Link, useTeamNavigate, useTeamView } from '@/components/team/TeamViewContext';
 import { Icon, type IconName } from '@/components/ui/Icon';
 import PageToolbar from '@/components/team/PageToolbar';
 import { EmptyState, GroupList, GroupRow, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
@@ -20,8 +19,8 @@ const CARDS: Array<{ key: keyof ConsoleOverviewView['counts']; label: string; ic
   { key: 'failed', label: '出错', icon: 'alert', hint: '失败或提交结果待核查' },
 ];
 
-async function read<T>(url: string): Promise<T> {
-  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+async function read<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { cache: 'no-store', credentials: 'same-origin', signal });
   if (!response.ok) throw new Error(await teamError(response, '读取运行总览失败'));
   return response.json() as Promise<T>;
 }
@@ -33,12 +32,16 @@ async function read<T>(url: string): Promise<T> {
  * 开工前清单全在服务端按 `lib/team-console-overview.ts` 的口径算好，这里只渲染。
  * 点最近任务表的任意一行跳到 `/team/tasks?taskId=<operationId>` 打开那条详情。
  */
-export default function TeamConsoleOverview({ role, displayName, initialOverview }: {
+export default function TeamConsoleOverview({ role, displayName, initialOverview, revalidate = false }: {
   role: WorkspaceRole;
   displayName: string;
   initialOverview?: ConsoleOverviewView;
+  revalidate?: boolean;
 }) {
-  const router = useRouter();
+  const navigate = useTeamNavigate();
+  const view = useTeamView();
+  const cache = view?.cache;
+  const refreshCounts = view?.refreshCounts;
   const [data, setData] = useState(initialOverview ?? null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -46,25 +49,32 @@ export default function TeamConsoleOverview({ role, displayName, initialOverview
 
   const reading = useRef(false);
   const refresh = useCallback(async (liveProbe = false) => {
-    if (reading.current) return;
+    if (reading.current && !liveProbe) return;
+    if (liveProbe) refreshCounts?.(true);
+    const request = cache?.beginRead('overview');
+    const canCommit = () => !request || cache?.accepts(request);
     reading.current = true;
-    setBusy(true);
+    if (liveProbe) setBusy(true);
     try {
-      setData(await read<ConsoleOverviewView>(liveProbe ? '/api/team/console/overview?refresh=1' : '/api/team/console/overview'));
+      const overview = await read<ConsoleOverviewView>(
+        liveProbe ? '/api/team/console/overview?refresh=1' : '/api/team/console/overview', request?.signal,
+      );
+      if (request && !cache?.write(request, overview)) return;
+      setData(overview);
       setError('');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '读取运行总览失败');
+      if (canCommit()) setError(cause instanceof Error ? cause.message : '读取运行总览失败');
     } finally {
       reading.current = false;
-      setBusy(false);
+      if (liveProbe) setBusy(false);
     }
-  }, []);
+  }, [cache, refreshCounts]);
 
   useEffect(() => {
-    if (initialOverview === undefined) void Promise.resolve().then(() => refresh());
+    if (initialOverview === undefined || revalidate) void Promise.resolve().then(() => refresh());
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [initialOverview, refresh]);
+  }, [initialOverview, refresh, revalidate]);
 
   const defaults: ConsoleDefaultsView = consoleDefaultsView(data?.productionDefaults);
   const counts = data?.counts;
@@ -137,11 +147,11 @@ export default function TeamConsoleOverview({ role, displayName, initialOverview
                       data-testid="recent-task-row"
                       data-operation-id={row.operationId}
                       aria-label={`打开任务 ${row.taskLabel} ${row.stepName} 的详情`}
-                      onClick={() => router.push(row.href)}
+                      onClick={() => navigate(row.href)}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault();
-                          router.push(row.href);
+                          navigate(row.href);
                         }
                       }}
                     >

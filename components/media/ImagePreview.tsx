@@ -7,7 +7,7 @@ import { Icon } from '@/components/ui/Icon';
 import styles from './image-preview.module.css';
 
 /** Fixed-size comparison surface; the original image opens on an explicit click. */
-export default function ImagePreview({ src, alt }: { src: string; alt: string }) {
+export default function ImagePreview({ src, alt, active = true }: { src: string; alt: string; active?: boolean }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const close = () => { setOpen(false); trigger.current?.focus(); };
@@ -17,7 +17,7 @@ export default function ImagePreview({ src, alt }: { src: string; alt: string })
       <img src={src} alt={alt} draggable={false} />
       <span className={styles.hint}><Icon name="search" size={14} />点击放大</span>
     </button>
-    {open && createPortal(
+    {active && open && createPortal(
       <Dialog open title={alt} width="wide" onClose={close}>
         <div className={styles.stage}>
           {/* eslint-disable-next-line @next/next/no-img-element */}

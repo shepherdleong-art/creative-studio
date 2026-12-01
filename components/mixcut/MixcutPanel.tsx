@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import { playTtsVoicePreview } from '@/components/media/play-tts-voice-preview';
+import { useTeamStepPreview } from '@/components/team/TeamViewContext';
 import { defaultTtsVoice, type TtsVoice } from '@/lib/media-core/tts-voice';
 import { ProjectInfoDialog, type ProjectInfoValue } from '@/components/ProjectInfoDialog';
 import {
@@ -49,15 +50,36 @@ const STEPS: MixcutStepDef[] = [
 
 interface VisionProviderView { id: string; name: string; model: string; configured: boolean; supportsVision?: boolean }
 interface MixcutDraftRef { id: string; shotSetId: string; revision: number }
+export interface MixcutTarget {
+  shotSetId?: string;
+  groupId?: string;
+  clipId?: string;
+}
+
 interface MixcutPanelProps {
   projectId: string;
   projectName: string;
   projectInfo: ProjectInfoValue;
   onProjectInfoChange: (project: ProjectInfoValue) => void;
+  active?: boolean;
+  target?: MixcutTarget;
+  onTargetChange?: (target: MixcutTarget) => void;
 }
 
 const MANUAL_SCRIPT_ID = '__manual__';
 const VISION_PROVIDER_STORAGE_KEY = 'creative-studio-mixcut-vision-provider';
+
+function sameTarget(left: MixcutTarget, right: MixcutTarget): boolean {
+  return left.shotSetId === right.shotSetId && left.groupId === right.groupId && left.clipId === right.clipId;
+}
+
+function readAddressTarget(query: URLSearchParams): MixcutTarget {
+  return {
+    shotSetId: query.get('filmShotSet') ?? undefined,
+    groupId: query.get('filmGroup') ?? undefined,
+    clipId: query.get('filmClip') ?? undefined,
+  };
+}
 
 function readSavedVisionProviderId(): string {
   try { return window.localStorage.getItem(VISION_PROVIDER_STORAGE_KEY) || ''; } catch { return ''; }
@@ -77,6 +99,19 @@ function prepareCreatedAt(group: FinalEditGroupView): string {
   return group.jobs.find((job) => job.kind === 'prepare')?.createdAt ?? '';
 }
 
+function queuedPrepareJob(job: { id: string; groupId: string }): MixcutPrepareJobView {
+  return {
+    id: job.id,
+    groupId: job.groupId,
+    status: 'queued',
+    phase: 'queued',
+    progress: 0,
+    startedAt: null,
+    finishedAt: null,
+    errorMessage: null,
+  };
+}
+
 function scriptSourceFromGroup(script: FinalEditGroupView['script'] | undefined): (ScriptSourceRevisionState & { draftId: string }) | null {
   if (!script || !script.sourceDraftId) return null;
   return {
@@ -88,19 +123,23 @@ function scriptSourceFromGroup(script: FinalEditGroupView['script'] | undefined)
 }
 
 export default function MixcutPanel({
-  projectId, projectName, projectInfo, onProjectInfoChange,
+  projectId, projectName, projectInfo, onProjectInfoChange, active = true, target, onTargetChange,
 }: MixcutPanelProps) {
-  const [context, setContext] = useState<MixcutContextResponse | null>(null);
+  const [preview, publishPreview] = useTeamStepPreview<MixcutContextResponse>(projectId, 'mixcut-default');
+  const [initialPreview] = useState(() => target?.shotSetId || target?.groupId ? undefined : preview);
+  const [context, setContext] = useState<MixcutContextResponse | null>(initialPreview ?? null);
   const [activeStep, setActiveStep] = useState<0 | 1 | 2 | 3>(0);
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
   const [exportVariantId, setExportVariantId] = useState('');
-  const [selectionByShotSet, setSelectionByShotSet] = useState<MaterialSelectionByShotSet>({});
+  const [selectionByShotSet, setSelectionByShotSet] = useState<MaterialSelectionByShotSet>(() => initialPreview?.currentShotSetId
+    ? { [initialPreview.currentShotSetId]: initialPreview.videoAssets.map((asset) => `module4:${asset.videoJobId}`) }
+    : {});
   const [externalByShotSet, setExternalByShotSet] = useState<Record<string, FinalEditExternalAssetView[]>>({});
   const [scriptEditor, setScriptEditor] = useState<ScriptEditorState>(() => createScriptEditorState({ id: MANUAL_SCRIPT_ID, narrationText: '' }));
   const [pendingDraftId, setPendingDraftId] = useState<string | null>(null);
   const [pendingSyncDraftId, setPendingSyncDraftId] = useState<string | null>(null);
   const [groupScriptSource, setGroupScriptSource] = useState<(ScriptSourceRevisionState & { draftId: string }) | null>(null);
-  const [pendingShotSetId, setPendingShotSetId] = useState<string | null>(null);
+  const [pendingTarget, setPendingTarget] = useState<MixcutTarget | null>(null);
   const [ttsProviders, setTtsProviders] = useState<MixcutTtsProviderView[]>([]);
   const [ttsProviderId, setTtsProviderId] = useState('');
   const [voice, setVoice] = useState('');
@@ -111,6 +150,9 @@ export default function MixcutPanel({
   const [activeJob, setActiveJob] = useState<MixcutPrepareJobView | null>(null);
   const [durationReviewGroup, setDurationReviewGroup] = useState<FinalEditGroupView | null>(null);
   const [preparedGroup, setPreparedGroup] = useState<FinalEditGroupView | null>(null);
+  const updatePreparedGroup = useCallback((next: FinalEditGroupView) => {
+    setPreparedGroup((current) => current?.id === next.id ? next : current);
+  }, []);
   const [recentGroups, setRecentGroups] = useState<FinalEditGroupView[]>([]);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
@@ -125,8 +167,16 @@ export default function MixcutPanel({
   }, []);
   const [persistVersion, setPersistVersion] = useState(0);
 
-  const requestRef = useRef<{ sequence: number; controller: AbortController } | null>(null);
-  const jobPollRef = useRef<symbol | null>(null);
+  const activeRef = useRef(active);
+  const onTargetChangeRef = useRef(onTargetChange);
+  const publishPreviewRef = useRef(publishPreview);
+  const committedTargetRef = useRef<MixcutTarget | null>(null);
+  const addressTargetRef = useRef<MixcutTarget | null>(null);
+  const pendingTargetRef = useRef<MixcutTarget | null>(null);
+  const correctionRef = useRef<MixcutTarget | null>(null);
+  const voicePreviewRef = useRef<AbortController | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const activatedRef = useRef(false);
   const startRequestRef = useRef<{ sequence: number; shotSetId: string; controller: AbortController } | null>(null);
   const startSequenceRef = useRef(0);
   const submittingRef = useRef(false);
@@ -135,6 +185,7 @@ export default function MixcutPanel({
   const persistVersionRef = useRef(0);
   const lastSavedVersionRef = useRef(0);
   const persistenceEpochRef = useRef(0);
+  const contextEpochRef = useRef(0);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const saveAbortRef = useRef<AbortController | null>(null);
   const scriptEditorByShotSetRef = useRef<Record<string, ScriptEditorState>>({});
@@ -143,27 +194,62 @@ export default function MixcutPanel({
   const activeJobId = activeJob?.id ?? '';
   const activeJobStatus = activeJob?.status ?? '';
 
-  const loadContext = useCallback(async (shotSetId?: string | null, selectedGroupId?: string | null) => {
-    requestRef.current?.controller.abort();
+  useLayoutEffect(() => {
+    onTargetChangeRef.current = onTargetChange;
+    publishPreviewRef.current = publishPreview;
+  }, [onTargetChange, publishPreview]);
+
+  useLayoutEffect(() => {
+    activeRef.current = active;
+    return () => {
+      activeRef.current = false;
+      activatedRef.current = false;
+      requestRef.current?.abort();
+    };
+  }, [active]);
+
+  const addressIsCurrent = useCallback(() => {
+    if (!activeRef.current) return false;
+    const current = addressTargetRef.current;
+    if (!onTargetChangeRef.current || !current || window.location.pathname !== `/projects/${encodeURIComponent(projectId)}`) return true;
+    const query = new URLSearchParams(window.location.search);
+    return query.get('tab') === 'final-edit' && sameTarget(current, readAddressTarget(query));
+  }, [projectId]);
+
+  const updateTarget = useCallback((next: MixcutTarget) => {
+    if (!onTargetChangeRef.current || !addressIsCurrent() || (addressTargetRef.current && sameTarget(addressTargetRef.current, next))) return;
+    addressTargetRef.current = next;
+    correctionRef.current = next;
+    onTargetChangeRef.current(next);
+  }, [addressIsCurrent]);
+
+  const loadContext = useCallback(async (requested: MixcutTarget, refreshOnly = false) => {
+    requestRef.current?.abort();
     const controller = new AbortController();
-    const sequence = (requestRef.current?.sequence ?? 0) + 1;
-    requestRef.current = { sequence, controller };
-    setLoading(true);
+    requestRef.current = controller;
+    const publish = publishPreviewRef.current;
+    if (!refreshOnly) setLoading(true);
     try {
+      const groupsPromise = refreshOnly ? Promise.resolve({ groups: [] as FinalEditGroupView[] })
+        : fetch(`/api/projects/${projectId}/final-edit/groups`, { signal: controller.signal })
+          .then(readJson<{ groups: FinalEditGroupView[] }>)
+          .catch(() => ({ groups: [] }));
+      const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
+        : fetch('/api/team/models?kind=tts', { signal: controller.signal })
+          .then(readJson<MixcutTtsProviderView[]>)
+          .catch(() => []);
+      const visionPromise = refreshOnly ? Promise.resolve([] as VisionProviderView[])
+        : fetch('/api/team/models?kind=script', { signal: controller.signal })
+          .then(readJson<VisionProviderView[]>)
+          .catch(() => []);
+      const shotSetId = requested.shotSetId
+        ?? (requested.groupId ? (await groupsPromise).groups.find((group) => group.id === requested.groupId)?.shotSetId : undefined);
+      if (controller.signal.aborted) return;
       const query = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
-      const groupsPromise = fetch(`/api/projects/${projectId}/final-edit/groups`, { signal: controller.signal })
-        .then(readJson<{ groups: FinalEditGroupView[] }>)
-        .catch(() => ({ groups: [] }));
-      const providersPromise = fetch('/api/team/models?kind=tts', { signal: controller.signal })
-        .then(readJson<MixcutTtsProviderView[]>)
-        .catch(() => []);
-      const visionPromise = fetch('/api/team/models?kind=script', { signal: controller.signal })
-        .then(readJson<VisionProviderView[]>)
-        .catch(() => []);
       const next = await readJson<MixcutContextResponse>(
         await fetch(`/api/projects/${projectId}/final-edit/context${query}`, { signal: controller.signal }),
       );
-      if (requestRef.current?.sequence !== sequence) return;
+      if (controller.signal.aborted) return;
       const [external, groupsResult, providersResult, visionProviderList] = await Promise.all([
         next.currentShotSetId
           ? fetch(`/api/projects/${projectId}/final-edit/shot-sets/${encodeURIComponent(next.currentShotSetId)}/external-assets`, { signal: controller.signal })
@@ -173,20 +259,63 @@ export default function MixcutPanel({
         providersPromise,
         visionPromise,
       ]);
-      if (requestRef.current?.sequence !== sequence) return;
+      if (controller.signal.aborted || !addressIsCurrent()) return;
+      if (refreshOnly) {
+        if (next.currentShotSetId !== committedTargetRef.current?.shotSetId) return;
+        setContext(next);
+        const currentShotSetId = next.currentShotSetId;
+        if (currentShotSetId) setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
+        return;
+      }
       for (let index = 0; index < groupsResult.groups.length; index += 1) {
+        if (controller.signal.aborted || !addressIsCurrent()) return;
         const group = groupsResult.groups[index];
         if (group.shotSetId === next.currentShotSetId && group.reassembled && group.reassembled.template !== 'classic') {
           groupsResult.groups[index] = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${group.id}/use-mixcut`, { method: 'POST', signal: controller.signal }));
         }
       }
-      if (requestRef.current?.sequence !== sequence) return;
+      if (controller.signal.aborted || !addressIsCurrent()) return;
+      const selectedGroup = requested.groupId
+        ? groupsResult.groups.find((group) => group.id === requested.groupId && group.shotSetId === next.currentShotSetId)
+        : undefined;
+      const selectedGroupId = selectedGroup?.id;
+      const nextTarget = {
+        shotSetId: next.currentShotSetId ?? undefined,
+        groupId: selectedGroupId,
+        clipId: selectedGroupId ? requested.clipId : undefined,
+      };
+      const previousTarget = committedTargetRef.current;
+      committedTargetRef.current = nextTarget;
+      if ((previousTarget && !sameTarget(previousTarget, nextTarget)) || requested.groupId || requested.shotSetId) {
+        updateTarget(nextTarget);
+      }
+      persistenceEpochRef.current += 1;
+      if (!previousTarget || !sameTarget(previousTarget, nextTarget)) {
+        contextEpochRef.current += 1;
+        startRequestRef.current?.controller.abort();
+        startRequestRef.current = null;
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+      saveAbortRef.current?.abort();
+      draftGroupRef.current = null;
+      persistVersionRef.current = 0;
+      lastSavedVersionRef.current = 0;
+      setPersistVersion(0);
+      setActiveStep(0);
+      setPendingDraftId(null);
+      setPendingSyncDraftId(null);
+      setActiveJob(null);
+      setDurationReviewGroup(null);
+      setPreparedGroup(null);
       setContext(next);
       setRecentGroups(groupsResult.groups);
       setTtsProviders(providersResult);
       const configuredTts = providersResult.find((provider) => provider.configured) ?? providersResult[0] ?? null;
       setTtsProviderId(configuredTts?.id ?? '');
       setVoice(defaultTtsVoice(configuredTts));
+      setSpeed(1);
+      setOutputPreset('3x4');
       setVisionProviders(visionProviderList);
       const usableVision = visionProviderList.filter((provider) => provider.configured && provider.supportsVision);
       const savedVisionId = readSavedVisionProviderId();
@@ -196,9 +325,6 @@ export default function MixcutPanel({
         setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
         const module4Keys = next.videoAssets.map((asset) => `module4:${asset.videoJobId}`);
         const readyExternalKeys = external.assets.filter((asset) => asset.status === 'ready').map((asset) => `external:${asset.id}`);
-        const selectedGroup = selectedGroupId
-          ? groupsResult.groups.find((group) => group.id === selectedGroupId && group.shotSetId === currentShotSetId)
-          : null;
         const latestGroup = selectedGroup ?? groupsResult.groups.find((group) => group.shotSetId === currentShotSetId);
         const editingGroup = groupsResult.groups.find((group) => group.shotSetId === currentShotSetId && group.status === 'editing');
         const latestPreparedGroup = selectedGroupId
@@ -207,12 +333,10 @@ export default function MixcutPanel({
         setPreparedGroup(latestPreparedGroup);
         setDurationReviewGroup(latestGroup?.status === 'needs_input' && latestGroup.phase === 'duration_review' ? latestGroup : null);
         if (latestPreparedGroup?.variants[0]?.outputPreset) setOutputPreset(latestPreparedGroup.variants[0].outputPreset);
-        draftGroupRef.current = !selectedGroupId && editingGroup
-          ? { id: editingGroup.id, shotSetId: editingGroup.shotSetId, revision: editingGroup.revision }
+        const writableDraft = selectedGroup?.status === 'editing' ? selectedGroup : !selectedGroupId ? editingGroup : undefined;
+        draftGroupRef.current = writableDraft
+          ? { id: writableDraft.id, shotSetId: writableDraft.shotSetId, revision: writableDraft.revision }
           : null;
-        persistVersionRef.current = 0;
-        lastSavedVersionRef.current = 0;
-        setPersistVersion(0);
         const persistedSelection = latestGroup?.script?.selectedMaterialKeys.filter((key) => [...module4Keys, ...readyExternalKeys].includes(key)) ?? [];
         setSelectionByShotSet((current) => latestGroup
           ? { [currentShotSetId]: persistedSelection }
@@ -257,43 +381,42 @@ export default function MixcutPanel({
           if (['queued', 'running', 'needs_input'].includes(latestPrepare.status)) setActiveStep(1);
         } else setActiveJob(null);
         if (selectedGroupId || latestPreparedGroup?.reassembled || latestPreparedGroup?.variants[0]?.timeline.importedFilmEditor === 'mixcut') setActiveStep(latestPreparedGroup ? 2 : 1);
+        else if (!requested.shotSetId && !requested.groupId && (!latestPrepare || !['queued', 'running', 'needs_input'].includes(latestPrepare.status))) {
+          publish({ ...next, drafts: [] });
+        }
       }
       setMessage('');
     } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return;
-      if (requestRef.current?.sequence === sequence) setMessage(error instanceof Error ? error.message : String(error));
+      if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError') || !addressIsCurrent()) return;
+      if (!refreshOnly && committedTargetRef.current) updateTarget(committedTargetRef.current);
+      setMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      if (requestRef.current?.sequence === sequence) setLoading(false);
+      if (!refreshOnly && requestRef.current === controller && !controller.signal.aborted) setLoading(false);
     }
-  }, [projectId, setMessage]);
+  }, [addressIsCurrent, projectId, setMessage, updateTarget]);
 
   useEffect(() => {
-    const query = new URLSearchParams(window.location.search);
-    const timer = window.setTimeout(() => void loadContext(query.get('filmShotSet'), query.get('filmGroup')), 0);
-    return () => {
-      window.clearTimeout(timer);
-      requestRef.current?.controller.abort();
-    };
-  }, [loadContext]);
-
-  useEffect(() => {
-    if (!activeJobId || !['queued', 'running'].includes(activeJobStatus)) return;
-    const token = Symbol(activeJobId);
-    jobPollRef.current = token;
+    if (!active || loading || pendingTarget || !activeJobId || !['queued', 'running'].includes(activeJobStatus)) return;
+    const controller = new AbortController();
+    const epoch = contextEpochRef.current;
+    const isCurrent = () => !controller.signal.aborted && activeRef.current && contextEpochRef.current === epoch;
+    let inFlight = false;
     const poll = async () => {
+      if (!isCurrent() || inFlight) return;
+      inFlight = true;
       try {
-        const job = await readJson<MixcutPrepareJobView>(await fetch(`/api/final-edit-jobs/${activeJobId}`));
-        if (jobPollRef.current !== token) return;
+        const job = await readJson<MixcutPrepareJobView>(await fetch(`/api/final-edit-jobs/${activeJobId}`, { signal: controller.signal }));
+        if (!isCurrent()) return;
         if (isLegacyDurationReviewJob(job)) {
-          const reviewGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${job.groupId}`));
-          if (jobPollRef.current !== token) return;
+          const reviewGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${job.groupId}`, { signal: controller.signal }));
+          if (!isCurrent()) return;
           setActiveJob(job);
           setDurationReviewGroup(reviewGroup);
           setPreparedGroup(null);
           setMessage('检测到旧版时长审核任务，正在按实际时长自动继续', 'info');
         } else if (job.status === 'succeeded') {
-          const completedGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${job.groupId}`));
-          if (jobPollRef.current !== token) return;
+          const completedGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${job.groupId}`, { signal: controller.signal }));
+          if (!isCurrent()) return;
           setActiveJob(job);
           setPreparedGroup(completedGroup);
           setRecentGroups((current) => [completedGroup, ...current.filter((group) => group.id !== completedGroup.id)]);
@@ -304,39 +427,44 @@ export default function MixcutPanel({
           if (job.status === 'failed') setMessage(job.errorMessage || '智能创作任务失败');
         }
       } catch (error) {
-        if (jobPollRef.current === token) setMessage(error instanceof Error ? error.message : String(error));
+        if (isCurrent()) setMessage(error instanceof Error ? error.message : String(error));
+      } finally {
+        inFlight = false;
       }
     };
     const immediate = window.setTimeout(() => void poll(), 0);
     const timer = window.setInterval(() => void poll(), 1500);
     return () => {
-      jobPollRef.current = null;
+      controller.abort();
       window.clearTimeout(immediate);
       window.clearInterval(timer);
     };
-  }, [activeJobId, activeJobStatus, setMessage]);
+  }, [active, activeJobId, activeJobStatus, loading, pendingTarget, setMessage]);
 
   useEffect(() => {
-    if (!activeJobId || !isLegacyDurationReviewJob(activeJob) || activeJob?.durationReview) return;
+    if (!active || loading || pendingTarget || !activeJobId || !isLegacyDurationReviewJob(activeJob) || activeJob?.durationReview) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void (async () => {
         const job = await readJson<MixcutPrepareJobView>(await fetch(`/api/final-edit-jobs/${activeJobId}`, { signal: controller.signal }));
-        if (!controller.signal.aborted) setActiveJob((current) => current?.id === job.id ? { ...job, groupId: current.groupId } : current);
+        if (!controller.signal.aborted && activeRef.current) setActiveJob((current) => current?.id === job.id ? { ...job, groupId: current.groupId } : current);
       })().catch((error) => {
-        if (!(error instanceof DOMException && error.name === 'AbortError')) setMessage(error instanceof Error ? error.message : String(error));
+        if (!controller.signal.aborted && activeRef.current) setMessage(error instanceof Error ? error.message : String(error));
       });
     }, 0);
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [activeJob, activeJobId, setMessage]);
+  }, [active, activeJob, activeJobId, loading, pendingTarget, setMessage]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    if (!active) return;
+    const update = () => {
       const start = activeJobStartedAt ? new Date(activeJobStartedAt).getTime() : 0;
       setElapsedSec(start > 0 ? Math.max(0, Math.floor(((activeJobFinishedAt ? new Date(activeJobFinishedAt).getTime() : Date.now()) - start) / 1000)) : 0);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [activeJobStartedAt, activeJobFinishedAt]);
+    };
+    const immediate = window.setTimeout(update, 0);
+    const timer = activeJobStartedAt && !activeJobFinishedAt ? window.setInterval(update, 1000) : undefined;
+    return () => { window.clearTimeout(immediate); window.clearInterval(timer); };
+  }, [active, activeJobStartedAt, activeJobFinishedAt]);
 
   const refreshExternalAssets = useCallback(async (shotSetId: string) => {
     const refreshed = await readJson<{ assets: FinalEditExternalAssetView[] }>(
@@ -399,64 +527,98 @@ export default function MixcutPanel({
     })),
   ];
 
-  const performShotSetSwitch = (shotSetId: string) => {
-    persistenceEpochRef.current += 1;
-    saveAbortRef.current?.abort();
-    draftGroupRef.current = null;
-    persistVersionRef.current = 0;
-    lastSavedVersionRef.current = 0;
-    setPersistVersion(0);
-    setActiveStep(0);
-    setPendingDraftId(null);
-    setPendingSyncDraftId(null);
-    setPendingShotSetId(null);
-    setActiveJob(null);
-    setDurationReviewGroup(null);
-    setPreparedGroup(null);
-    void loadContext(shotSetId);
+  const setPendingSwitch = (next: MixcutTarget | null) => {
+    pendingTargetRef.current = next;
+    setPendingTarget(next);
+  };
+
+  const requestSwitch = (next: MixcutTarget) => {
+    requestRef.current?.abort();
+    setLoading(false);
+    const committed = committedTargetRef.current;
+    if (committed) updateTarget(committed);
+    if (persistVersionRef.current > lastSavedVersionRef.current) {
+      setPendingSwitch(next);
+      return;
+    }
+    setPendingSwitch(null);
+    void loadContext(next);
   };
 
   const selectShotSet = (shotSetId: string) => {
-    if (!shotSetId || shotSetId === activeShotSetId) return;
-    if (submittingRef.current) return;
-    if (persistVersionRef.current > lastSavedVersionRef.current) {
-      setPendingShotSetId(shotSetId);
-      return;
-    }
-    performShotSetSwitch(shotSetId);
+    if (!shotSetId || shotSetId === activeShotSetId || submittingRef.current) return;
+    requestSwitch({ shotSetId });
   };
 
-  const selectSession = async (groupId: string) => {
+  const selectSession = (groupId: string) => {
     const group = recentGroups.find((item) => item.id === groupId);
     if (!group || submittingRef.current || group.id === preparedGroup?.id) return;
-    try {
-      if (persistVersionRef.current > lastSavedVersionRef.current) await persistCurrentState(persistVersionRef.current);
-      persistenceEpochRef.current += 1;
-      saveAbortRef.current?.abort();
-      setPendingDraftId(null);
-      setPendingSyncDraftId(null);
-      setPendingShotSetId(null);
-      setDurationReviewGroup(null);
-      setPreparedGroup(null);
-      await loadContext(group.shotSetId, group.id);
-    } catch { /* persistCurrentState/loadContext expose the actionable error */ }
+    requestSwitch({ shotSetId: group.shotSetId, groupId: group.id });
   };
 
   const resolveShotSetSwitch = async (resolution: ScriptSwitchResolution) => {
-    const targetShotSetId = pendingShotSetId;
-    if (!targetShotSetId) return;
-    if (resolution === 'cancel') { setPendingShotSetId(null); return; }
+    const next = pendingTargetRef.current;
+    if (!next) return;
+    if (resolution === 'cancel') { setPendingSwitch(null); return; }
     if (resolution === 'preserve' && persistVersionRef.current > lastSavedVersionRef.current) {
-      try { await persistCurrentState(persistVersionRef.current); }
+      try { await persistCurrentState(persistVersionRef.current, true); }
       catch { return; }
     }
-    setPendingShotSetId(null);
+    if (!addressIsCurrent() || pendingTargetRef.current !== next) return;
+    if (resolution === 'discard') {
+      persistenceEpochRef.current += 1;
+      saveAbortRef.current?.abort();
+    }
+    setPendingSwitch(null);
     if (activeShotSetId) {
       if (resolution === 'preserve') scriptEditorByShotSetRef.current[activeShotSetId] = markScriptSaved(scriptEditor);
       else delete scriptEditorByShotSetRef.current[activeShotSetId];
     }
-    performShotSetSwitch(targetShotSetId);
+    void loadContext(next);
   };
+
+  const handleNavigation = useEffectEvent((requested: MixcutTarget) => {
+    const reactivated = !activatedRef.current;
+    activatedRef.current = true;
+    addressTargetRef.current = requested;
+    if (correctionRef.current && sameTarget(correctionRef.current, requested) && !reactivated) {
+      correctionRef.current = null;
+      return;
+    }
+    correctionRef.current = null;
+    const committed = committedTargetRef.current;
+    const sameShotSet = !requested.shotSetId || requested.shotSetId === committed?.shotSetId;
+    const sameGroup = !requested.groupId || requested.groupId === committed?.groupId;
+    if (committed && sameShotSet && sameGroup) {
+      requestRef.current?.abort();
+      const next = requested.groupId ? { ...committed, clipId: requested.clipId } : committed;
+      committedTargetRef.current = next;
+      if (requested.groupId || committed.groupId) updateTarget(next);
+      setPendingSwitch(null);
+      setLoading(false);
+      if (reactivated) void loadContext(next, true);
+    } else {
+      requestSwitch(requested);
+    }
+  });
+  const targetShotSetId = target?.shotSetId;
+  const targetGroupId = target?.groupId;
+  const targetClipId = target?.clipId;
+  const urlControlled = target !== undefined;
+  useLayoutEffect(() => {
+    if (!active || !urlControlled) return;
+    const next = { shotSetId: targetShotSetId, groupId: targetGroupId, clipId: targetClipId };
+    if (addressTargetRef.current && !sameTarget(addressTargetRef.current, next)) requestRef.current?.abort();
+  }, [active, targetClipId, targetGroupId, targetShotSetId, urlControlled]);
+  useEffect(() => {
+    if (!active) return;
+    const query = new URLSearchParams(window.location.search);
+    const next = urlControlled
+      ? { shotSetId: targetShotSetId, groupId: targetGroupId, clipId: targetClipId }
+      : readAddressTarget(query);
+    const timer = window.setTimeout(() => handleNavigation(next), 0);
+    return () => window.clearTimeout(timer);
+  }, [active, targetClipId, targetGroupId, targetShotSetId, urlControlled]);
 
   const toggleMaterial = (materialKey: string) => {
     if (!activeShotSetId || loading) return;
@@ -482,13 +644,15 @@ export default function MixcutPanel({
     } catch (error) {
       importMessage = `「${targetShotSetName}」导入失败：${error instanceof Error ? error.message : String(error)}`;
     } finally {
-      try {
-        await refreshExternalAssets(targetShotSetId);
-      } catch (error) {
-        const refreshMessage = error instanceof Error ? error.message : String(error);
-        importMessage = `${importMessage}；刷新导入记录失败：${refreshMessage}`;
+      if (activeRef.current && committedTargetRef.current?.shotSetId === targetShotSetId) {
+        try {
+          await refreshExternalAssets(targetShotSetId);
+        } catch (error) {
+          const refreshMessage = error instanceof Error ? error.message : String(error);
+          importMessage = `${importMessage}；刷新导入记录失败：${refreshMessage}`;
+        }
+        if (activeRef.current && committedTargetRef.current?.shotSetId === targetShotSetId) setMessage(importMessage);
       }
-      setMessage(importMessage);
       setUploadingShotSetIds((current) => current.filter((shotSetId) => shotSetId !== targetShotSetId));
     }
   };
@@ -516,7 +680,7 @@ export default function MixcutPanel({
     setPersistVersion(version);
   }, []);
 
-  const persistCurrentState = useCallback((version: number): Promise<void> => {
+  const persistCurrentState = useCallback((version: number, preservePending = false): Promise<void> => {
     const shotSetId = activeShotSetId;
     if (!shotSetId || !ttsProviderId || !voice || version <= lastSavedVersionRef.current) return Promise.resolve();
     const epoch = persistenceEpochRef.current;
@@ -531,7 +695,8 @@ export default function MixcutPanel({
       analysisProviderId: visionProviderId,
     };
     const save = async () => {
-      if (persistenceEpochRef.current !== epoch) return;
+      if (version <= lastSavedVersionRef.current || persistenceEpochRef.current !== epoch) return;
+      if (!preservePending && (!activeRef.current || pendingTargetRef.current)) return;
       const controller = new AbortController();
       saveAbortRef.current = controller;
       try {
@@ -583,12 +748,13 @@ export default function MixcutPanel({
   }, [activeShotSetId, projectId, scriptEditor.activeDraftId, scriptEditor.editedNarrationText, selectedIds, speed, ttsProviderId, visionProviderId, voice, setMessage]);
 
   useEffect(() => {
-    if (persistVersion <= lastSavedVersionRef.current) return;
+    if (!active || loading || pendingTarget || persistVersion <= lastSavedVersionRef.current) return;
     const timer = window.setTimeout(() => void persistCurrentState(persistVersion).catch(() => undefined), 600);
     return () => window.clearTimeout(timer);
-  }, [persistCurrentState, persistVersion]);
+  }, [active, loading, pendingTarget, persistCurrentState, persistVersion]);
 
   useEffect(() => {
+    if (!active) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       if (persistVersionRef.current <= lastSavedVersionRef.current) return;
       void persistCurrentState(persistVersionRef.current).catch(() => undefined);
@@ -597,12 +763,12 @@ export default function MixcutPanel({
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [persistCurrentState]);
+  }, [active, persistCurrentState]);
 
   const refreshWorkspace = async () => {
     try {
       if (persistVersionRef.current > lastSavedVersionRef.current) await persistCurrentState(persistVersionRef.current);
-      await loadContext(activeShotSetId);
+      await loadContext(committedTargetRef.current ?? {});
     } catch { /* persistCurrentState already exposes the actionable error */ }
   };
 
@@ -667,15 +833,30 @@ export default function MixcutPanel({
     markPersistenceDirty();
   };
 
+  const canPreviewVoice = active && activeStep === 1 && !loading && !pendingTarget;
+  useLayoutEffect(() => {
+    if (!canPreviewVoice) return;
+    return () => {
+      voicePreviewRef.current?.abort();
+      voicePreviewRef.current = null;
+      setPreviewingVoice(null);
+    };
+  }, [canPreviewVoice]);
+
   const previewVoice = async (item: TtsVoice) => {
-    if (!ttsProviderId) return;
+    if (!canPreviewVoice || !ttsProviderId) return;
+    voicePreviewRef.current?.abort();
+    const controller = new AbortController();
+    voicePreviewRef.current = controller;
     setPreviewingVoice(item.id);
     setMessage('');
     try {
-      await playTtsVoicePreview(ttsProviderId, item, speed);
+      await playTtsVoicePreview(ttsProviderId, item, speed, controller.signal);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error));
-    } finally { setPreviewingVoice(null); }
+      if (!controller.signal.aborted && voicePreviewRef.current === controller) setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (voicePreviewRef.current === controller) setPreviewingVoice(null);
+    }
   };
 
   const startCreation = async () => {
@@ -716,12 +897,22 @@ export default function MixcutPanel({
           draftGroupId: draftGroupRef.current?.shotSetId === requestShotSetId ? draftGroupRef.current.id : undefined,
         }),
       }));
+      if (startRequestRef.current?.sequence !== sequence) return;
+      if (!activeRef.current) {
+        setActiveJob(queuedPrepareJob(jobRef));
+        setPreparedGroup(null);
+        setDurationReviewGroup(null);
+        return;
+      }
       const job = await readJson<Omit<MixcutPrepareJobView, 'groupId'>>(await fetch(`/api/final-edit-jobs/${jobRef.id}`, { signal: controller.signal }));
       if (startRequestRef.current?.sequence !== sequence || startRequestRef.current.shotSetId !== requestShotSetId) return;
-      setActiveJob({ ...job, groupId: jobRef.groupId });
+      setActiveJob(activeRef.current ? { ...job, groupId: jobRef.groupId } : queuedPrepareJob(jobRef));
       setPreparedGroup(null);
+      if (!activeRef.current) return;
       if (isLegacyDurationReviewJob(job)) {
         const reviewGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${jobRef.groupId}`, { signal: controller.signal }));
+        if (startRequestRef.current?.sequence !== sequence) return;
+        if (!activeRef.current) { setActiveJob(queuedPrepareJob(jobRef)); return; }
         setDurationReviewGroup(reviewGroup);
         setMessage('正在按实际时长自动继续', 'info');
       } else {
@@ -755,7 +946,8 @@ export default function MixcutPanel({
   }, []);
 
   const continueLegacyDurationReview = useCallback(async () => {
-    if (!isLegacyDurationReviewJob(activeJob) || !durationReviewGroup || submittingRef.current) return;
+    if (!activeRef.current || !isLegacyDurationReviewJob(activeJob) || !durationReviewGroup || submittingRef.current) return;
+    const epoch = contextEpochRef.current;
     const recoveryKey = `${activeJob.id}:${durationReviewGroup.id}:${durationReviewGroup.revision}`;
     if (durationAutoContinueRef.current === recoveryKey) return;
     durationAutoContinueRef.current = recoveryKey;
@@ -771,11 +963,25 @@ export default function MixcutPanel({
           action: 'accept_actual',
         }),
       }));
+      if (contextEpochRef.current !== epoch) return;
+      if (!activeRef.current) {
+        setActiveJob(queuedPrepareJob(jobRef));
+        setDurationReviewGroup(null);
+        return;
+      }
       const job = await readJson<Omit<MixcutPrepareJobView, 'groupId'>>(await fetch(`/api/final-edit-jobs/${jobRef.id}`));
+      if (contextEpochRef.current !== epoch) return;
+      if (!activeRef.current) {
+        setActiveJob(queuedPrepareJob(jobRef));
+        setDurationReviewGroup(null);
+        return;
+      }
       setActiveJob({ ...job, groupId: jobRef.groupId });
       setDurationReviewGroup(null);
       if (isLegacyDurationReviewJob(job)) {
         const reviewGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${jobRef.groupId}`));
+        if (contextEpochRef.current !== epoch) return;
+        if (!activeRef.current) { setActiveJob(queuedPrepareJob(jobRef)); return; }
         syncResolvedGroupScript(reviewGroup);
         setDurationReviewGroup(reviewGroup);
         setPreparedGroup(null);
@@ -783,6 +989,8 @@ export default function MixcutPanel({
         setMessage('旧版时长审核任务尚未恢复，请刷新后重试');
       } else if (job.status === 'succeeded') {
         const completedGroup = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${jobRef.groupId}`));
+        if (contextEpochRef.current !== epoch) return;
+        if (!activeRef.current) { setActiveJob(queuedPrepareJob(jobRef)); return; }
         syncResolvedGroupScript(completedGroup);
         setPreparedGroup(completedGroup);
         setRecentGroups((current) => [completedGroup, ...current.filter((group) => group.id !== completedGroup.id)]);
@@ -792,21 +1000,25 @@ export default function MixcutPanel({
         setMessage('实际口播时长已记录，任务正在继续处理', 'info');
       }
     } catch (error) {
-      durationAutoContinueRef.current = '';
-      setMessage(error instanceof Error ? error.message : String(error));
+      if (contextEpochRef.current === epoch) {
+        durationAutoContinueRef.current = '';
+        setMessage(error instanceof Error ? error.message : String(error));
+      }
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      if (contextEpochRef.current === epoch) {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
   }, [activeJob, durationReviewGroup, syncResolvedGroupScript, setMessage]);
 
   useEffect(() => {
-    if (!isLegacyDurationReviewJob(activeJob) || !durationReviewGroup) return;
+    if (!active || loading || pendingTarget || !isLegacyDurationReviewJob(activeJob) || !durationReviewGroup) return;
     const timeoutId = window.setTimeout(() => {
       void continueLegacyDurationReview();
     }, 0);
     return () => window.clearTimeout(timeoutId);
-  }, [activeJob, continueLegacyDurationReview, durationReviewGroup]);
+  }, [active, activeJob, continueLegacyDurationReview, durationReviewGroup, loading, pendingTarget]);
 
   const startDisabledReason = !selectedIds.length
     ? '请先选择至少一个可用素材'
@@ -820,6 +1032,7 @@ export default function MixcutPanel({
 
   return (
     <MixcutShell
+      active={active}
       steps={STEPS}
       activeStep={activeStep}
       onStepSelect={(index) => setActiveStep(index as 0 | 1 | 2 | 3)}
@@ -858,7 +1071,7 @@ export default function MixcutPanel({
           stepOverview={stepOverviews[activeStep]}
           sessions={sessions}
           activeSessionId={preparedGroup?.id ?? activeJob?.groupId ?? null}
-          onSelectSession={(groupId) => void selectSession(groupId)}
+          onSelectSession={selectSession}
           onSelectShotSet={selectShotSet}
           disabled={loading || submitting}
         />
@@ -872,13 +1085,13 @@ export default function MixcutPanel({
               <AdoptFilmStep
                 key={preparedGroup.id}
                 group={preparedGroup}
-                onGroupChange={setPreparedGroup}
+                onGroupChange={updatePreparedGroup}
               />
             ) : <PreviewStep
               key={preparedGroup.id}
               group={preparedGroup}
-              active
-              onGroupChange={setPreparedGroup}
+              active={active && !loading && !pendingTarget}
+              onGroupChange={updatePreparedGroup}
               onExport={(variantId) => { setExportVariantId(variantId); setActiveStep(3); }}
               onRepCollapse={controls.onRepCollapse}
               onRgtCollapse={controls.onRgtCollapse}
@@ -899,6 +1112,7 @@ export default function MixcutPanel({
               <>
                 <div className={activeStep === 0 ? styles.stepWrap : styles.stepHidden}>
                   <MaterialStep
+                    active={active && activeStep === 0 && !loading && !pendingTarget}
                     shotSetName={activeShotSet?.name ?? ''}
                     materials={materials}
                     selectedMaterialKeys={selectedIds}
@@ -913,6 +1127,7 @@ export default function MixcutPanel({
                     onContinue={() => setActiveStep(1)}
                     importDisabledReason={activeShotSetId ? undefined : '请先选择一个分镜组'}
                     loading={loading || Boolean(activeShotSetId && uploadingShotSetIds.includes(activeShotSetId))}
+                    quietLoading={loading && context === initialPreview}
                   />
                 </div>
                 <div className={activeStep === 1 ? styles.stepWrap : styles.stepHidden}>
@@ -958,7 +1173,7 @@ export default function MixcutPanel({
                     elapsedSec={elapsedSec}
                     onStart={() => void startCreation()}
                     onBack={() => setActiveStep(0)}
-                    submitting={submitting}
+                    submitting={submitting || loading || Boolean(pendingTarget)}
                     startDisabledReason={startDisabledReason}
                     previewReady={isPreviewGroupReady(preparedGroup)}
                     onPreview={() => setActiveStep(2)}
@@ -972,8 +1187,8 @@ export default function MixcutPanel({
                         project={{ ...context.project, ...projectInfo }}
                         group={preparedGroup}
                         initialVariantId={exportVariantId}
-                        active={activeStep === 3}
-                        onGroupChange={setPreparedGroup}
+                        active={active && activeStep === 3 && !loading && !pendingTarget}
+                        onGroupChange={updatePreparedGroup}
                         onBack={() => setActiveStep(2)}
                         onProjectInfoChange={onProjectInfoChange}
                       />
@@ -987,17 +1202,17 @@ export default function MixcutPanel({
       )}
     >
       <ProjectInfoDialog
-        open={projectInfoOpen}
+        open={active && projectInfoOpen}
         project={projectInfo}
         intent="edit"
         onClose={() => setProjectInfoOpen(false)}
         onSaved={onProjectInfoChange}
       />
-      {pendingShotSetId && (
+      {active && pendingTarget && (
         <div className={styles.switchDialogBackdrop} role="presentation">
           <div className={styles.switchDialog} role="dialog" aria-modal="true" aria-labelledby="mixcut-shot-set-switch-title">
             <h2 id="mixcut-shot-set-switch-title">当前分镜组有未保存的创作设置</h2>
-            <p>切换到「{context?.shotSets.find((shotSet) => shotSet.id === pendingShotSetId)?.name || '其他分镜组'}」前，请选择如何处理当前文案、素材和音色设置。</p>
+            <p>切换到「{context?.shotSets.find((shotSet) => shotSet.id === (pendingTarget.shotSetId ?? recentGroups.find((group) => group.id === pendingTarget.groupId)?.shotSetId))?.name || '其他分镜组'}」前，请选择如何处理当前文案、素材和音色设置。</p>
             <div>
               <button type="button" className={styles.primaryButton} onClick={() => void resolveShotSetSwitch('preserve')}>保留修改并切换</button>
               <button type="button" className={styles.secondaryButton} onClick={() => void resolveShotSetSwitch('discard')}>放弃修改并切换</button>

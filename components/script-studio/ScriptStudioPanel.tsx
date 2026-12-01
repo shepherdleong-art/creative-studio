@@ -2,7 +2,8 @@
 
 import { uploadImages } from '@/lib/image-upload-client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useTeamStepPreview } from '@/components/team/TeamViewContext';
 import { Icon } from '@/components/ui/Icon';
 import { ToolbarButton } from '@/components/ui/Appearance';
 import type {
@@ -26,8 +27,30 @@ import {
 
 interface Props {
   projectId: string;
+  active?: boolean;
   hideTechnicalDetails?: boolean;
   onGoStep?: (step: 'video') => void;
+}
+
+function scriptTaskPreview(task: ScriptStudioTaskSnapshot): ScriptStudioTaskSnapshot | null {
+  if (task.status !== 'queued' && task.status !== 'running') return null;
+  return {
+    id: task.id, projectId: task.projectId, mode: task.mode, status: task.status,
+    currentStage: task.currentStage, requestedCount: task.requestedCount,
+    succeededCount: task.succeededCount, failedCount: task.failedCount,
+    startedAt: task.startedAt, updatedAt: task.updatedAt,
+    requestKey: '', errorCode: null, errorMessage: null, libraryRevisionId: null,
+    inputSnapshot: {
+      providerModel: task.inputSnapshot.providerModel,
+      extractOnly: task.inputSnapshot.extractOnly,
+      targetDurationSec: task.inputSnapshot.targetDurationSec,
+      requestedCount: task.inputSnapshot.requestedCount,
+      productionMode: task.inputSnapshot.productionMode,
+    },
+    stages: task.stages.map(({ seq, stage, status, startedAt, finishedAt }) => (
+      { seq, stage, status, startedAt, finishedAt, payload: {}, errorCode: null }
+    )),
+  };
 }
 
 interface Asset {
@@ -427,8 +450,11 @@ function activityLines(stages: StageView[]): Array<{ time: string; text: string 
   return lines.sort((a, b) => b.at - a.at).slice(0, 4).map(({ time, text }) => ({ time, text }));
 }
 
-export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = false, onGoStep }: Props) {
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+export default function ScriptStudioPanel({ projectId, active = true, hideTechnicalDetails = false, onGoStep }: Props) {
+  const [initialTask, publishTask] = useTeamStepPreview<ScriptStudioTaskSnapshot | null>(projectId, 'script-task');
+  const publishTaskRef = useRef(publishTask);
+  const [taskVerified, setTaskVerified] = useState(!initialTask);
+  const [step, setStep] = useState<1 | 2 | 3>(initialTask ? 2 : 1);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [sourceMode, setSourceMode] = useState<'upload' | 'directory'>('upload');
   const [directoryPath, setDirectoryPath] = useState('');
@@ -438,7 +464,7 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
   const [libraryReady, setLibraryReady] = useState(false);
   const [libraryRevisionId, setLibraryRevisionId] = useState('');
   const [scripts, setScripts] = useState<ScriptView[]>([]);
-  const [task, setTask] = useState<ScriptStudioTaskSnapshot | null>(null);
+  const [task, setTask] = useState<ScriptStudioTaskSnapshot | null>(() => initialTask ?? null);
   const [productionMode, setProductionMode] = useState<ScriptProductionMode>('template_rewrite');
   const [regenerateMode, setRegenerateMode] = useState<ScriptProductionMode>('standard');
   const [targetDurationSec, setTargetDurationSec] = useState(15);
@@ -477,11 +503,15 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
   const [dragOver, setDragOver] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const taskPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const loadedProjectRef = useRef<string | null>(null);
+  const loadedTaskProgress = useRef<{ taskId: string; succeededCount: number } | null>(null);
 
-  const loadProviders = useCallback(async () => {
-    const response = await fetch('/api/team/models?kind=script', { cache: 'no-store' });
+  useLayoutEffect(() => { publishTaskRef.current = publishTask; }, [publishTask]);
+
+  const loadProviders = useCallback(async (signal: AbortSignal) => {
+    const response = await fetch('/api/team/models?kind=script', { cache: 'no-store', signal });
     const data = await response.json().catch(() => []);
+    if (signal.aborted) return;
     if (!response.ok || !Array.isArray(data)) {
       setError('无法读取脚本模型配置，请稍后重试');
       return;
@@ -508,15 +538,17 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
     });
   }, [projectId]);
 
-  const loadScripts = useCallback(async () => {
-    const response = await fetch(`/api/projects/${projectId}/script-studio/scripts?limit=100`);
+  const loadScripts = useCallback(async (signal?: AbortSignal) => {
+    const response = await fetch(`/api/projects/${projectId}/script-studio/scripts?limit=100`, { signal });
     const data = await response.json().catch(() => ({ scripts: [] }));
+    if (signal?.aborted) return;
     setScripts(Array.isArray(data.scripts) ? data.scripts as ScriptView[] : []);
   }, [projectId]);
 
-  const loadLibrary = useCallback(async () => {
-    const response = await fetch(`/api/projects/${projectId}/script-studio/library`);
+  const loadLibrary = useCallback(async (signal?: AbortSignal) => {
+    const response = await fetch(`/api/projects/${projectId}/script-studio/library`, { signal });
     const data = await response.json().catch(() => ({ current: null }));
+    if (signal?.aborted) return;
     setLibraryReady(Boolean(data.current));
     setLibraryRevisionId(data.current?.id || '');
     setLibraryRevision(data.current || null);
@@ -548,29 +580,37 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
     }
   };
 
-  const startPolling = useCallback((taskId: string) => {
-    if (taskPollRef.current) clearInterval(taskPollRef.current);
-    let loadedCount = 0;
+  const taskRunning = Boolean(task && ['queued', 'running'].includes(task.status));
+  const pollingTaskId = taskRunning && taskVerified ? task?.id : undefined;
+  useEffect(() => {
+    if (!active || !pollingTaskId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let loadedCount = loadedTaskProgress.current?.taskId === pollingTaskId
+      ? loadedTaskProgress.current.succeededCount
+      : 0;
     let polling = false;
-    taskPollRef.current = setInterval(async () => {
-      if (polling) return;
+    const refresh = async () => {
+      if (polling || signal.aborted) return;
+      const publish = publishTaskRef.current;
       polling = true;
       try {
-        const response = await fetch(`/api/projects/${projectId}/script-studio/tasks/${taskId}`, { cache: 'no-store' });
+        const response = await fetch(`/api/projects/${projectId}/script-studio/tasks/${pollingTaskId}`, { cache: 'no-store', signal });
         const data = await response.json().catch(() => ({}));
         const next = data.task as ScriptStudioTaskSnapshot | undefined;
-        if (!next) return;
-        setTask(next);
-        if (next.succeededCount > loadedCount) {
-          await loadScripts();
-          await loadLibrary();
-          if (loadedCount === 0) setStep(3);
+        if (signal.aborted || !next) return;
+        const finished = ['succeeded', 'partial'].includes(next.status);
+        const hasNewScripts = next.succeededCount > loadedCount;
+        if (finished || hasNewScripts) {
+          await Promise.allSettled([loadScripts(signal), loadLibrary(signal)]);
+          if (signal.aborted) return;
+          if (hasNewScripts && loadedCount === 0) setStep(3);
           loadedCount = next.succeededCount;
+          loadedTaskProgress.current = { taskId: pollingTaskId, succeededCount: loadedCount };
         }
-        if (['succeeded', 'partial'].includes(next.status)) {
-          if (taskPollRef.current) clearInterval(taskPollRef.current);
-          await loadScripts();
-          await loadLibrary();
+        setTask(next);
+        publish(scriptTaskPreview(next));
+        if (finished) {
           if (next.inputSnapshot?.extractOnly === true) {
             // 仅提取卖点库的前置任务：建库后进入第 2 步挑选爆文模板。
             setStep(2);
@@ -580,31 +620,42 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
           }
         } else if (next.status === 'failed') {
           setError(next.errorMessage || '生成失败');
-          if (taskPollRef.current) clearInterval(taskPollRef.current);
         } else if (next.status === 'cancelled') {
           setNotice('任务已停止；已保存的脚本仍可使用');
           window.setTimeout(() => setNotice(''), 3000);
-          if (taskPollRef.current) clearInterval(taskPollRef.current);
         }
       } catch {
         // 网络抖动时继续轮询，不打断任务。
       } finally {
         polling = false;
       }
-    }, 1200);
-  }, [projectId, loadScripts, loadLibrary]);
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 1200);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [active, pollingTaskId, projectId, loadScripts, loadLibrary]);
 
-  const loadTasks = useCallback(async () => {
-    const response = await fetch(`/api/projects/${projectId}/script-studio/tasks?limit=10`);
+  const loadTasks = useCallback(async (signal: AbortSignal) => {
+    const publish = publishTaskRef.current;
+    const response = await fetch(`/api/projects/${projectId}/script-studio/tasks?limit=10`, { signal });
     const data = await response.json().catch(() => ({ tasks: [] }));
+    if (signal.aborted) return;
     const latest = Array.isArray(data.tasks) ? data.tasks[0] as ScriptStudioTaskSnapshot | undefined : undefined;
+    setTaskVerified(true);
+    publish(latest ? scriptTaskPreview(latest) : null);
     if (latest && ['queued', 'running'].includes(latest.status)) {
       setTask(latest);
       setStep(2);
-      startPolling(latest.id);
     } else if (latest && ['succeeded', 'partial'].includes(latest.status)) {
       // 仅提取卖点库的前置任务完成后不占用结果页；第 1 步表单已可直接勾选爆文模板。
-      if (latest.inputSnapshot?.extractOnly === true) return;
+      if (latest.inputSnapshot?.extractOnly === true) {
+        setTask(null);
+        setStep(1);
+        return;
+      }
       setTask(latest);
       setStep(3);
     } else if (latest?.status === 'failed') {
@@ -614,29 +665,28 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
     } else if (latest?.status === 'cancelled') {
       setTask(latest);
       setStep(2);
+    } else {
+      setTask(null);
+      setStep(1);
     }
-  }, [projectId, startPolling]);
+  }, [projectId]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadScripts();
-      void loadLibrary();
-      void loadTasks();
-      void loadProviders();
-    }, 0);
-    return () => {
-      window.clearTimeout(timer);
-      if (taskPollRef.current) clearInterval(taskPollRef.current);
-    };
-  }, [loadScripts, loadLibrary, loadTasks, loadProviders]);
+    if (!active || loadedProjectRef.current === projectId) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void Promise.allSettled([loadScripts(signal), loadLibrary(signal), loadTasks(signal), loadProviders(signal)]).then(() => {
+      if (!signal.aborted) loadedProjectRef.current = projectId;
+    });
+    return () => controller.abort();
+  }, [active, projectId, loadScripts, loadLibrary, loadTasks, loadProviders]);
 
   // 过程页总已用时长的秒级走表；任务终态后停止。
-  const taskRunning = Boolean(task && ['queued', 'running'].includes(task.status));
   useEffect(() => {
-    if ((step !== 2 && step !== 3) || !taskRunning) return;
+    if (!active || (step !== 2 && step !== 3) || !taskRunning) return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [step, taskRunning]);
+  }, [active, step, taskRunning]);
 
   const upload = useCallback(async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -733,7 +783,6 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
       setTask(nextTask);
       setStep(2);
       setNotice(data.schedulerEnabled ? '' : '任务已创建；真实供应商调用尚未授权，需启用调度器后执行');
-      startPolling(nextTask.id);
       return true;
     } catch (err) {
       setError(String(err));
@@ -741,11 +790,11 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
     } finally {
       setSubmitting(false);
     }
-  }, [projectId, startPolling]);
+  }, [projectId]);
 
   /** 切换到一个新结果组时，把「再生成一组」的条数/秒数控件按该任务 inputSnapshot 初始化一次。 */
   useEffect(() => {
-    if (!task) return;
+    if (!taskVerified || !task) return;
     if (task.id === lastRegenerateSourceTaskIdRef.current) return;
     lastRegenerateSourceTaskIdRef.current = task.id;
     const snapshot = task.inputSnapshot || {};
@@ -758,7 +807,7 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
       if (SCRIPT_TARGET_DURATION_OPTIONS.includes(duration as (typeof SCRIPT_TARGET_DURATION_OPTIONS)[number])) setRegenerateDuration(duration);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [task]);
+  }, [task, taskVerified]);
 
   /** 发送不可变的再生成 action。202 明确成功或 4xx 明确拒绝后清 action；5xx/断连保留供重试。 */
   const runRegenerateAction = useCallback(async (action: { requestKey: string; body: Record<string, unknown> }) => {
@@ -778,7 +827,6 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
         setTask(nextTask);
         setStep(2);
         setNotice(data.schedulerEnabled ? '' : '任务已创建；真实供应商调用尚未授权，需启用调度器后执行');
-        startPolling(nextTask.id);
         pendingRegenerationRef.current = null;
         setRegeneratePending(false);
         return;
@@ -798,7 +846,7 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
       inFlightRegenerationRef.current = false;
       setSubmitting(false);
     }
-  }, [projectId, startPolling]);
+  }, [projectId]);
 
   const handleAnalyze = useCallback(async () => {
     if (analyzeInFlight.current) return;
@@ -975,11 +1023,10 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
       const nextTask = data.task as ScriptStudioTaskSnapshot;
       setTask(nextTask);
       setStep(2);
-      startPolling(nextTask.id);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, providerId, startPolling]);
+  }, [projectId, providerId]);
 
   // 「换一个框架/钩子」：排除当前组合后创建新任务，新推荐进入任务快照（方案 §2.7）。
   const switchRecommendation = useCallback(async (script: ScriptView, content: ScriptStudioScriptContent | null) => {
@@ -1035,11 +1082,10 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
       const nextTask = data.task as ScriptStudioTaskSnapshot;
       setTask(nextTask);
       setStep(2);
-      startPolling(nextTask.id);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, libraryRevisionId, providerId, startPolling]);
+  }, [projectId, libraryRevisionId, providerId]);
 
   const retryTask = useCallback(async () => {
     if (!task) return;
@@ -1058,11 +1104,10 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
       const nextTask = data.task as ScriptStudioTaskSnapshot;
       setTask(nextTask);
       setStep(2);
-      startPolling(nextTask.id);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, task, startPolling]);
+  }, [projectId, task]);
 
   const regenerateGroup = useCallback(() => {
     if (!libraryRevisionId) {
@@ -1527,6 +1572,7 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
                 <p className="mt-1 text-sm text-ink-secondary">卖点库已就绪。勾选 1-6 个模板，每个模板可选生成 1 条或多条变体，合计不超过 6 条。</p>
               </div>
               <TemplateRewritePicker
+                active={active}
                 projectId={projectId}
                 libraryRevisionId={libraryRevisionId}
                 selectedIds={templateEntryIds}
@@ -1588,7 +1634,7 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
               <div className="flex shrink-0 items-center gap-2.5">
                 {taskRunning && <span className="h-2 w-2 animate-pulse rounded-full bg-accent" />}
                 <span className="text-xs tabular-nums text-ink-tertiary">{formatClock(totalElapsed)}</span>
-                {taskRunning && (
+                {taskRunning && taskVerified && (
                   <button type="button" onClick={() => void cancelTask()} className="btn-secondary btn-sm text-fail">停止任务</button>
                 )}
                 {task.status === 'failed' && (
@@ -1889,6 +1935,7 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
 
       {templateSwitchScript && (
         <ScriptTemplateSwitchDialog
+          active={active}
           projectId={projectId}
           scriptId={templateSwitchScript.scriptId}
           targetDurationSec={templateSwitchScript.targetDurationSec}
@@ -1900,7 +1947,6 @@ export default function ScriptStudioPanel({ projectId, hideTechnicalDetails = fa
             setProductionMode('template_rewrite');
             setTask(nextTask);
             setStep(2);
-            startPolling(nextTask.id);
           }}
         />
       )}

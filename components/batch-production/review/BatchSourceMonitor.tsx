@@ -12,7 +12,8 @@ export interface SourceMonitorSession {
   asset: BatchOutputPoolAssetView;
 }
 
-export default function BatchSourceMonitor({ session, projectId, onApply, onClose }: {
+export default function BatchSourceMonitor({ active = true, session, projectId, onApply, onClose }: {
+  active?: boolean;
   session: SourceMonitorSession; projectId: string;
   onApply: (planId: string, edit: Record<string, unknown>) => Promise<boolean>;
   onClose: () => void;
@@ -32,6 +33,7 @@ export default function BatchSourceMonitor({ session, projectId, onApply, onClos
     if (Math.abs(video.currentTime - target) > 1e-6) video.currentTime = target;
   }, []);
   useEffect(() => {
+    if (!active) return;
     const video = videoRef.current;
     // 先让正在解码的帧上屏，再追上最新入点；连续拖动不反复取消在途 seek。
     let frame = 0;
@@ -41,7 +43,7 @@ export default function BatchSourceMonitor({ session, projectId, onApply, onClos
       cancelAnimationFrame(frame);
       video?.removeEventListener('seeked', onSeeked);
     };
-  }, [flushSeek]);
+  }, [active, flushSeek]);
   const seek = (sec: number) => {
     pendingSeekRef.current = sec;
     videoRef.current?.pause();
@@ -50,7 +52,7 @@ export default function BatchSourceMonitor({ session, projectId, onApply, onClos
 
   return <div className="flex h-full min-h-0 w-full flex-col gap-1" data-source-monitor>
     <div className="min-h-0 flex-1">
-      <LutVideoPlayer src={`/api/batch-production/assets/${encodeURIComponent(asset.assetId)}/preview?projectId=${encodeURIComponent(projectId)}`}
+      <LutVideoPlayer active={active} src={`/api/batch-production/assets/${encodeURIComponent(asset.assetId)}/preview?projectId=${encodeURIComponent(projectId)}`}
         videoRef={videoRef} ariaLabel={`完整素材：${asset.displayName}`} className="h-full w-full" poster={asset.thumbnailUrl}
         lut={asset.lutId ? { lutId: asset.lutId, url: `/api/batch-production/luts/${encodeURIComponent(asset.lutId)}/file?projectId=${encodeURIComponent(projectId)}` } : null}
         onLoadedMetadata={event => { setDuration(event.currentTarget.duration); flushSeek(); }}
