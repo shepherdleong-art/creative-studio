@@ -336,10 +336,19 @@ await withLocalService(async ({ origin, ...service }) => {
       && new URL(request.url()).searchParams.get('include') === 'workbench');
     let authorizeFlight;
     const canAuthorize = new Promise((resolve) => { authorizeFlight = resolve; });
+    const guardResponse = Promise.withResolvers();
     const heldRsc = async (route) => {
-      if (route.request().headers().rsc !== '1' || new URL(route.request().url()).pathname !== projectPath(b)) return route.fallback();
+      const request = route.request();
+      if (request.headers().rsc !== '1' || new URL(request.url()).pathname !== projectPath(b)) return route.fallback();
       await canAuthorize;
-      await route.continue();
+      const response = await route.fetch({ maxRedirects: 0 });
+      const body = await response.body();
+      guardResponse.resolve({
+        status: response.status(),
+        stamp: request.headers()['x-creative-studio-route-read'],
+        streamedRedirect: body.includes('NEXT_REDIRECT;'),
+      });
+      await route.fulfill({ response, body }).catch(() => undefined);
     };
     await page.route('**/*', heldRsc);
     try {
@@ -350,6 +359,10 @@ await withLocalService(async ({ origin, ...service }) => {
       const deniedExit = page.waitForResponse(response => response.request().resourceType() === 'document'
         && new URL(response.url()).pathname === '/', { timeout });
       authorizeFlight();
+      const guard = await Promise.race([guardResponse.promise, sleep(timeout, null, { ref: false })]);
+      assert.equal(guard?.status, 200);
+      assert.ok(guard.stamp, '浏览器发出的路由请求带有当前窗口请求戳');
+      assert.equal(guard.streamedRedirect, false, '拒绝结果由工作台处理，不在 RSC 内触发路由器重定向');
       assert.equal((await deniedExit).status(), 200, '撤回访问后由新文档重新校验身份和展示主页');
       await page.waitForLoadState('domcontentloaded');
       await title(page, '切页基准员工');
@@ -362,7 +375,7 @@ await withLocalService(async ({ origin, ...service }) => {
     await sidebar(page, '/projects').click();
     await title(page, '项目空间');
     await expect(link(page, projectPath(b))).toHaveCount(0);
-    evidence.push('他人软删的路由守卫撤下已呈现的旧项目，先前已拿到的成功工作台 GET 释放后无法回写');
+    evidence.push('他人软删后，带请求戳的路由响应撤下旧项目并由新文档打开主页，迟到的成功工作台 GET 无法回写，随后立即打开项目空间');
 
     await page.getByTestId('workspace-user-button').click();
     await page.getByRole('menuitem', { name: '退出登录' }).click();
