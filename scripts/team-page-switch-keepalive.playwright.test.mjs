@@ -49,7 +49,7 @@ async function verifyServerHome(browser, origin, session, heading, businessMarke
   }
 }
 
-function holdResponse(page, match) {
+function holdResponse(page, match, label = "请求") {
   let seen;
   let release;
   const arrived = new Promise(resolve => { seen = resolve; });
@@ -64,7 +64,7 @@ function holdResponse(page, match) {
   };
   return page.route('**/*', handler).then(() => ({
     arrived: Promise.race([arrived, sleep(timeout, null, { ref: false }).then(() => {
-      throw new Error('等待拦截的请求未发送');
+      throw new Error(`等待拦截的${label}未发送`);
     })]),
     release: async () => {
       release();
@@ -277,18 +277,23 @@ await withLocalService(async ({ origin, ...service }) => {
 
     await sidebar(page, '/').click();
     await title(page, '切页基准员工');
-    const delayedHome = await holdResponse(page, request => request.method() === 'GET'
-      && new URL(request.url()).pathname === '/api/team/dashboard');
-    const delayedList = await holdResponse(page, request => request.method() === 'GET'
-      && new URL(request.url()).pathname === '/api/projects');
+    // Successful RSC seeds and compatibility GET fallbacks serve the same
+    // aggregate. Hold whichever actually carries the stale data for this visit.
+    const aggregateRead = (request, routePath, apiPath) => {
+      if (request.method() !== 'GET') return false;
+      const { pathname } = new URL(request.url());
+      return pathname === apiPath || (pathname === routePath && request.headers().rsc === '1');
+    };
+    const delayedHome = await holdResponse(page, request => aggregateRead(request, '/', '/api/team/dashboard'), '首页聚合请求');
+    const delayedList = await holdResponse(page, request => aggregateRead(request, '/projects', '/api/projects'), '项目空间聚合请求');
     let staleProjectFlight;
     try {
       await sidebar(page, '/projects').click();
       await title(page, '项目空间');
-      await delayedList.arrived;
+      assert.equal((await delayedList.arrived).status(), 200);
       await sidebar(page, '/').click();
       await title(page, '切页基准员工');
-      await delayedHome.arrived;
+      assert.equal((await delayedHome.arrived).status(), 200);
       await sidebar(page, '/projects').click();
       await title(page, '项目空间');
       staleProjectFlight = await holdResponse(page, (request) => request.headers().rsc === '1'
