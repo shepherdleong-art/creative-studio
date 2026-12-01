@@ -296,6 +296,12 @@ export const FINAL_EDIT_MIGRATIONS: ReadonlyArray<{ version: number; sql: string
       DROP TABLE final_edit_bgm_tracks_v15;
     `,
   },
+  {
+    version: 17,
+    sql: `
+      ALTER TABLE final_edit_asset_analysis ADD COLUMN sourceIdentityJson TEXT;
+    `,
+  },
 ];
 
 export function initFinalEditSchema(db: Database.Database): void {

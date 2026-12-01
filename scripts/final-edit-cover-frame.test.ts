@@ -74,6 +74,17 @@ assert.deepEqual(fs.readFileSync(first.absolutePath).subarray(0, 3), Buffer.from
 assert.deepEqual(await sharp(first.absolutePath).metadata().then(({ width, height, format }) => ({ width, height, format })), { width: 640, height: 360, format: 'jpeg' }, '截帧必须保留完整源画面，裁切只由共享 framing geometry 完成');
 assert.equal(first.sourceKey, 'module4:video-a');
 assert.equal(first.frameTimeUs, 375_000, '截帧时间必须落到 1/24 秒桶');
+const preview = await materializeCoverFrame({
+  db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 410_000, preset: '3x4', preview: true,
+});
+assert.equal(preview.mimeType, 'image/webp');
+assert.ok(preview.relativePath.startsWith(path.join('.preview-thumbnails', 'video-frames')));
+assert.deepEqual(
+  await sharp(fs.readFileSync(preview.absolutePath)).metadata().then(({ width, height, format }) => ({ width, height, format })),
+  { width: 640, height: 360, format: 'webp' },
+  '预览封面必须是不放大源画面的轻量 WebP',
+);
+assert.notEqual(preview.relativePath, first.relativePath, '预览封面不得覆盖导出用原分辨率帧');
 
 const sameBucket = await materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'video-a', timeUs: 416_000, preset: '3x4' });
 assert.equal(sameBucket.relativePath, first.relativePath, '内部兼容 sourceKey 和同一 1/24 秒桶必须复用缓存');
@@ -146,5 +157,5 @@ await assert.rejects(
 );
 
 db.close();
-fs.rmSync(root, { recursive: true, force: true });
+fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 console.log('final-edit-cover-frame tests passed');

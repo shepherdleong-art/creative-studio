@@ -25,6 +25,7 @@ assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png'), '/api/images/inp
 assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png?mode=workbench&thumbnail=1#image'),
   '/api/images/inputs/a.png?mode=workbench&thumbnail=480#image');
 assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 240), '/api/images/inputs/a.png?thumbnail=1');
+assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 1280), '/api/images/inputs/a.png?thumbnail=1280');
 assert.equal(toPreviewThumbnailUrl('/api/images/../videos/a.jpg'), '/api/images/../videos/a.jpg');
 assert.equal(toPreviewThumbnailUrl('https://example.test/api/images/a.png'), 'https://example.test/api/images/a.png');
 

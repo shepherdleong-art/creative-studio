@@ -934,7 +934,13 @@ export default function ShotSetStep({
                 <figure className={s.figure}>
                   <div className={s.frameBox}>
                     {currentShot.sourceImageUrl
-                      ? <ImagePreview active={active} src={currentShot.sourceImageUrl} alt="原图" />
+                      ? <ImagePreview
+                          active={active}
+                          src={toPreviewThumbnailUrl(currentShot.sourceImageUrl, 1280)}
+                          previewSrc={toPreviewThumbnailUrl(currentShot.sourceImageUrl, 480)}
+                          zoomSrc={currentShot.sourceImageUrl}
+                          alt="原图"
+                        />
                       : <span className={s.placeholder}><Icon name="image" size={22} /><span>原图不可用</span></span>}
                   </div>
                   <figcaption className={s.caption}>
@@ -946,7 +952,13 @@ export default function ShotSetStep({
                   <div className={s.frameBox}>
                     {resultUrl ? (
                       <>
-                        <ImagePreview active={active} src={resultUrl} alt="结果" />
+                        <ImagePreview
+                          active={active}
+                          src={toPreviewThumbnailUrl(resultUrl, 1280)}
+                          previewSrc={toPreviewThumbnailUrl(resultUrl, 480)}
+                          zoomSrc={resultUrl}
+                          alt="结果"
+                        />
                         {currentShot.indexNum === 1 ? <span className={s.refBadge} title="这张产品全景图将用于视频开头">开场：产品全景图</span> : null}
                       </>
                     ) : (

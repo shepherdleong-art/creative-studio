@@ -20,7 +20,7 @@ import { calculateOverlapScore } from './overlap.ts';
 import { listReadyFinalEditBgmTracks, readAcceptedBgmTracks, scanFinalEditBgm } from './bgm.ts';
 import type { ScannedBgmTrack } from '../media-core/bgm-catalog.ts';
 import { parseCoverKey, resolveCoverCandidateFile } from './cover-candidates.ts';
-import { materializeVideoFrame } from './video-frame.ts';
+import { materializePreviewVideoFrame, materializeVideoFrame } from './video-frame.ts';
 import { runFinalEditHeavyJob } from './heavy-job-lock.ts';
 import { getFinalEditTtsAdapter } from './adapters/tts-registry.ts';
 import { resolveStoragePath, toStorageRelativePath } from './storage-path.ts';
@@ -99,6 +99,7 @@ import {
   type CoverEditorDraft,
   type FinalEditAssetView,
   type FinalEditExternalAssetView,
+  type FinalEditGroupSummary,
   type FinalEditGroupView,
   type FinalEditIssue,
   type FinalEditVariantView,
@@ -204,6 +205,20 @@ export interface FinalEditWorkspaceDependencies {
     relativePath: string;
     signal?: AbortSignal;
   }): Promise<{ relativePath: string }>;
+  prewarmPreviewMedia?(input: {
+    jobId: string;
+    groupId: string;
+    projectId: string;
+    assets: Array<{
+      videoJobId: string;
+      displayName?: string | null;
+      filename?: string | null;
+      localVideoPath: string;
+      durationUs: number;
+      fingerprint: string;
+    }>;
+    variants: FinalEditVariantView[];
+  }): Promise<void>;
   /** Registers a prepare job in the same application-stop controller set as render jobs. */
   createJobController?(): { signal: AbortSignal; release(): void };
   estimateAnalysisCost?(input: { providerId: string; requestCount: number }): number;
@@ -326,6 +341,13 @@ export interface FinalEditWorkspace {
   start(input: StartFinalEditInput): Promise<JobRef>;
   ensureMixcutDraft(input: EnsureMixcutDraftInput): FinalEditGroupView;
   load(groupId: string): FinalEditGroupView;
+  listGroups(projectId: string, options?: {
+    shotSetId?: string | null;
+    summaryOnly?: boolean;
+  }): {
+    groups: FinalEditGroupView[];
+    summaries?: FinalEditGroupSummary[];
+  };
   reanalyzeAsset(groupId: string, videoJobId: string): Promise<FinalEditGroupView>;
   apply(command: FinalEditCommand): MutationResult;
   enqueueRender(input: EnqueueRenderInput): Promise<RenderJobRef>;
@@ -634,7 +656,7 @@ function normalizeCover(value: unknown, groupId?: string, outputPreset?: OutputP
     coverKey: typeof cover.coverKey === 'string' ? cover.coverKey : null,
     kind: cover.kind === 'storyboard_image' || cover.kind === 'video_keyframe' ? cover.kind : null,
     sourceUrl: sourceKey && groupId && outputPreset
-      ? `/api/final-edit-groups/${groupId}/cover-frame?sourceKey=${encodeURIComponent(sourceKey)}&timeUs=${frameTimeUs}&preset=${outputPreset}`
+      ? `/api/final-edit-groups/${groupId}/cover-frame?sourceKey=${encodeURIComponent(sourceKey)}&timeUs=${frameTimeUs}&preset=${outputPreset}&preview=1`
       : parsed?.kind === 'storyboard_image' && groupId && cover.coverKey
         ? `/api/final-edit-groups/${groupId}/cover-candidates/${encodeURIComponent(cover.coverKey)}`
         : typeof cover.sourceUrl === 'string' ? cover.sourceUrl : null,
@@ -1213,6 +1235,83 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     };
   };
 
+  const listGroups: FinalEditWorkspace['listGroups'] = (projectId, options = {}) => {
+    const rows = db.prepare(`
+      SELECT id, projectId, shotSetId, status, phase, revision, createdAt, updatedAt,
+             scriptSnapshotJson, narrationConfigJson
+      FROM final_edit_groups
+      WHERE projectId=?
+      ORDER BY updatedAt DESC, createdAt DESC
+    `).all(projectId) as Array<{
+      id: string;
+      projectId: string;
+      shotSetId: string;
+      status: string;
+      phase: string;
+      revision: number;
+      createdAt: string;
+      updatedAt: string;
+      scriptSnapshotJson: string;
+      narrationConfigJson: string;
+    }>;
+    if (rows.length === 0) return { groups: [], ...(options.summaryOnly || options.shotSetId ? { summaries: [] } : {}) };
+    const ids = rows.map((row) => row.id);
+    const placeholders = ids.map(() => '?').join(',');
+    const variantCounts = new Map<string, number>();
+    for (const row of db.prepare(`
+      SELECT groupId, COUNT(*) AS count FROM final_edit_variants
+      WHERE groupId IN (${placeholders}) GROUP BY groupId
+    `).all(...ids) as Array<{ groupId: string; count: number }>) {
+      variantCounts.set(row.groupId, Number(row.count) || 0);
+    }
+    const prepareCreatedAt = new Map<string, string>();
+    for (const row of db.prepare(`
+      SELECT groupId, MAX(createdAt) AS createdAt FROM final_edit_jobs
+      WHERE kind='prepare' AND groupId IN (${placeholders}) GROUP BY groupId
+    `).all(...ids) as Array<{ groupId: string; createdAt: string }>) {
+      if (row.createdAt) prepareCreatedAt.set(row.groupId, row.createdAt);
+    }
+    const summaries = rows.map((row): FinalEditGroupSummary => {
+      const script = parseJson<{ title?: unknown }>(row.scriptSnapshotJson, {});
+      const narration = parseJson<{ speed?: unknown }>(row.narrationConfigJson, {});
+      const speed = Number(narration.speed);
+      return {
+        id: row.id,
+        projectId: row.projectId,
+        shotSetId: row.shotSetId,
+        status: row.status,
+        phase: row.phase,
+        revision: Number(row.revision),
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        script: {
+          title: typeof script.title === 'string' ? script.title : '',
+          narrationConfig: { speed: Number.isFinite(speed) && speed > 0 ? speed : 1 },
+        },
+        variantCount: variantCounts.get(row.id) ?? 0,
+        prepareCreatedAt: prepareCreatedAt.get(row.id) ?? row.updatedAt,
+      };
+    });
+    if (options.summaryOnly) return { groups: [], summaries };
+
+    let fullIds = ids;
+    if (options.shotSetId) {
+      const target = rows.filter((row) => row.shotSetId === options.shotSetId);
+      const selected = new Set<string>();
+      if (target[0]) selected.add(target[0].id);
+      const latestReady = target.find((row) => row.status === 'ready' || row.status === 'partial');
+      if (latestReady) selected.add(latestReady.id);
+      const editing = target.find((row) => row.status === 'editing');
+      if (editing) selected.add(editing.id);
+      fullIds = [...selected];
+      return {
+        groups: fullIds.map((id) => load(id)),
+        summaries,
+      };
+    }
+    return { groups: fullIds.map((id) => load(id)) };
+  };
+
   const ensureMixcutDraft = (input: EnsureMixcutDraftInput): FinalEditGroupView => {
     const access = requireAccessContext();
     if (access.kind === 'team') access.assertAccess('shot_set', input.shotSetId, 'write');
@@ -1712,6 +1811,74 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       });
       pushDetail(null, '');
       transaction();
+      const prewarm = async () => {
+        if (deps.prewarmPreviewMedia) {
+          await deps.prewarmPreviewMedia({ jobId, groupId, projectId: input.projectId, assets: prepared, variants });
+          return;
+        }
+        const tasks: Array<{ label: string; run: () => Promise<unknown> }> = [];
+        for (const asset of prepared) {
+          tasks.push({
+            label: `素材缩略图 ${asset.displayName || asset.filename || asset.videoJobId}`,
+            run: () => materializePreviewVideoFrame({
+              storageRoot,
+              sourcePath: asset.localVideoPath,
+              sourceFingerprint: asset.fingerprint,
+              frameUs: Math.min(1_000_000, Math.floor(asset.durationUs * 0.1)),
+              maxEdge: 480,
+            }),
+          });
+        }
+        const coverKeys = new Set<string>();
+        for (const variant of variants) {
+          if (!variant.cover.sourceKey) continue;
+          const key = `${variant.cover.sourceKey}:${variant.cover.frameTimeUs}:${variant.outputPreset}`;
+          if (coverKeys.has(key)) continue;
+          coverKeys.add(key);
+          tasks.push({
+            label: `默认封面 ${variant.cover.sourceKey}`,
+            run: () => materializeCoverFrame({
+              db,
+              storageRoot,
+              groupId,
+              sourceKey: variant.cover.sourceKey!,
+              timeUs: variant.cover.frameTimeUs,
+              preset: variant.outputPreset,
+              preview: true,
+            }),
+          });
+        }
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(3, tasks.length) }, async () => {
+          while (cursor < tasks.length) {
+            const current = tasks[cursor];
+            cursor += 1;
+            try {
+              await current.run();
+            } catch (error) {
+              deps.log?.({
+                jobId,
+                projectId: input.projectId,
+                level: 'warn',
+                attempt: 0,
+                message: `${current.label}预热失败，可稍后按需生成：${error instanceof Error ? error.message : String(error)}`,
+              });
+            }
+          }
+        });
+        await Promise.all(workers);
+      };
+      try {
+        await prewarm();
+      } catch (error) {
+        deps.log?.({
+          jobId,
+          projectId: input.projectId,
+          level: 'warn',
+          attempt: 0,
+          message: `预览素材预热失败，不影响成片准备：${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
       }, signal);
     } catch (error) {
       if (signal?.aborted || isAbortError(error)) {
@@ -2853,7 +3020,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
   };
 
   return {
-    preflight, start, ensureMixcutDraft, load, apply, reanalyzeAsset, enqueueRender, resolveDuration, resumePrepareJob, getMixcutContext,
+    preflight, start, ensureMixcutDraft, load, listGroups, apply, reanalyzeAsset, enqueueRender, resolveDuration, resumePrepareJob, getMixcutContext,
     listShotSetExternalAssets, importShotSetExternalAssets, resolveShotSetExternalAssetMedia, deleteShotSetExternalAsset,
   };
 }

@@ -176,6 +176,26 @@ export interface FinalEditGroupView {
   jobs: Array<{ id: string; variantId: string | null; kind: string; status: string; phase: string; progress: number; estimatedCost: number | null; costCurrency: string; errorCode: string | null; errorMessage: string | null; startedAt: string | null; finishedAt: string | null; createdAt: string; renderRevision: { groupRevision: number; variantRevision: number } | null }>;
 }
 
+/** Lightweight sidebar/version projection. Full group detail is fetched on selection. */
+export interface FinalEditGroupSummary {
+  id: string;
+  projectId: string;
+  shotSetId: string;
+  status: string;
+  phase: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  script: {
+    title: string;
+    narrationConfig: { speed: number };
+  };
+  variantCount: number;
+  prepareCreatedAt: string;
+}
+
+export type FinalEditGroupListItem = FinalEditGroupView | FinalEditGroupSummary;
+
 export interface CapacityEstimate {
   assetCount: number;
   videoJobIds: string[];

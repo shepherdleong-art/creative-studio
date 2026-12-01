@@ -320,12 +320,23 @@ try {
   );
   const thumbnailEtag = await assertConditionalRoute('image 480 thumbnail', thumbnailRead);
   assert.notEqual(thumbnailEtag, originalEtag, 'thumbnail size must participate in ETag');
+  const largeThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
+    get('/api/images/inputs/source.png?thumbnail=1280', cookie, headers),
+    { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
+  );
+  const largeThumbnailEtag = await assertConditionalRoute('image 1280 thumbnail', largeThumbnailRead);
+  assert.notEqual(largeThumbnailEtag, thumbnailEtag, '480 and 1280 previews must not share an ETag');
 
   const coverFrameRead = (cookie?: string, headers: Record<string, string> = {}) => coverFrameRoute.GET(
     get(`/api/final-edit-groups/${groupId}/cover-frame?sourceKey=module4%3Avideo-a&timeUs=0&preset=3x4`, cookie, headers),
     { params: Promise.resolve({ id: groupId }) },
   );
   await assertConditionalRoute('cover frame', coverFrameRead);
+  const coverFramePreviewRead = (cookie?: string, headers: Record<string, string> = {}) => coverFrameRoute.GET(
+    get(`/api/final-edit-groups/${groupId}/cover-frame?sourceKey=module4%3Avideo-a&timeUs=0&preset=3x4&preview=1`, cookie, headers),
+    { params: Promise.resolve({ id: groupId }) },
+  );
+  await assertConditionalRoute('cover frame preview', coverFramePreviewRead);
 
   const coverCandidateRead = (cookie?: string, headers: Record<string, string> = {}) => coverCandidateRoute.GET(
     get(`/api/final-edit-groups/${groupId}/cover-candidates/${encodeURIComponent('video:video-a:0')}`, cookie, headers),

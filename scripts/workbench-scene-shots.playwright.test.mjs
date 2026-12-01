@@ -23,7 +23,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workbench-scene-shots-'));
 const probe = net.createServer();
@@ -101,6 +101,7 @@ const NAMES = { seed: 'seed.png', a: 'shot-1.png', b: 'shot-2.png', c: 'shot-3.p
 // ── 夹具状态 ──
 let project;
 let sceneJobs = [];
+const imageRequests = [];
 const uploads = [];
 const createdShotSets = [];
 const selectionPatches = [];
@@ -347,7 +348,11 @@ async function installRoutes(page) {
       ]);
     }
     if (pathname === '/api/team/auth/session') return json({ authenticated: true, role: 'employee', displayName: '验收员工' });
-    if (pathname.startsWith('/api/images/')) return route.fulfill({status:200,contentType:'image/png',body:pathname.includes('/uploads/') ? LANDSCAPE_PNG : PNG});
+    if (pathname.startsWith('/api/images/')) {
+      const url = new URL(request.url());
+      imageRequests.push(pathname + url.search);
+      return route.fulfill({status:200,contentType:'image/png',body:pathname.includes('/uploads/') ? LANDSCAPE_PNG : PNG});
+    }
     return json({});
   });
 }
@@ -404,7 +409,7 @@ try {
     await dialog.dismiss();
   });
   await installRoutes(page);
-  const checkComparison = async (original, result, label) => {
+  const checkComparison = async (original, result, label, zoomSrc) => {
     for (const [width, height] of [[1536,900],[1280,720],[1024,720]]) {
       await page.setViewportSize({width,height});
       const first=page.getByRole('button',{name:`放大预览：${original}`,exact:true});
@@ -414,6 +419,16 @@ try {
       const a=await first.boundingBox(),b=await second.boundingBox();
       assert.ok(Math.abs(a.height-b.height)<1&&a.height>=220&&a.height<=560,'横图与竖图使用同样且有上限的预览区域');
       assert.equal(await first.locator('img').evaluate(img=>getComputedStyle(img).objectFit),'contain','原图必须完整显示');
+      await expect(first.locator('img')).toHaveAttribute('src', /[?&]thumbnail=1280(?:&|$)/);
+      await expect(second.locator('img')).toHaveAttribute('src', /[?&]thumbnail=1280(?:&|$)/);
+      if (zoomSrc) {
+        await first.click();
+        const zoomDialog=page.getByRole('dialog',{name:original,exact:true});
+        await zoomDialog.waitFor();
+        await expect(zoomDialog.locator('img')).toHaveAttribute('src', zoomSrc);
+        await page.keyboard.press('Escape');
+        await zoomDialog.waitFor({state:'detached'});
+      }
       await second.click();
       const dialog=page.getByRole('dialog',{name:result,exact:true});
       await dialog.waitFor();
@@ -474,7 +489,11 @@ try {
   assert.equal(await page.getByTestId('workbench-scene').getAttribute('data-view'), 'compare', '默认必须是「对照」视图');
   await page.getByAltText('原始场景图', { exact: true }).first().waitFor({ timeout: 30_000 });
   await page.getByText('候选 1', { exact: true }).first().waitFor({ timeout: 30_000 });
-  await checkComparison('原始场景图','候选结果','scene');
+  await checkComparison('原始场景图','候选结果','scene','/api/images/uploads/seed.png');
+  assert.ok(imageRequests.some((url) => new URL(url, baseUrl).searchParams.get('thumbnail') === '480'),
+    '主预览必须先请求 480px 占位图');
+  assert.ok(imageRequests.some((url) => new URL(url, baseUrl).searchParams.get('thumbnail') === '1280'),
+    '主预览随后必须请求 1280px 清晰图');
   // 排队中的那张先占位显示「生成中」（左栏候选列表里有状态标签）
   assert.equal(await page.getByText('排队中', { exact: true }).count() > 0, true, '生成中的候选必须先占位');
 
@@ -611,7 +630,7 @@ try {
   );
   assert.equal(await page.getByTestId('shot-thumb-version').first().innerText(), 'V3', '缩略图必须显示 V3');
   assert.equal(await page.getByTestId('shot-thumb-version').first().getAttribute('data-total'), '3');
-  await checkComparison('原图','结果','storyboard');
+  await checkComparison('原图','结果','storyboard','/api/images/uploads/shot-1.png');
 
   // 多版标签用强调色淡底，单版标签用中性样式；未生成的分镜不显示 V0。
   const evidenceDir = path.resolve('outputs/2026-11-11-工作台版本标记与团队列表易用性/evidence/01/browser');

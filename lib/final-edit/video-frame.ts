@@ -1,15 +1,23 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { open } from 'node:fs/promises';
 import path from 'node:path';
 import { runFfmpeg } from '../ffmpeg.ts';
 import { resolveStoragePath, toStorageRelativePath } from './storage-path.ts';
 import { authorizeManagedFileRead, registerManagedFile } from '../media-core/access-context.ts';
+import { verifyFileHandleFingerprint } from '../media-core/file-identity.ts';
+import {
+  previewThumbnailCachePath,
+  readPreviewThumbnailCache,
+  writePreviewThumbnailCache,
+} from '../media-core/image-thumbnail.ts';
 
 // 单帧缩略图提取（-frames:v 1 + -threads 1）属于短耗时轻量操作，使用进程级共享的有界并发槽，
 // 既避免跨 Next.js 路由 chunk 失控拉起过多 ffmpeg 进程，也不被后台重型成片渲染（默认并发 1）阻塞。
 const MAX_CONCURRENT_FRAME_EXTRACTIONS = 3;
 interface VideoFrameGlobalState {
   inFlightFrames: Map<string, Promise<void>>;
+  inFlightPreviewFrames?: Map<string, Promise<void>>;
   frameWaiters: Array<() => void>;
   activeFrameExtractions: number;
 }
@@ -26,6 +34,7 @@ function videoFrameState(): VideoFrameGlobalState {
   return globals[VIDEO_FRAME_STATE_KEY] as VideoFrameGlobalState;
 }
 const inFlightFrames = videoFrameState().inFlightFrames;
+const inFlightPreviewFrames = videoFrameState().inFlightPreviewFrames ??= new Map<string, Promise<void>>();
 
 async function withFrameExtractSlot<T>(work: () => Promise<T>): Promise<T> {
   const state = videoFrameState();
@@ -102,4 +111,173 @@ export async function materializeVideoFrame(input: {
     registerManagedFile({ absolutePath, mimeType: 'image/jpeg', derivedFromFileId: originalFileId });
   }
   return { absolutePath, relativePath };
+}
+
+export class VideoSourceChangedError extends Error {
+  readonly code = 'source_fingerprint_changed';
+
+  constructor() {
+    super('视频来源文件已经变化');
+    this.name = 'VideoSourceChangedError';
+  }
+}
+
+export interface VerifiedVideoSource {
+  absolutePath: string;
+  identityJson: string;
+  refreshed: boolean;
+}
+
+function statIdentity(stat: fs.Stats): string {
+  return JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+}
+
+function storedIdentityForFingerprint(value: string | null | undefined, fingerprint: string): string | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as { fingerprint?: unknown; identity?: unknown };
+    if (parsed.fingerprint !== fingerprint || !parsed.identity || typeof parsed.identity !== 'object') return null;
+    return JSON.stringify(parsed.identity);
+  } catch {
+    return null;
+  }
+}
+
+/** Verify the fingerprint against the same opened fd used for later reads. */
+export async function verifyVideoSourceFingerprint(input: {
+  absolutePath: string;
+  expectedFingerprint: string;
+  persistedIdentityJson?: string | null;
+}): Promise<VerifiedVideoSource> {
+  if (!/^[a-f0-9]{64}$/i.test(input.expectedFingerprint)) throw new VideoSourceChangedError();
+  const handle = await open(input.absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new VideoSourceChangedError();
+    const persistedIdentity = storedIdentityForFingerprint(input.persistedIdentityJson, input.expectedFingerprint);
+    const verification = await verifyFileHandleFingerprint({
+      handle,
+      stat,
+      expectedSha256: input.expectedFingerprint,
+      identityJson: persistedIdentity,
+    });
+    if (!verification.verified || !verification.identityJson) throw new VideoSourceChangedError();
+    return {
+      absolutePath: input.absolutePath,
+      identityJson: JSON.stringify({
+        fingerprint: input.expectedFingerprint,
+        identity: JSON.parse(verification.identityJson),
+      }),
+      refreshed: verification.digest !== null,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+/** 480px list thumbnails and 960px preview covers share one frame-bucket policy. */
+export function videoPreviewFrameBucket(durationUs: number): { bucket: number; frameTimeUs: number } {
+  const duration = Math.max(0, Number.isFinite(durationUs) ? durationUs : 0);
+  const lastSafeBucket = Math.max(0, Math.ceil(duration * 24 / 1_000_000) - 1);
+  const targetUs = Math.min(1_000_000, Math.floor(duration * 0.1));
+  const bucket = Math.min(lastSafeBucket, Math.max(0, Math.floor(targetUs * 24 / 1_000_000)));
+  return { bucket, frameTimeUs: Math.round(bucket * 1_000_000 / 24) };
+}
+
+function assertPreviewSource(sourcePath: string, expected: string): void {
+  const current = fs.lstatSync(sourcePath, { throwIfNoEntry: false });
+  if (!current?.isFile() || statIdentity(current) !== expected) throw new Error('视频素材文件已经变化');
+}
+
+export async function materializePreviewVideoFrame(input: {
+  storageRoot: string;
+  sourcePath: string;
+  sourceFingerprint: string;
+  frameUs: number;
+  maxEdge: 480 | 960;
+  cacheTag?: string;
+}): Promise<{ absolutePath: string; relativePath: string; mimeType: 'image/webp' }> {
+  if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
+  const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
+  const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
+  const sourceIdentity = statIdentity(fs.statSync(sourceAbsolutePath));
+  const frameBucket = Math.max(0, Math.floor(input.frameUs * 24 / 1_000_000));
+  const tag = input.cacheTag && /^[a-z0-9-]{1,64}$/i.test(input.cacheTag) ? `-${input.cacheTag}` : '';
+  const cacheFileName = `${input.sourceFingerprint}-${frameBucket}-${input.maxEdge}${tag}.webp`;
+  const relativePath = path.join('.preview-thumbnails', 'video-frames', cacheFileName);
+  const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-frames', cacheFileName));
+  const register = () => {
+    const originalFileId = authorizeManagedFileRead(sourceAbsolutePath)?.fileId ?? null;
+    if (originalFileId) {
+      registerManagedFile({
+        absolutePath,
+        mimeType: 'image/webp',
+        derivedFromFileId: originalFileId,
+      });
+    }
+  };
+  const cached = await readPreviewThumbnailCache(absolutePath, { preserveMtime: true });
+  if (cached) {
+    assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+    register();
+    return { absolutePath, relativePath, mimeType: 'image/webp' };
+  }
+
+  let frameJob = inFlightPreviewFrames.get(absolutePath);
+  if (!frameJob) {
+    frameJob = (async () => {
+      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+      fs.rmSync(absolutePath, { force: true });
+      fs.rmSync(absolutePath + '.sha256', { force: true });
+      const temporaryPath = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
+      try {
+        await withFrameExtractSlot(async () => {
+          if (fs.existsSync(absolutePath)) return;
+          await runFfmpeg([
+            '-ss', (Math.max(0, input.frameUs) / 1_000_000).toFixed(6),
+            '-i', sourceAbsolutePath,
+            '-frames:v', '1',
+            '-q:v', '2',
+            '-threads', '1',
+            '-y', temporaryPath,
+          ], { timeoutMs: 30_000 });
+        });
+        if (!fs.existsSync(absolutePath)) {
+          if (!fs.existsSync(temporaryPath)) throw new Error('无法生成视频缩略图');
+          const { default: sharp } = await import('sharp');
+          const bytes = await sharp(temporaryPath)
+            .rotate()
+            .resize(input.maxEdge, input.maxEdge, { fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: 82 })
+            .toBuffer();
+          await writePreviewThumbnailCache({
+            file: absolutePath,
+            bytes,
+            storageRoot: input.storageRoot,
+            beforePublish: () => assertPreviewSource(sourceAbsolutePath, sourceIdentity),
+            afterPublish: () => {
+              try {
+                assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+              } catch (error) {
+                fs.rmSync(absolutePath, { force: true });
+                fs.rmSync(absolutePath + '.sha256', { force: true });
+                fs.rmSync(absolutePath + '.access', { force: true });
+                throw error;
+              }
+            },
+          });
+        }
+      } finally {
+        if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
+      }
+    })();
+    inFlightPreviewFrames.set(absolutePath, frameJob);
+    void frameJob.finally(() => {
+      if (inFlightPreviewFrames.get(absolutePath) === frameJob) inFlightPreviewFrames.delete(absolutePath);
+    }).catch(() => undefined);
+  }
+  await frameJob;
+  assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+  register();
+  return { absolutePath, relativePath, mimeType: 'image/webp' };
 }

@@ -152,6 +152,7 @@ try {
   const projectPatches = [];
   const rejectedReasons = [];
   const unrejectedJobIds = [];
+  const imageRequests = [];
   let heldVideoJobsResponse;
   let videoJobReads = 0;
   let reworkReads = 0;
@@ -269,7 +270,11 @@ try {
       body: videoFixture.subarray(start, end + 1),
     });
   });
-  await page.route('**/api/images/**', (route) => route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture }));
+  await page.route('**/api/images/**', (route) => {
+    const url = new URL(route.request().url());
+    imageRequests.push(url.pathname + url.search);
+    return route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture });
+  });
 
   await page.goto(`${baseUrl}/projects/p1?tab=video&filmGroup=stale-group`);
   const setSelect = page.getByLabel('选择分镜组', { exact: true });
@@ -373,6 +378,12 @@ try {
   const cards = page.getByTestId('video-result-card');
   await expect(cards).toHaveCount(1);
   await expect(cards).toContainText('素材 A');
+  await expect.poll(() => imageRequests.filter((url) => url.includes('thumbnail=480')).length).toBeGreaterThan(0);
+  const posterRequests = imageRequests.filter((url) => url.includes('thumbnail=480'));
+  assert.ok(posterRequests.every((url) => new URL(url, baseUrl).searchParams.get('thumbnail') === '480'),
+    `视频结果卡封面必须请求 480px 预览：${posterRequests.join(', ')}`);
+  await expect(cards.locator('.result-thumb img').first()).toHaveAttribute('src', /[?&]thumbnail=480(?:&|$)/);
+  await expect(cards.locator('.result-thumb video')).toHaveCount(0, '有 poster 的结果卡不得再挂载 video');
   const savedPanel = page.getByTestId('video-saved-settings');
   await expect(savedPanel).toHaveCount(0, { timeout: 5_000 }); // 还没点选时不显示
 

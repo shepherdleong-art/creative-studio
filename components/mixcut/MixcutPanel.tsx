@@ -25,7 +25,14 @@ import {
   toggleMaterialSelection,
   type MaterialSelectionByShotSet,
 } from '@/lib/final-edit/material-selection';
-import type { FinalEditExternalAssetView, FinalEditGroupView, MixcutContextResponse, OutputPresetId } from '@/lib/final-edit/types';
+import type {
+  FinalEditExternalAssetView,
+  FinalEditGroupListItem,
+  FinalEditGroupSummary,
+  FinalEditGroupView,
+  MixcutContextResponse,
+  OutputPresetId,
+} from '@/lib/final-edit/types';
 import { CreationStep, type MixcutPrepareJobView, type MixcutTtsProviderView } from './CreationStep';
 import { MaterialStep, type MaterialCardView } from './MaterialStep';
 import { MixcutSidebar } from './MixcutSidebar';
@@ -95,8 +102,28 @@ function isPreviewGroupReady(group: FinalEditGroupView | null | undefined): grou
   return Boolean(group && ['ready', 'partial'].includes(group.status) && group.variants.length > 0);
 }
 
-function prepareCreatedAt(group: FinalEditGroupView): string {
+function isFullGroup(group: FinalEditGroupListItem | null | undefined): group is FinalEditGroupView {
+  return Boolean(group && Array.isArray((group as FinalEditGroupView).variants));
+}
+
+function groupVariantCount(group: FinalEditGroupListItem): number {
+  return isFullGroup(group) ? group.variants.length : group.variantCount;
+}
+
+function prepareCreatedAt(group: FinalEditGroupListItem): string {
+  if (!isFullGroup(group)) return group.prepareCreatedAt;
   return group.jobs.find((job) => job.kind === 'prepare')?.createdAt ?? '';
+}
+
+function mergeGroupList(
+  fullGroups: FinalEditGroupView[],
+  summaries: FinalEditGroupSummary[] = [],
+): FinalEditGroupListItem[] {
+  const fullById = new Map(fullGroups.map((group) => [group.id, group]));
+  const merged = summaries.map((summary) => fullById.get(summary.id) ?? summary);
+  const listed = new Set(merged.map((group) => group.id));
+  for (const group of fullGroups) if (!listed.has(group.id)) merged.push(group);
+  return merged;
 }
 
 function queuedPrepareJob(job: { id: string; groupId: string }): MixcutPrepareJobView {
@@ -154,7 +181,7 @@ export default function MixcutPanel({
   const updatePreparedGroup = useCallback((next: FinalEditGroupView) => {
     setPreparedGroup((current) => current?.id === next.id ? next : current);
   }, []);
-  const [recentGroups, setRecentGroups] = useState<FinalEditGroupView[]>([]);
+  const [recentGroups, setRecentGroups] = useState<FinalEditGroupListItem[]>([]);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -231,13 +258,6 @@ export default function MixcutPanel({
     const publish = publishPreviewRef.current;
     if (!refreshOnly) setLoading(true);
     try {
-      const groupsPromise = refreshOnly ? Promise.resolve({ groups: [] as FinalEditGroupView[] })
-        : fetch(`/api/projects/${projectId}/final-edit/groups`, { signal: controller.signal })
-          .then(readJson<{ groups: FinalEditGroupView[] }>)
-          .catch((error) => {
-            if (requested.groupId) throw error;
-            return { groups: [] };
-          });
       const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
         : fetch('/api/team/models?kind=tts', { signal: controller.signal })
           .then(readJson<MixcutTtsProviderView[]>)
@@ -247,16 +267,22 @@ export default function MixcutPanel({
           .then(readJson<VisionProviderView[]>)
           .catch(() => []);
       let shotSetId = requested.shotSetId;
+      let selectedDetail: FinalEditGroupView | null = null;
       if (!refreshOnly && requested.groupId) {
-        const group = (await groupsPromise).groups.find((item) => item.id === requested.groupId);
-        if (!group || (shotSetId && group.shotSetId !== shotSetId)) throw new Error('找不到指定的成片组，请重新选择或重试。');
-        shotSetId = group.shotSetId;
+        selectedDetail = await readJson<FinalEditGroupView>(
+          await fetch(`/api/final-edit-groups/${encodeURIComponent(requested.groupId)}`, { signal: controller.signal }),
+        );
+        if (shotSetId && selectedDetail.shotSetId !== shotSetId) throw new Error('找不到指定的成片组，请重新选择或重试。');
+        shotSetId = selectedDetail.shotSetId;
       }
       if (controller.signal.aborted) return;
-      const query = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
+      const contextQuery = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
       const next = await readJson<MixcutContextResponse>(
-        await fetch(`/api/projects/${projectId}/final-edit/context${query}`, { signal: controller.signal }),
+        await fetch(`/api/projects/${projectId}/final-edit/context${contextQuery}`, { signal: controller.signal }),
       );
+      if (!shotSetId && next.currentShotSetId) {
+        shotSetId = next.currentShotSetId;
+      }
       if (controller.signal.aborted) return;
       if (shotSetId && next.currentShotSetId !== shotSetId) throw new Error('指定的分镜组已不可用，请重新选择或重试。');
       const [external, groupsResult, providersResult, visionProviderList] = await Promise.all([
@@ -264,7 +290,14 @@ export default function MixcutPanel({
           ? fetch(`/api/projects/${projectId}/final-edit/shot-sets/${encodeURIComponent(next.currentShotSetId)}/external-assets`, { signal: controller.signal })
             .then(readJson<{ assets: FinalEditExternalAssetView[] }>)
           : Promise.resolve({ assets: [] }),
-        groupsPromise,
+        refreshOnly
+          ? Promise.resolve({ groups: [] as FinalEditGroupView[], summaries: [] as FinalEditGroupSummary[] })
+          : fetch(`/api/projects/${projectId}/final-edit/groups?shotSetId=${encodeURIComponent(next.currentShotSetId ?? '')}`, { signal: controller.signal })
+            .then(readJson<{ groups: FinalEditGroupView[]; summaries?: FinalEditGroupSummary[] }>)
+            .catch((error) => {
+              if (requested.groupId) throw error;
+              return { groups: [] as FinalEditGroupView[], summaries: [] as FinalEditGroupSummary[] };
+            }),
         providersPromise,
         visionPromise,
       ]);
@@ -276,16 +309,19 @@ export default function MixcutPanel({
         if (currentShotSetId) setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
         return;
       }
-      for (let index = 0; index < groupsResult.groups.length; index += 1) {
+      const fullGroups = selectedDetail && !groupsResult.groups.some((group) => group.id === selectedDetail!.id)
+        ? [selectedDetail, ...groupsResult.groups]
+        : groupsResult.groups;
+      for (let index = 0; index < fullGroups.length; index += 1) {
         if (controller.signal.aborted || !addressIsCurrent()) return;
-        const group = groupsResult.groups[index];
+        const group = fullGroups[index];
         if (group.shotSetId === next.currentShotSetId && group.reassembled && group.reassembled.template !== 'classic') {
-          groupsResult.groups[index] = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${group.id}/use-mixcut`, { method: 'POST', signal: controller.signal }));
+          fullGroups[index] = await readJson<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${group.id}/use-mixcut`, { method: 'POST', signal: controller.signal }));
         }
       }
       if (controller.signal.aborted || !addressIsCurrent()) return;
       const selectedGroup = requested.groupId
-        ? groupsResult.groups.find((group) => group.id === requested.groupId && group.shotSetId === next.currentShotSetId)
+        ? fullGroups.find((group) => group.id === requested.groupId && group.shotSetId === next.currentShotSetId)
         : undefined;
       const selectedGroupId = selectedGroup?.id;
       const nextTarget = {
@@ -319,7 +355,7 @@ export default function MixcutPanel({
       setDurationReviewGroup(null);
       setPreparedGroup(null);
       setContext(next);
-      setRecentGroups(groupsResult.groups);
+      setRecentGroups(mergeGroupList(fullGroups, groupsResult.summaries));
       setTtsProviders(providersResult);
       const configuredTts = providersResult.find((provider) => provider.configured) ?? providersResult[0] ?? null;
       setTtsProviderId(configuredTts?.id ?? '');
@@ -335,11 +371,11 @@ export default function MixcutPanel({
         setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
         const module4Keys = next.videoAssets.map((asset) => `module4:${asset.videoJobId}`);
         const readyExternalKeys = external.assets.filter((asset) => asset.status === 'ready').map((asset) => `external:${asset.id}`);
-        const latestGroup = selectedGroup ?? groupsResult.groups.find((group) => group.shotSetId === currentShotSetId);
-        const editingGroup = groupsResult.groups.find((group) => group.shotSetId === currentShotSetId && group.status === 'editing');
+        const latestGroup = selectedGroup ?? fullGroups.find((group) => group.shotSetId === currentShotSetId);
+        const editingGroup = fullGroups.find((group) => group.shotSetId === currentShotSetId && group.status === 'editing');
         const latestPreparedGroup = selectedGroupId
           ? isPreviewGroupReady(selectedGroup) ? selectedGroup : null
-          : groupsResult.groups.find((group) => group.shotSetId === currentShotSetId && isPreviewGroupReady(group)) || null;
+          : fullGroups.find((group) => group.shotSetId === currentShotSetId && isPreviewGroupReady(group)) || null;
         setPreparedGroup(latestPreparedGroup);
         setDurationReviewGroup(latestGroup?.status === 'needs_input' && latestGroup.phase === 'duration_review' ? latestGroup : null);
         if (latestPreparedGroup?.variants[0]?.outputPreset) setOutputPreset(latestPreparedGroup.variants[0].outputPreset);
@@ -508,7 +544,7 @@ export default function MixcutPanel({
     versionLabel: `版本 ${versionGroups.length - index}`,
     shotSetName: context?.shotSets.find((shotSet) => shotSet.id === group.shotSetId)?.name || group.shotSetId,
     status: group.status,
-    variantCount: group.variants.length,
+    variantCount: groupVariantCount(group),
     speed: group.script.narrationConfig.speed,
     createdAt: prepareCreatedAt(group),
   }));

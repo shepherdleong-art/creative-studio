@@ -59,6 +59,7 @@ const workspace = createFinalEditWorkspace({
   }),
   scoreSemanticMatrix: async () => ({ score_matrix: [[0.95]], hook_scores: [0.8] }),
   materializeCoverFrame: async () => undefined,
+  prewarmPreviewMedia: async () => undefined,
   warmPreview: async ({ relativePath }) => {
     const absolutePath = path.join(storageRoot, relativePath);
     fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
