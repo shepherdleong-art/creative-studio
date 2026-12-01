@@ -72,9 +72,7 @@ export function projectAssetMediaResponse(
   const teamActorUserId = grant ? currentTeamActorUserId() : null;
   const etag = teamActorUserId
     ? managedMediaEtag(grant!, options.etagParts, managedMediaFileIdentity(stat))
-    : options.etag ?? (grant
-      ? `"${createHash('sha256').update(`${grant.fileId}\0${grant.version}\0${grant.sha256}`).digest('hex')}"`
-      : undefined);
+    : options.etag;
   const varyCookie = Boolean(grant && cacheControl === TEAM_PRIVATE_REVALIDATE);
   const baseHeaders: Record<string, string> = {
     'Cache-Control': cacheControl,
