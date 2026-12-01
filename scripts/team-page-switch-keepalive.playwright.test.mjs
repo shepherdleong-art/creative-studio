@@ -24,8 +24,8 @@ const project = (page, { name, asset }) => Promise.all([
   title(page, name), expect(page.getByRole('img', { name: asset, exact: true }).first()).toBeVisible({ timeout }),
 ]);
 
-async function contextFor(browser, origin, session) {
-  const context = await browser.newContext({ viewport: { width: 1536, height: 864 } });
+async function contextFor(browser, origin, session, javaScriptEnabled = true) {
+  const context = await browser.newContext({ viewport: { width: 1536, height: 864 }, javaScriptEnabled });
   await context.addCookies(session.cookies.map((cookie) => {
     const separator = cookie.indexOf('=');
     return { url: origin, name: cookie.slice(0, separator), value: cookie.slice(separator + 1) };
@@ -33,6 +33,19 @@ async function contextFor(browser, origin, session) {
   await context.route('**/*', (route) => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort('blockedbyclient'));
   return context;
+}
+
+async function verifyServerHome(browser, origin, session, heading, businessMarker) {
+  const context = await contextFor(browser, origin, session, false);
+  try {
+    const page = await context.newPage();
+    await page.goto(origin);
+    await title(page, heading);
+    await expect(page.locator(businessMarker)).toBeVisible({ timeout });
+    await expect(page.locator('main .animate-spin')).toHaveCount(0);
+  } finally {
+    await context.close();
+  }
 }
 
 function holdResponse(page, match) {
@@ -76,6 +89,12 @@ await withLocalService(async ({ origin, ...service }) => {
   const api = createUiAcceptanceApi(origin);
   const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking'] });
   try {
+    const adminSession = await api.login(admin.id, admin.password);
+    await verifyServerHome(browser, origin, employeeSession, '切页基准员工',
+      `[data-testid="dashboard-project"][href^=${JSON.stringify(projectPath(a))}] img`);
+    await verifyServerHome(browser, origin, adminSession, '运行总览', '[data-testid="count-running"] strong');
+    evidence.push('员工首页和管理员运行总览首屏直接呈现已授权的业务内容，无需客户端脚本');
+
     const context = await contextFor(browser, origin, employeeSession);
     const page = await context.newPage();
     trackBrowserErrors(page);
@@ -159,7 +178,6 @@ await withLocalService(async ({ origin, ...service }) => {
     await title(page, '切页基准员工');
     evidence.push('删除同时从项目空间、接着做和详情守卫生效，释放旧聚合结果和旧项目 RSC 后仍保持删除');
 
-    const adminSession = await api.login(admin.id, admin.password);
     await sidebar(page, '/projects').click();
     await title(page, '项目空间');
     await link(page, projectPath(b)).click();

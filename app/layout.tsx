@@ -99,30 +99,31 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col bg-surface text-ink">
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
         <ClientDiagnostics />
-        <Suspense fallback={<Header deploymentMode={deploymentMode} />}>
-          <RuntimeWorkspace>
-            <main
-              data-workspace-shell={team ? 'team' : undefined}
-              className={team
-                ? 'flex-1 flex min-h-0 w-full min-w-0 flex-col'
-                : 'flex-1 w-full max-w-[980px] mx-auto px-6 py-10'}
-            >
-              {/* 团队版：每页标题一次接全（含 app/team/** 这条路由树）。本地版不渲染。 */}
-              {team && (
-                <Suspense fallback={null}>
-                  <WorkspacePageChrome />
-                </Suspense>
-              )}
+        <RuntimeWorkspace>
+          <main
+            data-workspace-shell={team ? 'team' : undefined}
+            className={team
+              ? 'flex-1 flex min-h-0 w-full min-w-0 flex-col'
+              : 'flex-1 w-full max-w-[980px] mx-auto px-6 py-10'}
+          >
+            {/* 团队版：每页标题一次接全（含 app/team/** 这条路由树）。本地版不渲染。 */}
+            {team && (
+              <Suspense fallback={null}>
+                <WorkspacePageChrome />
+              </Suspense>
+            )}
+            {/* 团队首屏随服务端文档输出，避免在水合时再揭开一层全页转圈。 */}
+            {team ? <TeamViewOutlet>{children}</TeamViewOutlet> : (
               <Suspense fallback={
                 <div className="flex items-center justify-center py-20">
                   <div className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
                 </div>
               }>
-                {team ? <TeamViewOutlet>{children}</TeamViewOutlet> : children}
+                {children}
               </Suspense>
-            </main>
-          </RuntimeWorkspace>
-        </Suspense>
+            )}
+          </main>
+        </RuntimeWorkspace>
       </body>
     </html>
   );
