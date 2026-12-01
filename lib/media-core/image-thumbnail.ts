@@ -4,6 +4,7 @@ import { mkdir, open, readFile, readdir, rm, stat, utimes, writeFile, type FileH
 import path from 'node:path';
 import { authorizeManagedFileRead } from './access-context.ts';
 import { assertNoStorageSymlink } from './storage-path.ts';
+import { fileContentWitness, fileIdentityJson, fileIdentityMatches, readFileHandleWitness } from './file-identity.ts';
 
 const SIZES = [240, 480] as const;
 type ThumbnailSize = typeof SIZES[number];
@@ -25,7 +26,7 @@ interface CacheUsage {
 
 interface ThumbnailState {
   inflight: Map<string, { preview: Promise<Buffer>; invalidated?: boolean }>;
-  verifiedSources: Map<string, string>;
+  verifiedSources: Map<string, { fingerprint: string; stat: string; identity: string }>;
   usage: Map<string, CacheUsage>;
   queued: Map<string, ThumbnailSource>;
   warming: Map<string, Promise<void>>;
@@ -157,15 +158,21 @@ async function writeCached(
 async function verifySource(
   handle: FileHandle,
   source: ThumbnailSource,
+  originalStat: fs.Stats,
   originalIdentity: string,
 ): Promise<Buffer | undefined> {
-  const verification = source.fingerprint + originalIdentity;
-  if (state.verifiedSources.get(source.absolutePath) === verification) return undefined;
+  const previous = state.verifiedSources.get(source.absolutePath);
+  if (previous?.fingerprint === source.fingerprint && previous.stat === originalIdentity) {
+    const witness = await readFileHandleWitness(handle, originalStat.size);
+    if (fileIdentityMatches(originalStat, witness, previous.identity)) return undefined;
+  }
   const bytes = await handle.readFile();
-  if (sha256(bytes) !== source.fingerprint) throw missing();
+  if (bytes.length !== originalStat.size || sha256(bytes) !== source.fingerprint) throw missing();
   assertOriginal(source, originalIdentity);
   if (state.verifiedSources.size >= 2048) state.verifiedSources.delete(state.verifiedSources.keys().next().value!);
-  state.verifiedSources.set(source.absolutePath, verification);
+  state.verifiedSources.set(source.absolutePath, {
+    fingerprint: source.fingerprint, stat: originalIdentity, identity: fileIdentityJson(originalStat, fileContentWitness(bytes)),
+  });
   return bytes;
 }
 
@@ -177,7 +184,7 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Prom
     const originalStat = await handle.stat();
     if (!originalStat.isFile()) throw missing();
     const originalIdentity = statIdentity(originalStat);
-    const verifiedBytes = await verifySource(handle, source, originalIdentity);
+    const verifiedBytes = await verifySource(handle, source, originalStat, originalIdentity);
     const file = cacheFile(source.storageRoot, source.fingerprint, size);
     let entry = state.inflight.get(file);
     if (!entry) {

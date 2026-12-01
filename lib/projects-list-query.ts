@@ -1,24 +1,10 @@
 import type Database from 'better-sqlite3';
+import type { ProjectListItem } from './project-list-item';
 import type { ResourceAccessContext } from './media-core/access-context';
 import { toStorageImageUrl } from './storage-url';
 import { getUsageSchemaReadiness } from './usage-schema';
 import { reconcileUsageLedger } from './usage-ledger';
 import { sumUsageCostByProject } from './usage-query';
-
-export interface ProjectListItem {
-  id: string;
-  name: string;
-  workflowType?: string;
-  createdAt: string;
-  lastOpenedAt?: string | null;
-  model: string;
-  status: string;
-  totalJobs: number;
-  completedJobs: number;
-  failedJobs: number;
-  totalUsageCostMicros: number;
-  thumbnailImageUrl?: string;
-}
 
 export type ProjectsListViewer = Pick<ResourceAccessContext, 'kind' | 'actor'>;
 
@@ -92,14 +78,4 @@ export function readProjectsList(db: Database.Database, access: ProjectsListView
       thumbnailImageUrl: toStorageImageUrl(thumbnailPath),
     };
   });
-}
-
-export function projectListItem({
-  id, name, workflowType, createdAt, lastOpenedAt, model, status,
-  totalJobs, completedJobs, failedJobs, totalUsageCostMicros, thumbnailImageUrl,
-}: ProjectListItem): ProjectListItem {
-  return {
-    id, name, workflowType, createdAt, lastOpenedAt, model, status,
-    totalJobs, completedJobs, failedJobs, totalUsageCostMicros, thumbnailImageUrl,
-  };
 }

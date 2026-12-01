@@ -2,7 +2,7 @@
 
 import { useEffect } from 'react';
 import { useTeamView } from '@/components/team/TeamViewContext';
-import { clearWorkbenchImageModels } from '@/components/workbench/image-model-options';
+import { isTeamProductionSubmission, teamSubmissionCommand } from '@/lib/team-production-submission';
 import { withTeamCsrf } from '@/lib/team-fetch-client';
 
 let csrfToken: string | null = null;
@@ -10,15 +10,8 @@ let csrfPromise: Promise<string> | null = null;
 
 const READS_PROJECT = /^\/api\/projects\/([^/]+)(?:\/(?:run|workbench-progress|scene-references))?$/;
 const MUTATES_PRODUCTION = /^\/api\/(?:projects(?:\/|$)|jobs(?:\/|$)|shot-sets(?:\/|$)|shots(?:\/|$)|images(?:\/|$)|scene-references(?:\/|$)|video-jobs(?:\/|$)|one-click-film(?:\/|$)|batch-production(?:\/|$)|final-edit-(?:groups|jobs|variants|assets)(?:\/|$)|canvas(?:\/|$)|reassembled-films(?:\/|$))/;
-const PROJECT_SUBMISSION = /^\/api\/projects\/[^/]+\/(?:run|scene-jobs|video-run|video-jobs|script-studio\/tasks(?:\/[^/]+\/retry)?|script-studio\/scripts\/[^/]+\/regenerate|final-edit\/start)$/;
-const CHILD_SUBMISSION = /^\/api\/(?:jobs\/[^/]+\/(?:retry|resume-poll|regenerate)|shot-sets\/[^/]+\/(?:apply-scene|video-jobs(?:\/batch)?)|video-jobs(?:\/[^/]+\/(?:retry|resume-poll))?|final-edit-(?:jobs\/[^/]+\/retry|variants\/[^/]+\/render)|canvas\/(?:[^/]+\/runs|tasks\/[^/]+\/(?:resume|download-retry))|one-click-film\/[^/]+\/(?:generation|scripts)|batch-production\/(?:batches\/[^/]+\/(?:exports|assets\/analyze)|tasks\/[^/]+\/retry))$/;
-
-function isProductionSubmission(path: string, method: string, action?: string) {
-  if (method === 'PUT') return /^\/api\/batch-production\/batches\/[^/]+\/start$/.test(path);
-  if (method !== 'POST') return false;
-  if (/\/projects\/[^/]+\/run$/.test(path)) return action === 'start' || action === 'resume';
-  return PROJECT_SUBMISSION.test(path) || CHILD_SUBMISSION.test(path);
-}
+const MUTATES_IMAGE_MODELS = /^\/api\/(?:providers(?:\/(?!script$|video$|tts$)[^/]+(?:\/activate-only)?)?|team\/(?:channel-health|pools))$/;
+const CHILD_DELETE = /^\/api\/(images|scene-references)\/([^/]+)$/;
 
 export default function TeamFetchBridge() {
   const view = useTeamView();
@@ -27,6 +20,7 @@ export default function TeamFetchBridge() {
   const rejectProject = view?.rejectProject;
   const clearSession = view?.clearSession;
   const refreshCounts = view?.refreshCounts;
+  const refreshIdentity = view?.refreshIdentity;
   const targetProject = view?.targetProject;
   useEffect(() => {
     if (document.documentElement.dataset.deploymentMode !== 'server') return;
@@ -54,15 +48,21 @@ export default function TeamFetchBridge() {
       const navigation = cache?.navigationVersion();
       const revision = cache?.mutationVersion();
       const path = url.pathname;
+      if (url.origin === window.location.origin && request.headers.get('rsc') === '1' && cache?.isBound()) {
+        request.headers.set('x-creative-studio-route-read', cache.routeStamp());
+      }
       if (api && cache?.isBound() && scope) request.headers.set('x-creative-studio-view-scope', scope);
+      const removedAsset = method === 'DELETE' ? CHILD_DELETE.exec(path) : null;
       const activeProject = targetProject?.();
       const explicitProject = /^\/api\/(?:projects|one-click-film)\/([^/]+)/.exec(path)?.[1];
       const projectId = explicitProject ? decodeURIComponent(explicitProject) : activeProject;
       const restore = path === '/api/team/recycle-bin/restore' && method === 'POST'
         ? request.clone().json().catch(() => null) as Promise<{ resourceType?: string; resourceId?: string } | null>
         : undefined;
-      const projectRun = method === 'POST' && /^\/api\/projects\/[^/]+\/run$/.test(path)
-        ? request.clone().json().catch(() => null) as Promise<{ action?: string } | null>
+      const commandKey = teamSubmissionCommand(path, method);
+      const command = commandKey
+        ? request.clone().json().then((body) => typeof body?.[commandKey] === 'string' ? body[commandKey] as string : undefined)
+          .catch(() => undefined)
         : undefined;
       // teamWrite and legacy forms share one token; independently issuing tokens
       // rotates the HttpOnly cookie and invalidates concurrent uploads.
@@ -76,9 +76,14 @@ export default function TeamFetchBridge() {
       if (needsCsrf && !request.headers.has('x-csrf-token')) request = withTeamCsrf(request, await tokenForWrite());
       const response = await originalFetch(request);
       if (!api || cache?.generation() !== session) return response;
+      if (response.headers.get('x-creative-studio-view-changed') === '1'
+        || (response.status === 403 && path === '/api/team/console/overview')) {
+        csrfToken = null;
+        refreshIdentity?.();
+        return response;
+      }
       if (response.status === 401 && !['/api/team/auth/login', '/api/team/auth/session'].includes(path)) {
         csrfToken = null;
-        clearWorkbenchImageModels();
         clearSession?.();
         const next = `${window.location.pathname}${window.location.search}`;
         if (window.location.pathname !== '/team/login') window.location.assign(`/team/login?next=${encodeURIComponent(next)}`);
@@ -90,20 +95,26 @@ export default function TeamFetchBridge() {
       if (response.ok && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
         if (['/api/team/auth/logout', '/api/team/auth/login', '/api/team/auth/change-password'].includes(path)) {
           csrfToken = null;
-          clearWorkbenchImageModels();
           clearSession?.();
         } else if (method === 'DELETE' && /^\/api\/projects\/[^/]+$/.test(path) && projectId) {
           cache?.removeProject(projectId);
           refreshCounts?.(true);
+        } else if (removedAsset) {
+          cache?.removeProjectAsset(removedAsset[1] === 'images' ? 'image' : 'scene_reference', decodeURIComponent(removedAsset[2]), projectId);
         } else if (restore) {
           const target = await restore;
           if (cache?.generation() !== session) return response;
           if (target?.resourceType === 'project' && target.resourceId) cache?.restoreProject(target.resourceId);
-          cache?.invalidateBusiness(target?.resourceId);
+          if ((target?.resourceType === 'image' || target?.resourceType === 'scene_reference') && target.resourceId) {
+            cache?.restoreProjectAsset(target.resourceType, target.resourceId);
+          }
+          cache?.invalidateBusiness(target?.resourceType === 'project' ? target.resourceId : undefined);
+        } else if (MUTATES_IMAGE_MODELS.test(path)) {
+          cache?.invalidateModels();
         } else if (MUTATES_PRODUCTION.test(path)) {
           cache?.invalidateBusiness(projectId);
-          const action = projectRun ? (await projectRun)?.action : undefined;
-          if (cache?.generation() === session && isProductionSubmission(path, method, action)) {
+          const submitted = isTeamProductionSubmission(path, method, command && await command);
+          if (cache?.generation() === session && submitted) {
             refreshCounts?.(true);
           }
         } else if (/^\/api\/team\/errors\/[^/]+\/resolve$/.test(path) || path === '/api/team/tasks/retry') {
@@ -114,6 +125,6 @@ export default function TeamFetchBridge() {
       return response;
     };
     return () => { window.fetch = originalFetch; };
-  }, [cache, clearSession, refreshCounts, rejectProject, scope, targetProject]);
+  }, [cache, clearSession, refreshCounts, refreshIdentity, rejectProject, scope, targetProject]);
   return null;
 }

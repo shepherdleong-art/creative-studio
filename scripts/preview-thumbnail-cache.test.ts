@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -75,6 +76,39 @@ try {
   const second = await readTeam(source, fingerprint);
   assert.deepEqual(Buffer.from(await second.arrayBuffer()), firstBytes);
   assert.equal(renders, 1, 'disk hits must skip sharp');
+  // Windows can report the original stat tuple after an in-place replacement.
+  const unchangedSource = fs.readFileSync(source);
+  const candidate = path.join(path.dirname(source), 'same-stat.png');
+  const original = Buffer.concat([unchangedSource, Buffer.alloc(160 * 1024)]);
+  fs.writeFileSync(candidate, original);
+  const sameStatFingerprint = digest(original);
+  await readTeam(candidate, sameStatFingerprint);
+  const originalLstat = fs.lstatSync;
+  const fixedStat = originalLstat(candidate);
+  const handle = await open(candidate);
+  const prototype = Object.getPrototypeOf(handle) as Pick<typeof handle, 'stat'>;
+  await handle.close();
+  const originalStat = prototype.stat;
+  const sameSizeDamaged = Buffer.from(original);
+  sameSizeDamaged[sameSizeDamaged.length - 17] = 255;
+  fs.writeFileSync(candidate, sameSizeDamaged);
+  try {
+    // This branch makes the equipment-independent race reproducible even on hosts
+    // where the actual ctime would usually reveal the replacement.
+    prototype.stat = async function (this: typeof handle, ...args) {
+      const stat = await originalStat.apply(this, args);
+      return stat.ino === fixedStat.ino && stat.dev === fixedStat.dev ? fixedStat : stat;
+    } as typeof originalStat;
+    Object.defineProperty(fs, 'lstatSync', { value: (name: fs.PathLike, ...args: []) => name === candidate ? fixedStat
+      : originalLstat(name, ...args) });
+    await assert.rejects(readTeam(candidate, sameStatFingerprint), { code: 'ENOENT' });
+  } finally {
+    prototype.stat = originalStat;
+    Object.defineProperty(fs, 'lstatSync', { value: originalLstat });
+    fs.rmSync(thumbnail(sameStatFingerprint));
+    fs.rmSync(thumbnail(sameStatFingerprint) + '.sha256');
+  }
+  renders--;
   fs.writeFileSync(cached, 'corrupt');
   const repaired = await readTeam(source, fingerprint);
   assert.deepEqual(Buffer.from(await repaired.arrayBuffer()), firstBytes, 'a corrupt copy must be regenerated');

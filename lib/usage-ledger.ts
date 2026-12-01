@@ -20,10 +20,18 @@ import { getUsageSchemaReadiness } from './usage-schema.ts';
 import { optionalAccessContext } from './media-core/access-context.ts';
 import { currentExecutionAttemptId } from './media-core/execution/context.ts';
 import { parseUsageSnapshot, type ParsedSnapshot } from './usage-snapshot.ts';
-import { getTeamRuntimeState } from './team-service/runtime/state.ts';
 
-/** Personal workbench owner. Team mode uses the exclusive runtime identity across modules. */
-export const USAGE_INSTANCE_ID = `usage-${randomUUID()}`;
+const OWNER_KEY = Symbol.for('creative-studio.usage-owner');
+const scope = globalThis as typeof globalThis & {
+  [OWNER_KEY]?: { local: string; exclusive?: string };
+};
+const usageOwner = scope[OWNER_KEY] ??= { local: `usage-${randomUUID()}` };
+export const USAGE_INSTANCE_ID = usageOwner.local;
+
+/** The composition root binds its exclusive owner before recovering production. */
+export function bindUsageInstanceOwner(instanceId?: string) {
+  usageOwner.exclusive = instanceId;
+}
 
 export type UsageCallStatus = 'started' | 'billable' | 'recorded' | 'uncertain';
 
@@ -412,7 +420,6 @@ export function beginUsageCall(db: Database.Database, input: BeginUsageCallInput
   const refType = input.refType ?? snapshotField(input.snapshot, 'refType');
   const refId = input.refId ?? snapshotField(input.snapshot, 'refId');
   const now = new Date().toISOString();
-  const teamOwner = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server' ? getTeamRuntimeState().instanceId : undefined;
   try {
     const result = db.prepare(`
       INSERT OR IGNORE INTO usage_call_events
@@ -420,7 +427,7 @@ export function beginUsageCall(db: Database.Database, input: BeginUsageCallInput
       VALUES (?, 'started', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.eventKey,
-      input.ownerInstanceId || teamOwner || USAGE_INSTANCE_ID,
+      input.ownerInstanceId || usageOwner.exclusive || USAGE_INSTANCE_ID,
       snapshotJson,
       projectId,
       refType,
@@ -1024,6 +1031,15 @@ function backfillNewBillingModels(db: Database.Database): { ok: boolean; inserte
     console.error('[usage-ledger] billing model backfill failed; retry on reconciliation');
     return { ok: false, inserted: 0 };
   }
+}
+
+/** Preserve estimates for legacy tasks with neither a frozen snapshot nor an entry. */
+export function backfillLegacyUsage(db: Database.Database) {
+  if (!schemaAvailable(db)) return { ok: false, reason: 'schema_unavailable' as const };
+  const image = runLegacyImageBackfill(db);
+  const video = runLegacyVideoBackfill(db);
+  const billing = backfillNewBillingModels(db);
+  return image.ok && video.ok && billing.ok ? { ok: true } : { ok: false, reason: 'write_failed' as const };
 }
 
 /**

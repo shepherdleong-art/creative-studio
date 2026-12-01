@@ -141,7 +141,26 @@ async function verifyTeamReadPaths() {
     assert.equal(beginUsageCall(db, {
       eventKey: 'old-interrupted', ownerInstanceId: 'previous-instance', snapshot: {},
     }).status, 'started');
+    const legacySnapshot = await seedProjectWithUsageGap(db);
+    db.prepare("UPDATE jobs SET id = 'legacy-image', usageSnapshotJson = NULL WHERE id = 'image-a'").run();
+    registerRootScope(db, { resourceType: 'project', resourceId: 'project-a', ownerUserId: alice.principal.userId });
+    if (process.argv.includes('--recovery-write-failure')) {
+      db.exec("CREATE TRIGGER deny_recovery BEFORE UPDATE ON usage_call_events BEGIN SELECT RAISE(ABORT, 'test write failure'); END");
+      const failed = await startTeamServiceRuntime();
+      assert.equal(failed.ready, false);
+      assert.equal(failed.code, 'usage_recovery_write_failed');
+      console.log('PASS: 持续无法恢复上次实例的调用会停止生产启动');
+      return;
+    }
+    let recoveryAttempts = 0;
+    db.function('test_recovery_blocked', () => Number(++recoveryAttempts === 1));
+    db.exec("CREATE TRIGGER deny_recovery_once BEFORE UPDATE ON usage_call_events WHEN test_recovery_blocked() = 1 BEGIN SELECT RAISE(ABORT, 'test write failure'); END");
     assert.equal((await startTeamServiceRuntime()).ready, true);
+    assert.equal(recoveryAttempts, 2);
+    db.exec('DROP TRIGGER deny_recovery_once');
+    const legacyBill = db.prepare("SELECT costMicros FROM usage_ledger WHERE eventKey = 'image-job:legacy-image:succeeded'").pluck();
+    assert.equal(legacyBill.get(), 123_400, '启动补录历史无快照且有原始金额的项目');
+    db.exec("DELETE FROM usage_ledger WHERE eventKey = 'image-job:legacy-image:succeeded'; DELETE FROM jobs WHERE id = 'legacy-image'");
     const recovered = db.prepare('SELECT status FROM usage_call_events WHERE eventKey = ?').pluck();
     assert.equal(recovered.get('old-interrupted'), 'uncertain', '只有持独占权的启动才能关闭上一实例遗留事件');
     await runTeamUsageSweep(db);
@@ -162,8 +181,9 @@ async function verifyTeamReadPaths() {
     assert.equal(persistedOwner.get(llm.eventKey), 'active-instance');
     assert.equal(persistedOwner.get(tts.eventKey), 'active-instance');
     const readStatuses = db.prepare("SELECT status FROM usage_call_events WHERE eventKey LIKE 'llm-call:%' OR eventKey LIKE 'tts-call:%' ORDER BY eventKey").pluck();
-    const snapshot = await seedProjectWithUsageGap(db);
-    registerRootScope(db, { resourceType: 'project', resourceId: 'project-a', ownerUserId: alice.principal.userId });
+    const snapshot = legacySnapshot;
+    db.prepare(`INSERT INTO jobs (id, projectId, inputImageId, providerId, model, prompt, status, attempt, estimatedCost, usageSnapshotJson)
+      VALUES ('image-a', 'project-a', 'input', ?, ?, '', 'succeeded', 1, 0.1234, ?)`).run(provider.id, provider.model, snapshot);
     const before = await projectsRoute.GET(request('/api/projects'));
     assert.equal(before.status, 200, await before.clone().text());
     const [project] = await before.json();
@@ -177,6 +197,9 @@ async function verifyTeamReadPaths() {
     }
     finishLlmUsageCall(llm, { usage: { prompt_tokens: 10, completion_tokens: 7 }, serializedPrompt: 'prompt', rawOutput: 'ok', hasImages: false });
     markDoubaoTtsUsageBillable(tts, '你好🙂', undefined);
+    assert.equal(listUsageRecords(db, { actorUserId: alice.principal.userId }).items.some((row) => row.category === 'image'), false,
+      '团队用量请求不会写入后台补录证据');
+    assert.equal((await runTeamUsageSweep(db)).recorded, 1);
     const visible = listUsageRecords(db, { actorUserId: alice.principal.userId });
     assert.deepEqual(visible.items.filter((row) => row.category !== 'image').map((row) => row.costMicros).sort((a, b) => a - b), [840, 20_000]);
     assert.equal(listUsageRecords(db, { actorUserId: bob.principal.userId }).items.length, 0, '补录与回包不会记到读取者名下');
@@ -299,6 +322,14 @@ async function verifyTeamReadPaths() {
       const replay = sweep.finally(() => { sweeping = false; });
       while (sweeping && chargeFor.get('image-job:perf-0:succeeded') === undefined) await nextTurn();
       const activeSample = await sampleOverlap(() => sweeping);
+      if (i === 3) {
+        const reports = await Promise.all([
+          usageRoute.GET(request('/api/usage')),
+          recordsRoute.GET(request('/api/usage/records')),
+        ]);
+        assert.ok(reports.every((response) => response.ok));
+        assert.equal(sweeping, true, '用量和明细均读取已入账数据，无需等待全历史巡检');
+      }
       assert.equal((await replay).recorded, backlogSize);
       if (i >= 3) {
         idle.push(idleSample);

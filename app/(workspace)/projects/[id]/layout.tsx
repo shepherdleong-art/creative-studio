@@ -12,11 +12,12 @@ export default async function ProjectLayout({ children, params }: { children: Re
   const { id } = await params;
   const principal = await requireTeamPageAccess();
   const scope = principal && teamViewSessionScope(principal);
+  const requestHeaders = await headers();
   if (principal && scope) {
     try {
       requireProjectAccess(getDb(), principal, id, 'read');
     } catch {
-      if ((await headers()).get('rsc') === '1') return <TeamDeniedProject id={id} scope={scope} />;
+      if (requestHeaders.get('rsc') === '1') return <TeamDeniedProject id={id} scope={scope} requestStamp={requestHeaders.get('x-creative-studio-route-read') ?? undefined} />;
       redirect('/');
     }
   }
@@ -25,6 +26,7 @@ export default async function ProjectLayout({ children, params }: { children: Re
   }
   if (!principal || !scope) return children;
   return <TeamRouteView key={id}
+    requestStamp={requestHeaders.get('x-creative-studio-route-read') ?? undefined}
     identity={{ scope, role: principal.role, expiresAt: principal.absoluteExpiresAt }}
     seed={{ kind: 'project', id }}
   />;

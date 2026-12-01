@@ -387,12 +387,16 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
       if (policy.category !== 'public') {
         if (!request) throw new TeamAuthError('session_invalid', '请先登录。', 401);
         const principal = requirePrincipal(request, {
-          admin: policy.category === 'admin',
           allowMustChangePassword: policy.allowMustChangePassword,
         });
         const windowScope = request.headers.get('x-creative-studio-view-scope');
         if (windowScope && windowScope !== teamViewSessionScope(principal)) {
-          throw new TeamAuthError('session_invalid', '账号身份已更改，请重新打开工作台。', 401);
+          return Response.json({ error: 'session_invalid', message: '账号身份已更改，请重新打开工作台。' }, {
+            status: 401, headers: { 'Cache-Control': 'no-store', 'x-creative-studio-view-changed': '1' },
+          });
+        }
+        if (policy.category === 'admin' && principal.role !== 'admin') {
+          throw new TeamAuthError('admin_required', '需要管理员权限。', 403);
         }
         context = createTeamAccessContext({ db: getDb(), principal });
         if (policy.category === 'resource') {

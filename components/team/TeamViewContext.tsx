@@ -3,6 +3,7 @@
 import { createContext, useCallback, useContext, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+import type { TeamViewSeedData } from './TeamViewPresenter';
 import type { TeamViewCache } from '@/lib/team-view-cache';
 
 export interface TeamViewIdentity {
@@ -22,6 +23,8 @@ interface TeamViewWindow {
   rejectProject: (projectId: string) => void;
   targetProject: () => string | undefined;
   clearSession: () => void;
+  refreshIdentity: () => void;
+  applyRouteSeed: (seed: TeamViewSeedData, requestStamp?: string) => void;
   refreshCounts: (force?: boolean) => void;
   counts?: TeamBadgeCounts;
   outlet?: React.ReactNode;

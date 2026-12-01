@@ -1,3 +1,4 @@
+import { teamViewSessionScope } from '../lib/team-service/auth/view-scope.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -136,9 +137,12 @@ try {
 
   assert.ok(relogin.principal.sessionId);
   await service.setUserRole(activeAdmin, employee.userId, 'admin');
+  const adminWindowScope = teamViewSessionScope(service.resolveSession(relogin.token)!);
   assert.equal(service.resolveSession(relogin.token)?.role, 'admin', '角色每请求联查，而不是封进 cookie');
   await service.setUserRole(activeAdmin, employee.userId, 'employee');
   assert.equal(service.resolveSession(relogin.token)?.role, 'employee');
+  assert.notEqual(teamViewSessionScope(service.resolveSession(relogin.token)!), adminWindowScope,
+    'demotion changes the window scope while the authenticated cookie remains usable');
 
   const reset = await service.resetUserCredential(activeAdmin, employee.userId);
   assert.equal(service.resolveSession(employeeLogin.token), null, '重置立即撤销旧会话');

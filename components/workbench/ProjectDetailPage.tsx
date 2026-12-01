@@ -13,7 +13,7 @@ import { ProjectInfoDialog, type ProjectInfoValue } from '@/components/ProjectIn
 import { ToolbarButton } from '@/components/ui/Appearance';
 import { ToastViewport, useToast } from '@/components/ui/Toast';
 import PageToolbar from '@/components/team/PageToolbar';
-import { useTeamView, type TeamViewIdentity } from '@/components/team/TeamViewContext';
+import { useTeamView, useTeamViewCache, type TeamViewIdentity } from '@/components/team/TeamViewContext';
 import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import type { WorkbenchProgress } from '@/lib/project-progress-query';
 
@@ -136,7 +136,10 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const paramsFromRoute = navigationHref ? navigationHref.split('?')[1] ?? '' : nextParams.toString();
   const [location, setLocation] = useState({ route: paramsFromRoute, search: paramsFromRoute });
   const view = useTeamView();
-  const cache = session ? view?.cache : undefined;
+  const teamCache = useTeamViewCache();
+  const cache = session ? teamCache : undefined;
+  const modelVersion = cache?.modelVersion();
+  const businessVersion = cache?.mutationVersion();
   const searchParams = new URLSearchParams(location.route === paramsFromRoute ? location.search : paramsFromRoute);
   const activeTab = parseWorkbenchTab(searchParams.get('tab'));
   const filmGroup = searchParams.get('filmGroup');
@@ -166,7 +169,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     return () => window.removeEventListener('scroll', remember);
   }, [panelKey]);
 
-  const [project, setProject] = useState<Project | null>(initialBundle ?? null);
+  const [projectData, setProject] = useState<Project | null>(initialBundle ?? null);
   const [providers, setProviders] = useState<WorkbenchProvider[]>(() => cache?.peek('models') ?? []);
   const [loading, setLoading] = useState(!initialBundle);
   const role = session?.role;
@@ -174,7 +177,13 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const [queueStatus, setQueueStatus] = useState<QueueStatus>(initialBundle?.queueStatus ?? 'idle');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [sceneRefList, setSceneRefList] = useState<SceneReferenceRecord[] | null>(initialBundle?.sceneReferences ?? null);
-  const sceneRefs = sceneRefList ?? EMPTY_SCENE_REFERENCES;
+  const project = useMemo(() => {
+    if (!projectData || !cache || businessVersion === undefined) return projectData;
+    return cache.withoutRemovedAssets(projectData);
+  }, [businessVersion, cache, projectData]);
+  const sceneRefs = useMemo(() => cache && businessVersion !== undefined
+    ? cache.withoutRemovedAssets({ sceneReferences: sceneRefList ?? EMPTY_SCENE_REFERENCES }).sceneReferences
+    : sceneRefList ?? EMPTY_SCENE_REFERENCES, [businessVersion, cache, sceneRefList]);
   const [sceneRefSubmitting, setSceneRefSubmitting] = useState(false);
   const sceneRefSubmission = useRef(false);
   const [applySceneModal, setApplySceneModal] = useState<string | null>(null);
@@ -192,6 +201,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const projectRequest = useRef<AbortController | null>(null);
   const initialWorkbench = useRef<{ read?: ReturnType<NonNullable<typeof cache>['beginRead']>; pending: Promise<ProjectWorkbenchBundle> } | null>(null);
   const currentBundle = useRef(initialBundle);
+  const bundleVerified = useRef(false);
   const { notify, toasts, dismiss } = useToast();
 
   const running = queueStatus === 'running';
@@ -251,8 +261,8 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   useEffect(() => () => projectRequest.current?.abort(), []);
 
   useEffect(() => {
-    if (!team) return;
-    if (!initialWorkbench.current) {
+    if (!team || bundleVerified.current) return;
+    if (!initialWorkbench.current || initialWorkbench.current.read?.signal.aborted) {
       const read = cache?.beginRead('project', id);
       initialWorkbench.current = { read, pending: readWorkbenchBundle(id, read?.signal) };
     }
@@ -268,11 +278,9 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
           return;
         }
         if (read && cache) {
-          cache.restoreProject(id);
-          // When restored through a fresh authorized request the tombstone's revision advances.
-          if (cache.accepts(read)) cache.write(read, projectSnapshot(bundle));
-          else cache.seed('project', projectSnapshot(bundle), id);
+          if (!cache.writeAuthorizedProject(read, projectSnapshot(bundle))) return;
         }
+        bundleVerified.current = true;
         currentBundle.current = bundle;
         setProject(bundle);
         setQueueStatus(bundle.queueStatus);
@@ -283,7 +291,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
       .catch((error) => { if (canCommit()) console.error(error); })
       .finally(() => { if (canCommit()) setLoading(false); });
     return () => { active = false; };
-  }, [cache, id, team]);
+  }, [businessVersion, cache, id, team]);
 
   const loadWorkbenchProgress = useCallback(async () => {
     progressRequest.current?.abort();
@@ -328,16 +336,14 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
 
   useEffect(() => {
     let active = true;
-    const generation = cache?.generation();
-    readWorkbenchImageModels(session?.scope)
+    readWorkbenchImageModels(cache)
       .then((models) => {
-        if (!active || generation !== cache?.generation()) return;
-        cache?.seed('models', models);
+        if (!active || modelVersion !== cache?.modelVersion()) return;
         setProviders(models);
       })
-      .catch(console.error);
+      .catch((error) => { if (active && modelVersion === cache?.modelVersion()) console.error(error); });
     return () => { active = false; };
-  }, [cache, session?.scope]);
+  }, [cache, modelVersion]);
 
   useEffect(() => {
     if (queueStatus === 'idle') return;

@@ -1,3 +1,4 @@
+import { headers } from 'next/headers';
 import ProjectsHome from '@/components/ProjectsHome';
 import { requireTeamPageAccess } from '@/lib/team-service/page-guard';
 import { canvasFeatureEnabled } from '@/lib/creative-canvas/config';
@@ -41,6 +42,7 @@ export default async function HomePage() {
     // Auth has already succeeded. Let the client retry the aggregate.
   }
   return <TeamRouteView
+    requestStamp={(await headers()).get('x-creative-studio-route-read') ?? undefined}
     identity={{ scope: teamViewSessionScope(principal), role: principal.role, expiresAt: principal.absoluteExpiresAt }}
     seed={{ kind: 'home', displayName: principal.displayName, canvasEnabled: canvasFeatureEnabled(),
     dashboard: initialDashboard, overview: initialOverview }}
