@@ -306,6 +306,12 @@ try {
   const bundleUrl = (id: string) => `https://studio.example.test/api/projects/${id}?include=workbench`;
   assert.equal((await projectItemRoute.GET(get(bundleUrl('project-b'), userA.cookie), params('project-b'))).status, 403);
   assert.equal((await projectItemRoute.GET(get(bundleUrl('missing'), userA.cookie), params('missing'))).status, 404);
+  db.prepare(`INSERT INTO projects (id, name, providerId, model, prompt)
+    SELECT 'bundle-removed', 'bundle-removed', providerId, model, prompt FROM projects WHERE id = 'project-a'`).run();
+  registerRootScope(db, { resourceType: 'project', resourceId: 'bundle-removed', ownerUserId: userA.principal.userId });
+  db.prepare("UPDATE team_resource_scopes SET deletedAt = '2026-10-05' WHERE resourceType = 'project' AND resourceId = 'bundle-removed'").run();
+  assert.equal((await projectItemRoute.GET(get(bundleUrl('bundle-removed'), userA.cookie), params('bundle-removed'))).status, 404);
+  assert.equal((await projectItemRoute.GET(get(bundleUrl('bundle-removed'), admin.cookie), params('bundle-removed'))).status, 404);
   for (const projectId of ['project-a', 'project-b']) {
     const imageId = `bundle-image-${projectId}`;
     db.prepare("INSERT INTO image_assets (id, projectId, role, filename, path) VALUES (?, ?, 'output', 'scene.png', ?)").run(

@@ -32,11 +32,13 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-workbench-pa
 const engines = (process.env.TEAM_WORKBENCH_BROWSERS ?? 'chromium,webkit')
   .split(',').map((value) => value.trim()).filter(Boolean);
 const firstPaintOnly = process.env.TEAM_WORKBENCH_FIRST_PAINT_ONLY === '1';
+const readTrace = path.join(root, 'workbench-read-trace.jsonl');
 fs.mkdirSync(evidenceDirectory, { recursive: true });
 
 const result = { schemaVersion: 1, assertions: [], evidence: [], pageErrors: [], browserRuns: [] };
 const secrets = new Set();
 const providerSecret = ['page-acceptance-fixture', 'secret-sentinel'].join('-');
+secrets.add(providerSecret);
 let server = null;
 let baseUrl = '';
 let port = 0;
@@ -55,10 +57,12 @@ async function availablePort() {
   return address.port;
 }
 function environment() {
+  const preload = path.join(repoRoot, 'scripts', 'team-server', 'workbench-read-trace.cjs').replaceAll('\\', '/');
   return {
     ...process.env,
     NEXT_TELEMETRY_DISABLED: '1',
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${path.join(repoRoot, 'scripts', 'team-server', 'no-external-network.cjs').replaceAll('\\', '/')}"`,
+    NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require "${preload}"`,
+    TEAM_WORKBENCH_READ_TRACE: readTrace,
     CREATIVE_STUDIO_DATA_ROOT: root,
     CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
     CREATIVE_STUDIO_PORT: String(port),
@@ -269,11 +273,32 @@ async function verifyDetailReads(page, project) {
   }
 }
 
+async function verifyDashboardFallback(browser, employee, project) {
+  const context = await browser.newContext({ extraHTTPHeaders: { 'x-workbench-fixture-failure': 'dashboard' } });
+  try {
+    await addSessionCookies(context, employee);
+    const page = await context.newPage();
+    const [fallback, initial] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/dashboard', { timeout: 60_000 }),
+      page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 180_000 }),
+    ]);
+    assert.equal(initial.status(), 200);
+    const html = await initial.text();
+    assert.match(html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ''), /正在读取工作台/);
+    assert.equal(fallback.status(), 200);
+    await page.getByTestId('dashboard-project').filter({ hasText: project.name }).waitFor();
+  } finally {
+    await context.close();
+  }
+}
+
 async function runEmployeePages(engineName, { admin, employee, emptyEmployee, project, oneClickProject }) {
   const launcher = engineName === 'webkit' ? webkit : chromium;
   const browser = await launcher.launch({ headless: true });
   const phase = { engine: engineName, assertions: [] };
   try {
+    await verifyDashboardFallback(browser, employee, project);
+    phase.assertions.push(`${engineName} 首页聚合失败后沿用客户端请求`);
     for (const [session, pathname, selector, endpoint] of [
       [admin, '/', 'count-running', '/api/team/console/overview'],
       [emptyEmployee, '/projects', '暂无项目', '/api/projects'],
@@ -548,6 +573,46 @@ async function verifyServerContent({ admin, employee, project, adminProject, emp
   result.assertions.push('员工首页、项目空间、管理员总览和空列表均直出 HTML，且 RSC 与 HTML 保持权限隔离');
 }
 
+async function verifyReadBurst({ admin, employee }) {
+  const paths = [
+    [employee, '/', true, ['readEmployeeDashboard']],
+    [admin, '/', true, ['readConsoleOverview']],
+    [employee, '/projects', true, ['readProjectsList', 'readImageModels']],
+    [employee, '/api/team/dashboard', false, ['readEmployeeDashboard']],
+    [admin, '/api/team/console/overview', false, ['readConsoleOverview']],
+    [employee, '/api/projects', false, ['readProjectsList']],
+    [employee, '/api/team/models?kind=image', false, ['readImageModels']],
+  ];
+  const expected = new Map();
+  let remaining = paths.length * 4;
+  const loads = Array.from({ length: 4 }, (_, index) => paths.map(async ([session, pathname, rsc, aggregations], position) => {
+    const id = `${index}-${position}`;
+    expected.set(id, ['admitted', ...aggregations]);
+    try {
+      const response = await request(session, pathname, {
+        headers: { 'x-workbench-fixture-read': id, ...(rsc ? { RSC: '1' } : {}) },
+      });
+      assert.equal(response.status, 200);
+      await response.arrayBuffer();
+    } finally {
+      remaining--;
+    }
+  })).flat();
+  const range = await request(employee, '/fonts/lins-sans-ui-1.woff2', { headers: { Range: 'bytes=0-127' } });
+  assert.equal(range.status, 206);
+  assert.equal((await range.arrayBuffer()).byteLength, 128);
+  const pendingAtRange = remaining;
+  await Promise.all(loads);
+  assert.ok(pendingAtRange > 0, '范围读取须在所有 RSC/API 聚合结束前完成');
+  const actual = new Map(fs.readFileSync(readTrace, 'utf8').trim().split('\n').map((line) => {
+    const { id, events } = JSON.parse(line);
+    return [id, events];
+  }));
+  assert.deepEqual(actual, expected, '每次 RSC/API 聚合前恰好通过一次读取准入');
+  result.readBurst = { pendingAtRange, admissions: Object.fromEntries(actual) };
+  result.assertions.push('28 次并发受保护 RSC/API 聚合各取得一个读取准入，Range 静态响应在读批结束前完成');
+}
+
 try {
   port = await availablePort();
   baseUrl = `http://127.0.0.1:${port}`;
@@ -555,6 +620,7 @@ try {
   await waitReady();
   const fixtures = await prepareFixtures();
   await verifyServerContent(fixtures);
+  await verifyReadBurst(fixtures);
 
   // 接口级同时确认「团队版用服务器默认值」：服务器默认并发被改成 6、超时 720000。
   const projectRow = await jsonRequest(fixtures.employee, `/api/projects/${fixtures.project.id}`, {}, 200);
