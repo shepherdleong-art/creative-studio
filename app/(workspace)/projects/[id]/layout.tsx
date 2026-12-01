@@ -14,12 +14,14 @@ export default async function ProjectLayout({ children, params }: { children: Re
   const identity = principal && {
     scope: teamViewSessionScope(principal), role: principal.role, expiresAt: principal.absoluteExpiresAt,
   };
-  const requestHeaders = await headers();
+  const requestStamp = (await headers()).get('x-creative-studio-route-read') ?? undefined;
   if (principal && identity) {
     try {
       requireProjectAccess(getDb(), principal, id, 'read');
     } catch {
-      if (requestHeaders.get('rsc') === '1') return <TeamDeniedProject id={id} identity={identity} requestStamp={requestHeaders.get('x-creative-studio-route-read') ?? undefined} />;
+      // Next consumes its own RSC headers. The workbench's request stamp
+      // identifies a client navigation that can deliver the denial in place.
+      if (requestStamp) return <TeamDeniedProject id={id} identity={identity} requestStamp={requestStamp} />;
       redirect('/');
     }
   }
@@ -28,7 +30,7 @@ export default async function ProjectLayout({ children, params }: { children: Re
   }
   if (!identity) return children;
   return <TeamRouteView key={id}
-    requestStamp={requestHeaders.get('x-creative-studio-route-read') ?? undefined}
+    requestStamp={requestStamp}
     identity={identity}
     seed={{ kind: 'project', id }}
   />;

@@ -28,7 +28,6 @@ interface TeamViewWindow {
   refreshCounts: (force?: boolean) => void;
   counts?: TeamBadgeCounts;
   outlet?: React.ReactNode;
-  waitingForRoute?: boolean;
   sessionCleared?: boolean;
 }
 
