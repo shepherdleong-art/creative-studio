@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import module from 'node:module';
 import os from 'node:os';
@@ -82,7 +83,9 @@ registerRootScope(db, { resourceType: 'test_resource', resourceId: 'resource-b',
 const storageRoot = path.join(root, 'storage');
 fs.mkdirSync(path.join(storageRoot, 'inputs'), { recursive: true });
 fs.mkdirSync(path.join(storageRoot, 'videos'), { recursive: true });
-const imageBytes = await sharp({ create: { width: 1200, height: 800, channels: 3, background: '#df8a48' } }).png().toBuffer();
+const imageBytes = await sharp(randomBytes(1200 * 800 * 3), {
+  raw: { width: 1200, height: 800, channels: 3 },
+}).png().toBuffer();
 fs.writeFileSync(path.join(storageRoot, 'inputs', 'a.png'), imageBytes);
 fs.writeFileSync(path.join(storageRoot, 'videos', 'b.mp4'), Buffer.from('0123456789'));
 const fileA = registerReadyTeamFile(db, {
@@ -97,6 +100,7 @@ registerReadyTeamFile(db, {
 const imagesRoute = await import('../app/api/images/[...path]/route.ts');
 const videosRoute = await import('../app/api/videos/[...path]/route.ts');
 const filesRoute = await import('../app/api/team/files/[id]/route.ts');
+const { stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
 const get = (url: string, cookie: string, headers: Record<string, string> = {}) => new Request(url, { headers: { Cookie: cookie, ...headers } });
 
 try {
@@ -125,6 +129,23 @@ try {
     assert.equal(metadata.height, 160);
   }
   assert.equal((await imagePreview(userB.cookie)).status, 404);
+  const preview480 = (cookie: string, size = '480') => imagesRoute.GET(
+    get('https://studio.example.test/api/images/inputs/a.png?thumbnail=' + size, cookie),
+    { params: Promise.resolve({ path: ['inputs', 'a.png'] }) },
+  );
+  const largePreview = await preview480(userA.cookie);
+  assert.equal(largePreview.status, 200);
+  assert.equal(largePreview.headers.get('Cache-Control'), 'private, no-store');
+  const previewBytes = Buffer.from(await largePreview.arrayBuffer());
+  const largeMetadata = await sharp(previewBytes).metadata();
+  assert.equal(largeMetadata.width, 480);
+  assert.equal(largeMetadata.height, 320);
+  assert.ok(previewBytes.length < imageBytes.length / 10);
+  assert.equal((await preview480(userB.cookie)).status, 404, 'same digest on disk does not grant another employee read access');
+  const ignoredSize = await preview480(userA.cookie, '4096');
+  assert.equal(ignoredSize.headers.get('Content-Type'), 'image/png');
+  assert.equal((await ignoredSize.arrayBuffer()).byteLength, imageBytes.length);
+  console.log('Team image route bytes (raw / 480 WebP):', imageBytes.length, previewBytes.length);
   const missingRegistration = await videosRoute.GET(get('https://studio.example.test/api/videos/b.mp4', userB.cookie), {
     params: Promise.resolve({ path: ['videos', 'b.mp4'] }),
   });
@@ -210,8 +231,12 @@ try {
   assert.equal(db.prepare("SELECT COUNT(*) FROM team_file_references WHERE fileId = ? AND resourceId = ? AND pinKind = 'backup' AND releasedAt IS NULL").pluck().get(videoFile.id, backupPin.id), 1, '备份对原件的保护必须保留');
   assert.equal(db.prepare("SELECT COUNT(*) FROM team_file_references r JOIN team_files f ON f.id = r.fileId WHERE f.derivedFromFileId = ? AND r.pinKind = 'backup'").pluck().get(videoFile.id), 0, '新缩略图不应冒充已进入旧备份清单');
 
+  const { softDeleteResource } = await import('../lib/team-service/lifecycle/index.ts');
+  softDeleteResource(db, userA.principal, { resourceType: 'test_resource', resourceId: 'resource-a' });
+  assert.equal((await preview480(userA.cookie)).status, 404, 'warm disk entries do not bypass soft-delete');
   console.log('PASS: legacy media paths, generated/cached thumbnails and team file routes enforce entity authorization');
 } finally {
+  await stopPreviewThumbnailWarmup();
   setTeamAuthServiceForTests(null);
   closeDb();
   process.env = previousEnv;

@@ -33,6 +33,7 @@ import { drainTeamRuntime, releaseTeamRuntimeOwner } from './team-service/runtim
 import { stopFilmAutoCover } from './one-click-film/cover-auto.ts';
 import { stopFilmCoverGeneration } from './one-click-film/cover-generation-worker.ts';
 import { stopMaintenancePreviews } from './team-service/maintenance/preview.ts';
+import { stopPreviewThumbnailWarmup } from './media-core/image-thumbnail.ts';
 
 export interface GracefulShutdownResult {
   stopped: boolean;
@@ -141,6 +142,7 @@ async function performGracefulShutdown(
   const deadline = Date.now() + Math.max(0, Math.floor(timeoutMs));
   const remainingBudget = (): number => Math.max(0, deadline - Date.now());
   let pendingTasks = 0;
+  const thumbnailStop = stopPreviewThumbnailWarmup();
   const coverStop = Promise.all([stopFilmAutoCover(), stopFilmCoverGeneration()]).then(() => undefined);
   await waitForStep(stopMaintenancePreviews(), Math.min(5000, remainingBudget()));
 
@@ -242,6 +244,7 @@ async function performGracefulShutdown(
     pendingTasks += 1;
   }
   if (!(await waitForStep(coverStop, remainingBudget()))) pendingTasks += 1;
+  if (!(await waitForStep(thumbnailStop, remainingBudget()))) pendingTasks += 1;
 
   try {
     pendingTasks += await waitForCountStep(

@@ -11,6 +11,11 @@ export interface ZipImageEntry {
   filename: string;
 }
 
+export interface GeneratedZipTextEntry {
+  text: string;
+  filename: string;
+}
+
 export interface ZipNameRegistry {
   usedNames: Set<string>;
   baseCounts: Map<string, number>;
@@ -105,11 +110,13 @@ export function buildZipStream(entries: ZipImageEntry[]): ReadableStream {
   return buildZipStreamWithExts(entries, STORAGE_EXTENSIONS_IMAGE);
 }
 
-export function buildGenericZipStream(entries: ZipImageEntry[]): ReadableStream {
-  return buildZipStreamWithExts(entries, STORAGE_EXTENSIONS_ALL);
+export function buildGenericZipStream(entries: ZipImageEntry[], generatedText: GeneratedZipTextEntry[] = []): ReadableStream {
+  return buildZipStreamWithExts(entries, STORAGE_EXTENSIONS_ALL, generatedText);
 }
 
-function buildZipStreamWithExts(entries: ZipImageEntry[], allowedExts: string[]): ReadableStream {
+function buildZipStreamWithExts(
+  entries: ZipImageEntry[], allowedExts: string[], generatedText: GeneratedZipTextEntry[] = [],
+): ReadableStream {
   const pass = new PassThrough();
   const archive = new ZipArchive({ zlib: { level: 9 } });
   const registry = createZipNameRegistry();
@@ -122,6 +129,9 @@ function buildZipStreamWithExts(entries: ZipImageEntry[], allowedExts: string[])
     const resolved = assertStoragePath(entry.filePath, allowedExts);
     const zipName = reserveZipFilename(entry.filename, registry);
     archive.file(resolved, { name: zipName });
+  }
+  for (const entry of generatedText) {
+    archive.append(entry.text, { name: reserveZipFilename(entry.filename, registry) });
   }
 
   void archive.finalize();

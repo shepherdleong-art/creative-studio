@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
+import sharp from 'sharp';
 import { writeReleaseManifest } from './team-server/distribution.mjs';
 
 const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'team-maintenance-runner-'));
@@ -422,6 +423,69 @@ try {
   assert.equal(dailyJob.backupId, 'daily-2');
   assert.equal(dailyJob.latestRecoveryEvidence.backupId, 'daily-stale');
   assert.equal(dailyJob.latestRecoveryEvidence.evidenceStatus, 'complete');
+
+  // Rehearse an active-root change with a worker whose cwd is neither data root.
+  const activeRoot = path.join(fixture, 'active-after-restore');
+  const activeStorage = path.join(activeRoot, 'storage');
+  const workerDirectory = path.join(fixture, 'cleanup-worker-cwd');
+  fs.mkdirSync(path.join(activeRoot, 'data'), { recursive: true });
+  fs.mkdirSync(workerDirectory);
+  const activeDb = new Database(path.join(activeRoot, 'data', 'workbench.db'));
+  databases.add(activeDb);
+  assert.equal((await checkTeamServiceReadiness({ db: activeDb, ...schemaUpgradeRuntimePaths(activeRoot) })).available, true);
+  assert.equal((await checkExecutionReadiness({ db: activeDb, ...schemaUpgradeRuntimePaths(activeRoot) })).available, true);
+  activeDb.exec("CREATE TABLE projects (id TEXT PRIMARY KEY); CREATE TABLE image_assets (id TEXT PRIMARY KEY, projectId TEXT, path TEXT, originalPath TEXT, processedPath TEXT); INSERT INTO projects VALUES ('cache-cleanup')");
+  activeDb.prepare("INSERT INTO team_users (id, employeeId, displayName, role, status, passwordHash, mustChangePassword, sessionVersion, createdAt, updatedAt) VALUES ('admin', 'admin', 'Admin', 'admin', 'active', 'fixture', 0, 1, ?, ?)").run(at, at);
+  const { createCleanupPreview, CleanupPreviewStore } = await import('../lib/team-service/maintenance/cleanup.ts');
+  const { registerRootScope } = await import('../lib/team-service/resource-scopes.ts');
+  const { registerReadyTeamFile } = await import('../lib/team-service/files/registry.ts');
+  const { softDeleteResource } = await import('../lib/team-service/lifecycle/index.ts');
+  const cleanupActor = { userId: 'admin', employeeId: 'admin', displayName: 'Admin', role: 'admin' as const };
+  const project = { resourceType: 'project', resourceId: 'cache-cleanup' };
+  registerRootScope(activeDb, { ...project, ownerUserId: cleanupActor.userId });
+  const original = path.join(activeStorage, 'inputs', 'cleanup.png');
+  fs.mkdirSync(path.dirname(original), { recursive: true });
+  const png = await sharp({ create: { width: 700, height: 400, channels: 3, background: '#ad6049' } }).png().toBuffer();
+  fs.writeFileSync(original, png);
+  const registered = registerReadyTeamFile(activeDb, {
+    storageRoot: activeStorage, absolutePath: original, mimeType: 'image/png',
+    ownerUserId: cleanupActor.userId, references: [project],
+  });
+  const renditions = [path.join(dataRoot, 'storage'), activeStorage, path.join(workerDirectory, 'storage')].map(storageRoot =>
+    path.join(storageRoot, '.preview-thumbnails', '480', registered.sha256 + '.webp'));
+  const webp = await sharp(png).resize(480).webp().toBuffer();
+  for (const copy of renditions) {
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.writeFileSync(copy, webp);
+  }
+  softDeleteResource(activeDb, cleanupActor, project);
+  const preview = createCleanupPreview({ db: activeDb, storageRoot: activeStorage, backupRoot, protectedDataRoots: [dataRoot, activeRoot] });
+  assert.equal(preview.categories.find(category => category.kind === 'recycle_bin')?.cleanableCount, 1);
+  const previewStore = new CleanupPreviewStore(backupRoot);
+  try {
+    previewStore.bind(preview.id, cleanupActor.userId);
+  } finally { previewStore.close(); }
+  const cleanupJobs = new MaintenanceJobStore({ backupRoot, deploymentId });
+  jobStores.add(cleanupJobs);
+  const cleanup = cleanupJobs.submit({
+    action: 'cleanup.execute', target: { kind: 'cleanup', previewId: preview.id },
+    principal: cleanupActor, idempotencyKey: 'active-root-preview-cleanup',
+  });
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, dataRoot: activeRoot, oldRoots: [dataRoot] }));
+  for (const attempt of [1, 2]) {
+    const executed = spawnSync(process.execPath, [runner, 'worker', '--config', configPath, '--job-id', cleanup.job.id, '--once', '--allow-fixture-release'], {
+      cwd: workerDirectory, encoding: 'utf8', windowsHide: true, timeout: 120_000,
+      env: { ...process.env, CREATIVE_STUDIO_DATA_ROOT: dataRoot },
+    });
+    assert.equal(executed.status, 0, executed.error?.message ?? executed.stderr);
+    assert.equal(cleanupJobs.get(cleanup.job.id).job.status, 'succeeded', 'cleanup must finish on attempt ' + attempt);
+    assert.equal(fs.existsSync(original), false);
+    assert.equal(fs.existsSync(renditions[1]), false, 'only the active storage-root cache should be removed');
+    assert.deepEqual(fs.readFileSync(renditions[0]), webp);
+    assert.deepEqual(fs.readFileSync(renditions[2]), webp);
+  }
+  console.log('PASS: independent cleanup worker used restored root; old-root and working-directory caches remained intact');
+
   assert.doesNotMatch(first.stdout + first.stderr + restored.stdout + restored.stderr + second.stdout + second.stderr,
     /fixtureSecret|apiKey|Bearer\s+/i);
   console.log('team maintenance runner daily job and restore tests passed');

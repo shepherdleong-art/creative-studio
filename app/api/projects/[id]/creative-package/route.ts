@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { buildGenericZipStream, createZipNameRegistry, reserveZipFilename } from '@/lib/zip-download';
-import type { ZipImageEntry } from '@/lib/zip-download';
+import type { GeneratedZipTextEntry, ZipImageEntry } from '@/lib/zip-download';
 import path from 'path';
 import fs from 'fs';
 import { dataRoot } from '@/lib/data-root';
@@ -72,6 +72,7 @@ async function __teamRouteGET(
 
     // Build entries
     const entries: ZipImageEntry[] = [];
+    const generatedText: GeneratedZipTextEntry[] = [];
     const zipNames = createZipNameRegistry();
     const addEntry = (filePath: string, filename: string): string => {
       const zipFilename = reserveZipFilename(filename, zipNames);
@@ -229,17 +230,10 @@ async function __teamRouteGET(
             ].join('\n')
           : typeof rawScript.fullScript === 'string' ? rawScript.fullScript : scriptJson;
 
-        // Write script files to temp so they can be added to zip
-        const tmpDir = path.join(dataRoot(), 'storage', 'tmp');
-        if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-
-        const txtPath = path.join(tmpDir, `script-${projectId}-latest.txt`);
-        const jsonPathf = path.join(tmpDir, `script-${projectId}-latest.json`);
-        fs.writeFileSync(txtPath, scriptText, 'utf-8');
-        fs.writeFileSync(jsonPathf, scriptJson, 'utf-8');
-
-        addEntry(txtPath, `${prefix}scripts/latest-script.txt`);
-        addEntry(jsonPathf, `${prefix}scripts/latest-script.json`);
+        generatedText.push(
+          { text: scriptText, filename: reserveZipFilename(`${prefix}scripts/latest-script.txt`, zipNames) },
+          { text: scriptJson, filename: reserveZipFilename(`${prefix}scripts/latest-script.json`, zipNames) },
+        );
 
         // Annotate shots with script.
         // v2：segments[] 按 shotId 关联（segments 没有 shotIndex，且顺序是叙事顺序不是分镜序）。
@@ -284,17 +278,12 @@ async function __teamRouteGET(
       artifacts: manifestArtifacts,
     };
 
-    const tmpDir = path.join(dataRoot(), 'storage', 'tmp');
-    if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
-    const manifestPath = path.join(tmpDir, `manifest-${projectId}.json`);
-    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
-    addEntry(manifestPath, `${prefix}manifest.json`);
+    generatedText.push({
+      text: JSON.stringify(manifest, null, 2),
+      filename: reserveZipFilename(`${prefix}manifest.json`, zipNames),
+    });
 
-    if (entries.length === 0) {
-      return NextResponse.json({ error: 'No content to export' }, { status: 404 });
-    }
-
-    const stream = buildGenericZipStream(entries);
+    const stream = buildGenericZipStream(entries, generatedText);
     const baseName = getCurrentExportIdentity(db, projectId)?.baseName || String(project.name || 'project');
     const zipName = encodeURIComponent(`${baseName}-创作包.zip`);
     return new NextResponse(stream, {

@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
+import JSZip from 'jszip';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const extensions = ['.ts', '.tsx', '/index.ts', '/index.tsx'];
@@ -96,7 +98,9 @@ const uploadsRoute = await import('../app/api/team/uploads/route.ts');
 const partRoute = await import('../app/api/team/uploads/[id]/parts/[part]/route.ts');
 const completeRoute = await import('../app/api/team/uploads/[id]/complete/route.ts');
 const imageFileRoute = await import('../app/api/images/[...path]/route.ts');
+const creativePackage = await import('../app/api/projects/[id]/creative-package/route.ts');
 const { runFfmpeg } = await import('../lib/ffmpeg.ts');
+const { stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
 
 function request(url: string, init: RequestInit = {}): Request {
   const headers = new Headers(init.headers);
@@ -107,6 +111,50 @@ function request(url: string, init: RequestInit = {}): Request {
 }
 const json = (value: unknown) => ({ body: JSON.stringify(value), headers: { 'content-type': 'application/json' } }) satisfies RequestInit;
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const storageRoot = path.join(root, 'storage');
+const thumbnail = (bytes: Buffer) => path.join(storageRoot, '.preview-thumbnails', '480', sha256(bytes) + '.webp');
+const sharpPrototype = Object.getPrototypeOf(sharp()) as { toBuffer(this: sharp.Sharp, ...args: unknown[]): Promise<Buffer> };
+const originalToBuffer = sharpPrototype.toBuffer;
+
+async function assertWarmUpload<T>(png: Buffer, publishImage: () => Promise<T>): Promise<T> {
+  const renderStarted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const fingerprint = sha256(png);
+  const timeout = new AbortController();
+  let renders = 0;
+  sharpPrototype.toBuffer = async function (...args) {
+    const { options } = this as unknown as { options: { formatOut: string; input?: { buffer?: Buffer } } };
+    if (options.formatOut !== 'webp' || !options.input?.buffer || sha256(options.input.buffer) !== fingerprint) {
+      return originalToBuffer.apply(this, args);
+    }
+    renders++;
+    renderStarted.resolve();
+    await release.promise;
+    return originalToBuffer.apply(this, args);
+  };
+  const fail = delay(10_000, undefined, { signal: timeout.signal }).then(() => {
+    assert.fail('raw upload publication or background rendering did not finish');
+  });
+  try {
+    const result = await Promise.race([publishImage(), fail]);
+    const deadline = Date.now() + 10_000;
+    await Promise.race([renderStarted.promise, fail]);
+    const file = thumbnail(png);
+    assert.equal(fs.existsSync(file), false, 'publishing must finish while compression is blocked');
+    release.resolve();
+    while (!fs.existsSync(file) && Date.now() < deadline) await delay(20);
+    assert.equal(fs.existsSync(file), true, 'original must be precompressed before the first GET');
+    const metadata = await sharp(fs.readFileSync(file)).metadata();
+    assert.equal(metadata.format, 'webp');
+    assert.equal(metadata.width, 480);
+    assert.equal(renders, 1, 'repeat completion must not render a duplicate');
+    return result;
+  } finally {
+    timeout.abort();
+    release.resolve();
+    sharpPrototype.toBuffer = originalToBuffer;
+  }
+}
 
 async function publish(input: {
   targetKind: string;
@@ -190,10 +238,10 @@ try {
   }).png().toBuffer();
   assert.ok(png.length > 1024 * 1024, 'PNG 必须大于 1 MiB，避免假大文件');
 
-  const normal = await publish({
+  const normal = await assertWarmUpload(png, () => publish({
     targetKind: 'project_image', targetScope: { resourceType: 'project', resourceId: 'project-a' },
     usage: 'image', relativeName: '产品/原始.png', mimeType: 'image/png', bytes: png, idempotencyKey: 'normal-image-v1',
-  });
+  }));
   assert.equal(normal.resultResourceType, 'image');
   const image = db.prepare('SELECT * FROM image_assets WHERE id = ? AND projectId = ?').get(normal.resultResourceId, 'project-a') as {
     id: string; path: string; originalPath: string; originalWidth: number; originalHeight: number;
@@ -205,6 +253,18 @@ try {
   assert.equal(image.path, path.join(root, 'storage', normalFile.relativePath));
   assert.equal(image.originalPath, image.path);
   assert.equal(assertScopeConsistency(db, 'image', image.id).rootId, 'project-a');
+  db.exec("INSERT INTO shot_sets (id, projectId, name) VALUES ('export-set', 'project-a', 'test')");
+  db.prepare("INSERT INTO shots (id, shotSetId, indexNum, sourceImageId, latestGeneratedImageId) VALUES ('export-shot', 'export-set', 1, ?, ?)")
+    .run(image.id, image.id);
+  const archiveResponse = await creativePackage.GET(request('https://studio.example.test/api/projects/project-a/creative-package'), {
+    params: Promise.resolve({ id: 'project-a' }),
+  });
+  assert.equal(archiveResponse.status, 200, await archiveResponse.clone().text());
+  const archive = await JSZip.loadAsync(await archiveResponse.arrayBuffer());
+  assert.equal(Object.keys(archive.files).some(name => name.includes('.preview-thumbnails') || name.endsWith('.webp')), false);
+  const pngEntry = Object.values(archive.files).find(entry => entry.name.endsWith('.png'));
+  assert.ok(pngEntry, 'export must contain the original PNG');
+  assert.deepEqual(await pngEntry.async('nodebuffer'), png);
   // 06 号票：受控上传的图片预处理参数由服务器统一管理——客户端传 512 必须被忽略，
   // 实际按服务器默认最长边 1536 处理。所以这里用一张比 1536 大的图，
   // 断言落库宽度是服务器默认值而不是客户端值（这条断言比原来更严，不是放宽）。
@@ -328,9 +388,10 @@ try {
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM script_studio_source_sets WHERE id = ?").pluck().get(sourceSet.id)), 1);
 
   const beforeAtomicImages = (db.prepare("SELECT COUNT(*) AS count FROM image_assets WHERE projectId = 'project-a'").pluck().get() as number);
+  const recoveryPng = await sharp(png).extract({ left: 0, top: 0, width: 768, height: 512 }).png().toBuffer();
   const atomicFailure = await publish({
     targetKind: 'project_image', targetScope: { resourceType: 'project', resourceId: 'project-a' },
-    usage: 'image', relativeName: '产品/原子回滚.png', mimeType: 'image/png', bytes: png, idempotencyKey: 'atomic-image-v1',
+    usage: 'image', relativeName: '产品/原子回滚.png', mimeType: 'image/png', bytes: recoveryPng, idempotencyKey: 'atomic-image-v1',
     expectedCompleteStatus: 409,
     beforeComplete: () => db.exec(`CREATE TRIGGER fail_business_file_reference
       BEFORE INSERT ON team_file_references WHEN NEW.resourceType = 'image'
@@ -345,18 +406,26 @@ try {
     };
   assert.equal(staged.state, 'staged');
   assert.equal(staged.resultResourceId, null);
+  assert.equal(fs.existsSync(thumbnail(recoveryPng)), false, 'staged files must not have a preview');
   assert.equal(fs.existsSync(path.join(root, 'storage', staged.relativePath)), true, '回滚后受管文件必须保留供对账重试');
-  const retryResponse = await completeRoute.POST(request(`https://studio.example.test/api/team/uploads/${atomicFailure.uploadId}/complete`, {
-    method: 'POST', ...json({}),
-  }), { params: Promise.resolve({ id: atomicFailure.uploadId }) });
-  assert.equal(retryResponse.status, 200, await retryResponse.clone().text());
-  const retried = await retryResponse.json();
+  const { recoverTeamUploads } = await import('../lib/team-service/transfers/uploads.ts');
+  const retried = await assertWarmUpload(recoveryPng, async () => {
+    const recovered = await recoverTeamUploads(db, { storageRoot });
+    assert.deepEqual(recovered.find(row => row.uploadId === atomicFailure.uploadId),
+      { uploadId: atomicFailure.uploadId, state: 'ready' });
+    const retryResponse = await completeRoute.POST(request(`https://studio.example.test/api/team/uploads/${atomicFailure.uploadId}/complete`, {
+      method: 'POST', ...json({}),
+    }), { params: Promise.resolve({ id: atomicFailure.uploadId }) });
+    assert.equal(retryResponse.status, 200, await retryResponse.clone().text());
+    return retryResponse.json();
+  });
   assert.equal(retried.resultResourceType, 'image');
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM image_assets WHERE projectId = 'project-a'").pluck().get(), beforeAtomicImages + 1);
   assertManagedPublication(retried.file.fileId, 'image', retried.resultResourceId);
 
-  console.log('PASS: controlled upload publishes four business kinds with atomic rollback and idempotent replay');
+  console.log('PASS: controlled upload publishes four business kinds, warms raw and recovered uploads before GET, excludes preview from ZIP');
 } finally {
+  await stopPreviewThumbnailWarmup();
   setTeamAuthServiceForTests(null);
   closeDb();
   process.env = previousEnv;

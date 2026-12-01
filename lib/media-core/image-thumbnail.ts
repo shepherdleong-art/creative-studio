@@ -1,35 +1,292 @@
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
-import sharp from 'sharp';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import { mkdir, open, readFile, readdir, rm, stat, utimes, writeFile, type FileHandle } from 'node:fs/promises';
+import path from 'node:path';
 import { authorizeManagedFileRead } from './access-context.ts';
+import { assertNoStorageSymlink } from './storage-path.ts';
 
-const previews = new Map<string, Promise<Buffer>>();
+const SIZES = [240, 480] as const;
+type ThumbnailSize = typeof SIZES[number];
+const CACHE_DIRECTORY = '.preview-thumbnails';
+const FINGERPRINT = /^[a-f0-9]{64}$/;
+const DEFAULT_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 
-/** Authorize the original on every read, including cache hits. */
-export async function imageThumbnailResponse(file: string): Promise<Response> {
-  const grant = authorizeManagedFileRead(file);
-  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+interface ThumbnailSource {
+  storageRoot: string;
+  absolutePath: string;
+  fingerprint: string;
+}
+
+interface CacheUsage {
+  bytes: number;
+  pendingBytes: number;
+  prune: Promise<void> | null;
+}
+
+interface ThumbnailState {
+  inflight: Map<string, { preview: Promise<Buffer>; invalidated?: boolean }>;
+  verifiedSources: Map<string, string>;
+  usage: Map<string, CacheUsage>;
+  queued: Map<string, ThumbnailSource>;
+  warming: Map<string, Promise<void>>;
+  stopping: boolean;
+}
+
+const stateKey = Symbol.for('creative-studio.preview-thumbnails');
+const globals = globalThis as typeof globalThis & { [stateKey]?: ThumbnailState };
+const state = globals[stateKey] ??= {
+  inflight: new Map(), verifiedSources: new Map(), usage: new Map(),
+  queued: new Map(), warming: new Map(), stopping: false,
+};
+const localPreviews = new Map<string, Promise<Buffer>>();
+
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const statIdentity = (stat: fs.Stats) => JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
+const missing = () => Object.assign(new Error('图片文件不可用'), { code: 'ENOENT' });
+
+async function renderPreview(bytes: Buffer, size: ThumbnailSize): Promise<Buffer> {
+  const { default: sharp } = await import('sharp');
+  return sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
+    fit: 'inside', withoutEnlargement: true,
+  }).webp({ quality: 76 }).toBuffer();
+}
+
+function cacheFile(storageRoot: string, fingerprint: string, size: ThumbnailSize): string {
+  return assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, String(size), fingerprint + '.webp'));
+}
+
+async function readCached(file: string): Promise<Buffer | null> {
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error('图片文件不可用');
-    const key = JSON.stringify([file, grant?.sha256, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
-    let preview = previews.get(key);
-    if (!preview) {
-      preview = handle.readFile().then(bytes => sharp(bytes).rotate()
-        .resize(240, 240, { fit: 'inside', withoutEnlargement: true }).webp({ quality: 76 }).toBuffer());
-      if (previews.size >= 256) previews.delete(previews.keys().next().value!);
-      previews.set(key, preview);
+    const [bytes, digest] = await Promise.all([readFile(file), readFile(file + '.sha256', 'utf8')]);
+    if (sha256(bytes) !== digest) return null;
+    const access = new Date();
+    await utimes(file, access, access).catch(() => undefined);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function maxCacheBytes(): number {
+  const configured = Number(process.env.CREATIVE_STUDIO_PREVIEW_THUMBNAIL_MAX_BYTES);
+  return Number.isSafeInteger(configured) && configured > 0 ? configured : DEFAULT_CACHE_BYTES;
+}
+
+async function pruneDiskCache(storageRoot: string, budget: number): Promise<number> {
+  const entries: { file: string; size: number; lastAccess: number }[] = [];
+  for (const size of SIZES) {
+    const dir = assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, String(size)));
+    const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const name of names) {
+      if (!name.endsWith('.webp') || !FINGERPRINT.test(name.slice(0, -5))) continue;
+      const file = path.join(dir, name);
+      const info = await stat(file).catch(() => null);
+      if (info?.isFile()) entries.push({ file, size: info.size + 64, lastAccess: info.mtimeMs });
+    }
+  }
+  let bytes = entries.reduce((total, entry) => total + entry.size, 0);
+  if (bytes <= budget) return bytes;
+  entries.sort((a, b) => a.lastAccess - b.lastAccess);
+  for (const entry of entries) {
+    await Promise.all([rm(entry.file, { force: true }), rm(entry.file + '.sha256', { force: true })]);
+    bytes -= entry.size;
+    if (bytes <= budget) break;
+  }
+  return bytes;
+}
+
+function accountCacheWrite(storageRoot: string, bytes: number): Promise<void> | null {
+  const limit = maxCacheBytes();
+  let usage = state.usage.get(storageRoot);
+  if (!usage) {
+    usage = { bytes: limit, pendingBytes: 0, prune: null };
+    state.usage.set(storageRoot, usage);
+  }
+  usage.pendingBytes += bytes;
+  if (!usage.prune && usage.bytes + usage.pendingBytes > limit) {
+    const current = usage;
+    current.prune = (async () => {
+      while (current.bytes + current.pendingBytes > limit) {
+        current.pendingBytes = 0;
+        current.bytes = await pruneDiskCache(storageRoot, limit);
+      }
+    })().finally(() => { current.prune = null; });
+  }
+  return usage.prune;
+}
+
+function assertOriginal(source: ThumbnailSource, originalIdentity: string): void {
+  const current = fs.lstatSync(source.absolutePath, { throwIfNoEntry: false });
+  if (!current?.isFile() || statIdentity(current) !== originalIdentity) throw missing();
+}
+
+async function writeCached(
+  file: string,
+  bytes: Buffer,
+  source: ThumbnailSource,
+  originalIdentity: string,
+  mayPublish: () => boolean,
+): Promise<void> {
+  const temporary = file + '.' + randomUUID() + '.tmp';
+  try {
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
+    await writeFile(temporary + '.sha256', sha256(bytes), { flag: 'wx', mode: 0o600 });
+    assertOriginal(source, originalIdentity);
+    if (!mayPublish()) return;
+    fs.renameSync(temporary + '.sha256', file + '.sha256');
+    fs.renameSync(temporary, file);
+    // The independent maintenance process removes the original before the previews.
+    // Recheck after renaming too, in case unlink landed between the first check and rename.
+    try {
+      assertOriginal(source, originalIdentity);
+    } catch (error) {
+      fs.rmSync(file, { force: true });
+      fs.rmSync(file + '.sha256', { force: true });
+      throw error;
+    }
+    await accountCacheWrite(source.storageRoot, bytes.length + 64);
+  } finally {
+    await Promise.all([rm(temporary, { force: true }), rm(temporary + '.sha256', { force: true })]);
+  }
+}
+
+async function verifySource(
+  handle: FileHandle,
+  source: ThumbnailSource,
+  originalIdentity: string,
+): Promise<Buffer | undefined> {
+  const verification = source.fingerprint + originalIdentity;
+  if (state.verifiedSources.get(source.absolutePath) === verification) return undefined;
+  const bytes = await handle.readFile();
+  if (sha256(bytes) !== source.fingerprint) throw missing();
+  assertOriginal(source, originalIdentity);
+  if (state.verifiedSources.size >= 2048) state.verifiedSources.delete(state.verifiedSources.keys().next().value!);
+  state.verifiedSources.set(source.absolutePath, verification);
+  return bytes;
+}
+
+async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Promise<Buffer> {
+  if (!FINGERPRINT.test(source.fingerprint)) throw missing();
+  assertNoStorageSymlink(source.storageRoot, source.absolutePath, { allowAbsolute: true });
+  const handle = await open(source.absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const originalStat = await handle.stat();
+    if (!originalStat.isFile()) throw missing();
+    const originalIdentity = statIdentity(originalStat);
+    const verifiedBytes = await verifySource(handle, source, originalIdentity);
+    const file = cacheFile(source.storageRoot, source.fingerprint, size);
+    let entry = state.inflight.get(file);
+    if (!entry) {
+      const preview = (async () => {
+        const cached = await readCached(file);
+        if (cached) return cached;
+        const original = verifiedBytes ?? await handle.readFile();
+        if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
+        const result = await renderPreview(original, size);
+        await writeCached(file, result, source, originalIdentity, () => !entry?.invalidated).catch(() => {
+          // Cache write failures are recoverable, provided the authorized source still exists.
+          assertOriginal(source, originalIdentity);
+        });
+        return result;
+      })();
+      entry = { preview };
+      state.inflight.set(file, entry);
     }
     try {
-      return new Response(new Uint8Array(await preview), { headers: {
-        'Content-Type': 'image/webp',
-        'Cache-Control': grant ? 'private, no-store' : 'private, max-age=3600',
-      } });
+      const bytes = await entry.preview;
+      assertOriginal(source, originalIdentity);
+      return bytes;
+    } finally {
+      if (state.inflight.get(file) === entry) state.inflight.delete(file);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function localThumbnail(file: string, size: ThumbnailSize): Promise<Buffer> {
+  const handle = await open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw missing();
+    const key = JSON.stringify([file, size, statIdentity(stat)]);
+    let preview = localPreviews.get(key);
+    if (!preview) {
+      preview = handle.readFile().then(bytes => renderPreview(bytes, size));
+      if (localPreviews.size >= 256) localPreviews.delete(localPreviews.keys().next().value!);
+      localPreviews.set(key, preview);
+    }
+    try {
+      return await preview;
     } catch (error) {
-      if (previews.get(key) === preview) previews.delete(key);
+      if (localPreviews.get(key) === preview) localPreviews.delete(key);
       throw error;
     }
   } finally {
     await handle.close();
+  }
+}
+
+/** Authorize the original on every read, including disk cache hits. */
+export async function imageThumbnailResponse(
+  file: string,
+  size: ThumbnailSize,
+  storageRoot: string,
+): Promise<Response> {
+  const grant = authorizeManagedFileRead(file);
+  const bytes = grant
+    ? await teamThumbnail({ storageRoot, absolutePath: file, fingerprint: grant.sha256 }, size)
+    : await localThumbnail(file, size);
+  return new Response(new Uint8Array(bytes), { headers: {
+    'Content-Type': 'image/webp',
+    'Cache-Control': grant ? 'private, no-store' : 'private, max-age=3600',
+  } });
+}
+
+const WARMUP_CONCURRENCY = 2;
+
+function pumpWarmups(): void {
+  while (!state.stopping && state.queued.size > 0 && state.warming.size < WARMUP_CONCURRENCY) {
+    const [key, source] = state.queued.entries().next().value!;
+    state.queued.delete(key);
+    const active = teamThumbnail(source, 480).then(() => undefined, () => undefined).finally(() => {
+      state.warming.delete(key);
+      pumpWarmups();
+    });
+    state.warming.set(key, active);
+  }
+}
+
+/** Called after publication only; warmups share active work with foreground reads. */
+export function schedulePreviewThumbnailWarmup(source: ThumbnailSource): void {
+  if (state.stopping || !FINGERPRINT.test(source.fingerprint)) return;
+  const key = path.resolve(source.storageRoot, source.fingerprint);
+  if (!state.queued.has(key) && !state.warming.has(key)) {
+    state.queued.set(key, source);
+    pumpWarmups();
+  }
+}
+
+/** Pending work can be regenerated on demand; allow current writes to finish. */
+export async function stopPreviewThumbnailWarmup(): Promise<void> {
+  state.stopping = true;
+  state.queued.clear();
+  await Promise.all(state.warming.values());
+}
+
+/** Use the current operation's storage root, including when invoked by maintenance. */
+export function removePreviewThumbnails(storageRoot: string, fingerprint: string): void {
+  if (!FINGERPRINT.test(fingerprint)) return;
+  state.queued.delete(path.resolve(storageRoot, fingerprint));
+  for (const size of SIZES) {
+    const file = cacheFile(storageRoot, fingerprint, size);
+    const inflight = state.inflight.get(file);
+    if (inflight) inflight.invalidated = true;
+    fs.rmSync(file, { force: true });
+    fs.rmSync(file + '.sha256', { force: true });
   }
 }

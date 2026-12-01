@@ -1,5 +1,7 @@
 'use client';
 
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Segmented, Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -153,6 +155,7 @@ function markTone(state: ShotResultState): 'ok' | 'warn' | 'fail' | 'run' | 'idl
  */
 export default function ShotSetStep({
   projectId,
+  team = false,
   providerOptions,
   shotSourceImages,
   images,
@@ -170,6 +173,7 @@ export default function ShotSetStep({
   onDeleteAsset,
 }: {
   projectId: string;
+  team?: boolean;
   providerOptions: WorkbenchProvider[];
   shotSourceImages: WorkbenchImage[];
   images: WorkbenchImage[];
@@ -644,7 +648,7 @@ export default function ShotSetStep({
                     {shotSourceImages.map((asset) => (
                       <div key={asset.id} className={s.onboardingAssetTile}>
                         {asset.imageUrl
-                          ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
+                          ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
                           : <span className={s.pickEmpty}><Icon name="image" size={14} /></span>}
                         <button
                           type="button"
@@ -710,6 +714,7 @@ export default function ShotSetStep({
             </div>
           ) : (
             <InlineCreateShotSet
+              team={team}
               projectId={projectId}
               assets={shotSourceImages}
               sceneReferences={sceneReferenceItems}
@@ -757,7 +762,7 @@ export default function ShotSetStep({
           {activeSet?.sceneReferenceId ? (
             <div className={s.referenceCard}>
               {currentDetail?.sceneRefImageUrl
-                ? <HoverZoomImage src={currentDetail.sceneRefImageUrl} alt={currentDetail.sceneRefName || '参考场景'} className={s.referenceThumb} />
+                ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(currentDetail.sceneRefImageUrl) : currentDetail.sceneRefImageUrl} zoomSrc={currentDetail.sceneRefImageUrl} alt={currentDetail.sceneRefName || '参考场景'} className={s.referenceThumb} />
                 : <span className={s.itemThumb}><Icon name="image" size={15} /></span>}
               <div>
                 <b>{currentDetail?.sceneRefName || '场景参考图'}</b>
@@ -828,11 +833,11 @@ export default function ShotSetStep({
                   >
                     <span className={s.pairImgs}>
                       <span className={s.pairBox}>
-                        {shot.sourceImageUrl ? <img src={shot.sourceImageUrl} alt={`分镜 ${shot.indexNum} 原图`} loading="lazy" /> : null}
+                        {shot.sourceImageUrl ? <img src={team ? toPreviewThumbnailUrl(shot.sourceImageUrl) : shot.sourceImageUrl} alt={`分镜 ${shot.indexNum} 原图`} loading="lazy" /> : null}
                       </span>
                       <span className={s.pairBox}>
                         {url
-                          ? <img src={url} alt={`分镜 ${shot.indexNum} 结果`} loading="lazy" />
+                          ? <img src={team ? toPreviewThumbnailUrl(url) : url} alt={`分镜 ${shot.indexNum} 结果`} loading="lazy" />
                           : <span className={`${s.placeholder} ${state === 'failed' ? s.placeholderFail : ''}`}>
                               {state === 'empty'
                                 ? <><Icon name="image" size={22} /><span>未生成</span></>
@@ -972,7 +977,7 @@ export default function ShotSetStep({
                       onClick={() => setShotIndex(index)}
                     >
                       {url
-                        ? <HoverZoomImage src={url} alt={`分镜 ${shot.indexNum}`} className={s.thumbImage} />
+                        ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(url) : url} zoomSrc={url} alt={`分镜 ${shot.indexNum}`} className={s.thumbImage} />
                         : <span className={s.thumbBox} />}
                       <figcaption>
                         <b>{shot.indexNum}</b>
@@ -1069,7 +1074,7 @@ export default function ShotSetStep({
               <div className={s.settingsBody}>
                 <div className={s.contextRow}>
                   <figure>
-                    {currentShot.sourceImageUrl ? <HoverZoomImage src={currentShot.sourceImageUrl} alt="图1 底图" className={s.contextImage} /> : null}
+                    {currentShot.sourceImageUrl ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(currentShot.sourceImageUrl) : currentShot.sourceImageUrl} zoomSrc={currentShot.sourceImageUrl} alt="图1 底图" className={s.contextImage} /> : null}
                     <figcaption>图1 底图</figcaption>
                   </figure>
                   {selectedReferenceIds.map((id, index) => {
@@ -1077,7 +1082,7 @@ export default function ShotSetStep({
                     const label = `图${index + 2} ${reference?.label || '参考图'}`;
                     return <figure key={id}>
                       {reference?.imageUrl
-                        ? <HoverZoomImage src={reference.imageUrl} alt={label} className={s.contextImage} />
+                        ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(reference.imageUrl) : reference.imageUrl} zoomSrc={reference.imageUrl} alt={label} className={s.contextImage} />
                         : <span className={s.contextImageEmpty}>暂无预览</span>}
                       <figcaption title={label}>{label}</figcaption>
                     </figure>;
@@ -1146,7 +1151,7 @@ export default function ShotSetStep({
               return <div key={candidate.id} className={s.pickWrap}>
                 <button type="button" className={s.pick} aria-label={candidate.label} aria-pressed={index >= 0}
                   onClick={() => setRedoReferenceIds(togglePickedId(selectedReferenceIds, candidate.id, referenceCandidates.length))}>
-                  {candidate.imageUrl ? <img src={candidate.imageUrl} alt={candidate.label} /> : <span className={s.pickEmpty}>暂无预览</span>}
+                  {candidate.imageUrl ? <img src={team ? toPreviewThumbnailUrl(candidate.imageUrl) : candidate.imageUrl} alt={candidate.label} /> : <span className={s.pickEmpty}>暂无预览</span>}
                   {index >= 0 ? <span className={s.pickNumber}>{`图${index + 2}`}</span> : null}
                 </button>
                 <p className={s.note}>{candidate.label}</p>
@@ -1159,6 +1164,7 @@ export default function ShotSetStep({
 
       {createOpen ? (
         <CreateShotSetDialog
+          team={team}
           projectId={projectId}
           assets={shotSourceImages}
           sceneReferences={sceneReferenceItems}
@@ -1258,6 +1264,7 @@ async function createShotSetBatch({
  * 悬停「设为开场」把任意一张移到第一位；场景参考图支持多选一键建多组。
  */
 function CreateShotSetDialog({
+  team,
   projectId,
   assets,
   sceneReferences,
@@ -1268,6 +1275,7 @@ function CreateShotSetDialog({
   onDeleteAsset,
   onCreated,
 }: {
+  team: boolean;
   projectId: string;
   assets: WorkbenchImage[];
   sceneReferences: ImagePickerItem[];
@@ -1409,7 +1417,7 @@ function CreateShotSetDialog({
                     onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
                   >
                     {asset.imageUrl
-                      ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
                       : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
                     {selected ? <span className={s.pickNumber}>{index + 1}</span> : null}
                     {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}
@@ -1457,6 +1465,7 @@ function CreateShotSetDialog({
               ) : null}
             </div>
             <ImagePickerGrid
+              team={team}
               items={sceneReferences}
               selectedIds={selectedSceneRefIds}
               onSelect={(id) => setSceneRefSelections(toggleSceneReferenceId(selectedSceneRefIds, id))}
@@ -1484,6 +1493,7 @@ function CreateShotSetDialog({
  * 直接在中间栏按顺序点选图片、设开场图，并支持多选场景参考图一键建多组。
  */
 function InlineCreateShotSet({
+  team,
   projectId,
   assets,
   sceneReferences,
@@ -1492,6 +1502,7 @@ function InlineCreateShotSet({
   onDeleteAsset,
   onCreated,
 }: {
+  team: boolean;
   projectId: string;
   assets: WorkbenchImage[];
   sceneReferences: ImagePickerItem[];
@@ -1592,7 +1603,7 @@ function InlineCreateShotSet({
                     onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
                   >
                     {asset.imageUrl
-                      ? <HoverZoomImage src={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
                       : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
                     {selected ? <span className={`${s.pickNumber} tnum`}>{index + 1}</span> : null}
                     {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}
@@ -1652,6 +1663,7 @@ function InlineCreateShotSet({
                 ) : null}
               </div>
               <ImagePickerGrid
+                team={team}
                 items={sceneReferences}
                 selectedIds={selectedSceneRefIds}
                 onSelect={(id) => setSceneRefSelections(toggleSceneReferenceId(selectedSceneRefIds, id))}

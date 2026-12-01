@@ -13,6 +13,7 @@ import {
 import { deleteProjectRecords } from '../../project-delete.ts';
 import { countImageCoverReferences } from '../../image-delete-policy.ts';
 import { resolveStoragePath } from '../../media-core/storage-path.ts';
+import { removePreviewThumbnails } from '../../media-core/image-thumbnail.ts';
 
 export interface LifecycleMutation extends ResourceRef {
   deletedAt?: string;
@@ -746,8 +747,10 @@ export function runPermanentCleanup(
   }
 
   job = cleanupJob(db, job.id);
-  const files = db.prepare('SELECT * FROM team_cleanup_files WHERE jobId = ? ORDER BY rowid').all(job.id) as Array<{
-    fileId: string; relativePath: string; status: string;
+  const files = db.prepare(
+    'SELECT cleanup.*, file.mimeType, file.sha256 FROM team_cleanup_files cleanup LEFT JOIN team_files file ON file.id = cleanup.fileId WHERE cleanup.jobId = ? ORDER BY cleanup.rowid',
+  ).all(job.id) as Array<{
+    fileId: string; relativePath: string; status: string; mimeType: string | null; sha256: string | null;
   }>;
   for (const file of files) {
     if (file.status === 'verified' || file.status === 'unlinked' || file.status === 'missing') continue;
@@ -767,23 +770,21 @@ export function runPermanentCleanup(
     const at = now().toISOString();
     try {
       const absolutePath = resolveStoragePath(options.storageRoot, file.relativePath);
+      let status = 'missing';
       try {
-        if (!fs.existsSync(absolutePath)) {
-          db.prepare("UPDATE team_cleanup_files SET status = 'missing', error = NULL, updatedAt = ? WHERE jobId = ? AND fileId = ?")
-            .run(at, job.id, file.fileId);
-        } else {
+        if (fs.existsSync(absolutePath)) {
           unlink(absolutePath);
-          db.prepare("UPDATE team_cleanup_files SET status = 'unlinked', error = NULL, updatedAt = ? WHERE jobId = ? AND fileId = ?")
-            .run(at, job.id, file.fileId);
+          status = 'unlinked';
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          db.prepare("UPDATE team_cleanup_files SET status = 'missing', error = NULL, updatedAt = ? WHERE jobId = ? AND fileId = ?")
-            .run(at, job.id, file.fileId);
-        } else {
-          throw error;
-        }
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
+      // Finish cache removal before recording success, so retry also covers an interrupted unlink.
+      if (file.sha256 && file.mimeType?.startsWith('image/') && !fs.existsSync(absolutePath)) {
+        removePreviewThumbnails(options.storageRoot, file.sha256);
+      }
+      db.prepare('UPDATE team_cleanup_files SET status = ?, error = NULL, updatedAt = ? WHERE jobId = ? AND fileId = ?')
+        .run(status, at, job.id, file.fileId);
     } catch (error) {
       db.prepare('UPDATE team_cleanup_files SET error = ?, updatedAt = ? WHERE jobId = ? AND fileId = ?')
         .run(error instanceof Error ? error.message : String(error), at, job.id, file.fileId);

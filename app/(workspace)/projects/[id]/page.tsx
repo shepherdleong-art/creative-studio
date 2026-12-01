@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
@@ -34,6 +34,10 @@ const VideoGenerationPanel = dynamic(() => import('@/components/VideoGenerationP
 const SceneStep = dynamic(() => import('@/components/workbench/SceneStep'));
 const ShotSetStep = dynamic(() => import('@/components/workbench/ShotSetStep'));
 const ReassembledReworkPanel = dynamic(() => import('@/components/mixcut/ReassembledReworkPanel').then(module => module.ReassembledReworkPanel));
+
+const subscribeDeployment = () => () => {};
+const readTeamDeployment = () => document.documentElement.dataset.deploymentMode === 'server';
+const readLocalDeployment = () => false;
 
 const EMPTY_SCENE_REFERENCES: SceneReferenceRecord[] = [];
 
@@ -97,6 +101,7 @@ export default function ProjectDetailPage() {
   const [providers, setProviders] = useState<WorkbenchProvider[]>([]);
   const [loading, setLoading] = useState(true);
   const role = useTeamRole();
+  const team = useSyncExternalStore(subscribeDeployment, readTeamDeployment, readLocalDeployment);
   const [queueStatus, setQueueStatus] = useState<QueueStatus>('idle');
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [sceneRefList, setSceneRefList] = useState<SceneReferenceRecord[] | null>(null);
@@ -524,7 +529,7 @@ export default function ProjectDetailPage() {
   const hasJobs = project.jobs.length > 0;
   const hasAnyMaterial = project.images.length > 0 || hasJobs;
   // 项目已在客户端加载；团队会话未返回时先按员工视角显示。
-  const hideTechnicalDetails = document.documentElement.dataset.deploymentMode === 'server' && role !== 'admin';
+  const hideTechnicalDetails = team && role !== 'admin';
 
   const applySceneItems: ImagePickerItem[] = applySceneModal ? sceneRefs.map((ref) => {
     const asset = project.images.find((img) => img.id === ref.imageAssetId);
@@ -577,6 +582,7 @@ export default function ProjectDetailPage() {
       <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col">
         {activeTab === 'scene' ? (
           <SceneStep
+            team={team}
             projectId={project.id}
             imageSize={project.size}
             seedImages={sceneSeedImages}
@@ -613,6 +619,7 @@ export default function ProjectDetailPage() {
 
         {activeTab === 'storyboard' && !(searchParams.get('filmGroup') && searchParams.get('filmClip')) ? (
           <ShotSetStep
+            team={team}
             projectId={project.id}
             providerOptions={providers}
             shotSourceImages={shotSourceImages}
@@ -704,6 +711,7 @@ export default function ProjectDetailPage() {
             <div>
               <span className="label generation-label">选择场景参考图</span>
               <ImagePickerGrid
+                team={team}
                 items={applySceneItems}
                 selectedId={applySceneRefId}
                 onSelect={setApplySceneRefId}
