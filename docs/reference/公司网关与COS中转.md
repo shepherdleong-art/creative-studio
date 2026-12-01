@@ -5,9 +5,9 @@
 > 从 `AGENTS.md` 下沉的实现细节。**动公司网关、尺寸吸附、参考图交付、尾帧或 COS 相关代码前读这里。**
 > 本文里的像素组合、字节阈值、探测日期都是拿真任务跑出来的实测结论，不是推断——修改前先确认是否重新实测过。
 
-## 启动联动（macOS / Windows 源码运行）
+## 启动联动（团队服务 / macOS 与 Windows 源码）
 
-团队服务器的 SCM 配置从数据根读取 `.env.local` 与 `config.yaml`，代理端口以部署配置为准（当前试点为 4300，供应商地址必须同步）。生成的 `service/litellm-service.py` 在每次启动写入真实 PID/端口状态，并清除代理环境变量；停机由独立 SCM 管理。现场配置、共享池和验收边界见 [2026-11-04 服务器资源接入](../2026-11-04-服务器COS与LiteLLM资源接入.md)。
+正式 Windows 团队服务由 WinSW 启动 LiteLLM，配置位于部署的 `config/litellm/config.yaml`，代理端口与供应商地址按部署配置保持一致。运行总览从受控 `service/resolved-services.json` 读取启用状态与端口，每 15 秒更新回环探针快照，管理员手动刷新会等待一次有界探测。旧试点 SCM 脚本和共享池的现场记录见 [2026-11-04 服务器资源接入](../2026-11-04-服务器COS与LiteLLM资源接入.md)。
 
 公司网关联动（macOS / Windows 源码运行）：`.venv-litellm` 与 `config.yaml` 齐备时，macOS 的 `start.command` 与 `npm run dev` 的 `predev` 钩子都经 `scripts/start-litellm.sh`、Windows 的 `start-windows.cmd`（桌面壳）与 `scripts/start-windows.ps1`（dev server）都经 `scripts/start-stack.ps1 -SkipApp` 拉起 LiteLLM（端口 4000，启动参数必须显式 `--host 127.0.0.1`）；依赖锁定在 `requirements-litellm.txt`，组件缺失或 sidecar 失败只禁用公司供应商，不阻塞工作台。Windows 免安装包不走 venv：`start-stack.ps1 -Portable` 用包内 `python-runtime\python.exe scripts\start-litellm-proxy.py --config config.yaml --host 127.0.0.1 --port 4000` 启动，`stack.json` 记录 `litellmRuntime` 与实际解释器路径，`stop-stack.ps1` 按 PID + 路径归属停止。参考图的公网交付走腾讯云 COS（`CREATIVE_STUDIO_COS_*`，见 `lib/cos-media.ts`）。安全约束：本机服务（app 与代理）不得暴露到公网，公网交付只走 COS。两平台停止脚本、启动窗口 Ctrl+C、以及 UI 的关闭按钮（`/api/shutdown` 读取 `storage/run/stack.json` 的受控 `stopScript`）都会把代理一并关闭。状态文件：`storage/run/stack.json`（无 BOM JSON）。注意 `scripts/*.ps1` 必须保存为 **UTF-8 带 BOM**（PS 5.1 按 ANSI 读无 BOM 的中文会解析失败）。
 

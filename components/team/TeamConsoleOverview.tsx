@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Icon, type IconName } from '@/components/ui/Icon';
@@ -62,20 +62,24 @@ export default function TeamConsoleOverview({ role, displayName }: { role: Works
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const reading = useRef(false);
+  const refresh = useCallback(async (liveProbe = false) => {
+    if (reading.current) return;
+    reading.current = true;
     setBusy(true);
     try {
-      setData(await read<Overview>('/api/team/console/overview'));
+      setData(await read<Overview>(liveProbe ? '/api/team/console/overview?refresh=1' : '/api/team/console/overview'));
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '读取运行总览失败');
     } finally {
+      reading.current = false;
       setBusy(false);
     }
   }, []);
 
   useEffect(() => {
-    void Promise.resolve().then(refresh);
+    void Promise.resolve().then(() => refresh());
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
   }, [refresh]);
@@ -92,7 +96,7 @@ export default function TeamConsoleOverview({ role, displayName }: { role: Works
         actions={
           <>
             <TeamProductionControl onStateChange={setPaused} />
-            <ToolbarButton icon="retry" onClick={() => void refresh()} disabled={busy} label="刷新状态">
+            <ToolbarButton icon="retry" onClick={() => void refresh(true)} disabled={busy} label="刷新状态">
               {busy ? '读取中…' : '刷新'}
             </ToolbarButton>
             <Link className="cap" href="/team/tasks"><Icon name="search" size={15} />找任务</Link>

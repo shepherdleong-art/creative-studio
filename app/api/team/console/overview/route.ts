@@ -3,8 +3,7 @@ import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { teamServiceError } from '@/lib/team-service/http-error';
-import { inspectCompanyProviderRuntime } from '@/lib/company-provider-runtime';
-import { dataRoot } from '@/lib/data-root';
+import { readConsoleRuntimeHealth, refreshConsoleRuntimeHealth } from '@/lib/team-service/runtime/console-health';
 import { readConsoleOverview } from '@/lib/team-service/console-overview';
 import { readProductionDefaults } from '@/lib/team-service/console-defaults';
 
@@ -17,22 +16,14 @@ import { readProductionDefaults } from '@/lib/team-service/console-defaults';
  * 名额沿用 `readPoolAdminState`，不另开口径。
  */
 
-async function runtimeHealth(): Promise<{ proxyAvailable: boolean | null; cosConfigured: boolean | null }> {
-  try {
-    const status = await inspectCompanyProviderRuntime({ root: dataRoot() });
-    return { proxyAvailable: status.proxyAvailable === true, cosConfigured: status.cosConfigured === true };
-  } catch {
-    // 读不到就如实说「没读到状态」，不要当成已就绪。
-    return { proxyAvailable: null, cosConfigured: null };
-  }
-}
-
-async function __teamRouteGET(): Promise<Response> {
+async function __teamRouteGET(request: Request): Promise<Response> {
   if (readRuntimeConfig().mode !== 'server') return Response.json({ error: 'not_found' }, { status: 404 });
   try {
     const access = requireAccessContext();
     const viewer = { userId: access.actor.userId, role: access.actor.role };
-    const runtime = await runtimeHealth();
+    const runtime = new URL(request.url).searchParams.get('refresh') === '1'
+      ? await refreshConsoleRuntimeHealth()
+      : readConsoleRuntimeHealth();
     return Response.json(readConsoleOverview(getDb(), viewer, {
       runtime,
       productionDefaults: readProductionDefaults(),

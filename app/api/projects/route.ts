@@ -63,18 +63,19 @@ function bindProjectImage(
 async function __teamRouteGET() {
   try {
     const db = getDb();
+    const access = requireAccessContext();
     // 项目总成本以 usage ledger 为准（覆盖图片/视频/脚本/TTS 的核心模型用量）；
     // ledger 不可用或项目无 ledger 记录时回退旧的 jobs.estimatedCost 图片成本，
     // 消耗统计故障不得拖垮项目列表。
     let usageCostByProject: Map<string, number> | null = null;
     try {
-      if (getUsageSchemaReadiness(db).available && reconcileUsageLedger(db).reason !== 'schema_unavailable') {
+      if (getUsageSchemaReadiness(db).available
+          && (access.kind === 'team' || reconcileUsageLedger(db).reason !== 'schema_unavailable')) {
         usageCostByProject = sumUsageCostByProject(db);
       }
     } catch {
       usageCostByProject = null;
     }
-    const access = requireAccessContext();
     const visibility = access.kind === 'local'
       ? { sql: '', params: [] }
       : {
@@ -120,12 +121,15 @@ async function __teamRouteGET() {
     `).all(...visibility.params) as Array<Record<string, unknown>>).map((project) => {
       const thumbnailPath = typeof project.thumbnailPath === 'string' ? project.thumbnailPath : '';
       const legacyCostMicros = Math.round(Number(project.totalCost || 0) * 1_000_000);
-      const usageCostMicros = usageCostByProject?.get(String(project.id)) ?? 0;
+      const usageCostMicros = usageCostByProject?.get(String(project.id));
+      const totalUsageCostMicros = access.kind === 'local' && (usageCostMicros ?? 0) <= 0
+        ? legacyCostMicros
+        : usageCostMicros ?? legacyCostMicros;
       const rest = { ...project };
       delete rest.thumbnailPath;
       return {
         ...rest,
-        totalUsageCostMicros: usageCostMicros > 0 ? usageCostMicros : legacyCostMicros,
+        totalUsageCostMicros,
         thumbnailImageUrl: toStorageImageUrl(thumbnailPath),
       };
     });

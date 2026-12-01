@@ -16,6 +16,10 @@ import { createFinalEditExecutionLifecycle } from '../../final-edit/lifecycle.ts
 import { createBatchProductionLifecycle } from '../../batch-production/bootstrap.ts';
 import { createScriptStudioExecutionLifecycle } from '../../script-studio/bootstrap.ts';
 import { createFilmCoverGenerationLifecycle } from '../../one-click-film/cover-generation-worker.ts';
+import { recoverInterruptedUsageCalls } from '../../usage-ledger.ts';
+import { hasTeamRestoreHold } from '../maintenance/hold.ts';
+import { startConsoleRuntimeHealth, stopConsoleRuntimeHealth } from './console-health.ts';
+import { startTeamUsageSweep, stopTeamUsageSweep } from './usage-sweep.ts';
 import {
   getTeamRuntimeState,
   initializeTeamRuntimeState,
@@ -74,6 +78,12 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
         },
       });
       await bootstrap.ensureSchemaReady();
+      owner.assertActive();
+      if (!draining && !hasTeamRestoreHold(config.dataRoot)) {
+        // This is the only team entry that can identify abandoned calls. No worker
+        // has recovered or started yet, and the data root is exclusively owned.
+        recoverInterruptedUsageCalls(db, owner.instanceId);
+      }
       await bootstrap.registerRecovery();
       await bootstrap.recover();
       setExecutionModuleRuntime({
@@ -82,6 +92,10 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
         fence: owner.fence,
       });
       await bootstrap.start();
+      if (!draining && getTeamRuntimeState().ready) {
+        startTeamUsageSweep(db);
+        startConsoleRuntimeHealth();
+      }
     } catch (error) {
       clearExecutionModuleRuntime();
       execution?.closeNewWork();
@@ -98,6 +112,7 @@ export async function drainTeamRuntime(timeoutMs: number): Promise<number> {
   if (process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE !== 'server') return 0;
   draining = true;
   setTeamRuntimePhase('draining', { ready: false, maintenance: true });
+  await Promise.all([stopTeamUsageSweep(), stopConsoleRuntimeHealth()]);
   if (starting) await starting.catch(() => getTeamRuntimeState());
   if (!bootstrap) {
     setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
@@ -116,13 +131,16 @@ export async function drainTeamRuntime(timeoutMs: number): Promise<number> {
 
 export function releaseTeamRuntimeOwner(): void {
   draining = true;
+  const server = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server';
+  if (server) {
+    void stopTeamUsageSweep();
+    void stopConsoleRuntimeHealth();
+  }
   clearExecutionModuleRuntime();
   execution?.closeNewWork();
   execution = null;
   setLegacyMediaExecutionRuntime(null);
   owner?.release();
   owner = null;
-  if (process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server') {
-    setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
-  }
+  if (server) setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
 }

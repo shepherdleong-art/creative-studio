@@ -204,7 +204,7 @@ try {
   globalThis.fetch = async () => new Response(malformedTransportBody, { status: 200, headers: { 'content-type': 'application/json' } });
   await assert.rejects(
     tracked({ systemPrompt: 'system', userPrompt: 'malformed HTTP JSON' }),
-    /无效响应 JSON/,
+    { code: 'llm_response_invalid_json' },
   );
   const malformedHttpLedger = db.prepare('SELECT * FROM usage_ledger').get() as Record<string, unknown>;
   assert.equal(typeof malformedHttpLedger?.eventKey, 'string');

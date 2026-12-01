@@ -170,6 +170,48 @@ try {
   }
   console.log('PASS: 管理员可读运行总览；空环境给出全 0 空状态与三件待办');
 
+  // A delayed LiteLLM probe cannot hold the ordinary GET or be duplicated by refresh.
+  const fetchBeforeProbe = globalThis.fetch;
+  let probeCalls = 0;
+  let releaseProbe: (response: Response) => void = () => {};
+  const probeResponse = new Promise<Response>((resolve) => { releaseProbe = resolve; });
+  fs.mkdirSync(path.join(root, 'storage', 'run'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'config.yaml'), 'model_list: []');
+  fs.writeFileSync(path.join(root, 'storage', 'run', 'stack.json'), JSON.stringify({ litellmPid: process.pid }));
+  globalThis.fetch = async (input) => {
+    assert.equal(input, 'http://127.0.0.1:4000/health/liveliness');
+    probeCalls += 1;
+    return probeResponse;
+  };
+  const overviewUrl = 'https://studio.example.test/api/team/console/overview';
+  let manual: Promise<Response> | undefined;
+  let secondManual: Promise<Response> | undefined;
+  let readTimeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    manual = overviewRoute.GET(request(overviewUrl + '?refresh=1', adminCookie));
+    secondManual = overviewRoute.GET(request(overviewUrl + '?refresh=1', adminCookie));
+    const ordinary = await Promise.race([
+      overviewRoute.GET(request(overviewUrl, adminCookie)),
+      new Promise<never>((_, reject) => {
+        readTimeout = setTimeout(() => reject(new Error('普通 GET 等待了健康探针')), 200);
+      }),
+    ]);
+    assert.equal((await ordinary.json()).setup.items[0].state, 'unknown');
+    assert.equal(probeCalls, 1);
+    releaseProbe(new Response(null, { status: 200 }));
+    for (const response of await Promise.all([manual, secondManual])) {
+      assert.equal((await response.json()).setup.items[0].state, 'ok');
+    }
+    const latest = await overviewRoute.GET(request(overviewUrl, adminCookie));
+    assert.equal((await latest.json()).setup.items[0].state, 'ok');
+    assert.equal(probeCalls, 1);
+  } finally {
+    clearTimeout(readTimeout);
+    releaseProbe(new Response(null, { status: 503 }));
+    await Promise.allSettled([manual, secondManual]);
+    globalThis.fetch = fetchBeforeProbe;
+  }
+
   // ---- 造任务：正在跑 / 排队 / 今天完成 / 出错 / 已取消 ----
   db.prepare("INSERT INTO image_assets (id, projectId, role, filename, path) VALUES ('asset-in', 'project-a', 'input', '产品原图.png', 'storage/asset-in.png')").run();
   const insertJob = db.prepare(`INSERT INTO jobs (id, projectId, inputImageId, providerId, model, prompt, status)
