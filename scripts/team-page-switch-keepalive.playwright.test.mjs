@@ -347,7 +347,11 @@ await withLocalService(async ({ origin, ...service }) => {
       await project(page, b);
       assert.equal((await beforeRevoke.arrived).status(), 200);
       await api.json(adminSession, '/api' + projectPath(b), 'DELETE');
+      const deniedExit = page.waitForResponse(response => response.request().resourceType() === 'document'
+        && new URL(response.url()).pathname === '/', { timeout });
       authorizeFlight();
+      assert.equal((await deniedExit).status(), 200, '撤回访问后由新文档重新校验身份和展示主页');
+      await page.waitForLoadState('domcontentloaded');
       await title(page, '切页基准员工');
       await page.waitForURL(origin + '/');
     } finally {

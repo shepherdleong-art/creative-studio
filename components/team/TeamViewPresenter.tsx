@@ -2,7 +2,7 @@
 
 import { Suspense, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import dynamic from 'next/dynamic';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
 import { TeamViewCache, teamProjectPath } from '@/lib/team-view-cache';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
 import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
@@ -121,7 +121,6 @@ export function TeamViewOutlet({ children }: { children: ReactNode }) {
 
 export default function TeamViewPresenter({ children, identity }: { children: ReactNode; identity: TeamViewIdentity | null }) {
   const pathname = usePathname();
-  const router = useRouter();
   const [cache] = useState(() => new TeamViewCache(identity?.scope ?? null));
   const [selection, setSelection] = useState<Selection | undefined>();
   const selectionRef = useRef<Selection | undefined>(undefined);
@@ -259,14 +258,15 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
     const session = cache.generation();
     const navigation = cache.navigationVersion();
     updateSelection(undefined);
-    // Let the denied RSC commit before dispatching a new App Router action.
-    // A later user navigation can supersede this exit.
+    // A newer navigation can supersede this exit. Otherwise restart from a
+    // fresh authorized document, outside the action queue handling the denial.
     window.setTimeout(() => {
       if (cache.generation() === session && cache.navigationVersion() === navigation && cache.isRemoved(projectId)) {
-        router.replace('/');
+        clearSession();
+        window.location.replace('/');
       }
     }, 0);
-  }, [cache, router, updateSelection]);
+  }, [cache, clearSession, updateSelection]);
 
   useLayoutEffect(() => {
     const current = selectionRef.current;
