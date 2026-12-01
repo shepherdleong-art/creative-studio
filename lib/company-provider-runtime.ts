@@ -31,6 +31,8 @@ export interface InspectCompanyProviderRuntimeOptions {
   /** Injected in tests; production only checks PIDs recorded by the controlled launcher. */
   processCheck?: CompanyProviderProcessCheck;
   timeoutMs?: number;
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
 }
 
 type StackState = {
@@ -57,9 +59,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readStackState(stackFile: string): StackState | null {
+function readJsonObject(file: string): Record<string, unknown> | null {
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(stackFile, 'utf8'));
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
     return isRecord(parsed) ? parsed : null;
   } catch {
     return null;
@@ -110,24 +112,65 @@ async function isProxyReady(
   fetchImpl: CompanyProviderFetch,
   timeoutMs: number,
   proxyPort: number,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const controller = new AbortController();
+  const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  if (probeSignal.aborted) return false;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<false>((resolve) => {
+    onAbort = () => resolve(false);
+    probeSignal.addEventListener('abort', onAbort, { once: true });
+  });
   try {
     const healthUrl = proxyPort === 4000
       ? COMPANY_PROVIDER_HEALTH_URL
       : `http://127.0.0.1:${proxyPort}/health/liveliness`;
-    const response = await fetchImpl(healthUrl, {
+    const request = fetchImpl(healthUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
-      signal: controller.signal,
+      redirect: 'error',
+      signal: probeSignal,
+    }).then((response) => {
+      void response.body?.cancel().catch(() => {});
+      return response.status === 200;
     });
-    return response.status === 200;
+    return await Promise.race([request, aborted]);
   } catch {
     return false;
   } finally {
     clearTimeout(timer);
+    probeSignal.removeEventListener('abort', onAbort);
   }
+}
+
+async function inspectInstalledRuntime(
+  serviceRoot: string,
+  deploymentId: string | undefined,
+  fetchImpl: CompanyProviderFetch,
+  timeout: number,
+  signal?: AbortSignal,
+): Promise<CompanyProviderRuntimeStatus> {
+  const deployment = path.isAbsolute(serviceRoot)
+    ? readJsonObject(path.join(serviceRoot, 'resolved-services.json'))
+    : null;
+  if (!deployment || deployment.schemaVersion !== 1 || !deploymentId
+      || deployment.deploymentId !== deploymentId || deployment.serviceRoot !== serviceRoot
+      || !Array.isArray(deployment.services)) {
+    return result('unavailable', '公司供应商部署配置不可用');
+  }
+  if (!deployment.services.some((service: unknown) => isRecord(service) && service.role === 'litellm')) {
+    return result('not_configured', '尚未启用公司供应商');
+  }
+  const port = deployment.liteLLMPort;
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    return result('unavailable', '公司供应商部署配置不可用');
+  }
+  const proxyAvailable = await isProxyReady(fetchImpl, timeout, port, signal);
+  return proxyAvailable
+    ? result('ready', 'LiteLLM 已就绪', { proxyAvailable })
+    : result('unavailable', 'LiteLLM 本机健康检查失败');
 }
 
 /**
@@ -144,7 +187,16 @@ export async function inspectCompanyProviderRuntime({
   fetchImpl = globalThis.fetch.bind(globalThis),
   processCheck = defaultProcessCheck,
   timeoutMs = COMPANY_PROVIDER_HEALTH_TIMEOUT_MS,
+  env = process.env,
+  signal,
 }: InspectCompanyProviderRuntimeOptions): Promise<CompanyProviderRuntimeStatus> {
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 30_000) : COMPANY_PROVIDER_HEALTH_TIMEOUT_MS;
+  const serviceRoot = env.CREATIVE_STUDIO_SERVICE_ROOT?.trim();
+  // WinSW publishes this manifest beside its service definitions, outside the active data root.
+  if (env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server' && serviceRoot) {
+    return inspectInstalledRuntime(serviceRoot, env.CREATIVE_STUDIO_DEPLOYMENT_ID, fetchImpl, timeout, signal);
+  }
+
   const configFile = path.join(root, 'config.yaml');
   const stackFile = path.join(root, 'storage', 'run', 'stack.json');
 
@@ -156,7 +208,7 @@ export async function inspectCompanyProviderRuntime({
     return result('stopped', '公司供应商已配置但当前未启动');
   }
 
-  const stack = readStackState(stackFile);
+  const stack: StackState | null = readJsonObject(stackFile);
   if (!stack) {
     return result('unavailable', '公司供应商运行状态无效，请重新启动工作台');
   }
@@ -164,9 +216,8 @@ export async function inspectCompanyProviderRuntime({
   const startedAt = safeStartedAt(stack.startedAt);
   const proxyPort = safeProxyPort(stack.proxyPort);
   const proxyProcessAvailable = hasLiveProcess(processCheck, safePid(stack.litellmPid));
-  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 30_000) : COMPANY_PROVIDER_HEALTH_TIMEOUT_MS;
   const proxyAvailable = proxyProcessAvailable
-    ? await isProxyReady(fetchImpl, timeout, proxyPort)
+    ? await isProxyReady(fetchImpl, timeout, proxyPort, signal)
     : false;
 
   if (!proxyAvailable) {

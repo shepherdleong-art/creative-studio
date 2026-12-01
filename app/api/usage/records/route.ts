@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 
 import { getDb } from '@/lib/db';
 import { reconcileUsageLedger } from '@/lib/usage-ledger';
+import { runTeamUsageSweep } from '@/lib/team-service/runtime/usage-sweep';
 import {
   isCoreUsageCategory,
   isCoreUsageModelKey,
@@ -70,7 +71,8 @@ async function __teamRouteGET(request: Request) {
     );
   }
 
-  const reconciliation = reconcileUsageLedger(db);
+  const access = requireAccessContext();
+  const reconciliation = access.kind === 'team' ? await runTeamUsageSweep(db) : reconcileUsageLedger(db);
   if (reconciliation.reason === 'schema_unavailable') {
     return NextResponse.json(
       { error: 'usage_unavailable', message: '消耗统计暂不可用，其他工作台功能不受影响。' },
@@ -78,7 +80,6 @@ async function __teamRouteGET(request: Request) {
     );
   }
   try {
-    const access = requireAccessContext();
     return NextResponse.json(listUsageRecords(db, {
       ...query,
       actorUserId: access.kind === 'team' && access.actor.role !== 'admin' ? access.actor.userId : undefined,

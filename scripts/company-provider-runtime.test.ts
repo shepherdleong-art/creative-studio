@@ -261,3 +261,96 @@ test('cosConfigured 反映 CREATIVE_STUDIO_COS_* 是否配置，不影响 ready 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('WinSW uses the installed loopback port and explicit enablement without source launcher files', async (t) => {
+  const root = makeRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = {
+    CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
+    CREATIVE_STUDIO_SERVICE_ROOT: path.join(root, 'deployment', 'service'),
+    CREATIVE_STUDIO_DEPLOYMENT_ID: 'winsw-test',
+  };
+  const serviceRoot = env.CREATIVE_STUDIO_SERVICE_ROOT;
+  const configuration = { schemaVersion: 1, serviceRoot, deploymentId: 'winsw-test', liteLLMPort: 4319 };
+  fs.mkdirSync(serviceRoot, { recursive: true });
+  function writeDeployment(enabled: boolean) {
+    fs.writeFileSync(path.join(serviceRoot, 'resolved-services.json'), JSON.stringify({
+      ...configuration,
+      services: [{ role: 'app' }, ...(enabled ? [{ role: 'litellm' }] : [])],
+    }));
+  }
+  writeDeployment(true);
+  const requested: Array<{ url: string; redirect?: RequestRedirect }> = [];
+  let healthy = true;
+  const options = {
+    root,
+    env,
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      requested.push({ url, redirect: init?.redirect });
+      return new Response(null, { status: healthy ? 200 : 503 });
+    },
+  };
+
+  assert.equal((await inspectCompanyProviderRuntime(options)).status, 'ready');
+  healthy = false;
+  assert.equal((await inspectCompanyProviderRuntime(options)).status, 'unavailable');
+  writeDeployment(false);
+  assert.equal((await inspectCompanyProviderRuntime(options)).status, 'not_configured');
+  assert.deepEqual(requested, [
+    { url: 'http://127.0.0.1:4319/health/liveliness', redirect: 'error' },
+    { url: 'http://127.0.0.1:4319/health/liveliness', redirect: 'error' },
+  ]);
+});
+
+test('console health publishes shared snapshots every 15 seconds and aborts on shutdown', async (t) => {
+  const root = makeRoot();
+  const previousFetch = globalThis.fetch;
+  const previousEnv = { ...process.env };
+  process.env.CREATIVE_STUDIO_DATA_ROOT = root;
+  process.env.CREATIVE_STUDIO_DEPLOYMENT_ID = 'console-health-test';
+  delete process.env.CREATIVE_STUDIO_SERVICE_ROOT;
+  writeConfiguredRoot(root, { litellmPid: process.pid });
+  const health = await import('../lib/team-service/runtime/console-health.ts');
+  const duplicateModule = await import(new URL('../lib/team-service/runtime/console-health.ts?duplicate', import.meta.url).href) as typeof health;
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.after(async () => {
+    await health.stopConsoleRuntimeHealth();
+    globalThis.fetch = previousFetch;
+    process.env = previousEnv;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  let calls = 0;
+  let lastSignal: AbortSignal | undefined;
+  globalThis.fetch = async (_input, init) => {
+    calls += 1;
+    if (calls < 3) return new Response(null, { status: calls === 1 ? 200 : 503 });
+    lastSignal = init?.signal ?? undefined;
+    return new Promise<Response>(() => {});
+  };
+
+  assert.equal(duplicateModule.readConsoleRuntimeHealth().proxyAvailable, null);
+  health.startConsoleRuntimeHealth();
+  assert.equal((await duplicateModule.refreshConsoleRuntimeHealth()).proxyAvailable, true);
+  assert.equal(calls, 1);
+  assert.equal(duplicateModule.readConsoleRuntimeHealth().proxyAvailable, true);
+
+  t.mock.timers.tick(14_999);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  assert.equal((await health.refreshConsoleRuntimeHealth()).proxyAvailable, false);
+
+  t.mock.timers.tick(15_000);
+  await Promise.resolve();
+  assert.equal(calls, 3);
+  assert.ok(lastSignal);
+  await duplicateModule.stopConsoleRuntimeHealth();
+  assert.equal(lastSignal.aborted, true, '停机应取消，即便运输模拟器没有响应 AbortSignal');
+  assert.equal(health.readConsoleRuntimeHealth().proxyAvailable, false);
+  t.mock.timers.tick(30_000);
+  await health.refreshConsoleRuntimeHealth();
+  assert.equal(calls, 3);
+});
