@@ -116,6 +116,9 @@ async function sample(page, template, woff2) {
   const origin = `http://127.0.0.1:${server.address().port}`;
   await page.goto(`${origin}/?template=${encodeURIComponent(template)}${woff2 ? '&woff2=1' : ''}`);
   await page.waitForFunction(() => Boolean(window.__timelines?.overlay));
+  // packagingPreviewHtml injects a delayed autoplay for standalone previews;
+  // let it fire before pausing so cover-note transforms cannot keep moving.
+  await page.waitForTimeout(150);
   await page.evaluate(async () => {
     await document.fonts.ready;
     window.__timelines.overlay.pause();

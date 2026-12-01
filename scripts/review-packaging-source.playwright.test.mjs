@@ -17,6 +17,7 @@ import { packagingPreviewHtml } from '../lib/media-core/packaging-preview.ts';
 import sharp from 'sharp';
 
 const root = process.cwd();
+const layoutRequestsOnly = process.argv.includes('--layout-requests-only');
 const modules = new Map();
 const styles = [];
 function bundle(filename) {
@@ -90,14 +91,22 @@ const group={id:'group',narrationDurationUs:6000000,script:{narrationConfig:{gai
 const variant={id:'v',outputPreset:new URLSearchParams(location.search).get('ratio')||'3x4',cover:{sourceUrl:''},timeline:{clips:[{id:'one',videoJobId:'single',sourceInFrame:0,sourceOutFrame:144,timelineInFrame:0,timelineOutFrame:144,playbackRate:1}],bodyFrames:144},bgm:{trackId:null,gainDb:0,fadeInSec:0,fadeOutSec:0}};
 function Single(){const [t,setT]=React.useState(1.2);return React.createElement('div',{style:{height:650,width:800,display:'flex',flexDirection:'column'}},React.createElement(Preview,{group,variant,assets:[{videoJobId:'single',previewUrl:'/source.mp4',durationUs:8000000}],selectedAsset:null,playheadSec:t,textTarget:null,onPlayheadChange:setT,onTextPositionChange:()=>{}}));}
 function SingleEditor(){
- const [current,setCurrent]=React.useState(()=>({...group,revision:0,bgmTracks:[],packaging:{enabled:new URLSearchParams(location.search).has('packaged'),template:'overlay-journal',varsOverrides:{},pointCues:[]},
+ const layoutRequestTest=new URLSearchParams(location.search).has('layout-requests');
+ const layoutInputHash='a'.repeat(64);
+ const [current,setCurrent]=React.useState(()=>{
+  const basePackaging={enabled:new URLSearchParams(location.search).has('packaged'),template:'overlay-journal',varsOverrides:{},pointCues:[]};
+  const packaging=layoutRequestTest?{...basePackaging,enabled:true,layoutRuntimeBundleVersion:2,layoutResolution:{schemaVersion:1,status:'resolved',inputHash:layoutInputHash,runtimeBundleVersion:2,geometryManifestHash:'b'.repeat(64),outputWidth:1080,outputHeight:1440,elements:{},validation:{frameCount:1,digest:'fixture'}}}:basePackaging;
+  const selectedVariant={...variant,indexNum:1,revision:0,issues:[],...(layoutRequestTest?{layoutInputHash}:{}),timeline:{...variant.timeline,clips:[
+    {...variant.timeline.clips[0],id:'first',sourceOutFrame:48,timelineOutFrame:48,framing:{scale:1,offsetX:0,offsetY:0}},
+    {...variant.timeline.clips[0],id:'second',sourceInFrame:24,sourceOutFrame:96,timelineInFrame:48,timelineOutFrame:96,playbackRate:1.5,framing:{scale:1,offsetX:0,offsetY:0}},
+  ]}};
+  return {...group,revision:0,bgmTracks:[],packaging,
    textStyles:Object.fromEntries(['3x4','9x16','16x9'].map(ratio=>[ratio,Object.fromEntries(['coverPrimary','coverSecondary','subtitle'].map(kind=>[kind,load(${textStyleId}).defaultTextStyle(kind,1080)]))])),
    assets:[{assetKey:'single',videoJobId:'single',filename:'source.mp4',previewUrl:'/source.mp4',durationUs:8000000}],
-   variants:[{...variant,indexNum:1,revision:0,issues:[],timeline:{...variant.timeline,clips:[
-     {...variant.timeline.clips[0],id:'first',sourceOutFrame:48,timelineOutFrame:48,framing:{scale:1,offsetX:0,offsetY:0}},
-     {...variant.timeline.clips[0],id:'second',sourceInFrame:24,sourceOutFrame:96,timelineInFrame:48,timelineOutFrame:96,playbackRate:1.5,framing:{scale:1,offsetX:0,offsetY:0}},
-   ]}}]}));
+   variants:[selectedVariant]};
+ });
  window.singleGroup=current;
+ window.setSingleGroup=setCurrent;
  return React.createElement('div',{'data-layout':'preview',style:{display:'grid',gridTemplateColumns:'220px 6px minmax(0,1fr) 6px 270px',height:900}},React.createElement(load(${previewStepId}).PreviewStep,{group:current,active:true,onGroupChange:setCurrent,onExport:()=>{},onRepCollapse:()=>{},onRgtCollapse:()=>{},onResizeStart:()=>()=>{}}));
 }
 function SingleTimeline(){const props={variant,cues:[],assets:[],selectedClipId:'',selectedCueId:'',playheadSec:0,disabled:false,narrationPlaybackRate:1,narrationDurationSec:6,pointCues:[],coverSec:20/24,selectedPointId:'',packagingEnabled:true,packagingTemplate:'overlay-poster',activeCueText:''};for(const name of ['onSeek','onSelectClip','onSelectCue','onVariantCommand','onGroupCommand','onTrimClip','onEditCueText','onNarrationPlaybackRatePreview','onNarrationPlaybackRateCommit','onSelectPoint','onPointsChange'])props[name]=()=>{};return React.createElement(Mixcut,props);}
@@ -110,6 +119,7 @@ load(${domId}).createRoot(document.getElementById('root')).render(React.createEl
 const globalCss=(await postcss([tailwind()]).process(fs.readFileSync(path.join(root,'app/globals.css'),'utf8'),{from:path.join(root,'app/globals.css')})).css;
 const css = `${globalCss}*{box-sizing:border-box}body{margin:0}button,input{font:inherit}video{max-height:100%;max-width:100%}.h-full{height:100%}.w-full{width:100%}.min-h-0{min-height:0}.flex{display:flex}.flex-col{flex-direction:column}.flex-1{flex:1}.shrink-0{flex-shrink:0}.object-contain{object-fit:contain}.previewColumn{flex:1}${styles.join('\n')}`;
 const draftRequests=[];
+const layoutRequests=[];
 const server=http.createServer(async(req,res)=>{
  if(req.url.includes('/packaging-preview')&&req.method==='GET'){
    const config={enabled:true,template:'overlay-journal',varsOverrides:{},pointCues:[]};
@@ -121,6 +131,11 @@ const server=http.createServer(async(req,res)=>{
    return;
  }
  if(req.url.startsWith('/api/packaging/system-fonts')){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({fonts:[]}));return;}
+  if(req.url.includes('/packaging-layout')&&req.method==='POST'){
+    let body='';for await(const chunk of req)body+=chunk;
+    layoutRequests.push(JSON.parse(body));
+    res.setHeader('Content-Type','application/json');res.end(JSON.stringify({status:'resolved'}));return;
+  }
  if(req.url.includes('/packaging-preview')&&req.method==='POST'){
    let body='';for await(const chunk of req)body+=chunk;
    const draft=JSON.parse(body);draftRequests.push(draft);
@@ -165,7 +180,7 @@ try{
    },target);
    assert.equal(await video.evaluate(v=>v.paused),true,'拖动入点时暂停播放');
  };
- if(!process.argv.includes('--shortcuts-only')&&!process.argv.includes('--cover-only')){
+  if(!process.argv.includes('--shortcuts-only')&&!process.argv.includes('--cover-only')&&!layoutRequestsOnly){
  const evidence=path.join(root,'outputs/04-测试与验收/2026-11-09-preview-fixes');
  fs.mkdirSync(evidence,{recursive:true});
  for(const theme of ['light','dark'])for(const [width,height] of [[1536,864],[1024,720]])for(const [ratio,expected] of [['3x4',.75],['9x16',9/16],['16x9',16/9]]){
@@ -410,7 +425,30 @@ try{
    await dialog.getByRole('button',{name:'取消',exact:true}).click();
    assert.equal(await dialog.count(),0,'不可编辑的成片仍可正常关闭抽屉');
  }
- for(const mode of process.argv.includes('--cover-only')?[]:['tracks','batch']){
+  if(layoutRequestsOnly){
+    await page.goto(origin+'/?mode=single-editor&layout-requests');
+    await page.waitForFunction(()=>window.setSingleGroup&&window.singleGroup);
+    await page.waitForTimeout(500);
+    assert.equal(layoutRequests.length,0,'resolved layout with matching input hash must not POST');
+    const assertNoNewRequests=async(label)=>{const before=layoutRequests.length;await page.waitForTimeout(350);assert.equal(layoutRequests.length,before,label);};
+    const waitForLayoutRequests=async(expected)=>{const deadline=Date.now()+3000;while(layoutRequests.length<expected&&Date.now()<deadline)await page.waitForTimeout(40);assert.equal(layoutRequests.length,expected);};
+
+    await page.evaluate(()=>{const g=window.singleGroup;window.setSingleGroup({...g,revision:g.revision+1,script:{...g.script,editedNarrationText:g.script.editedNarrationText+'（仅脚本）'}});});
+    await assertNoNewRequests('script-only edit with unchanged hash must not POST');
+    assert.equal(await page.evaluate(()=>window.singleGroup.packaging.layoutResolution.status),'resolved','script-only edit must not corrupt resolved status');
+
+    await page.evaluate(()=>{const g=window.singleGroup;window.setSingleGroup({...g,revision:g.revision+1,variants:g.variants.map(v=>({...v,revision:v.revision+1,cover:{...v.cover,framing:{scale:1.15,offsetX:.1,offsetY:0}}}))});});
+    await assertNoNewRequests('framing-only cover editor edit with unchanged hash must not POST');
+    assert.equal(await page.evaluate(()=>window.singleGroup.packaging.layoutResolution.status),'resolved','framing-only edit must not corrupt resolved status');
+
+    for(const [index,label] of ['primary title','secondary title','cue text','playback input','cover editor title'].entries()){
+      await page.evaluate(({index})=>{const g=window.singleGroup;const hash=String.fromCharCode(99+index).repeat(64);window.setSingleGroup({...g,revision:g.revision+1,coverTitle:{...g.coverTitle,primary:{...g.coverTitle.primary,text:(index===0||index===4)?`主标题${index}`:g.coverTitle.primary.text},secondary:{...g.coverTitle.secondary,text:index===1?`副标题${index}`:g.coverTitle.secondary.text}},subtitleCues:g.subtitleCues.map((cue,cueIndex)=>cueIndex===0&&index===2?{...cue,text:`字幕${index}`}:cue),script:{...g.script,narrationConfig:{...g.script.narrationConfig,playbackRate:index===3?1.2:g.script.narrationConfig.playbackRate}},variants:g.variants.map(v=>({...v,revision:v.revision+1,layoutInputHash:hash}))});},{index});
+      await waitForLayoutRequests(index+1);
+      assert.equal(await page.evaluate(()=>window.singleGroup.packaging.layoutResolution.status),'resolved',`${label} must leave status resolved until explicit resolution update`);
+    }
+    console.log('PASS: PreviewStep layout POST counts honor canonical hash changes and unchanged script/framing edits');
+  }
+  for(const mode of (process.argv.includes('--cover-only')||layoutRequestsOnly)?[]:['tracks','batch']){
    await page.goto(origin+'/?mode='+mode);
    const trigger=page.getByRole('button',{name:'快捷键说明',exact:true});
    await trigger.click();
@@ -430,7 +468,7 @@ try{
    assert.ok(await trigger.evaluate(el=>el===document.activeElement),'关闭后焦点回到入口');
    await trigger.click();await page.mouse.click(8,8);assert.equal(await dialog.count(),0,'点击遮罩关闭');
  }
- assert.deepEqual(errors,[]);console.log(process.argv.includes('--cover-only')?'Merged cover: both entries, real template text/layout editing, framing drag, source/time, cancel, combined save and failed-save draft recovery passed':process.argv.includes('--shortcuts-only')?'Shared shortcuts dialog: single/batch, light/dark, modal focus, Escape and backdrop dismissal passed':'packaging track gestures, full source playback, shared fixed-duration trim, preview/frame shortcuts, saved range, responsive fullscreen and shared shortcuts dialog passed');
+  assert.deepEqual(errors,[]);console.log(layoutRequestsOnly?'PreviewStep layout request counts: unchanged script/framing skip, changed hash inputs revalidate':process.argv.includes('--cover-only')?'Merged cover: both entries, real template text/layout editing, framing drag, source/time, cancel, combined save and failed-save draft recovery passed':process.argv.includes('--shortcuts-only')?'Shared shortcuts dialog: single/batch, light/dark, modal focus, Escape and backdrop dismissal passed':'packaging track gestures, full source playback, shared fixed-duration trim, preview/frame shortcuts, saved range, responsive fullscreen and shared shortcuts dialog passed');
 }catch(error){console.error(error);throw error;}finally{await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));fs.rmSync(tmp,{recursive:true,force:true});}
 
 function viewPointCues(){return [{id:'p_one',text:'实木稳固',startSec:1.833333,endSec:3.833333}];}

@@ -146,7 +146,7 @@ try {
   }).view as typeof versioned;
   assert.equal(stale.packaging.pointCuesLayoutVersion, 2, '普通保存不得丢掉卖点布局版本');
   assert.equal(stale.packaging.layoutRuntimeBundleVersion, 2, '普通保存不得丢掉整片运行时版本');
-  assert.equal(stale.packaging.layoutResolution?.status, 'stale', '几何变化后旧 Resolution 必须失效');
+  assert.equal(stale.packaging.layoutResolution?.status, 'resolved', '普通保存只能保留派生 Resolution，等待 hash 判定是否失效');
   const backgroundResolution = { ...resolution, inputHash: 'c'.repeat(64) };
   db.prepare('UPDATE final_edit_groups SET packagingJson=? WHERE id=?').run(
     JSON.stringify({ ...stale.packaging, layoutResolution: backgroundResolution }), stale.id,
@@ -187,6 +187,7 @@ try {
   assert.deepEqual(clearedPoints.pointCues, [], '清空卖点需要保留显式空数组');
   assert.equal(clearedPoints.pointCuesEdited, true);
 
+  db.prepare("UPDATE projects SET sellingPointsJson='[]' WHERE id='p1'").run();
   const hashBase = workspace.load(group.id);
   const hashEnabled = workspace.apply({
     scope: 'group', groupId: hashBase.id, expectedRevision: hashBase.revision,
@@ -213,12 +214,53 @@ try {
     false,
   );
 
+  const framingBase = workspace.load(stableLayout.id);
+  const framingVariant = framingBase.variants[0];
+  const framingEdited = workspace.apply({
+    scope: 'group', groupId: framingBase.id, expectedRevision: framingBase.revision,
+    type: 'apply_cover_editor', variantId: framingVariant.id, expectedVariantRevision: framingVariant.revision,
+    draft: {
+      sourceKey: framingVariant.cover.sourceKey ?? 'module4:v1',
+      frameTimeUs: framingVariant.cover.frameTimeUs,
+      framing: { ...framingVariant.cover.framing, scale: framingVariant.cover.framing.scale === 1 ? 1.2 : 1 },
+      coverTitleEnabled: framingBase.coverTitle.enabled,
+      primary: { text: framingBase.coverTitle.primary.text, style: framingBase.textStyles['3x4'].coverPrimary },
+      secondary: { text: framingBase.coverTitle.secondary.text, style: framingBase.textStyles['3x4'].coverSecondary },
+    },
+  }).view as typeof framingBase;
+  assert.equal(framingEdited.variants[0].layoutInputHash, framingBase.variants[0].layoutInputHash,
+    'framing-only cover editor edits must not change the layout input hash');
+  assert.equal(framingEdited.packaging.layoutResolution?.status, 'resolved');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(framingEdited.packaging, { width: 1080, height: 1440 }, framingEdited.variants[0].layoutInputHash!),
+    false,
+  );
+
+  db.prepare("UPDATE final_edit_groups SET status='editing' WHERE id=?").run(framingEdited.id);
+  const scriptEdited = workspace.apply({
+    scope: 'group', groupId: framingEdited.id, expectedRevision: framingEdited.revision,
+    type: 'set_mixcut_script_state',
+    editedNarrationText: framingEdited.script.editedNarrationText,
+    selectedMaterialKeys: framingEdited.script.selectedMaterialKeys,
+    providerId: framingEdited.script.narrationConfig.providerId,
+    voice: framingEdited.script.narrationConfig.voice,
+    speed: framingEdited.script.narrationConfig.speed,
+  }).view as typeof framingEdited;
+  assert.equal(scriptEdited.variants[0].layoutInputHash, framingEdited.variants[0].layoutInputHash,
+    'script-only edits with unchanged layout inputs must preserve the layout hash');
+  assert.equal(scriptEdited.packaging.layoutResolution?.status, 'resolved', 'script-only edits must not corrupt resolved status');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(scriptEdited.packaging, { width: 1080, height: 1440 }, scriptEdited.variants[0].layoutInputHash!),
+    false,
+  );
+
   const coverEdited = workspace.apply({
-    scope: 'group', groupId: stableLayout.id, expectedRevision: stableLayout.revision,
+    scope: 'group', groupId: scriptEdited.id, expectedRevision: scriptEdited.revision,
     type: 'set_cover_title_part_text', part: 'primary', text: '新的封面主标题',
-  }).view as typeof stableLayout;
-  assert.notEqual(coverEdited.variants[0].layoutInputHash, currentHash, 'cover title edits must change the layout input hash');
-  assert.equal(coverEdited.packaging.layoutResolution?.status, 'stale', 'cover title edits must invalidate resolved geometry');
+  }).view as typeof scriptEdited;
+  assert.notEqual(coverEdited.variants[0].layoutInputHash, scriptEdited.variants[0].layoutInputHash,
+    'primary title edits must change the layout input hash');
+  assert.equal(coverEdited.packaging.layoutResolution?.status, 'resolved');
   assert.equal(
     packagingLayoutNeedsRevalidation(coverEdited.packaging, { width: 1080, height: 1440 }, coverEdited.variants[0].layoutInputHash!),
     true,
@@ -229,21 +271,58 @@ try {
     type: 'set_cover_title_part_text', part: 'secondary', text: '新的封面副标题',
   }).view as typeof coverEdited;
   assert.notEqual(subtitleEdited.variants[0].layoutInputHash, coverEdited.variants[0].layoutInputHash,
-    'subtitle edits must change the layout input hash');
-  assert.equal(subtitleEdited.packaging.layoutResolution?.status, 'stale', 'subtitle edits must invalidate resolved geometry');
+    'secondary title edits must change the layout input hash');
+  assert.equal(subtitleEdited.packaging.layoutResolution?.status, 'resolved');
   assert.equal(
     packagingLayoutNeedsRevalidation(subtitleEdited.packaging, { width: 1080, height: 1440 }, subtitleEdited.variants[0].layoutInputHash!),
     true,
   );
+
   const cue = subtitleEdited.subtitleCues[0];
   assert.ok(cue, 'fixture must have a subtitle cue');
   const cueEdited = workspace.apply({
     scope: 'group', groupId: subtitleEdited.id, expectedRevision: subtitleEdited.revision,
     type: 'set_subtitle_cue_text', cueId: cue.id, text: '新的字幕内容',
   }).view as typeof subtitleEdited;
-  assert.equal(cueEdited.packaging.layoutResolution?.status, 'stale', 'subtitle cue edits must invalidate resolved geometry');
+  assert.notEqual(cueEdited.variants[0].layoutInputHash, subtitleEdited.variants[0].layoutInputHash,
+    'cue text used by packaging vars must change the layout input hash');
+  assert.equal(cueEdited.packaging.layoutResolution?.status, 'resolved');
   assert.equal(
     packagingLayoutNeedsRevalidation(cueEdited.packaging, { width: 1080, height: 1440 }, cueEdited.variants[0].layoutInputHash!),
+    true,
+  );
+
+  const playbackEdited = workspace.apply({
+    scope: 'group', groupId: cueEdited.id, expectedRevision: cueEdited.revision,
+    type: 'set_narration_playback_rate', playbackRate: 1.2,
+  }).view as typeof cueEdited;
+  assert.notEqual(playbackEdited.variants[0].layoutInputHash, cueEdited.variants[0].layoutInputHash,
+    'playback changes that alter total duration must change the layout input hash');
+  assert.equal(playbackEdited.packaging.layoutResolution?.status, 'resolved');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(playbackEdited.packaging, { width: 1080, height: 1440 }, playbackEdited.variants[0].layoutInputHash!),
+    true,
+  );
+
+  db.prepare("UPDATE final_edit_groups SET status='ready' WHERE id=?").run(playbackEdited.id);
+  const titleVariant = playbackEdited.variants[0];
+  const titleCoverEdited = workspace.apply({
+    scope: 'group', groupId: playbackEdited.id, expectedRevision: playbackEdited.revision,
+    type: 'apply_cover_editor', variantId: titleVariant.id, expectedVariantRevision: titleVariant.revision,
+    draft: {
+      sourceKey: titleVariant.cover.sourceKey ?? 'module4:v1',
+      frameTimeUs: titleVariant.cover.frameTimeUs,
+      framing: titleVariant.cover.framing,
+      coverTitleEnabled: playbackEdited.coverTitle.enabled,
+      primary: { text: '封面编辑器中的新主标题', style: playbackEdited.textStyles['3x4'].coverPrimary },
+      secondary: { text: playbackEdited.coverTitle.secondary.text, style: playbackEdited.textStyles['3x4'].coverSecondary },
+    },
+  }).view as typeof playbackEdited;
+  assert.notEqual(titleCoverEdited.variants[0].layoutInputHash, playbackEdited.variants[0].layoutInputHash,
+    'changed-hash cover editor title edits must still revalidate');
+  assert.equal(titleCoverEdited.packaging.layoutResolution?.status, 'resolved');
+  assert.equal(
+    packagingLayoutNeedsRevalidation(titleCoverEdited.packaging, { width: 1080, height: 1440 }, titleCoverEdited.variants[0].layoutInputHash!),
     true,
   );
   console.log('贴纸 workspace 测试通过：持久化、清空、独立历史恢复和正文边界。');

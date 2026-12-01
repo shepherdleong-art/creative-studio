@@ -2339,14 +2339,10 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const issues = parseJson<FinalEditIssue[]>(String(variantRow.issuesJson), []).filter((issue) => issue.code !== 'cover_missing');
       const groupRevision = Number(row.revision) + 1;
       const variantRevision = Number(variantRow.revision) + 1;
-      const coverEditorPackaging = parsePackagingConfig(row.packagingJson);
-      const nextCoverEditorPackaging = coverEditorPackaging.layoutResolution?.status === 'resolved'
-        ? { ...coverEditorPackaging, layoutResolution: { ...coverEditorPackaging.layoutResolution, status: 'stale' as const } }
-        : coverEditorPackaging;
       db.transaction(() => {
         db.prepare(`INSERT INTO final_edit_revisions (scopeKind, scopeId, revision, stateJson, commandJson, createdAt) VALUES ('group', ?, ?, ?, ?, ?)`).run(command.groupId, groupRevision, JSON.stringify({ coverTitle, textStyles }), JSON.stringify(command), now());
         db.prepare(`INSERT INTO final_edit_revisions (scopeKind, scopeId, revision, stateJson, commandJson, createdAt) VALUES ('variant', ?, ?, ?, ?, ?)`).run(command.variantId, variantRevision, JSON.stringify({ timeline, bgm, cover, issues }), JSON.stringify(command), now());
-        db.prepare(`UPDATE final_edit_groups SET coverTitleJson=?, textStylesJson=?, packagingJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(coverTitle), JSON.stringify(textStyles), JSON.stringify(nextCoverEditorPackaging), groupRevision, now(), command.groupId);
+        db.prepare(`UPDATE final_edit_groups SET coverTitleJson=?, textStylesJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(coverTitle), JSON.stringify(textStyles), groupRevision, now(), command.groupId);
         db.prepare(`UPDATE final_edit_variants SET coverJson=?, issuesJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(cover), JSON.stringify(issues), variantRevision, now(), command.variantId);
         const ownership = { projectId: String(row.projectId), shotSetId: String(row.shotSetId), groupId: command.groupId };
         db.prepare(`DELETE FROM final_edit_usage WHERE scopeKind='draft' AND variantId=?`).run(command.variantId);
@@ -2559,8 +2555,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         ?? (command.config.forceReextract === true ? 2 : packagingConfig.pointCuesLayoutVersion);
       const layoutRuntimeBundleVersion = command.config.layoutRuntimeBundleVersion
         ?? resolveLayoutRuntimeBundleVersion({ previous: packagingConfig.layoutRuntimeBundleVersion, pointCuesLayoutVersion, stickers });
-      const layoutResolution = command.config.layoutResolution
-        ?? (packagingConfig.layoutResolution ? { ...packagingConfig.layoutResolution, status: 'stale' as const } : undefined);
+      const layoutResolution = command.config.layoutResolution ?? packagingConfig.layoutResolution;
       packagingConfig = {
         enabled: command.config.enabled === true,
         template,
@@ -2581,18 +2576,6 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         ...fontSlot('pointFont'),
       };
     }
-    const layoutInputCommand = new Set<FinalEditCommand['type']>([
-      'set_subtitle_cue_text', 'move_subtitle_cue', 'trim_subtitle_cue', 'insert_subtitle_cue',
-      'restore_subtitle_revision', 'restore_automatic_subtitles', 'normalize_automatic_subtitles',
-      'split_subtitle_cue', 'delete_subtitle_cue', 'set_cover_title_part_text',
-      'set_narration_playback_rate', 'set_mixcut_script_state',
-    ]).has(command.type);
-    if (layoutInputCommand && packagingConfig.layoutResolution?.status === 'resolved') {
-      packagingConfig = {
-        ...packagingConfig,
-        layoutResolution: { ...packagingConfig.layoutResolution, status: 'stale' },
-      };
-    }
     const layoutResolutionOnly = command.type === 'set_packaging_config' && command.config.layoutResolutionOnly === true;
     if (layoutResolutionOnly && (!packagingConfig.layoutResolution || !isDeepStrictEqual(
       { ...parsePackagingConfig(previousPackagingConfig), layoutResolution: undefined },
@@ -2603,13 +2586,13 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       if (!layoutResolutionOnly) db.prepare(`INSERT INTO final_edit_revisions (scopeKind, scopeId, revision, stateJson, commandJson, createdAt) VALUES ('group', ?, ?, ?, '{"type":"before_edit"}', ?) ON CONFLICT(scopeKind, scopeId, revision) DO UPDATE SET stateJson=json_set(final_edit_revisions.stateJson, '$.cues', COALESCE(json_extract(final_edit_revisions.stateJson, '$.cues'), json_extract(excluded.stateJson, '$.cues')), '$.packaging', COALESCE(json_extract(final_edit_revisions.stateJson, '$.packaging'), json_extract(excluded.stateJson, '$.packaging')))`).run(command.groupId, Number(row.revision), JSON.stringify({ cues: parseJson(String(row.subtitleStateJson), []), packaging: previousPackagingConfig }), now());
       if (!layoutResolutionOnly) db.prepare(`INSERT INTO final_edit_revisions (scopeKind, scopeId, revision, stateJson, commandJson, createdAt) VALUES ('group', ?, ?, ?, ?, ?)`).run(command.groupId, revision, JSON.stringify({ cues, coverTitle, textStyles, scriptSnapshot: mixcutScriptSnapshot, narrationConfig, selectedMaterialKeys, packaging: packagingConfig }), JSON.stringify(command), now());
       if (command.type === 'set_mixcut_script_state') {
-        db.prepare(`UPDATE final_edit_groups SET scriptDraftId=?, analysisProviderId=?, subtitleStateJson=?, coverTitleJson=?, textStylesJson=?, scriptSnapshotJson=?, editedNarrationText=?, scriptSyncState=?, sourceScriptUpdatedAt=?, narrationConfigJson=?, selectedMaterialKeysJson=?, packagingJson=?, revision=?, updatedAt=? WHERE id=?`).run(mixcutScriptSnapshot.sourceDraftId || '', analysisProviderId, JSON.stringify(cues), JSON.stringify(coverTitle), JSON.stringify(textStyles), JSON.stringify(mixcutScriptSnapshot), mixcutScriptSnapshot.editedNarrationText, mixcutScriptSnapshot.scriptSyncState, mixcutScriptSnapshot.sourceScriptUpdatedAt, JSON.stringify(narrationConfig), JSON.stringify(selectedMaterialKeys), JSON.stringify(packagingConfig), revision, now(), command.groupId);
+        db.prepare(`UPDATE final_edit_groups SET scriptDraftId=?, analysisProviderId=?, subtitleStateJson=?, coverTitleJson=?, textStylesJson=?, scriptSnapshotJson=?, editedNarrationText=?, scriptSyncState=?, sourceScriptUpdatedAt=?, narrationConfigJson=?, selectedMaterialKeysJson=?, revision=?, updatedAt=? WHERE id=?`).run(mixcutScriptSnapshot.sourceDraftId || '', analysisProviderId, JSON.stringify(cues), JSON.stringify(coverTitle), JSON.stringify(textStyles), JSON.stringify(mixcutScriptSnapshot), mixcutScriptSnapshot.editedNarrationText, mixcutScriptSnapshot.scriptSyncState, mixcutScriptSnapshot.sourceScriptUpdatedAt, JSON.stringify(narrationConfig), JSON.stringify(selectedMaterialKeys), revision, now(), command.groupId);
       } else if (command.type === 'set_narration_playback_rate' || command.type === 'set_narration_gain') {
-        db.prepare(`UPDATE final_edit_groups SET narrationConfigJson=?, packagingJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(narrationConfig), JSON.stringify(packagingConfig), revision, now(), command.groupId);
+        db.prepare(`UPDATE final_edit_groups SET narrationConfigJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(narrationConfig), revision, now(), command.groupId);
       } else if (command.type === 'set_packaging_config' || command.type === 'restore_packaging_revision') {
         db.prepare(`UPDATE final_edit_groups SET packagingJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(packagingConfig), revision, now(), command.groupId);
       } else {
-        db.prepare(`UPDATE final_edit_groups SET subtitleStateJson=?, coverTitleJson=?, textStylesJson=?, packagingJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(cues), JSON.stringify(coverTitle), JSON.stringify(textStyles), JSON.stringify(packagingConfig), revision, now(), command.groupId);
+        db.prepare(`UPDATE final_edit_groups SET subtitleStateJson=?, coverTitleJson=?, textStylesJson=?, revision=?, updatedAt=? WHERE id=?`).run(JSON.stringify(cues), JSON.stringify(coverTitle), JSON.stringify(textStyles), revision, now(), command.groupId);
       }
     })();
     // v3：配置变更后异步刷新对时卖点（幂等，口播哈希不变则零写入；失败不影响本次保存）
