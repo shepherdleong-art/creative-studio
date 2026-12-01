@@ -882,12 +882,17 @@ async function waitForPackagingIframe(page, expected, timeoutMs = 30_000) {
 function aggregateStepSamples(samples, steps) {
   const validSteps = samples.every((sample) => steps.every((step) =>
     isCountableSample(sample.steps?.find((entry) => entry.id === step.id))));
-  const sum = (key) => samples.reduce((total, sample) =>
-    total + (Number.isFinite(sample[key]) ? sample[key] : 0), 0);
+  const sum = (key) => samples.reduce((total, sample) => {
+    if (Number.isFinite(sample[key])) return total + sample[key];
+    const fromSteps = (sample.steps || []).reduce((stepTotal, step) =>
+      stepTotal + (Number.isFinite(step[key]) ? step[key] : 0), 0);
+    return total + fromSteps;
+  }, 0);
   return {
     status: validSteps ? 'measured' : 'invalid',
     durationMs: validSteps ? sum('durationMs') : null,
     mediaReadyMs: validSteps ? sum('mediaReadyMs') : null,
+    businessMs: validSteps ? sum('businessMs') : null,
     blankFrames: sum('blankFrames'),
     spinnerFrames: sum('spinnerFrames'),
     brokenMedia: sum('brokenMedia'),
