@@ -27,14 +27,14 @@ async function availablePort() {
   return port;
 }
 
-async function stopServer(server) {
+async function stopServer(server, signal = 'SIGTERM') {
   if (!server.pid || server.exitCode !== null || server.signalCode !== null) return;
   const exited = new Promise(resolve => server.once('exit', resolve));
   if (process.platform === 'win32') {
     const stopped = spawnSync('taskkill.exe', ['/pid', String(server.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
     if (stopped.status !== 0) server.kill();
   } else {
-    server.kill('SIGTERM');
+    server.kill(signal);
   }
   await Promise.race([exited, sleep(5_000, null, { ref: false })]);
   if (server.exitCode === null && server.signalCode === null) {
@@ -43,7 +43,7 @@ async function stopServer(server) {
   }
 }
 
-export async function withLocalService(action) {
+export async function withLocalService(action, { configure, restartable = false } = {}) {
   const standalone = path.resolve(process.env.TEAM_ACCEPTANCE_STANDALONE_DIR ?? '.next/standalone');
   if (!fs.existsSync(path.join(standalone, 'server.js'))) throw new Error('需要现有的生产构建。先运行 npm run build。');
   const buildId = fs.readFileSync(path.join(standalone, '.next', 'BUILD_ID'), 'utf8').trim();
@@ -71,16 +71,20 @@ export async function withLocalService(action) {
     CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0',
     CREATIVE_STUDIO_PRODUCTION_IMAGE_PREPROCESS_ENABLED: 'false',
   };
-  const server = spawn(process.execPath, ['server.js'], {
-    cwd: standalone, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let startupError;
-  let log = '';
-  server.on('error', error => { startupError = error; });
-  for (const stream of [server.stdout, server.stderr]) {
-    stream.on('data', chunk => { log = (log + chunk).slice(-4000); });
-  }
-  try {
+  let server;
+  async function restart() {
+    if (server) await stopServer(server, 'SIGKILL');
+    const instanceId = restartable ? randomUUID() : undefined;
+    server = spawn(process.execPath, ['server.js'], {
+      cwd: standalone, env: instanceId ? { ...env, CREATIVE_STUDIO_INSTANCE_ID: instanceId } : env,
+      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let startupError;
+    let log = '';
+    server.on('error', error => { startupError = error; });
+    for (const stream of [server.stdout, server.stderr]) {
+      stream.on('data', chunk => { log = (log + chunk).slice(-4000); });
+    }
     const deadline = Date.now() + 90_000;
     for (;;) {
       if (startupError || server.exitCode !== null) throw new Error('隔离服务启动失败 ' + (startupError?.code ?? server.exitCode) + '\n' + log);
@@ -88,14 +92,18 @@ export async function withLocalService(action) {
         redirect: 'error', signal: AbortSignal.timeout(3_000),
       }).catch(() => null);
       await response?.body?.cancel();
-      if (response?.ok) break;
+      if (response?.ok) return instanceId;
       if (Date.now() > deadline) throw new Error('隔离服务 readiness 超时\n' + log);
       await sleep(250);
     }
+  }
+  try {
+    if (configure) await configure({ root, env });
+    const instanceId = await restart();
     const openDb = () => new Database(path.join(root, 'data', 'workbench.db'), { timeout: 5_000 });
-    await action({ origin, root, env, buildId, openDb });
+    await action({ origin, root, env, buildId, openDb, ...(restartable ? { instanceId, restart } : {}) });
   } finally {
-    await stopServer(server);
+    if (server) await stopServer(server);
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 300 });
   }
 }
@@ -132,18 +140,22 @@ function addTaskFixtures(db, projects, provider, focus, shotId, sourceId) {
   })();
 }
 
-export async function prepareFixtures(service, secrets) {
-  const api = createUiAcceptanceApi(service.origin);
-  const admin = { id: 'speed-admin', password: randomUUID() + 'Aa!9' };
-  const employee = { id: 'speed-employee', password: randomUUID() + 'Aa!9' };
-  secrets.push(admin.id, admin.password, employee.id, employee.password, service.root, service.origin);
+export async function activateFixtureAdministrator(service, api, admin, secrets = []) {
   const initialized = await exec(process.execPath, [
     'scripts/team-server/init-admin.mjs', '--employee-id', admin.id, '--name', '切页基准管理员',
   ], { env: service.env, windowsHide: true, timeout: 90_000 });
   const credential = /一次性凭据（仅显示本次）：(\S+)/.exec(initialized.stdout)?.[1];
   assert.ok(credential, '首管理员初始化未返回凭据');
   secrets.push(credential);
-  const adminSession = await api.activate(admin.id, credential, admin.password);
+  return api.activate(admin.id, credential, admin.password);
+}
+
+export async function prepareFixtures(service, secrets) {
+  const api = createUiAcceptanceApi(service.origin);
+  const admin = { id: 'speed-admin', password: randomUUID() + 'Aa!9' };
+  const employee = { id: 'speed-employee', password: randomUUID() + 'Aa!9' };
+  secrets.push(admin.id, admin.password, employee.id, employee.password, service.root, service.origin);
+  const adminSession = await activateFixtureAdministrator(service, api, admin, secrets);
   const created = await api.createEmployee(adminSession, { employeeId: employee.id, displayName: '切页基准员工' });
   secrets.push(created.credential);
   const employeeSession = await api.activate(employee.id, created.credential, employee.password);
