@@ -86,6 +86,7 @@ function installObserver(initial) {
     if (clickListener) window.removeEventListener('click', clickListener, true);
     clickListener = (event) => {
       if (!event.isTrusted) return;
+      if (config.refresh) performance.clearResourceTimings();
       sessionStorage.setItem(handoff, JSON.stringify({ config, startEpoch: performance.timeOrigin + event.timeStamp }));
       watch(config, event.timeStamp);
     };
@@ -168,7 +169,7 @@ async function networkLog(context, page) {
   return entries;
 }
 
-function evidence(sample, entries, delays) {
+function evidence(sample, entries) {
   if (sample.startEpoch === undefined) return sample;
   const started = entries.filter(entry => entry.startEpoch >= sample.startEpoch - 1 && entry.startEpoch <= sample.endEpoch);
   const requests = started.map(entry => {
@@ -187,12 +188,33 @@ function evidence(sample, entries, delays) {
   return { ...sample, ...(failedImage ? { status: 'invalid', durationMs: null, reason: '首屏受管图片响应失败' } : {}),
     requests, requestCount: requests.length, transferBytes,
     imageBytes: requests.filter(request => request.kind === 'image').reduce((total, request) => total + (request.transferBytes ?? 0), 0),
-    routeRequests: requests.filter(request => (request.kind === 'rsc' || request.kind === 'document') && !request.prefetch).length,
+    routeRequests: requests.filter(request => isNavigation(request.kind) && !request.prefetch).length,
     unfinishedRequests: requests.filter(request => request.endMs === undefined).length,
-    routeDelays: delays.filter(delay => delay.startedAt >= sample.startEpoch - 1 && delay.startedAt <= sample.endEpoch + 25).map(delay => ({
-      path: delay.path, kind: delay.kind, milliseconds: delay.milliseconds, responseHeld: delay.responseHeld,
-    })),
   };
+}
+
+function isNavigation(kind) {
+  return kind === 'rsc' || kind === 'document';
+}
+
+async function confirmDelayedRoutes(delays, target, sample) {
+  const pathname = target.url.split('?', 1)[0];
+  const deadline = Date.now() + 250;
+  const matching = () => delays.filter(delay => delay.startedAt >= sample.startEpoch - 1 && delay.startedAt <= deadline
+    && (target.refresh ? delay.path.startsWith('/api/team/console/overview') : isNavigation(delay.kind) && delay.path === pathname));
+  let routes = matching();
+  while (!routes.length && Date.now() < deadline) {
+    await sleep(15);
+    routes = matching();
+  }
+  // The browser has already captured the business frame and the bytes at its
+  // cutoff. This bounded wait only collects proof of the deliberate hold.
+  await Promise.race([Promise.all(routes.map(delay => delay.settled)), sleep(3_000, null, { ref: false })]);
+  return matching().map(delay => ({
+    path: delay.path, kind: delay.kind, milliseconds: delay.milliseconds, responseHeld: delay.responseHeld,
+    startMs: delay.startedAt - sample.startEpoch,
+    inFlightAtBusinessFrame: delay.startedAt <= sample.endEpoch && (delay.deliveredAt === null || delay.deliveredAt > sample.endEpoch),
+  }));
 }
 
 async function newContext(browser, origin, state, delayMs = 0) {
@@ -214,7 +236,10 @@ async function newContext(browser, origin, state, delayMs = 0) {
       await route.continue();
       return;
     }
-    const delayed = { path: info.path, kind: info.kind, startedAt: Date.now(), milliseconds: null, responseHeld: false };
+    let settle;
+    const settled = new Promise(resolve => { settle = resolve; });
+    const delayed = { path: info.path, kind: info.kind, startedAt: Date.now(), milliseconds: null,
+      responseHeld: false, deliveredAt: null, settled };
     delays.push(delayed);
     try {
       const response = await route.fetch({ maxRedirects: 0, timeout });
@@ -224,14 +249,17 @@ async function newContext(browser, origin, state, delayMs = 0) {
       const remaining = delayMs - (performance.now() - started);
       if (remaining > 0) await sleep(Math.ceil(remaining));
       delayed.milliseconds = performance.now() - started;
-      delayed.responseHeld = delayed.milliseconds >= delayMs;
       await route.fulfill({ response, body });
+      delayed.deliveredAt = Date.now();
+      delayed.responseHeld = delayed.milliseconds >= delayMs;
     } catch {
       await route.abort().catch(() => undefined);
+    } finally {
+      settle();
     }
   });
   await context.routeWebSocket('**/*', route => route.close());
-  return { context, delays, armDocument: () => { delayDocumentAfter = Date.now() + timeout; },
+  return { context, delays, delayMs, armDocument: () => { delayDocumentAfter = Date.now() + timeout; },
     disarmDocument: () => { delayDocumentAfter = 0; } };
 }
 
@@ -304,14 +332,30 @@ async function navigate(page, origin, target) {
   await page.waitForFunction((markers) => window.__teamSpeedFind(markers), target.markers, { timeout });
 }
 
-async function visit({ page, entries, delays, armDocument, disarmDocument }, click, target) {
+export async function openWarmBenchmarkWindow(browser, origin, state, delayMs, target) {
+  const window = await newContext(browser, origin, state, delayMs);
+  try {
+    await window.context.addInitScript(installObserver, null);
+    const page = await window.context.newPage();
+    const entries = await networkLog(window.context, page);
+    await navigate(page, origin, target);
+    return { ...window, page, entries };
+  } catch (error) {
+    await window.context.close();
+    throw error;
+  }
+}
+
+export async function measureWarmClick({ page, entries, delays, delayMs, armDocument, disarmDocument }, click, target) {
   await page.evaluate((config) => window.__teamSpeedPrepare(config), { ...target, timeout });
   armDocument();
   try {
     await click.click({ timeout });
     const sample = await waitSample(page);
     assert.notEqual(sample.startEpoch, undefined);
-    return evidence(sample, entries, delays);
+    const measured = evidence(sample, entries);
+    const routeDelays = delayMs ? await confirmDelayedRoutes(delays, target, sample) : [];
+    return { ...measured, routeDelays };
   } finally {
     disarmDocument();
   }
@@ -534,7 +578,7 @@ export async function measureLocal({ browser, service, fixtures, sampleCount, ad
   }
   const admin = await login(browser, origin, fixtures.admin);
   const cold = async (target, state) => {
-    const { context, delays } = await newContext(browser, origin, state);
+    const { context } = await newContext(browser, origin, state);
     try {
       await context.addInitScript(installObserver, { ...target, cold: true, timeout });
       const page = await context.newPage();
@@ -542,7 +586,7 @@ export async function measureLocal({ browser, service, fixtures, sampleCount, ad
       const response = await page.goto(origin + target.url, { waitUntil: 'commit', timeout });
       assert.ok(response?.ok(), '首屏文档响应失败');
       const sample = await waitSample(page);
-      return evidence(sample, entries, delays);
+      return evidence(sample, entries);
     } finally {
       await context.close();
     }
@@ -554,19 +598,12 @@ export async function measureLocal({ browser, service, fixtures, sampleCount, ad
     for (let index = 0; index < sampleCount; index++) add('cold', target.id, await attempt(() => cold(target, state)));
   }
   for (const delay of [0, delayMs]) {
-    const employeeWindow = await newContext(browser, origin, employee, delay);
-    const adminWindow = await newContext(browser, origin, admin, delay);
+    let emp;
+    let mgr;
     try {
-      const openWindow = async (window, target) => {
-        await window.context.addInitScript(installObserver, null);
-        const page = await window.context.newPage();
-        const entries = await networkLog(window.context, page);
-        await navigate(page, origin, target);
-        return { ...window, page, entries };
-      };
-      const emp = await openWindow(employeeWindow, home);
-      const mgr = await openWindow(adminWindow, overview);
-      const run = (window, click, target) => visit(window, click(window.page), target);
+      emp = await openWarmBenchmarkWindow(browser, origin, employee, delay, home);
+      mgr = await openWarmBenchmarkWindow(browser, origin, admin, delay, overview);
+      const run = (window, click, target) => measureWarmClick(window, click(window.page), target);
       const toProjects = page => sidebar(page, '/projects');
       const toHome = page => sidebar(page, '/');
       const toA = page => link(page, detail.url);
@@ -619,8 +656,8 @@ export async function measureLocal({ browser, service, fixtures, sampleCount, ad
       });
       add('routing', key + '-one-click-film', redirect);
     } finally {
-      await adminWindow.context.close();
-      await employeeWindow.context.close();
+      await mgr?.context.close();
+      await emp?.context.close();
     }
   }
   await measurePanels(browser, origin, employee, fixtures, targets, add);

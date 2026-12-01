@@ -167,7 +167,7 @@ async function localBenchmark(report, secrets) {
   }
   const realLinks = ['home-to-projects', 'list-to-b', 'b-to-a-via-list', 'list-to-a', 'a-to-home', 'return-overview'];
   const delayed = realLinks.flatMap(id => report.scenarios['warm-200ms']?.[id]?.samples ?? []);
-  report.delayedRouteVerified = delayed.some(sample => sample.routeRequests > 0 && sample.routeDelays?.some(delay => delay.responseHeld
+  report.delayedRouteVerified = delayed.some(sample => sample.routeDelays?.some(delay => delay.responseHeld
     && (delay.kind === 'rsc' || delay.kind === 'document')));
   report.status = sampleCount === minimumSamples && report.delayedRouteVerified
     && Object.entries({ cold: 4, warm: 16, 'warm-200ms': 16 }).every(([kind, count]) => {
