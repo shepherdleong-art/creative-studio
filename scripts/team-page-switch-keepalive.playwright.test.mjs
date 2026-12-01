@@ -59,6 +59,10 @@ function holdResponse(page, match) {
   }));
 }
 
+function trackBrowserErrors(page) {
+  page.on('pageerror', (error) => console.error(error.stack ?? error.message));
+}
+
 function clickStamp(page) {
   return page.evaluate(() => {
     window.addEventListener('click', (event) => {
@@ -74,6 +78,7 @@ await withLocalService(async ({ origin, ...service }) => {
   try {
     const context = await contextFor(browser, origin, employeeSession);
     const page = await context.newPage();
+    trackBrowserErrors(page);
     const counts = [];
     page.on('request', request => {
       if (new URL(request.url()).pathname === '/api/team/workspace-counts') counts.push(request);
@@ -207,6 +212,7 @@ await withLocalService(async ({ origin, ...service }) => {
 
     const managerContext = await contextFor(browser, origin, adminSession);
     const manager = await managerContext.newPage();
+    trackBrowserErrors(manager);
     try {
       await manager.goto(origin);
       await title(manager, '运行总览');

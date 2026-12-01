@@ -216,9 +216,17 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
   const rejectProject = useCallback((projectId: string) => {
     cache.removeProject(projectId);
     if (teamProjectPath(selectionRef.current?.targetPath ?? window.location.pathname) !== projectId) return;
-    beginNavigation('/');
-    router.replace('/');
-  }, [beginNavigation, cache, router]);
+    const session = cache.generation();
+    const navigation = cache.navigationVersion();
+    updateSelection(undefined);
+    // Let the denied RSC commit before dispatching a new App Router action.
+    // A later user navigation can supersede this exit.
+    window.setTimeout(() => {
+      if (cache.generation() === session && cache.navigationVersion() === navigation && cache.isRemoved(projectId)) {
+        router.replace('/');
+      }
+    }, 0);
+  }, [cache, router, updateSelection]);
 
   useLayoutEffect(() => {
     const current = selectionRef.current;
