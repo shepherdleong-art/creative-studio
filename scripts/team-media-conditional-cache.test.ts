@@ -228,12 +228,18 @@ const expectedRevalidate = new Set([
   '/api/batch-production/assets/[assetId]/thumbnail GET',
   '/api/packaging/templates/[...path] GET',
   '/api/packaging/stickers/[...path] GET',
+  '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-layout-resources/[...path] GET',
+]);
+const expectedImmutable = new Set([
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
 ]);
 for (const policy of TEAM_ROUTE_POLICIES) {
   const key = `${policy.route} ${policy.method}`;
   assert.equal(
     policy.cachePolicy,
-    expectedRevalidate.has(key) ? 'private-revalidate' : undefined,
+    expectedRevalidate.has(key) ? 'private-revalidate'
+      : expectedImmutable.has(key) ? 'session-immutable' : undefined,
     `${key} cache policy`,
   );
 }

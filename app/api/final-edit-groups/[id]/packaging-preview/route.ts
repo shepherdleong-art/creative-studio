@@ -28,7 +28,12 @@ import { getFinalEditWorkspace } from '@/lib/final-edit/runtime';
 import { FINAL_EDIT_INTRO_DURATION_US } from '@/lib/media-core/render-contract';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { resolvePackagingStickerAssets } from '@/lib/media-core/packaging-sticker-assets';
-import { packagingPreviewResources, registerPackagingPreviewBundle } from '@/lib/media-core/packaging-preview-resources';
+import {
+  packagingPreviewResources,
+  registerPackagingPreviewBundle,
+  rewritePackagingPreviewResources,
+  sharedPackagingStickerAssets,
+} from '@/lib/media-core/packaging-preview-resources';
 import type { PackagingTemplateId } from '@/lib/media-core/packaging-vars';
 import { OUTPUT_PRESETS } from '@/lib/final-edit/types';
 
@@ -142,9 +147,15 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
 
     const resources = packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId },
       `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
-    let html = fs.readFileSync(path.join(resources.templateDir, 'index.html'), 'utf-8');
+    let html = rewritePackagingPreviewResources(
+      fs.readFileSync(path.join(resources.templateDir, 'index.html'), 'utf-8'),
+      resources,
+    );
     // §7：layouts 随 vars 注入，模板端经 window.__vars.layouts 读取（与导出渲染同契约）
-    const stickerAssets = resolvePackagingStickerAssets({ packagingDir: resources.packagingDir, template, stickers: group.packaging.stickers });
+    const stickerAssets = sharedPackagingStickerAssets(
+      resolvePackagingStickerAssets({ packagingDir: resources.packagingDir, template, stickers: group.packaging.stickers }),
+      resources,
+    );
     const timelineVars = buildTimelineVars({ vars, totalSec, coverSec, pointCues, pointCuesMode, layouts,
       pointCuesLayoutVersion: group.packaging.pointCuesLayoutVersion,
       layoutRuntimeBundleVersion: group.packaging.layoutRuntimeBundleVersion,
@@ -181,7 +192,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     // §6：edit=1 注入文字与贴纸两套独立编辑桥（同源 iframe 内运行，均幂等）
     const editBridge = editMode ? `<script>${PACKAGING_EDIT_BRIDGE_JS}</script><script>${PACKAGING_STICKER_EDIT_BRIDGE_JS}</script>` : '';
     const replay = group.packaging.layoutResolution?.status === 'resolved'
-      ? '<script src="auto-layout/replay.js"></script>'
+      ? `<script src="${resources.sharedAssetUrl('auto-layout/replay.js') ?? 'auto-layout/replay.js'}"></script>`
       : '';
     html = html
       .replace('<head>', `<head><base href="${baseHref}">`)

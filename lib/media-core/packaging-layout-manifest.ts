@@ -199,7 +199,14 @@ export async function materializePackagingLayoutBundle(input: {
   const templateDir = resolvePackagingTemplateDir(packagingDir, input.config.template);
   const files: FileMap = new Map();
   await addDirectory(files, `templates/${input.config.template}`, templateDir);
-  await addDirectory(files, 'fonts', path.join(packagingDir, 'fonts'));
+  // Preview-only WOFF2 copies and their audit manifest do not participate in the
+  // frozen/export bundle identity; originals remain the sole export source.
+  await addDirectory(
+    files,
+    'fonts',
+    path.join(packagingDir, 'fonts'),
+    (relative) => relative.endsWith('.woff2') || relative === 'fonts/preview-woff2.json',
+  );
   addFile(files, 'stickers/runtime.js', path.join(packagingDir, 'stickers', 'runtime.js'));
   addFile(files, 'stickers/catalog.json', path.join(packagingDir, 'stickers', 'catalog.json'));
   addFile(files, 'auto-layout/runtime.js', path.join(packagingDir, 'auto-layout', 'runtime.js'));

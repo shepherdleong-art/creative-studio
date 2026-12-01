@@ -111,9 +111,13 @@ try {
   writeFixture(`node_modules/@ffprobe-installer/${process.platform}-${process.arch}/ffprobe.exe`, 'pinned-probe');
   writeFixture('node_modules/@img/sharp-win32-x64/lib/sharp-win32-x64.node');
   writeFixture('node_modules/@img/sharp-win32-x64/lib/libvips-42.dll');
-  for (const file of ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'auto-layout/runtime.js', 'win-hide-spawn.cjs', 'templates/overlay-poster/index.html', 'stickers/catalog.json', 'stickers/runtime.js', 'stickers/show/recommend.png', 'fonts/default.ttf', 'node_modules/hyperframes/package.json', 'runtime/chrome-headless-shell/chrome-headless-shell.exe']) {
+  for (const file of ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'auto-layout/runtime.js', 'win-hide-spawn.cjs', 'templates/overlay-poster/index.html', 'stickers/catalog.json', 'stickers/runtime.js', 'stickers/show/recommend.png', 'fonts/default.ttf', 'fonts/default.woff2', 'fonts/preview-woff2.json', 'node_modules/hyperframes/package.json', 'runtime/chrome-headless-shell/chrome-headless-shell.exe']) {
     writeFixture(`packaging/${file}`);
   }
+  writeFixture('packaging/fonts/preview-woff2.json', JSON.stringify({
+    schemaVersion: 1,
+    fonts: [{ source: 'default.ttf', woff2: 'default.woff2' }],
+  }));
   for (const file of [...CLASSIC_BUILDERS, ...OVERLAY_BUILDERS]) {
     writeFixture(path.posix.normalize(`lib/film-render/${file}`));
   }
@@ -149,6 +153,8 @@ try {
   assert.ok(existsSync(path.join(standalone, 'packaging/stickers/catalog.json')));
   assert.ok(existsSync(path.join(standalone, 'packaging/stickers/runtime.js')));
   assert.ok(existsSync(path.join(standalone, 'packaging/stickers/show/recommend.png')));
+  assert.ok(existsSync(path.join(standalone, 'packaging/fonts/default.woff2')), 'preview WOFF2 must ship');
+  assert.ok(existsSync(path.join(standalone, 'packaging/fonts/preview-woff2.json')), 'WOFF2 audit manifest must ship');
   assert.equal(existsSync(path.join(standalone, 'packaging/fonts/user')), false);
   assert.equal(existsSync(path.join(standalone, 'packaging/renders')), false);
 
