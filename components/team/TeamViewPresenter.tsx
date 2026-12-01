@@ -6,7 +6,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import { TeamViewCache, teamProjectPath } from '@/lib/team-view-cache';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
 import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
-import type { ProjectListItem } from '@/lib/projects-list-query';
+import type { ProjectListItem } from '@/lib/project-list-item';
 import type { ImageModelSummary } from '@/lib/image-model-summary';
 import type { ProjectWorkbenchBundle } from '@/components/workbench/ProjectDetailPage';
 import TeamDashboard from './TeamDashboard';
@@ -28,6 +28,8 @@ interface Selection {
   seed?: TeamViewSeedData;
   revalidate?: boolean;
   committed?: boolean;
+  seededRoute?: boolean;
+  pendingTabs?: Array<{ href: string; replace: boolean }>;
 }
 
 const homeProjection = (identity: TeamViewIdentity) => identity.role === 'admin' ? 'overview' : 'dashboard';
@@ -50,24 +52,25 @@ function View({ seed, identity, href, revalidate = false }: {
   }
 }
 
-export function TeamRouteView({ seed, identity }: { seed: TeamViewSeedData; identity: TeamViewIdentity }) {
+export function TeamRouteView({ seed, identity, requestStamp }: {
+  seed: TeamViewSeedData;
+  identity: TeamViewIdentity;
+  requestStamp?: string;
+}) {
   const view = useTeamView();
   const cache = view?.cache;
-  // Once a write has invalidated an RSC read, use the existing authorized client read.
-  const safe = !cache || cache.mutationVersion() === 0;
+  const safe = !cache || cache.acceptsRoute(requestStamp);
   const liveIdentity = !cache || cache.matches(identity.scope);
+  const applyRouteSeed = view?.applyRouteSeed;
+  const refreshIdentity = view?.refreshIdentity;
   useLayoutEffect(() => {
-    if (!cache || !liveIdentity) return;
-    if (seed.kind === 'home') cache.seed('home-shell', { displayName: seed.displayName, canvasEnabled: seed.canvasEnabled });
-    if (!safe || cache.mutationVersion() !== 0) return;
-    if (seed.kind === 'home') {
-      const data = identity.role === 'admin' ? seed.overview : seed.dashboard;
-      if (data && !cache.peek(homeProjection(identity))) cache.seed(homeProjection(identity), data);
-    } else if (seed.kind === 'projects') {
-      if (seed.projects && !cache.peek('projects')) cache.seed('projects', seed.projects);
-      if (seed.models && !cache.peek('model-summary')) cache.seed('model-summary', seed.models);
+    if (!cache?.isBound()) return;
+    if (!liveIdentity) {
+      refreshIdentity?.();
+      return;
     }
-  }, [cache, identity, liveIdentity, safe, seed]);
+    if (safe) applyRouteSeed?.(seed, requestStamp);
+  }, [applyRouteSeed, cache, liveIdentity, refreshIdentity, requestStamp, safe, seed]);
 
   if (!liveIdentity || view?.outlet) return null;
   const cold = safe ? seed : seed.kind === 'home'
@@ -76,15 +79,25 @@ export function TeamRouteView({ seed, identity }: { seed: TeamViewSeedData; iden
   return <View seed={cold} identity={identity} />;
 }
 
-export function TeamDeniedProject({ id, scope }: { id: string; scope: string }) {
+export function TeamDeniedProject({ id, identity, requestStamp }: {
+  id: string;
+  identity: TeamViewIdentity;
+  requestStamp?: string;
+}) {
   const view = useTeamView();
   const reject = view?.rejectProject;
   const target = view?.targetProject;
+  const refreshIdentity = view?.refreshIdentity;
   const cache = view?.cache;
+  const fresh = cache?.acceptsRoute(requestStamp);
   useLayoutEffect(() => {
-    if (cache?.matches(scope) && target?.() === id) reject?.(id);
-  }, [cache, id, reject, scope, target]);
-  return null;
+    if (!cache?.isBound() || target?.() !== id) return;
+    if (!cache.matches(identity.scope)) refreshIdentity?.();
+    else if (fresh) reject?.(id);
+  }, [cache, fresh, id, identity.scope, refreshIdentity, reject, target]);
+  // A router replay can retain the old denial after this project is restored.
+  // An authorized workbench read resolves that case before any data is rendered.
+  return fresh ? null : <TeamRouteView seed={{ kind: 'project', id }} identity={identity} />;
 }
 
 export function TeamViewHeader({ children }: { children: ReactNode }) {
@@ -125,6 +138,33 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
     if (identity) setSessionCleared(true);
     updateSelection(undefined);
     setCounts(undefined);
+  }, [cache, identity, updateSelection]);
+
+  const refreshIdentity = useCallback(() => {
+    if (!cache.isBound()) return;
+    clearSession();
+    window.location.reload();
+  }, [cache, clearSession]);
+
+  const applyRouteSeed = useCallback((seed: TeamViewSeedData, stamp?: string) => {
+    if (!identity || !cache.acceptsRoute(stamp)) return;
+    const current = selectionRef.current;
+    const path = seed.kind === 'home' ? '/' : seed.kind === 'projects' ? '/projects' : '/projects/' + encodeURIComponent(seed.id);
+    if (current && current.targetPath !== path) return;
+    const entries: Array<[string, unknown]> = [];
+    let complete = false;
+    if (seed.kind === 'home') {
+      entries.push(['home-shell', { displayName: seed.displayName, canvasEnabled: seed.canvasEnabled }]);
+      const data = identity.role === 'admin' ? seed.overview : seed.dashboard;
+      if (data) entries.push([homeProjection(identity), data]);
+      complete = Boolean(data);
+    } else if (seed.kind === 'projects') {
+      if (seed.projects) entries.push(['projects', seed.projects]);
+      if (seed.models) entries.push(['model-summary', seed.models]);
+      complete = Boolean(seed.projects);
+    }
+    cache.publishRoute(stamp, entries);
+    if (current?.seed && complete && !current.seededRoute) updateSelection({ ...current, seededRoute: true });
   }, [cache, identity, updateSelection]);
 
   const refreshCounts = useCallback(function requestCounts(force = false) {
@@ -203,15 +243,15 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
   const updateProjectLocation = useCallback((href: string, replace = false) => {
     const selected = selectionRef.current;
     if (selected?.seed?.kind === 'project') {
-      updateSelection({ ...selected, href });
       if (!selected.committed && window.location.pathname !== selected.targetPath) {
-        router.replace(href, { scroll: false });
+        updateSelection({ ...selected, href, pendingTabs: [...(selected.pendingTabs ?? []), { href, replace }] });
         return;
       }
+      updateSelection({ ...selected, href });
     }
     if (replace) window.history.replaceState(null, '', href);
     else window.history.pushState(null, '', href);
-  }, [router, updateSelection]);
+  }, [updateSelection]);
 
   const rejectProject = useCallback((projectId: string) => {
     cache.removeProject(projectId);
@@ -236,7 +276,13 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
     }
     if (!current) return;
     if (pathname === current.targetPath) {
-      if (current.seed && !current.committed) updateSelection({ ...current, committed: true });
+      if (current.seed && !current.committed) {
+        for (const { href, replace } of current.pendingTabs ?? []) {
+          if (replace) window.history.replaceState(null, '', href);
+          else window.history.pushState(null, '', href);
+        }
+        updateSelection({ ...current, committed: true, pendingTabs: undefined });
+      }
       if (!current.seed) updateSelection(undefined);
     } else if (pathname !== current.originalPath || current.committed) {
       const projectId = teamProjectPath(current.targetPath);
@@ -282,12 +328,12 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
 
   const seed = selection?.seed;
   const outlet = identity && cache.matches(identity.scope) && seed
-    ? <View seed={seed} identity={identity} key={currentPath} href={selection.href} revalidate />
+    ? <View seed={seed} identity={identity} key={currentPath} href={selection.href} revalidate={selection.committed && !selection.seededRoute} />
     : undefined;
   const targetProject = useCallback(() => teamProjectPath(selectionRef.current?.targetPath ?? window.location.pathname), []);
   return <TeamViewContext.Provider value={{
     cache, href: outlet ? selection?.href : undefined, beginNavigation, updateProjectLocation, rejectProject,
-    clearSession, refreshCounts, counts, outlet, targetProject, scope: identity?.scope,
+    clearSession, refreshIdentity, applyRouteSeed, refreshCounts, counts, outlet, targetProject, scope: identity?.scope,
     waitingForRoute: Boolean(selection && !selection.committed), sessionCleared,
   }}>{children}</TeamViewContext.Provider>;
 }

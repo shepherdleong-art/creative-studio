@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { TeamViewLink as Link, useTeamNavigate, useTeamView } from '@/components/team/TeamViewContext';
+import { TeamViewLink as Link, useTeamNavigate, useTeamView, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Icon, type IconName } from '@/components/ui/Icon';
 import PageToolbar from '@/components/team/PageToolbar';
 import { EmptyState, GroupList, GroupRow, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
@@ -40,20 +40,24 @@ export default function TeamConsoleOverview({ role, displayName, initialOverview
 }) {
   const navigate = useTeamNavigate();
   const view = useTeamView();
-  const cache = view?.cache;
+  const cache = useTeamViewCache();
   const refreshCounts = view?.refreshCounts;
-  const [data, setData] = useState(initialOverview ?? null);
+  const [overviewData, setData] = useState(initialOverview ?? null);
+  const data = cache?.peek<ConsoleOverviewView>('overview') ?? overviewData;
+  const revision = cache?.mutationVersion() ?? 0;
+  const initialRevision = useRef(revision);
+  const fallbackRequestedAt = useRef<number | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [paused, setPaused] = useState(false);
 
-  const reading = useRef(false);
+  const reading = useRef<(() => boolean) | null>(null);
   const refresh = useCallback(async (liveProbe = false) => {
-    if (reading.current && !liveProbe) return;
+    if (reading.current?.() && !liveProbe) return;
     if (liveProbe) refreshCounts?.(true);
     const request = cache?.beginRead('overview');
-    const canCommit = () => !request || cache?.accepts(request);
-    reading.current = true;
+    const canCommit = () => !request || cache?.accepts(request) === true;
+    reading.current = canCommit;
     if (liveProbe) setBusy(true);
     try {
       const overview = await read<ConsoleOverviewView>(
@@ -65,16 +69,20 @@ export default function TeamConsoleOverview({ role, displayName, initialOverview
     } catch (cause) {
       if (canCommit()) setError(cause instanceof Error ? cause.message : '读取运行总览失败');
     } finally {
-      reading.current = false;
+      if (reading.current === canCommit) reading.current = null;
       if (liveProbe) setBusy(false);
     }
   }, [cache, refreshCounts]);
 
   useEffect(() => {
-    if (initialOverview === undefined || revalidate) void Promise.resolve().then(() => refresh());
+    if (fallbackRequestedAt.current !== revision
+      && (initialOverview === undefined || revalidate || initialRevision.current !== revision)) {
+      fallbackRequestedAt.current = revision;
+      void Promise.resolve().then(() => refresh());
+    }
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [initialOverview, refresh, revalidate]);
+  }, [initialOverview, refresh, revalidate, revision]);
 
   const defaults: ConsoleDefaultsView = consoleDefaultsView(data?.productionDefaults);
   const counts = data?.counts;

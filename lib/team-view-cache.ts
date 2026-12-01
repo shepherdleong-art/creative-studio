@@ -8,6 +8,13 @@ export interface TeamViewRead {
   readonly signal: AbortSignal;
 }
 
+type ProjectAssetType = 'image' | 'scene_reference';
+interface ProjectAssetProjection {
+  images?: Array<{ id: string }>;
+  sceneReferences?: Array<{ id: string; imageAssetId?: string | null }>;
+  jobs?: Array<{ inputImageId?: string; outputImageId?: string }>;
+}
+
 interface ProjectView {
   values: Map<string, unknown>;
 }
@@ -16,11 +23,15 @@ export class TeamViewCache {
   private scope: string | null;
   private session = 0;
   private revision = 0;
+  private routeNonce?: string;
+  private modelRevision = 0;
   private navigation = 0;
   private readonly projects = new Map<string, ProjectView>();
   private readonly values = new Map<string, unknown>();
   private readonly reads = new Map<string, TeamViewRead>();
   private readonly removed = new Set<string>();
+  private readonly removedImages = new Set<string>();
+  private readonly removedReferences = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private version = 0;
 
@@ -36,6 +47,18 @@ export class TeamViewCache {
   generation() { return this.session; }
   navigationVersion() { return this.navigation; }
   mutationVersion() { return this.revision; }
+  modelVersion() { return this.modelRevision; }
+
+  routeStamp() {
+    this.routeNonce ??= Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+    return [this.routeNonce, this.session, this.navigation, this.revision].join('.');
+  }
+
+  acceptsRoute(stamp: string | undefined) {
+    return this.isBound() && (stamp === undefined
+      ? this.session === 0 && this.navigation === 0 && this.revision === 0
+      : this.routeStamp() === stamp);
+  }
   isBound() { return this.scope !== null; }
   matches(scope: string) { return this.scope === scope; }
 
@@ -48,6 +71,9 @@ export class TeamViewCache {
     this.values.clear();
     this.projects.clear();
     this.removed.clear();
+    this.removedImages.clear();
+    this.removedReferences.clear();
+    this.modelRevision++;
     this.changed();
   }
 
@@ -70,32 +96,83 @@ export class TeamViewCache {
   removeProject(projectId: string) {
     this.removed.add(projectId);
     this.projects.delete(projectId);
-    const list = this.values.get('projects') as Array<{ id: string }> | undefined;
-    if (list) this.values.set('projects', list.filter(({ id }) => id !== projectId));
-    const dashboard = this.values.get('dashboard') as { projects: Array<{ id: string }> } | undefined;
-    if (dashboard) this.values.set('dashboard', { ...dashboard, projects: dashboard.projects.filter(({ id }) => id !== projectId) });
-    this.values.delete('overview');
+    for (const key of ['projects', 'dashboard']) {
+      if (this.values.has(key)) this.store(key, this.values.get(key));
+    }
     this.invalidate();
   }
 
   restoreProject(projectId: string) {
-    if (!this.removed.delete(projectId)) return;
-    this.invalidate();
+    if (this.removed.delete(projectId)) this.invalidate();
+  }
+
+  writeAuthorizedProject<T>(read: TeamViewRead, value: T) {
+    if (!read.projectId || !this.accepts(read)) return false;
+    this.removed.delete(read.projectId);
+    return this.write(read, value);
+  }
+
+  withoutRemovedAssets<T extends ProjectAssetProjection>(value: T): T {
+    if (!this.removedImages.size && !this.removedReferences.size) return value;
+    return {
+      ...value,
+      images: value.images?.filter(({ id }) => !this.removedImages.has(id)),
+      jobs: value.jobs?.filter(({ inputImageId, outputImageId }) =>
+        !this.removedImages.has(inputImageId ?? '') && !this.removedImages.has(outputImageId ?? '')),
+      sceneReferences: value.sceneReferences?.filter(({ id, imageAssetId }) =>
+        !this.removedReferences.has(id) && !this.removedImages.has(imageAssetId ?? '')),
+    };
+  }
+
+  removeProjectAsset(type: ProjectAssetType, assetId: string, projectId?: string) {
+    if (type === 'image') this.removedImages.add(assetId);
+    else this.removedReferences.add(assetId);
+    for (const [id, project] of this.projects) {
+      const value = project.values.get('project') as ProjectAssetProjection | undefined;
+      if (!value) continue;
+      const hasAsset = type === 'image' ? value.images?.some((image) => image.id === assetId)
+        : value.sceneReferences?.some((reference) => reference.id === assetId);
+      if (hasAsset) projectId = id;
+      project.values.set('project', this.withoutRemovedAssets(value));
+    }
+    if (type === 'image' && projectId) {
+      const hideThumbnail = <T extends { id: string }>(project: T) => project.id === projectId
+        ? { ...project, thumbnailImageUrl: undefined } : project;
+      const list = this.peek<Array<{ id: string }>>('projects');
+      if (list) this.store('projects', list.map(hideThumbnail));
+      const dashboard = this.peek<{ projects: Array<{ id: string }> }>('dashboard');
+      if (dashboard) this.store('dashboard', { ...dashboard, projects: dashboard.projects.map(hideThumbnail) });
+    }
+    this.invalidateBusiness(projectId);
+  }
+
+  restoreProjectAsset(type: ProjectAssetType, assetId: string) {
+    (type === 'image' ? this.removedImages : this.removedReferences).delete(assetId);
   }
 
   invalidateBusiness(projectId?: string) {
-    // These views aggregate results across all project modules.
-    this.values.delete('dashboard');
-    this.values.delete('overview');
-    this.values.delete('projects');
-    if (projectId) this.projects.delete(projectId);
-    else this.projects.clear();
+    // Keep authorized shells for warm navigation. Step previews can contain
+    // removed child assets and must be rebuilt after a business write.
+    for (const [id, project] of this.projects) {
+      if (projectId && projectId !== id) continue;
+      for (const key of project.values.keys()) {
+        if (key.startsWith('step:')) project.values.delete(key);
+      }
+    }
+    this.invalidate();
+  }
+
+  invalidateModels() {
+    this.modelRevision++;
+    this.values.delete('models');
+    this.values.delete('model-summary');
+    this.cancelReads((read) => read.projection === 'models');
     this.invalidate();
   }
 
   private invalidate() {
     this.revision++;
-    this.cancelReads(() => true);
+    this.cancelReads((read) => read.projection !== 'models');
     this.changed();
   }
 
@@ -105,26 +182,39 @@ export class TeamViewCache {
     const key = prefix + JSON.stringify([projection, projectId ?? null]);
     this.reads.get(key)?.controller.abort();
     const controller = new AbortController();
-    const read = { session: this.session, revision: this.revision, key, projection, projectId, controller, signal: controller.signal };
+    const read = {
+      session: this.session, revision: this.readRevision(projection), key, projection, projectId, controller, signal: controller.signal,
+    };
     this.reads.set(key, read);
     return read;
   }
 
+  private readRevision(projection: string) {
+    return projection === 'models' ? this.modelRevision : this.revision;
+  }
+
   accepts(read: TeamViewRead) {
     return this.isBound() && !read.signal.aborted
-      && read.session === this.session && read.revision === this.revision
+      && read.session === this.session && read.revision === this.readRevision(read.projection)
       && this.reads.get(read.key) === read;
   }
 
   write<T>(read: TeamViewRead, value: T): boolean {
     if (!this.accepts(read) || (read.projectId && this.isRemoved(read.projectId))) return false;
     this.store(read.projection, value, read.projectId);
+    if (read.projection !== 'counts') this.changed();
     return true;
   }
 
   seed<T>(projection: string, value: T, projectId?: string) {
     if (!this.isBound() || (projectId && this.isRemoved(projectId))) return;
     this.store(projection, value, projectId);
+  }
+
+  publishRoute<T>(stamp: string | undefined, entries: Array<[string, T]>) {
+    if (!this.acceptsRoute(stamp) || !entries.length) return;
+    for (const [projection, value] of entries) this.store(projection, value);
+    this.changed();
   }
 
   peek<T>(projection: string, projectId?: string): T | undefined {
@@ -135,6 +225,13 @@ export class TeamViewCache {
 
   private store(projection: string, value: unknown, projectId?: string) {
     if (!projectId) {
+      if (this.removed.size) {
+        const visible = ({ id }: { id: string }) => !this.isRemoved(id);
+        if (projection === 'projects' && Array.isArray(value)) value = value.filter(visible);
+        if (projection === 'dashboard' && value && typeof value === 'object' && 'projects' in value && Array.isArray(value.projects)) {
+          value = { ...value, projects: value.projects.filter(visible) };
+        }
+      }
       this.values.set(projection, value);
       return;
     }
@@ -148,7 +245,7 @@ export class TeamViewCache {
         this.cancelReads((read) => read.projectId === oldest);
       }
     }
-    project.values.set(projection, value);
+    project.values.set(projection, projection === 'project' ? this.withoutRemovedAssets(value as ProjectAssetProjection) : value);
   }
 
   private cancelReads(matches: (read: TeamViewRead) => boolean) {

@@ -2,7 +2,6 @@ import { NextResponse } from 'next/server';
 
 import { getDb } from '@/lib/db';
 import { reconcileUsageLedger } from '@/lib/usage-ledger';
-import { runTeamUsageSweep } from '@/lib/team-service/runtime/usage-sweep';
 import {
   isCoreUsageCategory,
   isCoreUsageModelKey,
@@ -58,11 +57,9 @@ async function __teamRouteGET(request: Request) {
     );
   }
 
-  // Reconciliation is idempotent. Transient write failures do not prevent
-  // reading committed rows, but missing/damaged usage tables fail this API closed.
+  // Team reports read committed usage while the exclusive runtime owns replay.
   const access = requireAccessContext();
-  const reconciliation = access.kind === 'team' ? await runTeamUsageSweep(db) : reconcileUsageLedger(db);
-  if (reconciliation.reason === 'schema_unavailable') {
+  if (access.kind === 'local' && reconcileUsageLedger(db).reason === 'schema_unavailable') {
     return NextResponse.json(
       { error: 'usage_unavailable', message: '消耗统计暂不可用，其他工作台功能不受影响。' },
       { status: 503, headers: NO_STORE_HEADERS },

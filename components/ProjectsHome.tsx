@@ -4,7 +4,7 @@ import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
 import type { WorkbenchTabId } from '@/lib/project-progress';
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { TeamViewLink as Link, useTeamNavigate, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -12,7 +12,8 @@ import { ToastViewport, useToast } from '@/components/ui/Toast';
 import { teamError } from '@/components/team/client';
 import { Icon } from '@/components/ui/Icon';
 import { WORKSPACE_PROJECT_CREATE_ENTRIES } from '@/lib/workspace-navigation';
-import type { ProjectListItem as Project } from '@/lib/projects-list-query';
+import { projectListItem, type ProjectListItem as Project } from '@/lib/project-list-item';
+import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import { summarizeImageModels, type ImageModelSummary } from '@/lib/image-model-summary';
 
 const STATUS_LABELS: Record<string, string> = {
@@ -132,9 +133,16 @@ export default function ProjectsHome({
   const store = useTeamViewCache();
   const cache = team ? store : undefined;
   const [projectData, setProjects] = useState(initialProjects ?? []);
-  const projects = cache ? projectData.filter((project) => !cache.isRemoved(project.id)) : projectData;
+  const sharedProjects = cache?.peek<Project[]>('projects') ?? projectData;
+  const projects = cache ? sharedProjects.filter((project) => !cache.isRemoved(project.id)) : sharedProjects;
 
-  const [providerStatus, setProviderStatus] = useState(initialProviderStatus ?? { total: 0, configured: 0 });
+  const [providerData, setProviderStatus] = useState(initialProviderStatus ?? { total: 0, configured: 0 });
+  const modelVersion = cache?.modelVersion();
+  const businessVersion = cache?.mutationVersion() ?? 0;
+  const providerStatus = cache?.peek<ImageModelSummary>('model-summary') ?? providerData;
+  const initialBusinessVersion = useRef(businessVersion);
+  const fallbackRequestedAt = useRef<number | null>(null);
+  const initialModelVersion = useRef(modelVersion);
   const [loading, setLoading] = useState(initialProjects === undefined);
   const [loadError, setLoadError] = useState('');
   const viewMode = useSyncExternalStore(subscribeViewMode, readViewMode, readViewModeOnServer);
@@ -151,7 +159,7 @@ export default function ProjectsHome({
     fetch('/api/projects', { signal: read?.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(await teamError(response, '项目列表读取失败'));
-        const projects = await response.json() as Project[];
+        const projects = (await response.json() as Project[]).map(projectListItem);
         if (!canCommit()) return;
         if (read && !cache?.write(read, projects)) return;
         setProjects(projects);
@@ -162,18 +170,22 @@ export default function ProjectsHome({
   }, [cache]);
 
   useEffect(() => {
-    if (initialProjects === undefined || revalidate) loadProjects();
-    if (initialProviderStatus !== undefined) return;
-    const read = cache?.beginRead('model-summary');
-    fetch('/api/team/models?kind=image', { signal: read?.signal })
-      .then((r) => r.json())
-      .then((data: Array<{ hasApiKey: boolean; enabled: number }>) => {
-        const models = summarizeImageModels(data);
-        if (read && !cache?.write(read, models)) return;
-        setProviderStatus(models);
-      })
+    if (fallbackRequestedAt.current === businessVersion) return;
+    if (initialProjects === undefined || revalidate || initialBusinessVersion.current !== businessVersion) {
+      fallbackRequestedAt.current = businessVersion;
+      loadProjects();
+    }
+  }, [businessVersion, initialProjects, loadProjects, revalidate]);
+
+  useEffect(() => {
+    if (cache?.peek('model-summary') || (initialProviderStatus !== undefined
+      && initialModelVersion.current === modelVersion)) return;
+    let active = true;
+    void readWorkbenchImageModels(cache)
+      .then((models) => { if (active) setProviderStatus(summarizeImageModels(models)); })
       .catch(() => {});
-  }, [cache, initialProjects, initialProviderStatus, loadProjects, revalidate]);
+    return () => { active = false; };
+  }, [cache, initialProviderStatus, modelVersion]);
 
   const closeDeleteDialog = useCallback(() => {
     if (!deleting) setDeleteTarget(null);

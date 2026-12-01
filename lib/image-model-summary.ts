@@ -1,4 +1,4 @@
-type ModelStatus = { enabled: number; hasApiKey: boolean };
+type ModelStatus = { enabled: number | boolean; hasApiKey: boolean };
 
 export function summarizeImageModels(models: ModelStatus[]) {
   const enabled = models.filter((model) => model.enabled);

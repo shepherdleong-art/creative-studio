@@ -2,7 +2,7 @@
 
 import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TeamViewLink as Link, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Icon } from '@/components/ui/Icon';
 import { EmptyState, GroupHeading, GroupList, Tag } from '@/components/ui/Appearance';
@@ -118,7 +118,11 @@ function EmployeeWorkbench({
   revalidate: boolean;
 }) {
   const cache = useTeamViewCache();
-  const [data, setDashboard] = useState(initialDashboard ?? null);
+  const [dashboardData, setDashboard] = useState(initialDashboard ?? null);
+  const data = cache?.peek<EmployeeDashboard>('dashboard') ?? dashboardData;
+  const revision = cache?.mutationVersion() ?? 0;
+  const initialRevision = useRef(revision);
+  const fallbackRequestedAt = useRef<number | null>(null);
   const dashboard = data && cache ? { ...data, projects: data.projects.filter((project) => !cache.isRemoved(project.id)) } : data;
   const [error, setError] = useState('');
   const [upcomingFeature, setUpcomingFeature] = useState<string | null>(null);
@@ -136,10 +140,14 @@ function EmployeeWorkbench({
     }
   }, [cache]);
   useEffect(() => {
-    if (initialDashboard === undefined || revalidate) void Promise.resolve().then(refresh);
+    if (fallbackRequestedAt.current !== revision
+      && (initialDashboard === undefined || revalidate || initialRevision.current !== revision)) {
+      fallbackRequestedAt.current = revision;
+      void Promise.resolve().then(refresh);
+    }
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 30_000);
     return () => clearInterval(timer);
-  }, [initialDashboard, refresh, revalidate]);
+  }, [initialDashboard, refresh, revalidate, revision]);
 
   const greeting = useMemo(() => `${greetingForNow()}，${displayName}`, [displayName]);
   const runningTotal = dashboard?.running.total ?? 0;
