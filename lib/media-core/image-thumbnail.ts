@@ -28,6 +28,7 @@ interface ThumbnailState {
   inflight: Map<string, { preview: Promise<Buffer>; invalidated?: boolean }>;
   verifiedSources: Map<string, { fingerprint: string; stat: string; identity: string }>;
   usage: Map<string, CacheUsage>;
+  writing: Set<string>;
   queued: Map<string, ThumbnailSource>;
   warming: Map<string, Promise<void>>;
   stopping: boolean;
@@ -37,7 +38,7 @@ const stateKey = Symbol.for('creative-studio.preview-thumbnails');
 const globals = globalThis as typeof globalThis & { [stateKey]?: ThumbnailState };
 const state = globals[stateKey] ??= {
   inflight: new Map(), verifiedSources: new Map(), usage: new Map(),
-  queued: new Map(), warming: new Map(), stopping: false,
+  queued: new Map(), warming: new Map(), writing: new Set(), stopping: false,
 };
 const localPreviews = new Map<string, Promise<Buffer>>();
 
@@ -81,7 +82,24 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
       if (error.code === 'ENOENT') return [];
       throw error;
     });
-    for (const name of names) {
+    const present = new Set(names);
+    for (const name of present) {
+      // Only the serving process publishes previews. Keep its in-flight files while
+      // reclaiming private staging files left by an interrupted publication.
+      const temp = /^([a-f0-9]{64}\.webp\.[a-f0-9-]{36}\.tmp)(?:\.sha256)?$/.exec(name);
+      if (temp && !state.writing.has(path.join(dir, temp[1]))) {
+        await rm(path.join(dir, name), { force: true });
+        continue;
+      }
+      if (name.endsWith('.webp.sha256') && FINGERPRINT.test(name.slice(0, -12))) {
+        const previewName = name.slice(0, -7);
+        if (present.has(previewName)) continue;
+        const preview = path.join(dir, previewName);
+        // Both renames in writeCached run in the same JS turn. Check and remove
+        // together so a newly published pair cannot lose its checksum.
+        if (!fs.existsSync(preview)) fs.rmSync(preview + '.sha256', { force: true });
+        continue;
+      }
       if (!name.endsWith('.webp') || !FINGERPRINT.test(name.slice(0, -5))) continue;
       const file = path.join(dir, name);
       const info = await stat(file).catch(() => null);
@@ -90,23 +108,25 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
   }
   let bytes = entries.reduce((total, entry) => total + entry.size, 0);
   if (bytes <= budget) return bytes;
+  const target = Math.floor(budget * 0.9);
   entries.sort((a, b) => a.lastAccess - b.lastAccess);
   for (const entry of entries) {
     await Promise.all([rm(entry.file, { force: true }), rm(entry.file + '.sha256', { force: true })]);
     bytes -= entry.size;
-    if (bytes <= budget) break;
+    if (bytes <= target) break;
   }
   return bytes;
 }
 
-function accountCacheWrite(storageRoot: string, bytes: number): Promise<void> | null {
+function scheduleCachePrune(storageRoot: string, addedBytes = 0): void {
+  if (state.stopping) return;
   const limit = maxCacheBytes();
   let usage = state.usage.get(storageRoot);
   if (!usage) {
-    usage = { bytes: limit, pendingBytes: 0, prune: null };
+    usage = { bytes: Infinity, pendingBytes: 0, prune: null };
     state.usage.set(storageRoot, usage);
   }
-  usage.pendingBytes += bytes;
+  usage.pendingBytes += addedBytes;
   if (!usage.prune && usage.bytes + usage.pendingBytes > limit) {
     const current = usage;
     current.prune = (async () => {
@@ -114,9 +134,11 @@ function accountCacheWrite(storageRoot: string, bytes: number): Promise<void> | 
         current.pendingBytes = 0;
         current.bytes = await pruneDiskCache(storageRoot, limit);
       }
-    })().finally(() => { current.prune = null; });
+    })().catch(() => {
+      // The next read can retry maintenance after a temporary filesystem error.
+      current.bytes = Infinity;
+    }).finally(() => { current.prune = null; });
   }
-  return usage.prune;
 }
 
 function assertOriginal(source: ThumbnailSource, originalIdentity: string): void {
@@ -132,6 +154,7 @@ async function writeCached(
   mayPublish: () => boolean,
 ): Promise<void> {
   const temporary = file + '.' + randomUUID() + '.tmp';
+  state.writing.add(temporary);
   try {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
@@ -149,9 +172,13 @@ async function writeCached(
       fs.rmSync(file + '.sha256', { force: true });
       throw error;
     }
-    await accountCacheWrite(source.storageRoot, bytes.length + 64);
+    scheduleCachePrune(source.storageRoot, bytes.length + 64);
   } finally {
-    await Promise.all([rm(temporary, { force: true }), rm(temporary + '.sha256', { force: true })]);
+    try {
+      await Promise.all([rm(temporary, { force: true }), rm(temporary + '.sha256', { force: true })]);
+    } finally {
+      state.writing.delete(temporary);
+    }
   }
 }
 
@@ -185,6 +212,7 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Prom
     if (!originalStat.isFile()) throw missing();
     const originalIdentity = statIdentity(originalStat);
     const verifiedBytes = await verifySource(handle, source, originalStat, originalIdentity);
+    scheduleCachePrune(source.storageRoot);
     const file = cacheFile(source.storageRoot, source.fingerprint, size);
     let entry = state.inflight.get(file);
     if (!entry) {
@@ -283,6 +311,7 @@ export async function stopPreviewThumbnailWarmup(): Promise<void> {
   state.stopping = true;
   state.queued.clear();
   await Promise.all(state.warming.values());
+  await Promise.all(Array.from(state.usage.values(), usage => usage.prune));
 }
 
 /** Use the current operation's storage root, including when invoked by maintenance. */

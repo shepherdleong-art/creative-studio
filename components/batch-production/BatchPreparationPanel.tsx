@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import { createRefreshCoordinator, type WorkspaceRefreshRequest } from './workspace-refresh';
 import { Tag, Segmented } from '@/components/ui/Appearance';
@@ -1451,11 +1451,11 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
   }
 
   /** 拉取单个素材的预览来源信息(优先批次级,无批次时素材级);批次级查询失败时回退素材级。 */
-  async function refreshProxyPreviewInfo(assetId: string): Promise<PreviewInfo | null> {
+  async function refreshProxyPreviewInfo(assetId: string, signal?: AbortSignal): Promise<PreviewInfo | null> {
     const batchMode = Boolean(selectedBatchId && currentVersionId);
     const fetchInfo = async (params: URLSearchParams): Promise<PreviewInfo> => readJson<PreviewInfo>(await fetch(
       `/api/batch-production/preview/${encodeURIComponent(assetId)}?${params.toString()}&previewInfo=1`,
-      { cache: 'no-store' },
+      { cache: 'no-store', signal },
     ));
     try {
       const params = new URLSearchParams({ projectId });
@@ -1464,15 +1464,17 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
         params.set('batchVersionId', currentVersionId);
       }
       const info = await fetchInfo(params);
+      if (signal?.aborted) return null;
       setPreviewInfos((current) => ({ ...current, [assetId]: info }));
       setPreviewAsset((current) => current?.id === assetId ? { ...current, info } : current);
       return info;
     } catch {
-      if (!batchMode) return null;
+      if (!batchMode || signal?.aborted) return null;
       // 素材不在该版本素材池时批次级查询 404,回退素材级查询——素材级代理(共识 2)
       // 就是给这个入口服务的,返回的 kind 同样以服务器为准。
       try {
         const info = await fetchInfo(new URLSearchParams({ projectId }));
+        if (signal?.aborted) return null;
         setPreviewInfos((current) => ({ ...current, [assetId]: info }));
         setPreviewAsset((current) => current?.id === assetId ? { ...current, info } : current);
         return info;
@@ -1483,48 +1485,61 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
   }
 
   /** 素材级代理任务轮询:终态刷新 previewInfo,成功时把打开中的播放器切到代理。 */
-  async function pollAssetProxyTask(assetId: string, taskId: string): Promise<void> {
-    while (panelMountedRef.current) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      if (!panelMountedRef.current) return;
+  const pendingProxyTasks = Object.entries(assetProxyStates).filter(([, task]) =>
+    !['succeeded', 'failed', 'cancelled'].includes(task.status));
+  const hasPendingProxyTasks = pendingProxyTasks.length > 0;
+  const refreshProxyTasks = useEffectEvent(async (signal: AbortSignal) => {
+    await Promise.all(pendingProxyTasks.map(async ([assetId, { taskId }]) => {
       let task: { status: string; progressJson?: unknown };
       try {
         task = await readJson(await fetch(
           `/api/batch-production/tasks/${encodeURIComponent(taskId)}?projectId=${encodeURIComponent(projectId)}`,
-          { cache: 'no-store' },
+          { cache: 'no-store', signal },
         ));
       } catch {
         // 网络抖动不中断轮询,下一轮重试
-        continue;
+        return;
       }
-      setAssetProxyStates((current) => ({ ...current, [assetId]: { taskId, status: task.status, progressJson: task.progressJson } }));
+      if (signal.aborted) return;
       if (task.status === 'succeeded') {
         // info 以服务器为准(含原片离线标注);只有确认解析到代理才重建解析路由 URL,
         // 否则保持当前源——绝不把原片/直连源硬编码成"代理已就绪"。
         // 总开关关闭时保持当前源(关=全局播原片),只更新 info。
-        const info = await refreshProxyPreviewInfo(assetId);
-        if (!panelMountedRef.current) return;
+        const info = await refreshProxyPreviewInfo(assetId, signal);
+        if (signal.aborted) return;
         if (previewAssetRef.current?.id === assetId && info?.kind === 'proxy' && proxyPlaybackRef.current) {
           setPreviewAsset((current) => (
             current ? { ...current, info, url: bustPreviewUrl(current.watchUrl || watchPreviewUrl(assetId)) } : current
           ));
         }
         setFeedback({ kind: 'success', message: '低清代理已生成，预览将使用代理。' });
-        return;
+      } else if (task.status === 'failed' || task.status === 'cancelled') {
+        setFeedback({
+          kind: 'error',
+          message: task.status === 'cancelled'
+            ? '代理生成已取消，可再次点击生成。'
+            : '代理生成失败，可再次点击重试。',
+        });
       }
-      if (task.status === 'failed' || task.status === 'cancelled') {
-        if (panelMountedRef.current) {
-          setFeedback({
-            kind: 'error',
-            message: task.status === 'cancelled'
-              ? '代理生成已取消，可再次点击生成。'
-              : '代理生成失败，可再次点击重试。',
-          });
-        }
-        return;
-      }
-    }
-  }
+      setAssetProxyStates((current) => current[assetId]?.taskId === taskId
+        ? { ...current, [assetId]: { taskId, status: task.status, progressJson: task.progressJson } } : current);
+    }));
+  });
+
+  useEffect(() => {
+    const activity = activityRef.current;
+    if (!active || !activity || !pageVisible || !hasPendingProxyTasks) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([activity.signal, controller.signal]);
+    let timer: number;
+    const poll = async () => {
+      if (signal.aborted) return;
+      await refreshProxyTasks(signal);
+      if (!signal.aborted) timer = window.setTimeout(poll, 1200);
+    };
+    timer = window.setTimeout(poll, 1200);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [active, pageVisible, hasPendingProxyTasks]);
 
   /** 素材级代理请求(共识 2:不要求批次存在或已确认),供素材卡按钮与播放器引导按钮调用。 */
   async function requestAssetProxy(assetId: string): Promise<void> {
@@ -1544,7 +1559,6 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
         setProxyTaskAssetIds((current) => ({ ...current, [requested.requestId]: assetId }));
       }
       setAssetProxyStates((current) => ({ ...current, [assetId]: { taskId: requested.taskId, status: 'queued', progressJson: null } }));
-      void pollAssetProxyTask(assetId, requested.taskId);
     } catch (requestError) {
       setFeedback({ kind: 'error', message: requestError instanceof Error ? requestError.message : '代理请求失败' });
     } finally {

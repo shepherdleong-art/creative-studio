@@ -233,7 +233,10 @@ export default function MixcutPanel({
       const groupsPromise = refreshOnly ? Promise.resolve({ groups: [] as FinalEditGroupView[] })
         : fetch(`/api/projects/${projectId}/final-edit/groups`, { signal: controller.signal })
           .then(readJson<{ groups: FinalEditGroupView[] }>)
-          .catch(() => ({ groups: [] }));
+          .catch((error) => {
+            if (requested.groupId) throw error;
+            return { groups: [] };
+          });
       const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
         : fetch('/api/team/models?kind=tts', { signal: controller.signal })
           .then(readJson<MixcutTtsProviderView[]>)
@@ -242,14 +245,19 @@ export default function MixcutPanel({
         : fetch('/api/team/models?kind=script', { signal: controller.signal })
           .then(readJson<VisionProviderView[]>)
           .catch(() => []);
-      const shotSetId = requested.shotSetId
-        ?? (requested.groupId ? (await groupsPromise).groups.find((group) => group.id === requested.groupId)?.shotSetId : undefined);
+      let shotSetId = requested.shotSetId;
+      if (!refreshOnly && requested.groupId) {
+        const group = (await groupsPromise).groups.find((item) => item.id === requested.groupId);
+        if (!group || (shotSetId && group.shotSetId !== shotSetId)) throw new Error('找不到指定的成片组，请重新选择或重试。');
+        shotSetId = group.shotSetId;
+      }
       if (controller.signal.aborted) return;
       const query = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
       const next = await readJson<MixcutContextResponse>(
         await fetch(`/api/projects/${projectId}/final-edit/context${query}`, { signal: controller.signal }),
       );
       if (controller.signal.aborted) return;
+      if (shotSetId && next.currentShotSetId !== shotSetId) throw new Error('指定的分镜组已不可用，请重新选择或重试。');
       const [external, groupsResult, providersResult, visionProviderList] = await Promise.all([
         next.currentShotSetId
           ? fetch(`/api/projects/${projectId}/final-edit/shot-sets/${encodeURIComponent(next.currentShotSetId)}/external-assets`, { signal: controller.signal })
@@ -768,7 +776,7 @@ export default function MixcutPanel({
   const refreshWorkspace = async () => {
     try {
       if (persistVersionRef.current > lastSavedVersionRef.current) await persistCurrentState(persistVersionRef.current);
-      await loadContext(committedTargetRef.current ?? {});
+      await loadContext(committedTargetRef.current ?? addressTargetRef.current ?? {});
     } catch { /* persistCurrentState already exposes the actionable error */ }
   };
 
@@ -1108,6 +1116,8 @@ export default function MixcutPanel({
             {message && <div role="status" className={messageTone === 'error' ? styles.errorBanner : styles.infoBanner} data-tone={messageTone}><Icon name={messageTone === 'success' ? 'check' : 'alert'} size={15} />{message}</div>}
             {!context && loading ? (
               <div className={styles.loadingState}><span /><strong>正在读取真实分镜组和视频…</strong></div>
+            ) : !context ? (
+              <button type="button" className={styles.btn} onClick={() => void refreshWorkspace()}>重新读取分镜组</button>
             ) : (
               <>
                 <div className={activeStep === 0 ? styles.stepWrap : styles.stepHidden}>

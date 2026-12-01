@@ -8,7 +8,8 @@ import { withTeamCsrf } from '@/lib/team-fetch-client';
 let csrfToken: string | null = null;
 let csrfPromise: Promise<string> | null = null;
 
-const READS_PROJECT = /^\/api\/projects\/([^/]+)(?:\/(?:run|workbench-progress|scene-references))?$/;
+// These collections return an empty list for an authorized project with no children.
+const READS_PROJECT = /^\/api\/projects\/([^/]+)(?:\/(?:run|workbench-progress|scene-references|shot-sets))?$/;
 const MUTATES_PRODUCTION = /^\/api\/(?:projects(?:\/|$)|jobs(?:\/|$)|shot-sets(?:\/|$)|shots(?:\/|$)|images(?:\/|$)|scene-references(?:\/|$)|video-jobs(?:\/|$)|one-click-film(?:\/|$)|batch-production(?:\/|$)|final-edit-(?:groups|jobs|variants|assets)(?:\/|$)|canvas(?:\/|$)|reassembled-films(?:\/|$))/;
 const MUTATES_IMAGE_MODELS = /^\/api\/(?:providers(?:\/(?!script$|video$|tts$)[^/]+(?:\/activate-only)?)?|team\/(?:channel-health|pools))$/;
 const CHILD_DELETE = /^\/api\/(images|scene-references)\/([^/]+)$/;

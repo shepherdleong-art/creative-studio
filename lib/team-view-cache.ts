@@ -201,7 +201,7 @@ export class TeamViewCache {
 
   write<T>(read: TeamViewRead, value: T): boolean {
     if (!this.accepts(read) || (read.projectId && this.isRemoved(read.projectId))) return false;
-    this.store(read.projection, value, read.projectId);
+    this.store(read.projection, value, read.projectId, true);
     if (read.projection !== 'counts') this.changed();
     return true;
   }
@@ -213,7 +213,7 @@ export class TeamViewCache {
 
   publishRoute<T>(stamp: string | undefined, entries: Array<[string, T]>) {
     if (!this.acceptsRoute(stamp) || !entries.length) return;
-    for (const [projection, value] of entries) this.store(projection, value);
+    for (const [projection, value] of entries) this.store(projection, value, undefined, true);
     this.changed();
   }
 
@@ -223,10 +223,14 @@ export class TeamViewCache {
     return values?.get(projection) as T | undefined;
   }
 
-  private store(projection: string, value: unknown, projectId?: string) {
+  private store(projection: string, value: unknown, projectId?: string, authorizedRead = false) {
     if (!projectId) {
       if (this.removed.size) {
-        const visible = ({ id }: { id: string }) => !this.isRemoved(id);
+        const visible = ({ id }: { id: string }) => {
+          // A server read accepted at the current revision can confirm a restore in another window.
+          if (authorizedRead) this.removed.delete(id);
+          return !this.isRemoved(id);
+        };
         if (projection === 'projects' && Array.isArray(value)) value = value.filter(visible);
         if (projection === 'dashboard' && value && typeof value === 'object' && 'projects' in value && Array.isArray(value.projects)) {
           value = { ...value, projects: value.projects.filter(visible) };

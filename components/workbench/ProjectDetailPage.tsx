@@ -221,7 +221,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     projectRequest.current?.abort();
     const controller = new AbortController();
     projectRequest.current = controller;
-    const read = cache?.beginRead('project', id);
+    const read = cache?.beginRead('project-detail', id);
     const options = { signal: read ? AbortSignal.any([read.signal, controller.signal]) : controller.signal, cache: 'no-store' as const };
     const canCommit = () => !options.signal.aborted && (!read || cache?.accepts(read));
     const url = `/api/projects/${id}`;
@@ -289,7 +289,11 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         setSceneRefList(bundle.sceneReferences);
       })
       .catch((error) => { if (canCommit()) console.error(error); })
-      .finally(() => { if (canCommit()) setLoading(false); });
+      .finally(() => {
+        if (!active || initialWorkbench.current?.pending !== pending) return;
+        initialWorkbench.current = null;
+        if (canCommit()) setLoading(false);
+      });
     return () => { active = false; };
   }, [businessVersion, cache, id, team]);
 
@@ -347,7 +351,9 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
 
   useEffect(() => {
     if (queueStatus === 'idle') return;
-    const interval = setInterval(() => { if (!projectRequest.current) void loadProject(); }, 2000);
+    const interval = setInterval(() => {
+      if (!initialWorkbench.current && !projectRequest.current) void loadProject();
+    }, 2000);
     return () => clearInterval(interval);
   }, [queueStatus, loadProject]);
 

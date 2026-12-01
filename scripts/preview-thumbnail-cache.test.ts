@@ -67,7 +67,37 @@ try {
     renders++;
     return originalToBuffer.call(this);
   };
-  const [first, concurrent] = await Promise.all([readTeam(source, fingerprint), readTeam(source, fingerprint)]);
+  fs.mkdirSync(path.dirname(cached), { recursive: true });
+  const interrupted = thumbnail('a'.repeat(64)) + '.00000000-0000-4000-8000-000000000000.tmp';
+  const leftovers = [interrupted, interrupted + '.sha256', thumbnail('b'.repeat(64)) + '.sha256'];
+  for (const file of leftovers) fs.writeFileSync(file, 'orphan');
+  const scanStarted = Promise.withResolvers<void>();
+  const resumeScan = Promise.withResolvers<void>();
+  const originalReaddir = fs.promises.readdir;
+  const firstPair = () => Promise.all([readTeam(source, fingerprint), readTeam(source, fingerprint)]);
+  let pair: Awaited<ReturnType<typeof firstPair>>;
+  try {
+    fs.promises.readdir = (async (...args: Parameters<typeof originalReaddir>) => {
+      if (String(args[0]).startsWith(cacheDirectory)) {
+        scanStarted.resolve();
+        await resumeScan.promise;
+      }
+      return originalReaddir(...args);
+    }) as typeof originalReaddir;
+    module.syncBuiltinESMExports();
+    const reads = firstPair();
+    const deadline = delay(4000, undefined, { ref: false }).then(() => assert.fail('cache scan blocked the first preview'));
+    await Promise.race([scanStarted.promise, deadline]);
+    pair = await Promise.race([reads, deadline]);
+  } finally {
+    resumeScan.resolve();
+    fs.promises.readdir = originalReaddir;
+    module.syncBuiltinESMExports();
+  }
+  const [first, concurrent] = pair;
+  const cleanupDeadline = performance.now() + 3000;
+  while (leftovers.some(file => fs.existsSync(file)) && performance.now() < cleanupDeadline) await delay(10);
+  assert.deepEqual(leftovers.filter(file => fs.existsSync(file)), []);
   assert.equal(first.headers.get('Cache-Control'), 'private, no-store');
   const firstBytes = Buffer.from(await first.arrayBuffer());
   assert.deepEqual(Buffer.from(await concurrent.arrayBuffer()), firstBytes);
@@ -131,8 +161,10 @@ try {
   fs.utimesSync(cached, old, old); // Initially this is the oldest.
   fs.utimesSync(thumbnail(hashA), new Date('2025-01-02'), new Date('2025-01-02'));
   await readTeam(source, fingerprint); // Refresh the oldest and make A the least recently used.
-  process.env.CREATIVE_STUDIO_PREVIEW_THUMBNAIL_MAX_BYTES = String(Math.max(firstBytes.length, bytesA) + bytesB + 128);
+  process.env.CREATIVE_STUDIO_PREVIEW_THUMBNAIL_MAX_BYTES = String(Math.ceil((Math.max(firstBytes.length, bytesA) + bytesB + 128) / 0.9));
   await readTeam(b, hashB);
+  const evictionDeadline = performance.now() + 3000;
+  while ((fs.existsSync(thumbnail(hashA)) || fs.existsSync(thumbnail(hashA) + '.sha256')) && performance.now() < evictionDeadline) await delay(10);
   assert.equal(fs.existsSync(thumbnail(hashA)), false);
   assert.equal(fs.existsSync(thumbnail(hashA) + '.sha256'), false);
   assert.equal(fs.existsSync(cached), true);

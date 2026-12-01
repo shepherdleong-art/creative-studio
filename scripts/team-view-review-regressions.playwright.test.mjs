@@ -135,6 +135,115 @@ test('team warm views preserve role boundaries and click history against standal
         });
       });
 
+      await t.test('a slow warm bundle on a paused project updates progress before light polling resumes', async () => {
+        await withPage(browser, service.origin, fixtures.employeeSession, async page => {
+          const project = '/projects/' + fixtures.a.id;
+          let bundles = 0;
+          let polls = 0;
+          await page.route(url => url.pathname === '/api' + project, async route => {
+            if (new URL(route.request().url()).searchParams.get('include') !== 'workbench') {
+              polls++;
+              return route.fallback();
+            }
+            const sequence = ++bundles;
+            const response = await route.fetch();
+            const json = await response.json();
+            json.queueStatus = 'paused';
+            json.workbenchProgress.shotSets = sequence === 1 ? 1 : 7;
+            if (sequence === 2) await sleep(3200);
+            await route.fulfill({ response, json });
+          });
+          await page.route(url => url.pathname === '/api' + project + '/run',
+            route => route.fulfill({ json: { queueStatus: 'paused' } }));
+          await page.goto(service.origin + '/projects');
+          const card = page.locator('a[href=' + JSON.stringify(project) + ']').first();
+          const step = page.getByRole('tab', { name: /分镜/ });
+          await card.click();
+          await expect(step).toContainText('1');
+          await page.getByRole('button', { name: '返回', exact: true }).click();
+          await page.waitForURL(service.origin + '/projects');
+          await card.click();
+          await expect(step).toContainText('7', { timeout });
+          const before = polls;
+          await expect.poll(() => polls, { timeout }).toBeGreaterThan(before);
+          assert.equal(bundles, 2);
+        });
+      });
+
+      await t.test('reactivating storyboard drops a project removed by another session', async () => {
+        const admin = await api.login(fixtures.admin.id, fixtures.admin.password);
+        const project = await api.createProject(fixtures.employeeSession, {
+          providerId: fixtures.provider.id, productCode: 'SPEED-REVOKED', editorName: '切页基准员工',
+        });
+        const path = '/projects/' + project.id;
+        await withPage(browser, service.origin, fixtures.employeeSession, async page => {
+          await page.goto(service.origin + path);
+          const shots = page.getByRole('tab', { name: '分镜', exact: true });
+          const readsShots = res => new URL(res.url()).pathname === '/api' + path + '/shot-sets';
+          await Promise.all([page.waitForResponse(res => readsShots(res) && res.ok()), shots.click()]);
+          await page.getByRole('tab', { name: '场景图', exact: true }).click();
+          await api.json(admin, '/api' + path, 'DELETE');
+          await Promise.all([page.waitForResponse(res => readsShots(res) && [403, 404].includes(res.status())), shots.click()]);
+          await page.waitForURL(service.origin + '/');
+          await expect(shots).toHaveCount(0);
+        });
+      });
+
+      await t.test('warm navigation shows a project restored by an administrator', async () => {
+        const admin = await api.login(fixtures.admin.id, fixtures.admin.password);
+        const project = await api.createProject(fixtures.employeeSession, {
+          providerId: fixtures.provider.id, productCode: 'SPEED-RESTORED', editorName: '切页基准员工',
+        });
+        const path = '/projects/' + project.id;
+        await withPage(browser, service.origin, fixtures.employeeSession, async page => {
+          const sidebar = page.getByTestId('workspace-sidebar');
+          const card = page.locator('a[href=' + JSON.stringify(path) + ']').first();
+          await page.goto(service.origin + '/projects');
+          await expect(sidebar).toHaveAttribute('data-badges-ready', 'true');
+          await expect(card).toBeVisible();
+          assert.equal(await page.evaluate(async path => (await fetch('/api' + path, { method: 'DELETE' })).status, path), 200);
+          await expect(card).toHaveCount(0);
+          await api.json(admin, '/api/team/recycle-bin/restore', 'POST', { resourceType: 'project', resourceId: project.id });
+          await sidebar.getByRole('link', { name: '工作台', exact: true }).click();
+          await page.waitForURL(service.origin + '/');
+          await sidebar.locator('a[href="/projects"]').click();
+          await page.waitForURL(service.origin + '/projects');
+          await expect(card).toBeVisible();
+        });
+      });
+
+      await t.test('explicit mixcut groups retain their address across a failed lookup and retry', async () => {
+        const { groupId, shotSetA } = fixtures.mixcut;
+        assert.ok(groupId && shotSetA);
+        await withPage(browser, service.origin, fixtures.employeeSession, async page => {
+          const project = '/projects/' + fixtures.a.id;
+          let groupRead = 0;
+          const contexts = [];
+          page.on('request', req => {
+            const url = new URL(req.url());
+            if (url.pathname === '/api' + project + '/final-edit/context') contexts.push(url.searchParams.get('shotSetId'));
+          });
+          await page.route(url => url.pathname === '/api' + project + '/final-edit/groups', route => {
+            groupRead++;
+            if (groupRead === 1) return route.fulfill({ status: 503, json: { error: '成片组暂不可用' } });
+            if (groupRead === 2) return route.fulfill({ json: { groups: [] } });
+            return route.fallback();
+          });
+          await page.goto(service.origin + project + '?tab=final-edit&filmGroup=' + groupId);
+          const retry = page.getByRole('button', { name: '重新读取分镜组' });
+          await expect(retry).toBeVisible();
+          assert.deepEqual(contexts, []);
+          assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);
+          await retry.click();
+          await expect(page.getByText('找不到指定的成片组，请重新选择或重试。')).toBeVisible();
+          assert.deepEqual(contexts, []);
+          await retry.click();
+          await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetA) + ']').first()).toBeVisible();
+          assert.ok(contexts.length && contexts.every(id => id === shotSetA));
+          assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);
+        });
+      });
+
       await t.test('a task submission refreshes badges and leaves a warm project list available during its new RSC', async () => {
         const employee = fixtures.employeeSession;
         const project = '/projects/' + fixtures.a.id;

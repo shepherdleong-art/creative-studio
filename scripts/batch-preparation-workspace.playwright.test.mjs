@@ -12,7 +12,7 @@ import { createAnalysisVersion, createAsset, setAssetCurrentAnalysis } from '../
 import { createProjectScript } from '../lib/batch-production/scripts.ts';
 import { runFfmpeg } from '../lib/ffmpeg.ts';
 
-const standaloneServer = path.join(process.cwd(), '.next', 'standalone', 'server.js');
+const standaloneServer = path.join(process.env.TEAM_ACCEPTANCE_STANDALONE_DIR || path.join(process.cwd(), '.next', 'standalone'), 'server.js');
 assert.ok(fs.existsSync(standaloneServer), '请先运行 npm run build，再执行批量准备区浏览器验收');
 
 async function reservePort() {
@@ -437,8 +437,27 @@ try {
     batchRequests.some(({ url }) => url.includes(`/api/batch-production/preview/${readyAsset.assetId}`)),
     '素材预览必须真实请求 /api/batch-production/preview/[assetId]',
   );
-  await page.getByRole('button', { name: '生成低清代理', exact: true }).waitFor();
+  const proxyTask = 'asset-poll-regression';
+  let proxyPolls = 0;
+  let proxySubmissions = 0;
+  await page.route(url => url.pathname === '/api/batch-production/assets/' + readyAsset.assetId + '/proxies', route => {
+    proxySubmissions++;
+    return route.fulfill({ json: { requested: [{ taskId: proxyTask, requestId: 'asset-poll-request' }] } });
+  });
+  await page.route(url => url.pathname === '/api/batch-production/tasks/' + proxyTask, route => {
+    proxyPolls++;
+    return route.fulfill({ json: { status: 'running' } });
+  });
+  await page.getByRole('button', { name: '生成低清代理', exact: true }).click();
   await page.getByRole('button', { name: '关闭素材预览' }).click();
+  await playwrightExpect.poll(() => proxyPolls).toBeGreaterThan(0);
+  await page.getByRole('tab', { name: '场景图', exact: true }).click();
+  const hiddenPolls = proxyPolls;
+  await page.waitForTimeout(2600);
+  assert.equal(proxyPolls, hiddenPolls, 'a hidden batch panel suspends asset-level proxy polling');
+  await page.getByRole('tab', { name: '混剪', exact: true }).click();
+  await playwrightExpect.poll(() => proxyPolls).toBeGreaterThan(hiddenPolls);
+  assert.equal(proxySubmissions, 1, 'reactivation resumes the original task');
   // 切回草稿编辑(基于当前项目输入)后重新选择输入。
   await page.getByRole('button', { name: '基于当前项目输入创建新版本' }).click();
   // 创建新版本后回到第 1 步且素材选择被清空;未选中素材时第 2 步不可进入

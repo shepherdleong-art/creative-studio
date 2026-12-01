@@ -19,6 +19,7 @@ import {
   markUsageCallBillable,
   recordUsage,
   reconcileUsageLedger,
+  replayTeamUsageEvidence,
   recoverInterruptedUsageCalls,
 } from '../lib/usage-ledger.ts';
 
@@ -404,6 +405,40 @@ function insertVideoProvider(db: Database.Database, input: {
     snapshot: snapshot(),
   }));
   assert.doesNotThrow(() => drainBillableUsageCalls(db));
+  db.close();
+}
+
+// Canceling a unified job can race with a successful provider result. Only
+// replay a charge when both that result and its local publication are durable.
+{
+  const db = setupDb();
+  setupCoreTables(db);
+  db.exec('CREATE TABLE team_task_principals (module TEXT, taskId TEXT, actorUserId TEXT)');
+  const video = snapshot({ providerTable: 'video_providers', providerId: 'company-kling-3-0',
+    providerType: 'openai-video', configuredModel: 'kling-3.0', requestModel: 'kling-3.0' });
+  for (const kind of ['image', 'video'] as const) {
+    const table = kind === 'image' ? 'jobs' : 'video_jobs';
+    const output = kind === 'image' ? 'outputImageId' : 'localVideoPath';
+    for (const column of ['unifiedModel', 'cancelRequestedAt', 'providerStatus', output]) {
+      db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' TEXT');
+    }
+    for (const example of ['published', 'no-output', 'pending-provider', 'ordinary-cancel']) {
+      const id = kind + '-' + example;
+      if (kind === 'image') insertImageJob(db, { id, status: 'canceled', attempt: 5, snapshot: snapshot({}, { refType: 'channel_attempt', refId: id }) });
+      else insertVideoJob(db, { id, status: 'canceled', durationSec: 7, snapshot: video });
+      db.prepare('UPDATE ' + table + ' SET unifiedModel=?, cancelRequestedAt=startedAt, providerStatus=?, ' + output + '=? WHERE id=?')
+        .run(example === 'ordinary-cancel' ? null : 'unified', example === 'pending-provider' ? 'running' : 'succeeded',
+          example === 'no-output' ? '' : 'published-result', id);
+      db.prepare('INSERT INTO team_task_principals VALUES (?, ?, ?)').run(kind, id, 'owner');
+    }
+  }
+  const signal = new AbortController().signal;
+  assert.equal((await replayTeamUsageEvidence(db, signal)).recorded, 2);
+  assert.deepEqual(db.prepare('SELECT eventKey, actorUserId, quantity FROM usage_ledger ORDER BY eventKey').all(), [
+    { eventKey: 'image-job:image-published:succeeded', actorUserId: 'owner', quantity: 1 },
+    { eventKey: 'video-job:video-published:succeeded', actorUserId: 'owner', quantity: 7 },
+  ]);
+  assert.equal((await replayTeamUsageEvidence(db, signal)).recorded, 0);
   db.close();
 }
 

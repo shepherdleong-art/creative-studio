@@ -58,9 +58,14 @@ assert.equal(fresh.acceptsRoute(fresh.routeStamp()), true, 'a subsequent navigat
 fresh.removeProject('10');
 fresh.seed('projects', [{ id: '10' }, { id: '11' }]);
 assert.deepEqual(fresh.peek('projects'), [{ id: '11' }], 'known removed projects cannot return through a list seed');
-fresh.restoreProject('10');
-fresh.seed('projects', [{ id: '10' }, { id: '11' }]);
+fresh.publishRoute(beforeWrite, [['projects', [{ id: '10' }]]]);
+assert.equal(fresh.isRemoved('10'), true);
+fresh.publishRoute(fresh.routeStamp(), [['projects', [{ id: '10' }, { id: '11' }]]]);
 assert.deepEqual(fresh.peek('projects'), [{ id: '10' }, { id: '11' }]);
+assert.equal(fresh.isRemoved('10'), false, 'a current route can confirm a restore by another session');
+fresh.removeProject('10');
+assert.ok(fresh.write(fresh.beginRead('dashboard'), { projects: [{ id: '10' }] }));
+assert.equal(fresh.isRemoved('10'), false, 'a fresh dashboard GET can confirm a restore');
 
 const previousSession = cache.beginRead('overview');
 const snapshots: unknown[] = [];
@@ -103,6 +108,11 @@ assert.deepEqual(Object.keys(projectListItem(apiProject)).sort(), [
 const rework = '/api/final-edit-groups/group/rework/clip';
 const duration = '/api/final-edit-groups/group/duration-resolution';
 const film = '/api/one-click-film/project/rework';
+const packaging = '/api/one-click-film/project/packaging';
+assert.equal(teamSubmissionCommand(packaging, 'POST'), 'action');
+assert.equal(isTeamProductionSubmission(packaging, 'POST', 'generate-cover'), true);
+assert.equal(isTeamProductionSubmission(packaging, 'POST', 'save'), false);
+assert.equal(isTeamProductionSubmission('/api/projects/project/script-generation', 'POST'), true);
 assert.equal(teamSubmissionCommand(rework, 'POST'), 'type');
 assert.equal(teamSubmissionCommand(film, 'POST'), 'action');
 assert.equal(teamSubmissionCommand(rework, 'GET'), undefined);
