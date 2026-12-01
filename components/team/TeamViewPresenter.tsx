@@ -109,13 +109,14 @@ export function TeamViewOutlet({ children }: { children: ReactNode }) {
   const view = useTeamView();
   if (view?.sessionCleared && pathname !== '/team/login') return null;
   if (!view?.outlet) return children;
-  // Let Next complete the route (including redirects), without mounting a second
-  // workbench. TeamRouteView renders no content while the outlet owns the view.
+  // An RSC seed or denial can commit after usePathname updates. Keep the route
+  // observer mounted while the outlet owns the view. TeamRouteView suppresses
+  // the second workbench and lets the authorized snapshot or denial arrive.
   return <>
     {view.outlet}
-    {view.waitingForRoute && <div hidden inert style={{ display: 'none' }}>
+    <div hidden inert>
       <Suspense fallback={null}>{children}</Suspense>
-    </div>}
+    </div>
   </>;
 }
 
@@ -334,6 +335,6 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
   return <TeamViewContext.Provider value={{
     cache, href: outlet ? selection?.href : undefined, beginNavigation, updateProjectLocation, rejectProject,
     clearSession, refreshIdentity, applyRouteSeed, refreshCounts, counts, outlet, targetProject, scope: identity?.scope,
-    waitingForRoute: Boolean(selection && !selection.committed), sessionCleared,
+    sessionCleared,
   }}>{children}</TeamViewContext.Provider>;
 }
