@@ -17,7 +17,7 @@
 | [03 移走项目列表对账与总览实时探针](03-移走项目列表对账与总览实时探针.md) | 独占启动恢复旧调用；运行中只安全补录；WinSW/源码探针快照和手动刷新 | 01 | 正在返回的 LLM/TTS 漏记费；全库扫描阻塞请求；探错部署端口 | `ready-for-human` |
 | [04 首页项目列表首屏直出与详情接口合并](04-首页项目列表首屏直出与详情接口合并.md) | 团队首屏直出共用读请求准入；详情按需合并，轮询保留轻量查询 | 02、03 | RSC 绕过排队；归档参考图口径漂移；每 2 秒重复计算五步进度 | `ready-for-human` |
 | [05 窗口短时记忆与步骤切换保活](05-窗口短时记忆与步骤切换保活.md) | 点击即呈现正确目标；协调缓存失效、保活和再次选组；侧栏角标 15 秒复用 | 04 | 旧请求恢复被删项目；打开错误分镜组；隐藏面板抢方向键、轮询或出声 | `ready-for-human` |
-| [06 前后对比复测与权限主流程回归](06-前后对比复测与权限主流程回归.md) | 按冻结口径逐场景复测，核对 02–05 业务回归及完整性 | 01–05 | 计时漏掉路由等待；跳过正式环境场景冒充通过；覆盖基线 | `ready-for-agent` |
+| [06 前后对比复测与权限主流程回归](06-前后对比复测与权限主流程回归.md) | 按冻结口径逐场景复测，核对 02–05 业务回归及完整性 | 01–05 | 计时漏掉路由等待；跳过正式环境场景冒充通过；覆盖基线 | `ready-for-human` |
 
 ## 开工入口
 
@@ -61,3 +61,40 @@
 | 项目空间 | 195.3 | 254.1 | 15,657,695 |
 | 常规项目详情 | 558.0 | 591.4 | 46,271,533 |
 | 管理员运行总览 | 191.5 | 205.9 | 626,738 |
+
+## 06 性能复测
+
+改前生产源码 `b2419bf9`，改后 `c66f17c3`，改后构建 ID `pHr00tDuCCP8wCUbPFIzK`。同机使用 Windows 10 x64、Node 22.22.3、Chromium 149.0.7827.55、1536×864 窗口和种子 539365889。两版隔离服务均有 50 个项目、500 条历史任务、7 张受管原图。两版采样均关闭图片预处理，注入 0 或 200 ms 服务端路由延迟，每组 20 个有效样本。
+
+| 冷首屏 | p50（ms，前 → 后） | p95（ms，前 → 后） | 改后最大（ms） | p50 总传输（字节，前 → 后） | 规格判定 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 员工首页 | 177.9 → 73.3 | 212.0 → 92.3 | 101.1 | 16,156,000 → 1,180,315 | 通过，p50 耗时减少 58.8%，字节减少 92.7% |
+| 项目空间 | 195.3 → 54.9 | 254.1 → 90.6 | 92.2 | 15,657,695 → 514,489 | 通过，p50 耗时减少 71.9%，字节减少 96.7% |
+| 常规项目详情 | 558.0 → 202.6 | 591.4 → 218.4 | 224.1 | 46,271,533 → 16,294,172 | 通过 |
+| 管理员运行总览 | 191.5 → 67.0 | 205.9 → 80.9 | 81.0 | 626,738 → 239,649 | 通过 |
+
+正常及延迟两档的 30 组暖导航和已访问步骤全部通过。最慢为管理员总览到项目空间的 31.7 ms，较 50 ms 阈值低 18.3 ms。白屏、转圈和错误目标均为 0。管理员手动刷新是主动探测对照，正常最大 129.0 ms，延迟最大 231.4 ms。11 项活动面板和 2 项一键成片分流均有有效证据，业务只读隔离演练前后摘要一致，真实付费调用 0。
+
+首轮 `e53a128e` 的员工首页 p95 402.6 ms（超阈值 169.4 ms）和管理员总览 p95 390.8 ms（超阈值 164.3 ms）。两条路径共用团队首页，在浏览器收到文档后偶发等待全页加载边界。`c66f17c3` 让具备身份与业务数据的首页随文档直接呈现，禁用浏览器脚本的用例和完整冻结采样复验均通过。首轮和复验的原始件独立保存。
+
+- 最终 [按场景对比表](../../../../outputs/2026-12-01-team-page-speed-after/comparison.md) 列出每组样本数、耗时、请求数、总传输和图片字节的 p50、p95、最大值以及活动和延迟证据。原始报告见 [改前](../../../../outputs/2026-12-01-team-page-speed-baseline/local-before.json)、[首轮改后](../../../../outputs/2026-12-01-team-page-speed-after/local-after-e53a128e.json) 和 [最终改后](../../../../outputs/2026-12-01-team-page-speed-after/local-after.json)。
+- 改前文件 SHA-256 `d551bdacf1a41b29e96602214c6ad4cbf1ba5d4cab479634eaaa3993186a6478` 已复核。最终改后 SHA-256 `f0f243e26d11d9c9ac06168e065c002036f252f1e327c729c7b12aa352b87b4b`。正式内网缺少经核实的部署版本与测试账号，标记 `skipped`。见 [可选内网报告](../../../../outputs/2026-12-01-team-page-speed-after/remote-after.json)。
+
+## 06 业务回归
+
+| 验证范围 | 结果及证据 |
+| --- | --- |
+| 01 采样程序 | 基准、远端只读规则、浏览器计时缓冲区三项脚本退出 0。见 [原生](../../../../outputs/2026-12-01-team-page-speed-after/native/light-results.json) 和 [遥测](../../../../outputs/2026-12-01-team-page-speed-after/browser-e53a128e/telemetry.log)。 |
+| 02 图片与文件 | 15 张小图均为 480px，5 张主预览/放大均为原图，全部响应 `private, no-store`。权限、生成/上传预压、上传恢复、限额、清理换根、备份和导出随原生脚本通过。见 [媒体位置](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/media-placements.json) 与 [原生命令及退出码](../../../../outputs/2026-12-01-team-page-speed-after/native/media-and-maintenance-results.json)。 |
+| 03 账本与总览 | 在途 LLM/TTS 与两次独占重启后各入账一次。20 对空闲/巡检样本的项目列表 p95 为 2.657 → 2.356 ms，媒体首字节为 8.180 → 8.416 ms。挂起探针时 API/RSC 普通读立即返回快照，手动探针与自动读通过。见 [巡检样本](../../../../outputs/2026-12-01-team-page-speed-after/native/read-path-overlap-final.json)、[独立生产回归](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/read-path-browser.log) 与 [原生命令及退出码](../../../../outputs/2026-12-01-team-page-speed-after/native/business-results.json)。 |
+| 04 直出与详情 | 三个直出页面无挂载重复 GET，详情每次一个 `include=workbench`。鉴权、合并接口、活跃归档参考图、取消与准入、轻量轮询通过。完整双内核工作台在最终集成源码通过 15 条断言，包括新建项目。见 [全量工作台](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/workbench-pages/result.json) 与 [原生命令及退出码](../../../../outputs/2026-12-01-team-page-speed-after/native/light-results.json)。 |
+| 05 缓存与保活 | 最终生产版窗口缓存专项 8 项通过，含脚本禁用时的团队首屏。基准证据含活动轮询、已播放的音视频切后台时停止推进、方向键与草稿。提交任务时角标实际刷新，在 172.4 ms 内完成受理和读取。视频描述滚动位置保持在 3865 px，未提交草稿仍可编辑。见 [窗口专项](../../../../outputs/2026-12-01-team-page-speed-ticket-05/cold-fix-c66f17c3/navigation.json) 与 [滚动与草稿](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/media-and-scroll.json)。 |
+| 个人模式 | 最终构建的 `/`、`/projects`、`/projects/:id` 各返回 200，并显示隔离项目与个人顶栏。见 [个人版](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/local-pages.json)。 |
+| 外壳与错误处理 | 最终全量双内核外壳和错误处理脚本退出 0，包含员工/管理员身份、退出、画布开关、错误处理后角标立即请求、刷新后状态持久化。见 [双内核外壳](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/shell-final-v3/result.json)、[错误处理](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/error-resolution-final/ui-acceptance.json) 与 [运行总览](../../../../outputs/2026-12-01-team-page-speed-after/browser-c66f17c3/console/result.json)。 |
+| 类型、静态检查、构建与主流程 | `npx tsc --noEmit`、改动文件 ESLint、`npm run build -- --standalone-output …`、`npm run check:main-path` 退出 0。见 [类型](../../../../outputs/2026-12-01-team-page-speed-after/native/typescript-integrated.log)、[ESLint](../../../../outputs/2026-12-01-team-page-speed-after/native/eslint.log)、[构建](../../../../outputs/2026-12-01-team-page-speed-ticket-05/production-c66f17c3.log)、[主流程](../../../../outputs/2026-12-01-team-page-speed-after/native/main-path-spawn-allowed.log)。 |
+
+## 06 界面尺寸
+
+`node scripts/team-server/acceptance.mjs --level ui` 指向最终生产构建，选择本期涉及的 18 个屏幕。用 Chromium 单分片和 WebKit 三档尺寸分片覆盖 1536×864、1280×720、1024×720 与浅深两主题。四个分片均退出 0，共 216 个基础状态，每项尺寸检查各通过 300 次（含弹窗）。1024×720 四种混剪状态在双内核浅深主题共 16 个组合，全部通过。真实付费调用 0，四个隔离数据根都已清理。见 [覆盖校验与命令](../../../../outputs/2026-12-01-team-page-speed-after/ui-c66f17c3/coverage.json)。
+
+独立音色试听的暂停有注入 Audio 的单测证据，生产浏览器记录了合成响应迟到时没有启动播放。`05` 保留待核对的逐场景条目，见 [验证记录](05-窗口短时记忆与步骤切换保活.md#comments)。

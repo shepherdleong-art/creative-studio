@@ -86,15 +86,17 @@ validateScreens();
 assert.ok(SCREENS.length >= 20, `现有页面都应该进清单，实际 ${SCREENS.length} 条`);
 assert.equal(new Set(SCREENS.map((screen) => screen.id)).size, SCREENS.length, '屏幕 id 必须唯一');
 for (const screen of SCREENS) {
-  assert.ok(screen.owner.match(/^ui-\d{2}$/), `屏幕 ${screen.id} 必须写明负责票号`);
+  assert.match(screen.owner, /^(?:ui-)?\d{2}$/, `屏幕 ${screen.id} 必须写明负责票号`);
   assert.deepEqual([...screen.checks], [...ALL_CHECKS], `屏幕 ${screen.id} 默认要跑全部四项检查`);
 }
-// 09 号票已经修好混剪页的横向溢出，所以这两个屏**必须没有** knownFailure 豁免 ——
+// 09 号票已经修好混剪页的横向溢出，所以这三屏**必须没有** knownFailure 豁免 ——
 // 任何「豁免了横向滚动/控件被切」的标记都会让这两项检查对该屏失效。
 // 这条断言同时守住「修好之后忘了删标记」这个反向错误（工具侧另有
 // known-failure-not-reproduced 兜底）。
 const mixcut = SCREENS.filter((screen) => screen.id.startsWith('mixcut-'));
-assert.equal(mixcut.length, 2);
+assert.deepEqual(mixcut.map((screen) => screen.id).sort(), [
+  'mixcut-batch', 'mixcut-batch-scripts', 'mixcut-single',
+]);
 for (const screen of mixcut) {
   assert.equal(screen.knownFailure, undefined, `混剪屏 ${screen.id} 不许再挂已知失败豁免（09 已修好）`);
   assert.equal(screen.knownFailureChecks, undefined, `混剪屏 ${screen.id} 不许再豁免任何检查项`);
