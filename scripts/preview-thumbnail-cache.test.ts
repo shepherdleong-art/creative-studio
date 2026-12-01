@@ -63,7 +63,12 @@ try {
       kind: 'team' as const,
       authorizeFileRead: () => ({ fileId: 'test-file', seriesId: 'test-file', version: 1, sha256: fingerprint }),
     };
-    return runWithAccessContext(context, () => imageThumbnailResponse(original, 480, storageRoot));
+    return runWithAccessContext(context, () => imageThumbnailResponse(
+      new Request('https://studio.example.test/api/images/preview.png?thumbnail=480'),
+      original,
+      480,
+      storageRoot,
+    ));
   };
   const fingerprint = digest(fs.readFileSync(source));
   const cached = thumbnail(fingerprint);
@@ -103,7 +108,9 @@ try {
   const cleanupDeadline = performance.now() + 3000;
   while (leftovers.some(file => fs.existsSync(file)) && performance.now() < cleanupDeadline) await delay(10);
   assert.deepEqual(leftovers.filter(file => fs.existsSync(file)), []);
-  assert.equal(first.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(first.headers.get('Cache-Control'), 'private, no-cache');
+  assert.match(first.headers.get('ETag') ?? '', /^"[a-f0-9]{64}"$/);
+  assert.match(first.headers.get('Vary') ?? '', /Cookie/i);
   const firstBytes = Buffer.from(await first.arrayBuffer());
   assert.deepEqual(Buffer.from(await concurrent.arrayBuffer()), firstBytes);
   assert.equal(renders, 1, 'concurrent GETs share one render');

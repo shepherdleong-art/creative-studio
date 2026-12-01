@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { userFontDir } from '@/lib/media-core/packaging-font';
 // 包装模板静态资源（包装界面 iframe 预览用）：gsap / 字体 / 模板页等。
 // GET /api/packaging/templates/<template>/<相对路径>
@@ -10,6 +11,14 @@ import { resolvePackagingDir } from '@/lib/media-core/packaging-runtime';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { PACKAGING_TEMPLATE_IDS } from '@/lib/media-core/packaging-vars';
+import {
+  actorScopedContentEtag,
+  currentTeamActorUserId,
+  ifNoneMatchMatches,
+  mergeVaryCookie,
+  requestAllowsConditionalRead,
+  TEAM_PRIVATE_REVALIDATE,
+} from '@/lib/media-core/conditional-cache';
 
 
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -37,7 +46,7 @@ function resolveWithin(root: string, segments: string[]): string | null {
   return resolved;
 }
 
-async function __teamRouteGET(_request: Request, { params }: { params: Promise<{ path: string[] }> }) {
+async function __teamRouteGET(request: Request, { params }: { params: Promise<{ path: string[] }> }) {
   const { path: segments } = await params;
   if (!segments?.length || segments.some((segment) => !isSafeSegment(segment))) {
     return NextResponse.json({ error: 'unsafe_path', message: '模板资源路径无效' }, { status: 400 });
@@ -74,6 +83,30 @@ async function __teamRouteGET(_request: Request, { params }: { params: Promise<{
   const contentType = MIME_BY_EXTENSION[extension];
   if (!contentType) return NextResponse.json({ error: 'unsupported_type', message: '不支持的模板资源类型' }, { status: 415 });
   const buffer = fs.readFileSync(file);
+  const isUserFont = segments[1] === 'fonts' && segments[2] === 'user';
+  const actorUserId = currentTeamActorUserId();
+  if (!isUserFont && actorUserId) {
+    const etag = actorScopedContentEtag(
+      actorUserId,
+      'packaging-template',
+      createHash('sha256').update(buffer).digest('hex'),
+      segments,
+    );
+    const headers = new Headers({
+      'Content-Type': contentType,
+      'Cache-Control': TEAM_PRIVATE_REVALIDATE,
+      'ETag': etag,
+      'X-Content-Type-Options': 'nosniff',
+      ...(actorUserId ? { Vary: mergeVaryCookie(null) } : {}),
+    });
+    if (requestAllowsConditionalRead(request)) {
+      const ifNoneMatch = request.headers.get('if-none-match');
+      if (ifNoneMatch !== null && ifNoneMatchMatches(ifNoneMatch, etag)) {
+        return new Response(null, { status: 304, headers });
+      }
+    }
+    return new Response(new Uint8Array(buffer), { headers });
+  }
   return new Response(new Uint8Array(buffer), { headers: { 'Content-Type': contentType, 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' } });
 }
 export const GET = withTeamRoute('/api/packaging/templates/[...path]', 'GET', __teamRouteGET);
