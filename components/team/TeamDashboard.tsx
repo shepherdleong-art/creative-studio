@@ -1,5 +1,7 @@
 'use client';
 
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Icon } from '@/components/ui/Icon';
@@ -188,7 +190,7 @@ function EmployeeWorkbench({
             >
               <div className="grid aspect-[4/3] place-items-center overflow-hidden bg-group text-ink-secondary">
                 {project.thumbnailImageUrl
-                  ? <img src={project.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                  ? <img src={toPreviewThumbnailUrl(project.thumbnailImageUrl)} alt="" className="h-full w-full object-cover" loading="lazy" />
                   : <Icon name="image" size={26} />}
               </div>
               <div className="p-3">

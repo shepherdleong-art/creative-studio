@@ -67,8 +67,9 @@ async function __teamRouteGET(
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
-    if (new URL(request.url).searchParams.get('thumbnail') === '1') {
-      return await imageThumbnailResponse(resolvedPath);
+    const thumbnail = new URL(request.url).searchParams.get('thumbnail');
+    if (thumbnail === '1' || thumbnail === '480') {
+      return await imageThumbnailResponse(resolvedPath, thumbnail === '480' ? 480 : 240, storagePath);
     }
     if (serverMode) {
       const mimeTypes: Record<string, string> = {

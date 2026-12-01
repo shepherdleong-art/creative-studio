@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import sharp from 'sharp';
+import Database from 'better-sqlite3';
+import { setTimeout as delay } from 'node:timers/promises';
+import module from 'node:module';
+import { toPreviewThumbnailUrl } from '../lib/media-core/preview-thumbnail-url.ts';
+
+module.register('./typescript-extension-loader.mjs', import.meta.url);
+type Resolve = (specifier: string, context: object) => unknown;
+const { registerHooks } = module as unknown as {
+  registerHooks(hooks: { resolve: (specifier: string, context: object, nextResolve: Resolve) => unknown }): void;
+};
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(specifier === 'next/server' ? 'next/server.js' : specifier, context);
+  },
+});
+
+assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png'), '/api/images/inputs/a.png?thumbnail=480');
+assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png?mode=workbench&thumbnail=1#image'),
+  '/api/images/inputs/a.png?mode=workbench&thumbnail=480#image');
+assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 240), '/api/images/inputs/a.png?thumbnail=1');
+assert.equal(toPreviewThumbnailUrl('/api/images/../videos/a.jpg'), '/api/images/../videos/a.jpg');
+assert.equal(toPreviewThumbnailUrl('https://example.test/api/images/a.png'), 'https://example.test/api/images/a.png');
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-thumbnail-cache-'));
+process.env.CREATIVE_STUDIO_DATA_ROOT = root;
+const storageRoot = path.join(root, 'storage');
+const cacheDirectory = path.join(storageRoot, '.preview-thumbnails');
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const thumbnail = (hash: string) => path.join(cacheDirectory, '480', hash + '.webp');
+const sharpPrototype = Object.getPrototypeOf(sharp()) as { toBuffer(this: sharp.Sharp): Promise<Buffer> };
+const originalToBuffer = sharpPrototype.toBuffer;
+const source = path.join(storageRoot, 'inputs', 'preview.png');
+fs.mkdirSync(path.dirname(source), { recursive: true });
+await sharp({ create: { width: 800, height: 1200, channels: 3, background: '#df8a48' } }).png().toFile(source);
+
+try {
+  const { GET } = await import('../app/api/images/[...path]/route.ts');
+  const response = await GET(new Request('http://localhost:3000/api/images/inputs/preview.png?thumbnail=480'), {
+    params: Promise.resolve({ path: ['inputs', 'preview.png'] }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Type'), 'image/webp');
+  const metadata = await sharp(Buffer.from(await response.arrayBuffer())).metadata();
+  assert.equal(metadata.width, 480);
+  assert.equal(metadata.height, 720);
+  const { runWithAccessContext, createLocalAccessContext } = await import('../lib/media-core/access-context.ts');
+  const { imageThumbnailResponse, stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
+  const readTeam = (original: string, fingerprint: string) => {
+    const context = {
+      ...createLocalAccessContext(),
+      kind: 'team' as const,
+      authorizeFileRead: () => ({ fileId: 'test-file', seriesId: 'test-file', version: 1, sha256: fingerprint }),
+    };
+    return runWithAccessContext(context, () => imageThumbnailResponse(original, 480, storageRoot));
+  };
+  const fingerprint = digest(fs.readFileSync(source));
+  const cached = thumbnail(fingerprint);
+  let renders = 0;
+  sharpPrototype.toBuffer = function () {
+    renders++;
+    return originalToBuffer.call(this);
+  };
+  const [first, concurrent] = await Promise.all([readTeam(source, fingerprint), readTeam(source, fingerprint)]);
+  assert.equal(first.headers.get('Cache-Control'), 'private, no-store');
+  const firstBytes = Buffer.from(await first.arrayBuffer());
+  assert.deepEqual(Buffer.from(await concurrent.arrayBuffer()), firstBytes);
+  assert.equal(renders, 1, 'concurrent GETs share one render');
+  assert.deepEqual(fs.readFileSync(cached), firstBytes, 'first team request must publish a disk copy');
+  const second = await readTeam(source, fingerprint);
+  assert.deepEqual(Buffer.from(await second.arrayBuffer()), firstBytes);
+  assert.equal(renders, 1, 'disk hits must skip sharp');
+  fs.writeFileSync(cached, 'corrupt');
+  const repaired = await readTeam(source, fingerprint);
+  assert.deepEqual(Buffer.from(await repaired.arrayBuffer()), firstBytes, 'a corrupt copy must be regenerated');
+  assert.deepEqual(fs.readFileSync(cached), firstBytes);
+  fs.rmSync(cacheDirectory, { recursive: true });
+  assert.deepEqual(Buffer.from(await (await readTeam(source, fingerprint)).arrayBuffer()), firstBytes, 'deleted cache directory rebuilds');
+  assert.deepEqual(fs.readFileSync(cached), firstBytes);
+  assert.equal(renders, 3);
+  const a = path.join(path.dirname(source), 'a.png');
+  const b = path.join(path.dirname(source), 'b.png');
+  await sharp({ create: { width: 800, height: 1200, channels: 3, background: '#78a193' } }).png().toFile(a);
+  await sharp({ create: { width: 800, height: 1200, channels: 3, background: '#afc2fa' } }).png().toFile(b);
+  const hashA = digest(fs.readFileSync(a));
+  const hashB = digest(fs.readFileSync(b));
+  const bytesA = (await (await readTeam(a, hashA)).arrayBuffer()).byteLength;
+  const bytesB = (await (await readTeam(b, hashB)).arrayBuffer()).byteLength;
+  fs.rmSync(thumbnail(hashB));
+  fs.rmSync(thumbnail(hashB) + '.sha256');
+  const old = new Date('2025-01-01');
+  fs.utimesSync(cached, old, old); // Initially this is the oldest.
+  fs.utimesSync(thumbnail(hashA), new Date('2025-01-02'), new Date('2025-01-02'));
+  await readTeam(source, fingerprint); // Refresh the oldest and make A the least recently used.
+  process.env.CREATIVE_STUDIO_PREVIEW_THUMBNAIL_MAX_BYTES = String(Math.max(firstBytes.length, bytesA) + bytesB + 128);
+  await readTeam(b, hashB);
+  assert.equal(fs.existsSync(thumbnail(hashA)), false);
+  assert.equal(fs.existsSync(thumbnail(hashA) + '.sha256'), false);
+  assert.equal(fs.existsSync(cached), true);
+  assert.equal(fs.existsSync(thumbnail(hashB)), true);
+  delete process.env.CREATIVE_STUDIO_PREVIEW_THUMBNAIL_MAX_BYTES;
+  sharpPrototype.toBuffer = originalToBuffer;
+  console.log('PASS: 480px WebP, in-flight deduplication, disk hits, cache recovery and access-ordered eviction');
+
+  process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = 'server';
+  const db = new Database(':memory:');
+  const { TEAM_SERVICE_MIGRATIONS } = await import('../lib/team-service/schema.ts');
+  for (const migration of TEAM_SERVICE_MIGRATIONS) db.exec(migration.sql);
+  db.exec("INSERT INTO team_users (id, employeeId, displayName, role, status, passwordHash, mustChangePassword, sessionVersion, createdAt, updatedAt) VALUES ('employee', '0001', 'Employee', 'employee', 'active', 'fixture', 0, 1, '2026-12-01', '2026-12-01')");
+  const { registerRootScope } = await import('../lib/team-service/resource-scopes.ts');
+  const { registerReadyTeamFile } = await import('../lib/team-service/files/registry.ts');
+  db.exec("CREATE TABLE projects (id TEXT PRIMARY KEY); CREATE TABLE image_assets (id TEXT PRIMARY KEY, projectId TEXT, path TEXT, originalPath TEXT, processedPath TEXT); INSERT INTO projects VALUES ('preview')");
+  const ref = { resourceType: 'project', resourceId: 'preview' };
+  registerRootScope(db, { ...ref, ownerUserId: 'employee' });
+
+  const outputs = path.join(storageRoot, 'outputs');
+  fs.mkdirSync(outputs);
+  const generated = path.join(outputs, 'generated.png');
+  const rolledBack = path.join(outputs, 'rollback.png');
+  await sharp({ create: { width: 1200, height: 800, channels: 3, background: '#4a6721' } }).png().toFile(generated);
+  await sharp({ create: { width: 1200, height: 800, channels: 3, background: '#eed2fa' } }).png().toFile(rolledBack);
+  const managed = (absolutePath: string) => registerReadyTeamFile(db, {
+    storageRoot, absolutePath, mimeType: 'image/png', ownerUserId: 'employee', references: [ref],
+  });
+
+  const renderStarted = Promise.withResolvers<void>();
+  const resumeRender = Promise.withResolvers<void>();
+  renders = 0;
+  sharpPrototype.toBuffer = async function () {
+    renders++;
+    renderStarted.resolve();
+    await resumeRender.promise;
+    return originalToBuffer.call(this);
+  };
+  try {
+    assert.throws(db.transaction(() => {
+      managed(rolledBack);
+      throw new Error('rollback');
+    }).immediate, /rollback/);
+    const result = db.transaction(() => managed(generated)).immediate();
+    const warmed = path.join(storageRoot, '.preview-thumbnails', '480', result.sha256 + '.webp');
+    await Promise.race([renderStarted.promise, delay(2000).then(() => {
+      assert.fail('committed generated image should start background rendering');
+    })]);
+    assert.equal(renders, 1, 'rolled-back generation must never reach sharp');
+    assert.equal(fs.existsSync(warmed), false, 'registration must return while background compression is stalled');
+    resumeRender.resolve();
+    const until = performance.now() + 2500;
+    while (!fs.existsSync(warmed) && performance.now() < until) await delay(10);
+    const preview = await sharp(fs.readFileSync(warmed)).metadata();
+    assert.equal(preview.width, 480);
+    assert.equal(preview.height, 320);
+    assert.equal(renders, 1);
+    console.log('PASS: nested generated-file publication returns during warmup; rollback never renders');
+    const { softDeleteResource, requestPermanentCleanup, runPermanentCleanup } = await import('../lib/team-service/lifecycle/index.ts');
+    const actor = { userId: 'employee', role: 'admin' as const };
+    softDeleteResource(db, actor, ref);
+    const job = requestPermanentCleanup(db, actor, ref);
+    assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'completed');
+    assert.equal(fs.existsSync(generated), false);
+    assert.equal(fs.existsSync(warmed), false, 'physical deletion must unlink associated previews');
+    assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'completed');
+
+    const inflightRef = { resourceType: 'project', resourceId: 'inflight' };
+    db.prepare('INSERT INTO projects VALUES (?)').run(inflightRef.resourceId);
+    registerRootScope(db, { ...inflightRef, ownerUserId: 'employee' });
+    const inflightStarted = Promise.withResolvers<void>();
+    const completeInflight = Promise.withResolvers<void>();
+    sharpPrototype.toBuffer = async function () {
+      inflightStarted.resolve();
+      await completeInflight.promise;
+      return originalToBuffer.call(this);
+    };
+    const inflight = registerReadyTeamFile(db, {
+      storageRoot, absolutePath: rolledBack, mimeType: 'image/png', ownerUserId: 'employee', references: [inflightRef],
+    });
+    try {
+      await Promise.race([inflightStarted.promise, delay(2000).then(() => assert.fail('warmup did not start'))]);
+      softDeleteResource(db, actor, inflightRef);
+      const deleting = requestPermanentCleanup(db, actor, inflightRef);
+      assert.equal(runPermanentCleanup(db, { jobId: deleting.id, storageRoot }).status, 'completed');
+      assert.equal(fs.existsSync(rolledBack), false);
+    } finally {
+      completeInflight.resolve();
+      await stopPreviewThumbnailWarmup();
+    }
+    assert.equal(fs.existsSync(thumbnail(inflight.sha256)), false, 'an in-flight result cannot resurrect a deleted preview');
+    console.log('PASS: physical cleanup is repeatable and prevents late warmup publication');
+  } finally {
+    resumeRender.resolve();
+    await stopPreviewThumbnailWarmup();
+    sharpPrototype.toBuffer = originalToBuffer;
+    db.close();
+  }
+} finally {
+  sharpPrototype.toBuffer = originalToBuffer;
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+}

@@ -1,5 +1,7 @@
 'use client';
 
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
+
 import type { WorkbenchTabId } from '@/lib/project-progress';
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
@@ -438,7 +440,7 @@ export default function ProjectsHome({
                         <div className="flex items-center gap-2.5">
                           <div className="grid h-8 w-8 shrink-0 place-items-center overflow-hidden rounded-lg bg-surface-subtle text-ink-tertiary">
                             {p.thumbnailImageUrl ? (
-                              <img src={p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                              <img src={team ? toPreviewThumbnailUrl(p.thumbnailImageUrl) : p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
                             ) : (
                               <Icon name="image" size={14} />
                             )}
@@ -513,7 +515,7 @@ export default function ProjectsHome({
                   <Link href={projectHref(p.id)} className="block">
                     <div className="relative aspect-[4/3] overflow-hidden rounded-xl bg-surface-subtle ring-1 ring-hairline transition-shadow group-hover:shadow-[0_10px_30px_rgba(0,0,0,.14)]">
                       {p.thumbnailImageUrl ? (
-                        <img src={p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                        <img src={team ? toPreviewThumbnailUrl(p.thumbnailImageUrl) : p.thumbnailImageUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
                       ) : (
                         <div className="grid h-full w-full place-items-center text-ink-tertiary">
                           <Icon name="image" size={28} />
