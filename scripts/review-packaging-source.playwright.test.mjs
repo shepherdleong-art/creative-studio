@@ -120,8 +120,14 @@ const globalCss=(await postcss([tailwind()]).process(fs.readFileSync(path.join(r
 const css = `${globalCss}*{box-sizing:border-box}body{margin:0}button,input{font:inherit}video{max-height:100%;max-width:100%}.h-full{height:100%}.w-full{width:100%}.min-h-0{min-height:0}.flex{display:flex}.flex-col{flex-direction:column}.flex-1{flex:1}.shrink-0{flex-shrink:0}.object-contain{object-fit:contain}.previewColumn{flex:1}${styles.join('\n')}`;
 const draftRequests=[];
 const layoutRequests=[];
+let layoutRequestPage=null;
+let lastLayoutResponseAt=0;
+let metadataAfterLayoutResponse=0;
 const server=http.createServer(async(req,res)=>{
  if(req.url.includes('/packaging-preview')&&req.method==='GET'){
+   if(new URL(req.url,'http://localhost').searchParams.get('format')!=='html'){
+     if(lastLayoutResponseAt&&Date.now()>=lastLayoutResponseAt)metadataAfterLayoutResponse+=1;
+   }
    const config={enabled:true,template:'overlay-journal',varsOverrides:{},pointCues:[]};
    const vars={title:'舒适沙发',subtitle:'洁净省心',point1:'',point2:'',point3:''};
    if(new URL(req.url,'http://localhost').searchParams.get('format')==='html'){
@@ -133,8 +139,24 @@ const server=http.createServer(async(req,res)=>{
  if(req.url.startsWith('/api/packaging/system-fonts')){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({fonts:[]}));return;}
   if(req.url.includes('/packaging-layout')&&req.method==='POST'){
     let body='';for await(const chunk of req)body+=chunk;
-    layoutRequests.push(JSON.parse(body));
-    res.setHeader('Content-Type','application/json');res.end(JSON.stringify({status:'resolved'}));return;
+    const layoutBody=JSON.parse(body);layoutRequests.push(layoutBody);
+    let view;
+    if(layoutRequestPage){
+      const current=await layoutRequestPage.evaluate(()=>window.singleGroup);
+      if(current?.variants?.[0]?.layoutInputHash){
+        const nextResolution={
+          ...(layoutBody.expectedPackaging?.layoutResolution||{}),
+          schemaVersion:1,status:'resolved',runtimeBundleVersion:2,
+          inputHash:current.variants[0].layoutInputHash,geometryManifestHash:'e'.repeat(64),
+          outputWidth:current.variants[0].outputPreset==='3x4'?1080:current.variants[0].outputPreset==='9x16'?1080:1920,
+          outputHeight:current.variants[0].outputPreset==='3x4'?1440:current.variants[0].outputPreset==='9x16'?1920:1080,
+          elements:{},validation:{frameCount:1,digest:'layout-request-fixture'},
+        };
+        view={...current,packaging:{...current.packaging,layoutResolution:nextResolution}};
+      }
+    }
+    lastLayoutResponseAt=Date.now();
+    res.setHeader('Content-Type','application/json');res.end(JSON.stringify({status:'resolved',view}));return;
   }
  if(req.url.includes('/packaging-preview')&&req.method==='POST'){
    let body='';for await(const chunk of req)body+=chunk;
@@ -162,7 +184,7 @@ const server=http.createServer(async(req,res)=>{
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 let browser;
 try{
- browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];page.on('pageerror',e=>{errors.push(e.message);console.error('Browser:',e.message)});
+  browser=await chromium.launch({headless:true});const page=await browser.newPage({viewport:{width:1440,height:900}});layoutRequestPage=page;const errors=[];page.on('pageerror',e=>{errors.push(e.message);console.error('Browser:',e.message)});
  const origin=`http://127.0.0.1:${server.address().port}`;
  const frameSignature=locator=>locator.evaluate(element=>{
    const canvas=document.createElement('canvas');canvas.width=80;canvas.height=60;
@@ -430,8 +452,10 @@ try{
     await page.waitForFunction(()=>window.setSingleGroup&&window.singleGroup);
     await page.waitForTimeout(500);
     assert.equal(layoutRequests.length,0,'resolved layout with matching input hash must not POST');
+    const postLayoutMetadataBase=metadataAfterLayoutResponse;
     const assertNoNewRequests=async(label)=>{const before=layoutRequests.length;await page.waitForTimeout(350);assert.equal(layoutRequests.length,before,label);};
     const waitForLayoutRequests=async(expected)=>{const deadline=Date.now()+3000;while(layoutRequests.length<expected&&Date.now()<deadline)await page.waitForTimeout(40);assert.equal(layoutRequests.length,expected);};
+    const waitForPostLayoutMetadata=async(expected)=>{const deadline=Date.now()+3000;while(metadataAfterLayoutResponse<expected&&Date.now()<deadline)await page.waitForTimeout(40);assert.ok(metadataAfterLayoutResponse>=expected,'layout resolution must refresh preview metadata after the POST response');};
 
     await page.evaluate(()=>{const g=window.singleGroup;window.setSingleGroup({...g,revision:g.revision+1,script:{...g.script,editedNarrationText:g.script.editedNarrationText+'（仅脚本）'}});});
     await assertNoNewRequests('script-only edit with unchanged hash must not POST');
@@ -444,9 +468,18 @@ try{
     for(const [index,label] of ['primary title','secondary title','cue text','playback input','cover editor title'].entries()){
       await page.evaluate(({index})=>{const g=window.singleGroup;const hash=String.fromCharCode(99+index).repeat(64);window.setSingleGroup({...g,revision:g.revision+1,coverTitle:{...g.coverTitle,primary:{...g.coverTitle.primary,text:(index===0||index===4)?`主标题${index}`:g.coverTitle.primary.text},secondary:{...g.coverTitle.secondary,text:index===1?`副标题${index}`:g.coverTitle.secondary.text}},subtitleCues:g.subtitleCues.map((cue,cueIndex)=>cueIndex===0&&index===2?{...cue,text:`字幕${index}`}:cue),script:{...g.script,narrationConfig:{...g.script.narrationConfig,playbackRate:index===3?1.2:g.script.narrationConfig.playbackRate}},variants:g.variants.map(v=>({...v,revision:v.revision+1,layoutInputHash:hash}))});},{index});
       await waitForLayoutRequests(index+1);
+      await waitForPostLayoutMetadata(postLayoutMetadataBase+index+1);
       assert.equal(await page.evaluate(()=>window.singleGroup.packaging.layoutResolution.status),'resolved',`${label} must leave status resolved until explicit resolution update`);
     }
-    console.log('PASS: PreviewStep layout POST counts honor canonical hash changes and unchanged script/framing edits');
+    const beforeTemplateSwitch=layoutRequests.length;
+    const metadataBeforeTemplateSwitch=metadataAfterLayoutResponse;
+    await page.evaluate(()=>{const g=window.singleGroup;window.setSingleGroup({...g,revision:g.revision+1,packaging:{...g.packaging,template:'overlay-poster'},variants:g.variants.map(v=>({...v,revision:v.revision+1,layoutInputHash:'h'.repeat(64)}))});});
+    await waitForLayoutRequests(beforeTemplateSwitch+1);
+    await waitForPostLayoutMetadata(metadataBeforeTemplateSwitch+1);
+    await assertNoNewRequests('template switch must POST exactly once before the new resolution is installed');
+    assert.equal(await page.evaluate(()=>window.singleGroup.packaging.template),'overlay-poster');
+    assert.equal(await page.evaluate(()=>window.singleGroup.packaging.layoutResolution.inputHash),'h'.repeat(64));
+    console.log('PASS: PreviewStep layout POST counts honor canonical hash changes, template switch, unchanged script/framing edits and metadata refresh');
   }
   for(const mode of (process.argv.includes('--cover-only')||layoutRequestsOnly)?[]:['tracks','batch']){
    await page.goto(origin+'/?mode='+mode);
@@ -468,7 +501,7 @@ try{
    assert.ok(await trigger.evaluate(el=>el===document.activeElement),'关闭后焦点回到入口');
    await trigger.click();await page.mouse.click(8,8);assert.equal(await dialog.count(),0,'点击遮罩关闭');
  }
-  assert.deepEqual(errors,[]);console.log(layoutRequestsOnly?'PreviewStep layout request counts: unchanged script/framing skip, changed hash inputs revalidate':process.argv.includes('--cover-only')?'Merged cover: both entries, real template text/layout editing, framing drag, source/time, cancel, combined save and failed-save draft recovery passed':process.argv.includes('--shortcuts-only')?'Shared shortcuts dialog: single/batch, light/dark, modal focus, Escape and backdrop dismissal passed':'packaging track gestures, full source playback, shared fixed-duration trim, preview/frame shortcuts, saved range, responsive fullscreen and shared shortcuts dialog passed');
+  assert.deepEqual(errors,[]);console.log(layoutRequestsOnly?'PreviewStep layout request counts: unchanged script/framing skip, changed/template-switch hashes revalidate once, metadata refreshes after resolution':process.argv.includes('--cover-only')?'Merged cover: both entries, real template text/layout editing, framing drag, source/time, cancel, combined save and failed-save draft recovery passed':process.argv.includes('--shortcuts-only')?'Shared shortcuts dialog: single/batch, light/dark, modal focus, Escape and backdrop dismissal passed':'packaging track gestures, full source playback, shared fixed-duration trim, preview/frame shortcuts, saved range, responsive fullscreen and shared shortcuts dialog passed');
 }catch(error){console.error(error);throw error;}finally{await browser?.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));fs.rmSync(tmp,{recursive:true,force:true});}
 
 function viewPointCues(){return [{id:'p_one',text:'实木稳固',startSec:1.833333,endSec:3.833333}];}

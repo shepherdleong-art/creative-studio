@@ -97,6 +97,9 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const [playheadSec, setPlayheadSec] = useState(0);
   const [seekRequestId, setSeekRequestId] = useState(0);
   const [message, setMessage] = useState('已从本地草稿恢复');
+  const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
+  const [packagingPreviewError, setPackagingPreviewError] = useState('');
+  const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
   const closeDiagnostics = useCallback(() => {
@@ -420,6 +423,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
         if (controller.signal.aborted || layoutRevalidateRef.current.generation !== generation) return;
         if (result.status === 'resolved' && result.view && groupRef.current.revision === expectedRevision) {
           publishGroupRef.current(result.view);
+          setPackagingPreviewRefreshId((value) => value + 1);
           setMessage('自动布局已更新');
         } else if (result.status !== 'resolved') {
           layoutRevalidateRef.current.key = '';
@@ -542,9 +546,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     };
   }, [active, previewMaterial?.previewUrl, previewMode]);
 
-  const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
-  const [packagingPreviewError, setPackagingPreviewError] = useState('');
-  const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
   // §B 画面内文字直改：桥 dblclick 上报打开的浮框状态（rect=元素在 iframe 内的视口 rect，frame=iframe 自身视口左上）
   const [packagingTextEdit, setPackagingTextEdit] = useState<{
     pointId: string;

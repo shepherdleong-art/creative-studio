@@ -61,11 +61,24 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     const editorOverlay = format === 'html' && syncMode && editMode;
     const db = getDb();
     let group = getFinalEditWorkspace().load(groupId);
-    const variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
+    let variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
     if (!variant) throw new FinalEditError('variant_not_found', '成片草稿不存在', 404);
-    const templateDir = group.packaging.layoutRuntimeBundleVersion === 2 && group.packaging.layoutResolution?.status === 'resolved'
-      ? packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId }, `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`).templateDir
-      : resolvePackagingTemplateDir(resolvePackagingDir(), template);
+    const layoutPendingResponse = () => new Response('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body data-packaging-layout-pending style="margin:0;display:grid;place-items:center;background:transparent;color:#6e6e73;font:13px -apple-system,BlinkMacSystemFont,sans-serif">正在更新自动布局…</body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+    const layoutPending = (currentGroup: typeof group, currentVariant: NonNullable<typeof variant>, cuesNeedRefresh: boolean) => {
+      const resolution = currentGroup.packaging.layoutResolution;
+      return currentGroup.packaging.layoutRuntimeBundleVersion === 2 && (cuesNeedRefresh || resolution?.status !== 'resolved'
+        || resolution.outputWidth !== OUTPUT_PRESETS[currentVariant.outputPreset].width
+        || resolution.outputHeight !== OUTPUT_PRESETS[currentVariant.outputPreset].height
+        || !currentVariant.layoutInputHash
+        || resolution.inputHash !== currentVariant.layoutInputHash);
+    };
+    if (format === 'html') {
+      const editorCuesNeedRefresh = editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2
+        && (!group.packaging.pointCues || (!group.packaging.pointCuesEdited
+          && group.packaging.pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
+      if (layoutPending(group, variant, editorCuesNeedRefresh)) return layoutPendingResponse();
+    }
+    const templateDir = resolvePackagingTemplateDir(resolvePackagingDir(), template);
 
     const storageRoot = path.join(dataRoot(), 'storage');
     const project = loadProjectPackagingData(db, group.projectId);
@@ -121,7 +134,11 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
         pointCues = ensured.pointCues;
         pointCuesMode = ensured.mode;
         pointCuesKey = ensured.pointCuesKey;
-        if (cuesUpdated && group.packaging.layoutRuntimeBundleVersion === 2) group = getFinalEditWorkspace().load(groupId);
+        if (cuesUpdated && group.packaging.layoutRuntimeBundleVersion === 2) {
+          group = getFinalEditWorkspace().load(groupId);
+          variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
+          if (!variant) throw new FinalEditError('variant_not_found', '成片草稿不存在', 404);
+        }
       } catch (error) { if (group.packaging.layoutRuntimeBundleVersion === 2) throw error; /* 旧配置提取失败沿用已存/空 */ }
     }
     const defaults = buildPackagingVars({ coverTitle: { primary: group.coverTitle.primary.text, secondary: group.coverTitle.secondary.text }, subtitleCues: group.subtitleCues, exportIdentity, project, accents });
@@ -139,13 +156,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     const cuesNeedRefresh = editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2
       && (!group.packaging.pointCues || (!group.packaging.pointCuesEdited
         && pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
-    if (group.packaging.layoutRuntimeBundleVersion === 2 && (cuesNeedRefresh || group.packaging.layoutResolution?.status !== 'resolved'
-      || group.packaging.layoutResolution.outputWidth !== OUTPUT_PRESETS[variant.outputPreset].width
-      || group.packaging.layoutResolution.outputHeight !== OUTPUT_PRESETS[variant.outputPreset].height
-      || !variant.layoutInputHash
-      || group.packaging.layoutResolution.inputHash !== variant.layoutInputHash)) {
-      return new Response('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body data-packaging-layout-pending style="margin:0;display:grid;place-items:center;background:transparent;color:#6e6e73;font:13px -apple-system,BlinkMacSystemFont,sans-serif">正在更新自动布局…</body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
-    }
+    if (layoutPending(group, variant, cuesNeedRefresh)) return layoutPendingResponse();
 
     const resources = packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId },
       `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
