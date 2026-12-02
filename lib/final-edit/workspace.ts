@@ -222,6 +222,7 @@ export interface FinalEditWorkspaceDependencies {
       fingerprint: string;
     }>;
     variants: FinalEditVariantView[];
+    signal?: AbortSignal;
   }): Promise<void>;
   /** Registers a prepare job in the same application-stop controller set as render jobs. */
   createJobController?(): { signal: AbortSignal; release(): void };
@@ -1306,11 +1307,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     if (options.shotSetId) {
       const target = rows.filter((row) => row.shotSetId === options.shotSetId);
       const selected = new Set<string>();
-      if (target[0]) selected.add(target[0].id);
-      const latestReady = target.find((row) => row.status === 'ready' || row.status === 'partial');
-      if (latestReady) selected.add(latestReady.id);
-      const editing = target.find((row) => row.status === 'editing');
-      if (editing) selected.add(editing.id);
+      const latestPreviewable = target.find((row) =>
+        row.status === 'editing' || row.status === 'ready' || row.status === 'partial');
+      if (latestPreviewable) selected.add(latestPreviewable.id);
       fullIds = [...selected];
       return {
         groups: fullIds.map((id) => load(id)),
@@ -1817,11 +1816,16 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         }
         db.prepare(`UPDATE final_edit_jobs SET status='succeeded', phase='succeeded', progress=1, outputJson=?, errorCode=NULL, errorMessage=NULL, finishedAt=? WHERE id=? AND status='running'`).run(JSON.stringify({ groupId, variantIds: variants.map((variant) => variant.id), previewRelativePaths: Object.fromEntries(previewPaths) }), now(), jobId);
       });
-      pushDetail(null, '');
-      transaction();
       const prewarm = async () => {
         if (deps.prewarmPreviewMedia) {
-          await deps.prewarmPreviewMedia({ jobId, groupId, projectId: input.projectId, assets: prepared, variants });
+          await deps.prewarmPreviewMedia({
+            jobId,
+            groupId,
+            projectId: input.projectId,
+            assets: prepared,
+            variants,
+            signal,
+          });
           return;
         }
         const tasks: Array<{ label: string; run: () => Promise<unknown> }> = [];
@@ -1834,6 +1838,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
               sourceFingerprint: asset.fingerprint,
               frameUs: videoPreviewFrameBucket(asset.durationUs).frameTimeUs,
               maxEdge: 480,
+              signal,
             }),
           });
         }
@@ -1858,32 +1863,19 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
           const key = `${sourceKey}:${frameTimeUs}:${preset}`;
           if (coverKeys.has(key)) continue;
           coverKeys.add(key);
-          const coverVideoJobId = sourceKey.startsWith('module4:')
-            ? sourceKey.slice('module4:'.length)
-            : sourceKey.startsWith('external:')
-              ? sourceKey.slice('external:'.length)
-              : sourceKey;
-          const coverAsset = prepared.find((asset) => asset.videoJobId === coverVideoJobId);
           tasks.push({
             label: `默认封面 ${sourceKey}`,
-            run: () => coverAsset
-              ? materializePreviewVideoFrame({
-                  storageRoot,
-                  sourcePath: coverAsset.localVideoPath,
-                  sourceFingerprint: coverAsset.fingerprint,
-                  frameUs: frameTimeUs,
-                  maxEdge: 960,
-                  cacheTag: `cover-${preset}`,
-                })
-              : materializeCoverFrame({
-                  db,
-                  storageRoot,
-                  groupId,
-                  sourceKey: sourceKey!,
-                  timeUs: frameTimeUs,
-                  preset,
-                  preview: true,
-                }),
+            run: () => materializeCoverFrame({
+              db,
+              storageRoot,
+              groupId,
+              sourceKey: sourceKey!,
+              timeUs: frameTimeUs,
+              preset,
+              preview: true,
+              allowPendingGroup: true,
+              signal,
+            }),
           });
         }
         let cursor = 0;
@@ -1894,6 +1886,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
             try {
               await current.run();
             } catch (error) {
+              if (signal?.aborted || isAbortError(error)) throw error;
               deps.log?.({
                 jobId,
                 projectId: input.projectId,
@@ -1909,6 +1902,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       try {
         await prewarm();
       } catch (error) {
+        if (signal?.aborted || isAbortError(error)) throw error;
         deps.log?.({
           jobId,
           projectId: input.projectId,
@@ -1917,6 +1911,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
           message: `预览素材预热失败，不影响成片准备：${error instanceof Error ? error.message : String(error)}`,
         });
       }
+      assertNotAborted(signal);
+      pushDetail(null, '');
+      transaction();
       }, signal);
     } catch (error) {
       if (signal?.aborted || isAbortError(error)) {

@@ -154,6 +154,8 @@ export default function MixcutPanel({
   projectId, projectName, projectInfo, onProjectInfoChange, active = true, target, onTargetChange,
 }: MixcutPanelProps) {
   const cache = useTeamViewCache();
+  const modelVersion = cache?.modelVersion();
+  const templateVersion = cache?.templateVersion();
   const requestedShotSetId = target?.shotSetId;
   const contextProjection = requestedShotSetId ? `mixcut-shot-set:${requestedShotSetId}` : 'mixcut-default';
   const [preview, publishPreview] = useTeamStepPreview<MixcutContextResponse>(projectId, contextProjection);
@@ -283,17 +285,21 @@ export default function MixcutPanel({
     onTargetChangeRef.current(next);
   }, [addressIsCurrent]);
 
-  const loadContext = useCallback(async (requested: MixcutTarget, refreshOnly = false) => {
+  const loadContext = useCallback(async (
+    requested: MixcutTarget,
+    refreshOnly = false,
+    refreshSessionConfig = false,
+  ) => {
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
     const publish = publishPreviewRef.current;
     if (!refreshOnly && !hasVisibleContextRef.current) setLoading(true);
     try {
-      const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
+      const providersPromise = refreshOnly && !refreshSessionConfig ? Promise.resolve([] as MixcutTtsProviderView[])
         : readTeamModels<MixcutTtsProviderView>(cache, 'tts', controller.signal)
           .catch(() => []);
-      const visionPromise = refreshOnly ? Promise.resolve([] as VisionProviderView[])
+      const visionPromise = refreshOnly && !refreshSessionConfig ? Promise.resolve([] as VisionProviderView[])
         : readTeamModels<VisionProviderView>(cache, 'script', controller.signal)
           .catch(() => []);
       let shotSetId = requested.shotSetId;
@@ -347,6 +353,25 @@ export default function MixcutPanel({
         setContext(next);
         const currentShotSetId = next.currentShotSetId;
         if (currentShotSetId) setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
+        if (refreshSessionConfig) {
+          setTtsProviders(providersResult);
+          const currentProvider = providersResult.find((provider) => provider.id === ttsProviderId)
+            ?? providersResult.find((provider) => provider.configured)
+            ?? providersResult[0]
+            ?? null;
+          setTtsProviderId(currentProvider?.id ?? '');
+          setVoice(currentProvider?.voices.some((item) => item.id === voice)
+            ? voice
+            : defaultTtsVoice(currentProvider));
+          setVisionProviders(visionProviderList);
+          const usableVision = visionProviderList.filter((provider) => provider.configured && provider.supportsVision);
+          const savedVisionId = readSavedVisionProviderId();
+          setVisionProviderId(
+            (usableVision.find((provider) => provider.id === visionProviderId)
+              ?? usableVision.find((provider) => provider.id === savedVisionId)
+              ?? usableVision[0])?.id ?? '',
+          );
+        }
         return;
       }
       const fullGroups = selectedDetail && !groupsResult.groups.some((group) => group.id === selectedDetail!.id)
@@ -483,7 +508,25 @@ export default function MixcutPanel({
     } finally {
       if (!refreshOnly && requestRef.current === controller && !controller.signal.aborted) setLoading(false);
     }
-  }, [addressIsCurrent, cache, projectId, selectStep, setMessage, updateTarget]);
+  }, [
+    addressIsCurrent,
+    cache,
+    projectId,
+    selectStep,
+    setMessage,
+    ttsProviderId,
+    updateTarget,
+    visionProviderId,
+    voice,
+  ]);
+
+  const sessionConfigVersion = `${modelVersion ?? 'local'}:${templateVersion ?? 0}`;
+  const sessionConfigVersionRef = useRef(sessionConfigVersion);
+  useEffect(() => {
+    if (!active || sessionConfigVersion === sessionConfigVersionRef.current) return;
+    sessionConfigVersionRef.current = sessionConfigVersion;
+    void loadContext(committedTargetRef.current ?? addressTargetRef.current ?? {}, true, true);
+  }, [active, loadContext, sessionConfigVersion]);
 
   useEffect(() => {
     if (!active || loading || pendingTarget || !activeJobId || !['queued', 'running'].includes(activeJobStatus)) return;

@@ -155,9 +155,18 @@ let analysisPeak = 0;
 let failPreview = false;
 let failSemanticScore = false;
 let abortNextPrepare = false;
+let abortAtPrewarm = false;
+let prewarmObservedAbort = false;
+let activePrepareController: AbortController | null = null;
 let holdPrepareSynthesis = false;
 let releaseHeldPrepareSynthesis: (() => void) | null = null;
 const semanticLogs: Array<{ level: string; message: string; attempt: number }> = [];
+const prewarmObservations: Array<{
+  groupStatus: string;
+  jobStatus: string;
+  phase: string;
+  signalPresent: boolean;
+}> = [];
 const workspace = createFinalEditWorkspace({
   db,
   storageRoot,
@@ -193,7 +202,30 @@ const workspace = createFinalEditWorkspace({
     warmedPreviewPaths.push(relativePath);
     return { relativePath };
   },
-  prewarmPreviewMedia: async () => { throw new Error('模拟预览预热失败'); },
+  prewarmPreviewMedia: async ({ jobId, groupId, signal }) => {
+    const jobRow = db.prepare(`SELECT status, phase FROM final_edit_jobs WHERE id=?`).get(jobId) as {
+      status: string;
+      phase: string;
+    };
+    const groupRow = db.prepare(`SELECT status FROM final_edit_groups WHERE id=?`).get(groupId) as {
+      status: string;
+    };
+    prewarmObservations.push({
+      groupStatus: groupRow.status,
+      jobStatus: jobRow.status,
+      phase: jobRow.phase,
+      signalPresent: Boolean(signal),
+    });
+    if (abortAtPrewarm) {
+      abortAtPrewarm = false;
+      activePrepareController?.abort();
+    }
+    if (signal?.aborted) {
+      prewarmObservedAbort = true;
+      throw Object.assign(new Error('prewarm aborted'), { name: 'AbortError' });
+    }
+    throw new Error('模拟预览预热失败');
+  },
   estimateAnalysisCost: ({ requestCount }) => requestCount * 0.1,
   fitNarrationDuration: async ({ script }) => {
     return {
@@ -227,11 +259,18 @@ const workspace = createFinalEditWorkspace({
   }); },
   createJobController: () => {
     const registration = createFinalEditJobController();
+    activePrepareController = registration.controller;
     if (abortNextPrepare) {
       abortNextPrepare = false;
       registration.controller.abort();
     }
-    return { signal: registration.controller.signal, release: registration.release };
+    return {
+      signal: registration.controller.signal,
+      release: () => {
+        if (activePrepareController === registration.controller) activePrepareController = null;
+        registration.release();
+      },
+    };
   },
 });
 
@@ -254,6 +293,14 @@ assert.equal((db.prepare(`SELECT estimatedCost FROM final_edit_jobs WHERE id=?`)
 assert.equal(semanticScoreCalls, 1, '一次 prepare 只能生成一次句段 × 场景语义矩阵');
 assert.ok(semanticLogs.some((entry) => entry.level === 'warn' && entry.message.includes('预览素材预热失败')),
   '预览预热失败只能告警，不能改变 prepare 成功结果');
+const firstPrewarmObservation = prewarmObservations.at(-1);
+assert.ok(firstPrewarmObservation?.signalPresent, 'prepare must pass its abort signal to preview prewarm');
+assert.equal(firstPrewarmObservation?.jobStatus, 'running',
+  'prepare job must remain non-succeeded until preview prewarm finishes');
+assert.notEqual(firstPrewarmObservation?.groupStatus, 'ready',
+  'prepare group must remain non-ready until preview prewarm finishes');
+assert.notEqual(firstPrewarmObservation?.groupStatus, 'partial',
+  'prepare group must remain non-partial until preview prewarm finishes');
 
 const group = workspace.load(job.groupId);
 assert.equal(group.coverTitle.enabled, false, '新混剪组默认关闭旧封面标题，避免与包装标题叠加');
@@ -275,6 +322,7 @@ assert.ok(group.variants.every((variant) => variant.timeline.clips.every((clip) 
 assert.ok(group.variants.every((variant) => variant.timeline.clips[0]?.videoJobId === 'v1'), '当前分镜组第 1 张图的视频必须传入匹配器并用于开场');
 assert.equal(warmedPreviewPaths.length, 2, 'previewing 必须调用真实预览预热 seam');
 assert.ok(group.variants.every((variant) => variant.previewUrl?.includes('/api/videos/final-edits/previews/prepare/')));
+
 const repeatJob = await workspace.start({
   projectId: 'p1', scriptDraftId: 'script-1', count: 1, outputPreset: '3x4',
   providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
@@ -1134,6 +1182,16 @@ try {
   db.exec('DROP TABLE team_resource_scopes');
 }
 
+abortAtPrewarm = true;
+prewarmObservedAbort = false;
+const abortedAtPrewarmJob = await workspace.start({
+  projectId: 'p1', scriptDraftId: 'script-1', selectedMaterialKeys: ['module4:v2'], count: 1, outputPreset: '3x4',
+  providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
+});
+assert.equal(prewarmObservedAbort, true, 'prewarm must observe task cancellation through its signal');
+assert.equal(abortedAtPrewarmJob.status, 'queued', 'prewarm abort must leave prepare recoverable');
+assert.equal((db.prepare(`SELECT status FROM final_edit_jobs WHERE id=?`).get(abortedAtPrewarmJob.id) as { status: string }).status, 'queued');
+assert.equal((db.prepare(`SELECT status FROM final_edit_groups WHERE id=?`).get(abortedAtPrewarmJob.groupId) as { status: string }).status, 'queued');
 
 // The public shutdown broadcast must reach prepare work, not only render
 // drain. Hold the TTS seam until the controller is registered, broadcast the
@@ -1343,6 +1401,7 @@ const libraryDraft = workspace.ensureMixcutDraft({ projectId: 'p1', shotSetId: '
 assert.ok(libraryDraft.assets.some(asset => asset.videoJobId === 'v2'), '未选素材仍应自动进入剪辑素材库');
 assert.ok(!libraryDraft.assets.some(asset => asset.videoJobId === 'foreign'), '素材库仍按分镜组隔离');
 assert.deepEqual(libraryDraft.script.selectedMaterialKeys, ['module4:v1'], '自动发现不能改变生成选择快照');
+
 db.close();
 fs.rmSync(root, { recursive: true, force: true });
 console.log('final-edit workspace tests passed');

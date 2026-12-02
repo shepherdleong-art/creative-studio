@@ -18,6 +18,7 @@ interface PrefetchTask {
 interface PrefetchOptions {
   cache: TeamViewCache;
   fetch?: typeof fetch;
+  preferredShotSetId?: string;
   preferredVideoSetId?: string;
   projectId: string;
   scheduleIdle?: (run: () => void) => (() => void) | void;
@@ -67,6 +68,7 @@ function defaultScheduleIdle(run: () => void): () => void {
 export class TeamStepPrefetchController {
   private readonly cache: TeamViewCache;
   private readonly fetchImpl: typeof fetch;
+  private readonly preferredShotSetId: string;
   private readonly preferredVideoSetId: string;
   private readonly projectId: string;
   private readonly scheduleIdle: (run: () => void) => (() => void) | void;
@@ -83,10 +85,12 @@ export class TeamStepPrefetchController {
   private started = false;
   private stopped = false;
   private running = 0;
+  private runningIdle = 0;
 
   constructor({
     cache,
     fetch: fetchImpl,
+    preferredShotSetId = '',
     preferredVideoSetId = '',
     projectId,
     scheduleIdle = defaultScheduleIdle,
@@ -95,6 +99,7 @@ export class TeamStepPrefetchController {
   }: PrefetchOptions) {
     this.cache = cache;
     this.fetchImpl = fetchImpl ?? fetch;
+    this.preferredShotSetId = preferredShotSetId;
     this.preferredVideoSetId = preferredVideoSetId;
     this.projectId = projectId;
     this.scheduleIdle = scheduleIdle;
@@ -179,13 +184,15 @@ export class TeamStepPrefetchController {
   private pump() {
     if (this.stopped) return;
     while (this.running < TEAM_STEP_PREFETCH_CONCURRENCY) {
-      const step = this.hoverQueue.shift() ?? this.idleQueue.shift();
+      const step = this.hoverQueue.shift()
+        ?? (this.runningIdle < 1 ? this.idleQueue.shift() : undefined);
       if (!step) return;
       const task = this.queued.get(step);
       if (!task) continue;
       this.queued.delete(step);
       this.inFlight.set(step, task);
       this.running += 1;
+      if (task.priority === 'idle') this.runningIdle += 1;
       void Promise.all([
         this.loadStep(step, task.controller.signal).catch(() => false),
         this.preloadStepModule(step),
@@ -195,6 +202,7 @@ export class TeamStepPrefetchController {
         .finally(() => {
           if (this.inFlight.get(step) === task) this.inFlight.delete(step);
           this.running = Math.max(0, this.running - 1);
+          if (task.priority === 'idle') this.runningIdle = Math.max(0, this.runningIdle - 1);
           if (!this.stopped) this.pump();
         });
     }
@@ -218,6 +226,7 @@ export class TeamStepPrefetchController {
     task.priority = 'hover';
     this.queued.set(step, task);
     this.hoverQueue.push(step);
+    this.pump();
   }
 
   private removeQueued(step: TeamStepPrefetchStep) {
@@ -234,7 +243,9 @@ export class TeamStepPrefetchController {
         ? 'step:script-workspace'
         : step === 'video'
           ? 'step:video-initial'
-          : 'step:mixcut-default';
+          : this.preferredShotSetId
+            ? `step:mixcut-shot-set:${this.preferredShotSetId}`
+            : 'step:mixcut-default';
     return this.cache.peek(projection, this.projectId) !== undefined;
   }
 
@@ -296,15 +307,23 @@ export class TeamStepPrefetchController {
 
   private async loadFinalEdit(signal: AbortSignal): Promise<boolean> {
     const base = `/api/projects/${encodeURIComponent(this.projectId)}/final-edit`;
+    const targetShotSetId = this.preferredShotSetId;
+    const projection = targetShotSetId ? `step:mixcut-shot-set:${targetShotSetId}` : 'step:mixcut-default';
+    const query = targetShotSetId
+      ? `?shotSetId=${encodeURIComponent(targetShotSetId)}&prefetch=1`
+      : '?prefetch=1';
     const context = await this.readJson<MixcutContext>(
-      'step:mixcut-default',
-      `${base}/context?prefetch=1`,
+      projection,
+      `${base}/context${query}`,
       signal,
     );
-    if (!context || !this.cache.write(context.read, context.value)) return false;
+    if (!context || (targetShotSetId && context.value.currentShotSetId !== targetShotSetId)) return false;
+    if (!this.cache.write(context.read, context.value)) return false;
     const shotSetId = context.value.currentShotSetId;
-    if (shotSetId) {
+    if (shotSetId && !targetShotSetId) {
       this.cache.seed(`step:mixcut-shot-set:${shotSetId}`, context.value, this.projectId);
+    }
+    if (shotSetId) {
       const summary = await this.readJson<unknown>(
         `step:mixcut-summary:${shotSetId}`,
         `${base}/groups?shotSetId=${encodeURIComponent(shotSetId)}&summary=1&prefetch=1`,

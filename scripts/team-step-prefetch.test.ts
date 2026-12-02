@@ -86,6 +86,7 @@ idleTasks.shift()!();
 
 const storyboard = await waitForRequest(1);
 assert.match(storyboard.url, /\/shot-sets\?include=first-detail$/);
+assert.equal(maxActiveRequests, 1, 'idle warmup must keep only one request in flight before hover work');
 const hover = controller.prefetch('script', 'hover');
 const script = await waitForRequest(2);
 assert.match(script.url, /\/script-studio\/workspace$/);
@@ -123,6 +124,49 @@ assert.equal(preloadedSteps.length, 4, 'each step module is preloaded once');
 assert.ok(requests.every((request) => request.init.method === 'GET'));
 assert.ok(requests.every((request) => !request.url.includes('use-mixcut')));
 assert.ok(requests.every((request) => !request.url.includes('/recover')));
+
+const targetCache = new TeamViewCache('employee-a/target');
+const targetRequests: string[] = [];
+const targetIdleTasks: Array<() => void> = [];
+const targetController = new TeamStepPrefetchController({
+  projectId: 'project-target',
+  cache: targetCache,
+  preferredShotSetId: 'set-target',
+  scheduleIdle: (run) => { targetIdleTasks.push(run); },
+  fetch: async (input) => {
+    const url = String(input);
+    targetRequests.push(url);
+    if (url.includes('/final-edit/context')) {
+      return Response.json({
+        project: { id: 'project-target' },
+        shotSets: [{ id: 'set-target', name: '目标分镜组' }],
+        currentShotSetId: 'set-target',
+        drafts: [],
+        videoAssets: [],
+      });
+    }
+    return responseFor(new URL(url, 'http://localhost'));
+  },
+});
+targetController.start();
+targetIdleTasks.shift()!();
+for (let attempt = 0; attempt < 100 && !targetCache.peek('step:mixcut-summary:set-target', 'project-target'); attempt += 1) {
+  await sleep(2);
+}
+const targetContextUrl = targetRequests.find((url) => url.includes('/final-edit/context'));
+assert.match(
+  targetContextUrl ?? '',
+  /\/final-edit\/context\?shotSetId=set-target&prefetch=1$/,
+  'filmShotSet warmup must scope the context request to that shot set',
+);
+assert.ok(targetCache.peek('step:mixcut-shot-set:set-target', 'project-target'));
+assert.equal(targetCache.peek('step:mixcut-default', 'project-target'), undefined,
+  'a shot-set-scoped context must not pollute the default projection');
+assert.ok(targetCache.peek('step:mixcut-summary:set-target', 'project-target'));
+const requestsBeforeTargetHit = targetRequests.length;
+assert.equal(await targetController.prefetch('final-edit', 'hover'), false);
+assert.equal(targetRequests.length, requestsBeforeTargetHit, 'target projection cache must prevent duplicate final-edit warmup');
+targetController.stop();
 
 const timingCache = new TeamViewCache('employee-a/timing');
 const timingRequests: Array<{ at: number; url: string }> = [];

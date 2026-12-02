@@ -161,6 +161,28 @@ await assert.rejects(
   (error: unknown) => error instanceof CoverFrameError && error.code === 'cover_source_not_found',
   '不得跨 shotSet 读取模块 4 素材',
 );
+db.prepare(`UPDATE final_edit_groups SET status='running' WHERE id='group-a'`).run();
+await assert.rejects(
+  materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 0, preset: '3x4' }),
+  (error: unknown) => error instanceof CoverFrameError && error.code === 'cover_source_not_found',
+  '普通预览请求不得读取尚未完成最终提交的成片组',
+);
+const pendingPreparePreview = await materializeCoverFrame({
+  db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 0, preset: '3x4', preview: true,
+  allowPendingGroup: true,
+});
+assert.ok(fs.existsSync(pendingPreparePreview.absolutePath), 'prepare 预热可在最终成功提交前安全复用同一来源校验');
+const abortedCover = new AbortController();
+abortedCover.abort();
+await assert.rejects(
+  materializeCoverFrame({
+    db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 500_000, preset: '3x4',
+    preview: true, allowPendingGroup: true, signal: abortedCover.signal,
+  }),
+  (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  'prepare 的取消信号必须贯穿封面预热',
+);
+db.prepare(`UPDATE final_edit_groups SET status='ready' WHERE id='group-a'`).run();
 db.prepare(`UPDATE final_edit_groups SET status='editing' WHERE id='group-a'`).run();
 await assert.rejects(
   materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 0, preset: '3x4' }),

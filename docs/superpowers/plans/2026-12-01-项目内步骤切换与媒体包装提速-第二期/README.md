@@ -53,7 +53,7 @@
 
 **状态：** 全部产品性能、安全与回归门槛通过；第二期置为 `ready-for-human`。
 
-- 最终源码：`d431aa44e9873d7594bf31b2df39bf7d031eb727`（clean）；优化提交链 `28402176`、`e17962f0`、`61e6d0c1`、`06134744`、`d431aa44`。
+- 性能验收集：`d431aa44e9873d7594bf31b2df39bf7d031eb727`；优化提交链 `28402176`、`e17962f0`、`61e6d0c1`、`06134744`、`d431aa44`。此后仅做评审加固：prepare 预热取消信号、受管预览源 symlink 校验、目标分镜组预热/并发、混剪配置缓存刷新与 `listGroups` 状态过滤；未重跑长测，也不把这些修订冒充为新的性能样本。
 - 改前基线：`outputs/2026-12-01-project-workflow-speed-baseline/local-before.json`，SHA-256 `64290f0d13085aa2f671936e9d1b16a315b3d61e9d920865667aac75da006cd7`；冻结副本在最终证据目录中，复测前后未改动。
 - 冻结测速：`outputs/2026-12-03-project-workflow-speed-after-definitive2/local-after.json`，`complete`，240/240 有效样本，SHA-256 `145850ebef9acb78bc681b4f477b4e1283d84d0cb714d8c858545c2535c1e8ab`；逐场景/逐步骤表见同目录 `comparison.md`。
 - 缓存权威补充：`outputs/2026-12-03-project-workflow-speed-after-definitive2/cache-aware-summary.json`，SHA-256 `f31329de4872b0900172e645df5206444214317b645059e7d4b7ae5295d48ef7`。该项无 `context.route()`、无 CDP 网络模拟，专门测量真实浏览器缓存。
@@ -79,6 +79,23 @@
 | UI 尺寸 | `outputs/ui-phase2-final4/combined-summary.json`：`416/416` 唯一组合，0 failure、0 blocked；8 个 cleanup-dialog 前置 gap 已披露 |
 
 UI 分片：`outputs/ui-phase2-final4/shard-01-core/ui-acceptance.json`、`shard-02-scene-storyboard/...`、`shard-03-project-steps/...`、`shard-04-mixcut-stickers/...`、`shard-05-batch-misc/...`、`shard-06-admin-core/...`、`shard-07-admin-rest/...`。`shard-07` 基础态 56/56 已量，8 个 gap 仅限隔离根无“可清理项”导致清理确认弹窗不可达。
+
+## 最终评审修订 checkpoint（2026-12-03）
+
+最终评审提出的 prepare 成功时序/取消、预览来源安全、目标分镜组预热和会话配置失效问题已修复；源码提交为 `79076f56`、`3790172d`、`d3a65b21`、`7a88392c`。
+
+| 修订 | 结果 | 定向证据 |
+| --- | --- | --- |
+| prepare 预热先于成功终态 | PASS：轮询在预热结束前只能看到 `running`；预热失败仍非阻塞；中止保留 `queued` 恢复路径 | `final-edit-workspace.test.ts`=0 |
+| 预热 ffmpeg 取消 | PASS：预览抽帧接收任务 signal；中止后不发布缓存 | `final-edit-video-frame-abort.test.ts`=0 |
+| 封面来源重校验 | PASS：prewarm 重新查 DB 项目/分镜组/来源与受管路径，允许仅在 `running` prepare 阶段安全读取 | `final-edit-cover-frame.test.ts`=0 |
+| 受管预览 symlink/junction | PASS：路径分量与 realpath 越界均返回 `unsafe_path` | `final-edit-video-preview-source.test.ts`=0 |
+| `?filmShotSet=` 预热 | PASS：使用目标 `shotSetId` context，写入目标缓存键，不污染 default；空闲并发 1、悬停总并发最多 2 | `team-step-prefetch.test.ts`=0 |
+| 模型/模板缓存失效 | PASS：版本变化重新读取 TTS/视觉供应商并刷新 workspace | `mixcut-context-loading.test.ts`=0、`mixcut-session-config-refresh.test.ts`=0 |
+
+静态检查：`npx tsc --noEmit`=0；改动文件 `npx eslint ...`=0。
+
+按 05:30 checkpoint 指令，本修订后**未重跑完整冻结基准、完整安全矩阵和 UI 分片**。上表及其上方的 `d431aa44` 240/240 样本、7/7 安全矩阵和 416/416 UI 证据仍是该构建的最终测量，不冒充本修订 HEAD 的新测量；新提交只声明上述定向回归。`workspace.listGroups` 的标准/判定项（非允许状态目标组是否完整加载）按 checkpoint 指令暂缓，未标成已修复。
 
 ## 历史复测结果（2026-12-02，已被上方最终结果取代）
 
@@ -129,3 +146,4 @@ UI 汇总：`outputs/ui-phase2-final4/combined-summary.json`。分片 JSON：`ou
 - 2026-12-01：完成 Q1–Q9 两轮需求与边界确认（全部按推荐定稿），同步更新 `CONTEXT.md`「预览缩略图」定义、新增 `ADR-0002`，并将 1280px 主预览渐进加载、轻客户端登出清缓存、>2 MB 字体无损 `woff2`、老项目随用随补及视频页进页不抢跑自动播放全部同步回规格与 02/03/04/06/07 任务单。
 - 2026-12-02：完成第二期最终复测、安全矩阵和全量回归；实现提交 `1654baf0`。冻结基准 240/240 有效样本，但 §4.2 多个量化门槛仍失败，07 票保持 `ready-for-agent`，不得按“验收通过”发布。
 - 2026-12-03：完成性能收敛和权威缓存复测，最终源码 `d431aa44`；冻结矩阵 240/240 有效且所有产品实现指标通过，无拦截缓存补充 `108.1 ms / 0 B / 304`，安全 7/7，UI 416/416。第二期与 07 票置为 `ready-for-human`。
+- 2026-12-03（最终评审修订）：提交 `79076f56`、`3790172d`、`d3a65b21`、`7a88392c`，完成 prepare 成功时序/取消、封面预 warm 来源校验、受管预览 symlink 拒绝、目标分镜组预热/空闲并发和模型模板缓存失效；`tsc` 与 7 个定向回归均退出 0。按 checkpoint 指令未重跑完整基准、完整安全矩阵和 UI，保留 `d431aa44` 历史全量证据并明确区分测量 HEAD；`listGroups` 判定项暂缓。

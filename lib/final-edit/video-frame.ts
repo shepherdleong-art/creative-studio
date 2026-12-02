@@ -36,6 +36,38 @@ function videoFrameState(): VideoFrameGlobalState {
 const inFlightFrames = videoFrameState().inFlightFrames;
 const inFlightPreviewFrames = videoFrameState().inFlightPreviewFrames ??= new Map<string, Promise<void>>();
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
+  throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+}
+
+async function waitForSharedJob<T>(job: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return job;
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+      try {
+        throwIfAborted(signal);
+      } catch (error) {
+        reject(error);
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    job.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function withFrameExtractSlot<T>(work: () => Promise<T>): Promise<T> {
   const state = videoFrameState();
   if (state.activeFrameExtractions >= MAX_CONCURRENT_FRAME_EXTRACTIONS) {
@@ -58,7 +90,9 @@ export async function materializeVideoFrame(input: {
   frameUs: number;
   outputSize?: { width: number; height: number };
   preserveSource?: boolean;
+  signal?: AbortSignal;
 }): Promise<{ absolutePath: string; relativePath: string }> {
+  throwIfAborted(input.signal);
   const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
   const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
   const originalFileId = authorizeManagedFileRead(sourceAbsolutePath)?.fileId ?? null;
@@ -68,6 +102,7 @@ export async function materializeVideoFrame(input: {
   const absolutePath = resolveStoragePath(input.storageRoot, relativePath);
   if (!fs.existsSync(absolutePath)) {
     let frameJob = inFlightFrames.get(absolutePath);
+    const createdJob = !frameJob;
     if (!frameJob) {
       frameJob = (async () => {
         fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
@@ -88,8 +123,9 @@ export async function materializeVideoFrame(input: {
               '-q:v', '2',
               '-threads', '1',
               '-y', temporaryPath,
-            ], { timeoutMs: 30_000 });
+            ], { timeoutMs: 30_000, signal: input.signal });
           });
+          throwIfAborted(input.signal);
           if (!fs.existsSync(absolutePath)) {
             try { fs.renameSync(temporaryPath, absolutePath); }
             catch (error) {
@@ -105,8 +141,9 @@ export async function materializeVideoFrame(input: {
         if (inFlightFrames.get(absolutePath) === frameJob) inFlightFrames.delete(absolutePath);
       }).catch(() => undefined);
     }
-    await frameJob;
+    await (createdJob ? frameJob : waitForSharedJob(frameJob, input.signal));
   }
+  throwIfAborted(input.signal);
   if (originalFileId) {
     registerManagedFile({ absolutePath, mimeType: 'image/jpeg', derivedFromFileId: originalFileId });
   }
@@ -196,7 +233,9 @@ export async function materializePreviewVideoFrame(input: {
   frameUs: number;
   maxEdge: 480 | 960;
   cacheTag?: string;
+  signal?: AbortSignal;
 }): Promise<{ absolutePath: string; relativePath: string; mimeType: 'image/webp' }> {
+  throwIfAborted(input.signal);
   if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
   const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
   const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
@@ -222,11 +261,13 @@ export async function materializePreviewVideoFrame(input: {
   const cached = await readPreviewThumbnailCache(absolutePath, { preserveMtime: true });
   if (cached) {
     assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+    throwIfAborted(input.signal);
     register();
     return { absolutePath, relativePath, mimeType: 'image/webp' };
   }
 
   let frameJob = inFlightPreviewFrames.get(absolutePath);
+  const createdJob = !frameJob;
   if (!frameJob) {
     frameJob = (async () => {
       fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
@@ -243,8 +284,9 @@ export async function materializePreviewVideoFrame(input: {
             '-q:v', '2',
             '-threads', '1',
             '-y', temporaryPath,
-          ], { timeoutMs: 30_000 });
+          ], { timeoutMs: 30_000, signal: input.signal });
         });
+        throwIfAborted(input.signal);
         if (!fs.existsSync(absolutePath)) {
           if (!fs.existsSync(temporaryPath)) throw new Error('无法生成视频缩略图');
           const { default: sharp } = await import('sharp');
@@ -257,7 +299,10 @@ export async function materializePreviewVideoFrame(input: {
             file: absolutePath,
             bytes,
             storageRoot: input.storageRoot,
-            beforePublish: () => assertPreviewSource(sourceAbsolutePath, sourceIdentity),
+            beforePublish: () => {
+              throwIfAborted(input.signal);
+              assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+            },
             afterPublish: () => {
               try {
                 assertPreviewSource(sourceAbsolutePath, sourceIdentity);
@@ -279,7 +324,8 @@ export async function materializePreviewVideoFrame(input: {
       if (inFlightPreviewFrames.get(absolutePath) === frameJob) inFlightPreviewFrames.delete(absolutePath);
     }).catch(() => undefined);
   }
-  await frameJob;
+  await (createdJob ? frameJob : waitForSharedJob(frameJob, input.signal));
+  throwIfAborted(input.signal);
   assertPreviewSource(sourceAbsolutePath, sourceIdentity);
   register();
   return { absolutePath, relativePath, mimeType: 'image/webp' };
