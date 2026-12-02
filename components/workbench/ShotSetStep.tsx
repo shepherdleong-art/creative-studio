@@ -119,6 +119,12 @@ interface ShotSetRead {
   preview?: boolean;
 }
 
+interface ShotSetFirstDetail {
+  sets: ShotSet[];
+  initialSetId: string | null;
+  initialDetail: ShotSetDetail | null;
+}
+
 function shotSetPreview(detail: ShotSetDetail): ShotSetDetail {
   return {
     status: detail.status,
@@ -224,19 +230,26 @@ export default function ShotSetStep({
   onShotChanged: () => void | Promise<void>;
   onDeleteAsset: (assetId: string) => void | Promise<void>;
 }) {
+  const [initialBootstrap, publishBootstrap] = useTeamStepPreview<ShotSetFirstDetail>(
+    team ? projectId : undefined, 'storyboard-initial',
+  );
   const [initialSets, publishSets] = useTeamStepPreview<ShotSet[]>(team ? projectId : undefined, 'storyboard-sets');
   const [initialShots, publishShots] = useTeamStepPreview<{ setId: string; detail: ShotSetDetail }>(
     team ? projectId : undefined, 'storyboard-shots',
   );
-  const previewPublishers = useRef({ publishSets, publishShots });
-  const [sets, setSets] = useState<ShotSet[]>(() => initialSets ?? []);
-  const [loading, setLoading] = useState(initialSets === undefined);
-  const [selectedSetId, setSelectedSetId] = useState<string | null>(() => initialShots?.setId ?? null);
+  const previewPublishers = useRef({ publishBootstrap, publishSets, publishShots });
+  const bootstrapSets = initialBootstrap?.sets ?? initialSets;
+  const initialDetail = initialShots?.detail ?? initialBootstrap?.initialDetail ?? null;
+  const initialSetId = initialShots?.setId ?? initialBootstrap?.initialSetId ?? null;
+  const [sets, setSets] = useState<ShotSet[]>(() => bootstrapSets ?? []);
+  const [loading, setLoading] = useState(bootstrapSets === undefined);
+  const [selectedSetId, setSelectedSetId] = useState<string | null>(() => initialSetId);
   const [shotReads, setShotReads] = useState(() => new Map<string, ShotSetRead>(
-    initialShots ? [[initialShots.setId, { detail: initialShots.detail, preview: true }]] : [],
+    initialDetail && initialSetId ? [[initialSetId, { detail: initialDetail, preview: true }]] : [],
   ));
   const shotRequests = useRef(new Map<string, { controller: AbortController; promise: Promise<void> }>());
   const setsRequest = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null);
+  const firstDetailSetId = useRef(initialDetail && initialSetId ? initialSetId : null);
   const activeRef = useRef(active);
   const [shotIndex, setShotIndex] = useState(0);
   const [view, setView] = useState<SceneViewMode>('compare');
@@ -280,8 +293,60 @@ export default function ShotSetStep({
   }, [active, projectId]);
 
   useLayoutEffect(() => {
-    previewPublishers.current = { publishSets, publishShots };
-  }, [publishSets, publishShots]);
+    previewPublishers.current = { publishBootstrap, publishSets, publishShots };
+  }, [publishBootstrap, publishSets, publishShots]);
+
+  const loadInitial = useCallback(() => {
+    if (!activeRef.current) return Promise.resolve();
+    setsRequest.current?.controller.abort();
+    const controller = new AbortController();
+    const { publishBootstrap, publishSets, publishShots } = previewPublishers.current;
+    const promise = (async () => {
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+        const response = await fetch(`/api/projects/${projectId}/shot-sets?include=first-detail`, {
+          signal,
+        });
+        const data = await response.json().catch(() => null) as {
+          sets?: ShotSet[];
+          initialSetId?: string | null;
+          initialDetail?: ShotSetDetail | null;
+        } | null;
+        if (controller.signal.aborted || !response.ok || !data || !Array.isArray(data.sets)) return;
+        const nextSets = data.sets.filter((set) => set.kind !== 'free');
+        const nextInitialId = nextSets.some((set) => set.id === data.initialSetId)
+          ? data.initialSetId!
+          : (nextSets[0]?.id ?? null);
+        const detail = data.initialDetail
+          ? {
+              status: data.initialDetail.status,
+              shots: data.initialDetail.shots || [],
+              sceneRefName: data.initialDetail.sceneRefName,
+              sceneRefImageUrl: data.initialDetail.sceneRefImageUrl,
+            }
+          : null;
+        setSets(nextSets);
+        setSelectedSetId((current) => current && nextSets.some((set) => set.id === current) ? current : nextInitialId);
+        if (nextInitialId && detail) {
+          firstDetailSetId.current = nextInitialId;
+          setShotReads((reads) => new Map(reads).set(nextInitialId, { detail }));
+          publishShots({ setId: nextInitialId, detail: shotSetPreview(detail) });
+        }
+        publishSets(nextSets.map((set) => ({
+          id: set.id, name: set.name, shotCount: set.shotCount, generatedCount: set.generatedCount,
+          approvedCount: set.approvedCount, status: set.status, kind: set.kind,
+          sceneReferenceId: set.sceneReferenceId, createdAt: set.createdAt,
+        })));
+        publishBootstrap({ sets: nextSets, initialSetId: nextInitialId, initialDetail: detail });
+      } catch { /* cached content remains visible and the next refresh can reconcile */ }
+      finally {
+        if (setsRequest.current?.controller === controller) setsRequest.current = null;
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    })();
+    setsRequest.current = { controller, promise };
+    return promise;
+  }, [projectId]);
 
   const loadSets = useCallback((afterWrite = false) => {
     if (!activeRef.current) return Promise.resolve();
@@ -312,11 +377,11 @@ export default function ShotSetStep({
     if (!active) return;
     let cancelled = false;
     (async () => {
-      await loadSets();
+      await loadInitial();
       if (!cancelled) setLoading(false);
     })();
     return () => { cancelled = true; };
-  }, [active, loadSets]);
+  }, [active, loadInitial]);
 
   // 当前分镜组是**派生**的：用户点过哪个就记哪个，它被删掉时自动回到第一组。
   const selectSet = (id: string | null) => { setSelectedSetId(id); setShotIndex(0); };
@@ -359,7 +424,12 @@ export default function ShotSetStep({
 
   // 每组独立保留上次读取结果。切换和轮询共用读取，旧组回包只能更新自己的分镜。
   useEffect(() => {
-    if (active && activeSetId) void loadShots(activeSetId);
+    if (!active || !activeSetId) return;
+    if (firstDetailSetId.current === activeSetId) {
+      firstDetailSetId.current = null;
+      return;
+    }
+    void loadShots(activeSetId);
   }, [active, activeSetId, loadShots]);
 
   const currentRead = activeSetId ? shotReads.get(activeSetId) : undefined;

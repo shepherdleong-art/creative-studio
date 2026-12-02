@@ -6,7 +6,7 @@ import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, typ
 import { createPortal } from 'react-dom';
 import HoverZoomImage from '@/components/HoverZoomImage';
 import VideoGenerationPreview from '@/components/VideoGenerationPreview';
-import { useTeamStepPreview } from '@/components/team/TeamViewContext';
+import { useTeamStepPreview, useTeamViewCache } from '@/components/team/TeamViewContext';
 import VideoGenerationResults from '@/components/VideoGenerationResults';
 import { EmptyState } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -38,6 +38,7 @@ import {
 } from '@/components/video-bulk-prompt';
 import type { VideoReferenceCapability } from '@/lib/video-reference-contract';
 import { savedSettingsFromJob } from '@/components/video-job-settings';
+import { readTeamModels, readVideoPromptTemplates } from '@/lib/team-session-config';
 
 function releaseDraftTailFrameAssets(
   rowGroups: Iterable<VideoMotionRow[]>,
@@ -122,6 +123,13 @@ type FreeAssetDeletion =
 
 type VideoSet = { id: string; name: string; shotCount: number; kind?: string };
 
+interface VideoInitialBootstrap {
+  sets: VideoSet[];
+  initialSetId: string | null;
+  initialShots: NonNullable<Props['shots']>;
+  initialVideoJobs: VideoJob[];
+}
+
 function preferredVideoSet(sets: VideoSet[], storageKey: string) {
   let storedSetId: string | null = null;
   try { storedSetId = window.localStorage.getItem(storageKey); } catch { /* Storage may be disabled. */ }
@@ -137,21 +145,27 @@ export default function VideoGenerationPanel({
   projectId, active = true, shotSetId, shots, hideTechnicalDetails = false, onNotify, onGoStep, onGoMixcut,
 }: Props) {
   const storageKey = `creative-studio:video-shot-set:${projectId}`;
+  const cache = useTeamViewCache();
+  const sessionConfigVersion = `${cache?.modelVersion()}:${cache?.templateVersion()}`;
+  const [initialBootstrap, publishInitial] = useTeamStepPreview<VideoInitialBootstrap>(projectId, 'video-initial');
   const [initialSets, publishSets] = useTeamStepPreview<VideoSet[]>(projectId, 'video-sets');
   const publishSetsRef = useRef(publishSets);
   const [providers, setProviders] = useState<VideoGenerationProvider[]>([]);
   const [templates, setTemplates] = useState<MotionTemplate[]>([]);
-  const [videoJobs, setVideoJobs] = useState<VideoJob[]>([]);
-  const [loading, setLoading] = useState(!shotSetId && initialSets === undefined);
+  const [videoJobs, setVideoJobs] = useState<VideoJob[]>(() => initialBootstrap?.initialVideoJobs ?? []);
+  const bootstrapSets = initialBootstrap?.sets ?? initialSets;
+  const [loading, setLoading] = useState(!shotSetId && bootstrapSets === undefined);
 
   // Shot set selection (for top-level Panel 4)
-  const [availableSets, setAvailableSets] = useState<VideoSet[]>(() => initialSets ?? []);
+  const [availableSets, setAvailableSets] = useState<VideoSet[]>(() => bootstrapSets ?? []);
   const [deletingSet, setDeletingSet] = useState(false);
   const [openingFreeSet, setOpeningFreeSet] = useState(false);
   const [pendingDeletion, setPendingDeletion] = useState<FreeAssetDeletion | null>(null);
-  const [selectedSetId, setSelectedSetId] = useState(() => shotSetId || (initialSets && preferredVideoSet(initialSets, storageKey)?.id) || '');
+  const [selectedSetId, setSelectedSetId] = useState(() => (
+    shotSetId || initialBootstrap?.initialSetId || (initialSets && preferredVideoSet(initialSets, storageKey)?.id) || ''
+  ));
   const selectedSetIdRef = useRef(selectedSetId);
-  const [selectedSetShots, setSelectedSetShots] = useState<typeof shots>(shots);
+  const [selectedSetShots, setSelectedSetShots] = useState<typeof shots>(() => shots ?? initialBootstrap?.initialShots);
 
   // Per-shot form state (one active shot at a time)
   const [selectedShot, setSelectedShot] = useState<string | null>(null);
@@ -170,8 +184,15 @@ export default function VideoGenerationPanel({
   const shotRead = useRef<AbortController | null>(null);
   const loadedSetId = useRef<string | null>(null);
   const jobsRead = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null);
-  const loadedModels = useRef(false);
+  const loadedModelsVersion = useRef('');
   const loadedAvailableSets = useRef(false);
+  const initialReadPending = useRef(true);
+  const initialRequest = useRef<AbortController | null>(null);
+  const skipInitialSetEffect = useRef<string | null>(null);
+  const initialHelpers = useRef<{
+    makeEmptyRow: () => VideoMotionRow;
+    syncPreviewSelection: (jobs: VideoJob[]) => void;
+  } | null>(null);
   const pendingCreationTailIdsRef = useRef<Set<string>>(new Set());
   const tailFrameDragDepthRef = useRef<Map<string, number>>(new Map());
   const [tailFrameDragRowKey, setTailFrameDragRowKey] = useState<string | null>(null);
@@ -314,21 +335,20 @@ export default function VideoGenerationPanel({
   // Load providers and templates once
   useEffect(() => {
     const signal = activationRef.current?.signal;
-    if (!active || !signal || loadedModels.current) return;
+    if (!active || !signal || loadedModelsVersion.current === sessionConfigVersion) return;
     (async () => {
       try {
-        const [provRes, tmplRes] = await Promise.all([
-          fetch('/api/team/models?kind=video', { signal }), fetch('/api/video-prompt-templates', { signal }),
+        const [providersData, templatesData] = await Promise.all([
+          readTeamModels<VideoGenerationProvider>(cache, 'video', signal),
+          readVideoPromptTemplates<MotionTemplate>(cache, signal),
         ]);
-        const provData = await provRes.json().catch(() => []);
-        const tmplData = await tmplRes.json().catch(() => []);
         if (signal.aborted) return;
-        loadedModels.current = true;
-        if (Array.isArray(provData)) setProviders(provData);
-        if (Array.isArray(tmplData)) setTemplates(tmplData);
+        loadedModelsVersion.current = sessionConfigVersion;
+        setProviders(providersData);
+        setTemplates(templatesData);
       } catch { /* ignore */ }
     })();
-  }, [active]);
+  }, [active, cache, sessionConfigVersion]);
 
   // 08 号票（V06）：视频并发由服务器统一管理（`lib/team-service/production-defaults.ts`），
   // 团队版 `project.videoConcurrency` 恒等于服务器默认值，界面不再读取也不再提交。
@@ -351,9 +371,71 @@ export default function VideoGenerationPanel({
     finally { if (!signal.aborted) setLoading(false); }
   }, [projectId]);
 
+  const loadInitial = useCallback(async () => {
+    const activation = activationRef.current;
+    if (!activation || !active) return;
+    initialRequest.current?.abort();
+    const controller = new AbortController();
+    initialRequest.current = controller;
+    const signal = AbortSignal.any([activation.signal, controller.signal]);
+    const publish = publishSetsRef.current;
+    const publishBootstrap = publishInitial;
+    let preferredSetId = shotSetId || '';
+    if (!preferredSetId) {
+      try { preferredSetId = window.localStorage.getItem(storageKey) ?? ''; } catch { /* Storage may be disabled. */ }
+    }
+    initialReadPending.current = true;
+    try {
+      const query = preferredSetId ? `&preferredSetId=${encodeURIComponent(preferredSetId)}` : '';
+      const res = await fetch(`/api/projects/${projectId}/shot-sets?include=video-initial${query}`, { signal });
+      const data = await res.json().catch(() => null) as {
+        sets?: VideoSet[];
+        initialSetId?: string | null;
+        initialShots?: NonNullable<Props['shots']>;
+        initialVideoJobs?: VideoJob[];
+      } | null;
+      if (signal.aborted || !res.ok || !data || !Array.isArray(data.sets)) return;
+      const sets = data.sets;
+      const selectedId = sets.some((set) => set.id === data.initialSetId)
+        ? data.initialSetId!
+        : (preferredVideoSet(sets, storageKey)?.id ?? '');
+      const loadedShots = Array.isArray(data.initialShots) ? data.initialShots : [];
+      const loadedJobs = Array.isArray(data.initialVideoJobs) ? data.initialVideoJobs : [];
+      loadedAvailableSets.current = true;
+      skipInitialSetEffect.current = selectedId || null;
+      setAvailableSets(sets);
+      publish(sets.map(({ id, name, shotCount, kind }) => ({ id, name, shotCount, kind })));
+      if (!shotSetId) {
+        setSelectedSetId(selectedId);
+        selectedSetIdRef.current = selectedId;
+      }
+      loadedSetId.current = selectedId || null;
+      setSelectedSetShots(loadedShots);
+      setVideoJobs(loadedJobs);
+      if (!loadedShots.some((shot) => shot.id === selectedShotRef.current)) {
+        replaceSelectedShot(loadedShots[0]?.id ?? null);
+        replaceActiveMotionRows(loadedShots.length > 0 && initialHelpers.current ? [initialHelpers.current.makeEmptyRow()] : []);
+      }
+      initialHelpers.current?.syncPreviewSelection(loadedJobs);
+      publishBootstrap({
+        sets,
+        initialSetId: selectedId || null,
+        initialShots: loadedShots,
+        initialVideoJobs: loadedJobs,
+      });
+    } catch { /* keep any seeded projection */ }
+    finally {
+      if (initialRequest.current === controller) initialRequest.current = null;
+      if (!signal.aborted) {
+        initialReadPending.current = false;
+        setLoading(false);
+      }
+    }
+  }, [active, projectId, publishInitial, shotSetId, storageKey]);
+
   useEffect(() => {
-    if (active && !shotSetId && !loadedAvailableSets.current) void loadAvailableSets();
-  }, [active, loadAvailableSets, shotSetId]);
+    if (active && !loadedAvailableSets.current) void loadInitial();
+  }, [active, loadInitial]);
 
   // Load shots when set is selected (with race guard)
   const getDefaultPreviewJobId = (jobs: VideoJob[]) =>
@@ -373,6 +455,10 @@ export default function VideoGenerationPanel({
       return getDefaultPreviewJobId(shotJobs);
     });
   };
+
+  useLayoutEffect(() => {
+    initialHelpers.current = { makeEmptyRow, syncPreviewSelection };
+  });
 
   const loadShotsForSet = async (setId: string) => {
     loadedSetId.current = null;
@@ -669,6 +755,11 @@ export default function VideoGenerationPanel({
 
   useEffect(() => {
     if (!active || !effectiveSetId) return;
+    if (initialReadPending.current) return;
+    if (skipInitialSetEffect.current === effectiveSetId) {
+      skipInitialSetEffect.current = null;
+      return;
+    }
     if (!shotSetId && loadedSetId.current !== effectiveSetId) void loadShotsForSet(effectiveSetId);
     else void refreshJobs(false, false);
     // Reads are keyed by the selected set and activation, not current draft settings.

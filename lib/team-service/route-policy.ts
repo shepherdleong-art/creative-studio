@@ -229,6 +229,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/projects/[id]/script-studio/tasks/[taskId]/cancel': 'POST',
   '/api/projects/[id]/script-studio/tasks/[taskId]/retry': 'POST',
   '/api/projects/[id]/script-studio/tasks/[taskId]': 'GET',
+  '/api/projects/[id]/script-studio/workspace': 'GET',
   '/api/projects/[id]/script-studio/viral-template-recommend': 'POST',
   '/api/projects/[id]/shot-sets': 'GET POST',
   '/api/projects/[id]/video-reference-assets': 'POST',

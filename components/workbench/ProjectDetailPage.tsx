@@ -170,7 +170,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   }, [panelKey]);
 
   const [projectData, setProject] = useState<Project | null>(initialBundle ?? null);
-  const [providers, setProviders] = useState<WorkbenchProvider[]>(() => cache?.peek('models') ?? []);
+  const [providers, setProviders] = useState<WorkbenchProvider[]>(() => cache?.peek('models:image') ?? []);
   const [loading, setLoading] = useState(!initialBundle);
   const role = session?.role;
   const team = Boolean(session);

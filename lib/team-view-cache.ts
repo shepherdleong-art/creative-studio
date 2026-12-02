@@ -8,6 +8,8 @@ export interface TeamViewRead {
   readonly signal: AbortSignal;
 }
 
+export type TeamModelKind = 'image' | 'script' | 'video' | 'tts';
+
 type ProjectAssetType = 'image' | 'scene_reference';
 interface ProjectAssetProjection {
   images?: Array<{ id: string }>;
@@ -19,16 +21,30 @@ interface ProjectView {
   values: Map<string, unknown>;
 }
 
+function isModelProjection(projection: string) {
+  return projection === 'models' || projection.startsWith('models:');
+}
+
+function isSessionConfigProjection(projection: string) {
+  return isModelProjection(projection) || projection === 'video-prompt-templates';
+}
+
+function abortedRead() {
+  return Object.assign(new Error('projection read superseded'), { name: 'AbortError' });
+}
+
 export class TeamViewCache {
   private scope: string | null;
   private session = 0;
   private revision = 0;
   private routeNonce?: string;
   private modelRevision = 0;
+  private templateRevision = 0;
   private navigation = 0;
   private readonly projects = new Map<string, ProjectView>();
   private readonly values = new Map<string, unknown>();
   private readonly reads = new Map<string, TeamViewRead>();
+  private readonly sharedReads = new Map<string, { revision: number; promise: Promise<unknown> }>();
   private readonly removed = new Set<string>();
   private readonly removedImages = new Set<string>();
   private readonly removedReferences = new Set<string>();
@@ -48,6 +64,7 @@ export class TeamViewCache {
   navigationVersion() { return this.navigation; }
   mutationVersion() { return this.revision; }
   modelVersion() { return this.modelRevision; }
+  templateVersion() { return this.templateRevision; }
 
   routeStamp() {
     this.routeNonce ??= Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
@@ -74,6 +91,8 @@ export class TeamViewCache {
     this.removedImages.clear();
     this.removedReferences.clear();
     this.modelRevision++;
+    this.templateRevision++;
+    this.sharedReads.clear();
     this.changed();
   }
 
@@ -165,20 +184,30 @@ export class TeamViewCache {
   invalidateModels() {
     this.modelRevision++;
     this.values.delete('models');
+    for (const kind of ['image', 'script', 'video', 'tts'] as const) {
+      this.values.delete(`models:${kind}`);
+    }
     this.values.delete('model-summary');
-    this.cancelReads((read) => read.projection === 'models');
+    this.cancelReads((read) => isModelProjection(read.projection));
+    this.invalidate();
+  }
+
+  invalidateVideoPromptTemplates() {
+    this.templateRevision++;
+    this.values.delete('video-prompt-templates');
+    this.cancelReads((read) => read.projection === 'video-prompt-templates');
     this.invalidate();
   }
 
   private invalidate() {
     this.revision++;
-    this.cancelReads((read) => read.projection !== 'models');
+    this.cancelReads((read) => !isSessionConfigProjection(read.projection));
     this.changed();
   }
 
   beginRead(projection: string, projectId?: string): TeamViewRead {
     // Counts and model options are shared between navigation targets.
-    const prefix = projection === 'counts' || projection === 'models' ? 'shared:' : 'view:';
+    const prefix = projection === 'counts' || isSessionConfigProjection(projection) ? 'shared:' : 'view:';
     const key = prefix + JSON.stringify([projection, projectId ?? null]);
     this.reads.get(key)?.controller.abort();
     const controller = new AbortController();
@@ -190,7 +219,9 @@ export class TeamViewCache {
   }
 
   private readRevision(projection: string) {
-    return projection === 'models' ? this.modelRevision : this.revision;
+    if (isModelProjection(projection)) return this.modelRevision;
+    if (projection === 'video-prompt-templates') return this.templateRevision;
+    return this.revision;
   }
 
   accepts(read: TeamViewRead) {
@@ -204,6 +235,26 @@ export class TeamViewCache {
     this.store(read.projection, value, read.projectId, true);
     if (read.projection !== 'counts') this.changed();
     return true;
+  }
+
+  readShared<T>(projection: string, loader: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const cached = this.peek<T>(projection);
+    if (cached !== undefined) return Promise.resolve(cached);
+    const revision = this.readRevision(projection);
+    const active = this.sharedReads.get(projection);
+    if (active?.revision === revision) return active.promise as Promise<T>;
+
+    const read = this.beginRead(projection);
+    const promise = loader(read.signal)
+      .then((value) => {
+        if (!this.write(read, value)) throw abortedRead();
+        return value;
+      })
+      .finally(() => {
+        if (this.sharedReads.get(projection)?.promise === promise) this.sharedReads.delete(projection);
+      });
+    this.sharedReads.set(projection, { revision, promise });
+    return promise;
   }
 
   seed<T>(projection: string, value: T, projectId?: string) {
