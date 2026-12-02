@@ -167,7 +167,7 @@
 .spacer { flex: 1; }
 
 /* ---- 骨架 ---- */
-.body { display: grid; flex: 1; min-height: 0; grid-template-columns: var(--navw, 208px) 280px minmax(0, 1fr); }
+.body { position: relative; display: grid; flex: 1; min-height: 0; grid-template-columns: var(--navw, 208px) 280px minmax(0, 1fr); }
 .colOffA { grid-template-columns: var(--navw, 208px) 36px minmax(0, 1fr); }
 .bodyPreview { grid-template-columns: var(--navw, 208px) var(--repw, 244px) 6px minmax(0, 1fr) 6px var(--rgtw, 320px); }
 .bodyPreview .sideCol { display: none; }
@@ -239,6 +239,20 @@
 .stepWrap { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .stepContents { display: contents; }
 .stepHidden { display: none !important; }
+/* Keep the entered preview laid out while another inner step is visible. Unlike
+ * display:none this preserves the grid/paint tree, so returning only flips
+ * visibility and never has to remount or remeasure the cover/timeline. */
+.previewHidden {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: var(--repw, 244px) 6px minmax(0, 1fr) 6px var(--rgtw, 320px);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
 .stepScroll { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 16px; padding: 2px 2px 12px; overflow-y: auto; }
 .stepScrollGap24 { gap: 24px; }
 .stepHead { display: flex; flex-shrink: 0; align-items: flex-end; justify-content: space-between; gap: 14px; padding: 14px 6px 12px; }

@@ -107,12 +107,12 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
     for (const name of present) {
       // Only the serving process publishes previews. Keep its in-flight files while
       // reclaiming private staging files left by an interrupted publication.
-      const temp = /^([a-f0-9]{64}(?:-[a-z0-9._-]+)?\.webp\.[a-f0-9-]{36}\.tmp(?:\.jpg)?)(?:\.sha256)?$/i.exec(name);
+      const temp = /^([a-f0-9]{40,64}(?:-[a-z0-9._-]+)?\.webp\.[a-f0-9-]{36}\.tmp(?:\.jpg)?)(?:\.sha256)?$/i.exec(name);
       if (temp && !writing.has(path.join(dir, temp[1]))) {
         await rm(path.join(dir, name), { force: true });
         continue;
       }
-      if (name.endsWith('.webp.sha256') && /^(?:[a-f0-9]{64}(?:-[a-z0-9._-]+)?)$/i.test(name.slice(0, -12))) {
+      if (name.endsWith('.webp.sha256') && /^(?:[a-f0-9]{40,64}(?:-[a-z0-9._-]+)?)$/i.test(name.slice(0, -12))) {
         const previewName = name.slice(0, -7);
         if (present.has(previewName)) continue;
         const preview = path.join(dir, previewName);
@@ -128,7 +128,7 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
         await rm(path.join(dir, name), { force: true });
         continue;
       }
-      if (!name.endsWith('.webp') || !/^(?:[a-f0-9]{64}(?:-[a-z0-9._-]+)?)\.webp$/i.test(name)) continue;
+      if (!name.endsWith('.webp') || !/^(?:[a-f0-9]{40,64}(?:-[a-z0-9._-]+)?)\.webp$/i.test(name)) continue;
       const file = path.join(dir, name);
       const info = await stat(file).catch(() => null);
       if (info?.isFile()) {
@@ -392,7 +392,7 @@ export function removePreviewThumbnails(storageRoot: string, fingerprint: string
     return;
   }
   for (const name of names) {
-    if (!name.startsWith(`${fingerprint}-`)) continue;
+    if (!name.startsWith(`${fingerprint.slice(0, 40)}-`)) continue;
     const file = path.join(videoFrameDirectory, name);
     const inflight = state.inflight.get(file);
     if (inflight) inflight.invalidated = true;

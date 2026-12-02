@@ -177,6 +177,11 @@ export default function MixcutPanel({
   });
   const [context, setContext] = useState<MixcutContextResponse | null>(initialPreview ?? null);
   const [activeStep, setActiveStep] = useState<0 | 1 | 2 | 3>(0);
+  const [mountedSteps, setMountedSteps] = useState<Set<0 | 1 | 2 | 3>>(() => new Set());
+  const selectStep = useCallback((step: 0 | 1 | 2 | 3) => {
+    setMountedSteps((current) => current.has(step) ? current : new Set(current).add(step));
+    setActiveStep(step);
+  }, []);
   const [previewEnteredGroupId, setPreviewEnteredGroupId] = useState('');
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
   const [exportVariantId, setExportVariantId] = useState('');
@@ -210,7 +215,7 @@ export default function MixcutPanel({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialPreview);
   const [uploadingShotSetIds, setUploadingShotSetIds] = useState<string[]>([]);
   const [message, setMessageValue] = useState('');
   const [messageTone, setMessageTone] = useState<'error' | 'info' | 'success'>('error');
@@ -221,6 +226,7 @@ export default function MixcutPanel({
   const [persistVersion, setPersistVersion] = useState(0);
 
   const activeRef = useRef(active);
+  const hasVisibleContextRef = useRef(Boolean(initialPreview));
   const onTargetChangeRef = useRef(onTargetChange);
   const publishPreviewRef = useRef(publishPreview);
   const committedTargetRef = useRef<MixcutTarget | null>(null);
@@ -246,6 +252,7 @@ export default function MixcutPanel({
   const activeJobFinishedAt = activeJob?.finishedAt ?? null;
   const activeJobId = activeJob?.id ?? '';
   const activeJobStatus = activeJob?.status ?? '';
+  const stepMounted = (step: 0 | 1 | 2 | 3) => step === activeStep || mountedSteps.has(step);
 
   useLayoutEffect(() => {
     onTargetChangeRef.current = onTargetChange;
@@ -281,7 +288,7 @@ export default function MixcutPanel({
     const controller = new AbortController();
     requestRef.current = controller;
     const publish = publishPreviewRef.current;
-    if (!refreshOnly) setLoading(true);
+    if (!refreshOnly && !hasVisibleContextRef.current) setLoading(true);
     try {
       const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
         : readTeamModels<MixcutTtsProviderView>(cache, 'tts', controller.signal)
@@ -290,19 +297,28 @@ export default function MixcutPanel({
         : readTeamModels<VisionProviderView>(cache, 'script', controller.signal)
           .catch(() => []);
       let shotSetId = requested.shotSetId;
-      let selectedDetail: FinalEditGroupView | null = null;
-      if (!refreshOnly && requested.groupId) {
-        selectedDetail = await readJson<FinalEditGroupView>(
-          await fetch(`/api/final-edit-groups/${encodeURIComponent(requested.groupId)}`, { signal: controller.signal }),
-        );
+      const selectedDetailPromise = !refreshOnly && requested.groupId
+        ? fetch(`/api/final-edit-groups/${encodeURIComponent(requested.groupId)}`, { signal: controller.signal })
+          .then((response) => readJson<FinalEditGroupView>(response))
+        : Promise.resolve(null);
+      const contextQuery = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
+      const contextPromise = (query: string) => fetch(`/api/projects/${projectId}/final-edit/context${query}`, { signal: controller.signal })
+        .then((response) => readJson<MixcutContextResponse>(response));
+      let selectedDetail: FinalEditGroupView | null;
+      let next: MixcutContextResponse | null;
+      if (shotSetId) {
+        [selectedDetail, next] = await Promise.all([selectedDetailPromise, contextPromise(contextQuery)]);
+      } else {
+        selectedDetail = await selectedDetailPromise;
+        if (controller.signal.aborted) return;
+        shotSetId = selectedDetail?.shotSetId;
+        next = await contextPromise(shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '');
+      }
+      if (selectedDetail) {
         if (shotSetId && selectedDetail.shotSetId !== shotSetId) throw new Error('找不到指定的成片组，请重新选择或重试。');
         shotSetId = selectedDetail.shotSetId;
       }
       if (controller.signal.aborted) return;
-      const contextQuery = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
-      const next = await readJson<MixcutContextResponse>(
-        await fetch(`/api/projects/${projectId}/final-edit/context${contextQuery}`, { signal: controller.signal }),
-      );
       if (!shotSetId && next.currentShotSetId) {
         shotSetId = next.currentShotSetId;
       }
@@ -327,6 +343,7 @@ export default function MixcutPanel({
       if (controller.signal.aborted || !addressIsCurrent()) return;
       if (refreshOnly) {
         if (next.currentShotSetId !== committedTargetRef.current?.shotSetId) return;
+        hasVisibleContextRef.current = true;
         setContext(next);
         const currentShotSetId = next.currentShotSetId;
         if (currentShotSetId) setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
@@ -371,12 +388,13 @@ export default function MixcutPanel({
       persistVersionRef.current = 0;
       lastSavedVersionRef.current = 0;
       setPersistVersion(0);
-      setActiveStep(0);
+      selectStep(0);
       setPendingDraftId(null);
       setPendingSyncDraftId(null);
       setActiveJob(null);
       setDurationReviewGroup(null);
       setPreparedGroup(null);
+      hasVisibleContextRef.current = true;
       setContext(next);
       setRecentGroups(mergeGroupList(fullGroups, groupsResult.summaries));
       setTtsProviders(providersResult);
@@ -447,9 +465,9 @@ export default function MixcutPanel({
             finishedAt: latestPrepare.finishedAt ?? null,
             errorMessage: latestPrepare.errorMessage,
           });
-          if (['queued', 'running', 'needs_input'].includes(latestPrepare.status)) setActiveStep(1);
+          if (['queued', 'running', 'needs_input'].includes(latestPrepare.status)) selectStep(1);
         } else setActiveJob(null);
-        if (selectedGroupId || latestPreparedGroup?.reassembled || latestPreparedGroup?.variants[0]?.timeline.importedFilmEditor === 'mixcut') setActiveStep(latestPreparedGroup ? 2 : 1);
+        if (selectedGroupId || latestPreparedGroup?.reassembled || latestPreparedGroup?.variants[0]?.timeline.importedFilmEditor === 'mixcut') selectStep(latestPreparedGroup ? 2 : 1);
         publish({ ...next, drafts: [] });
       }
       setMessage('');
@@ -465,7 +483,7 @@ export default function MixcutPanel({
     } finally {
       if (!refreshOnly && requestRef.current === controller && !controller.signal.aborted) setLoading(false);
     }
-  }, [addressIsCurrent, cache, projectId, setMessage, updateTarget]);
+  }, [addressIsCurrent, cache, projectId, selectStep, setMessage, updateTarget]);
 
   useEffect(() => {
     if (!active || loading || pendingTarget || !activeJobId || !['queued', 'running'].includes(activeJobStatus)) return;
@@ -1112,7 +1130,7 @@ export default function MixcutPanel({
       activeStep={activeStep}
       onStepSelect={(index) => {
         if (index === 2 && preparedGroup) setPreviewEnteredGroupId(preparedGroup.id);
-        setActiveStep(index as 0 | 1 | 2 | 3);
+        selectStep(index as 0 | 1 | 2 | 3);
       }}
       stepDisabled={(index) => (index === 1 && selectedIds.length === 0) || (index >= 2 && !preparedGroup)}
       stepsAriaLabel="智能混剪步骤"
@@ -1178,7 +1196,7 @@ export default function MixcutPanel({
               <button type="button" className={styles.btn} onClick={() => void refreshWorkspace()}>重新读取分镜组</button>
             ) : (
               <>
-                <div className={activeStep === 0 ? styles.stepWrap : styles.stepHidden}>
+                {stepMounted(0) && <div className={activeStep === 0 ? styles.stepWrap : styles.stepHidden}>
                   <MaterialStep
                     active={active && activeStep === 0 && !loading && !pendingTarget}
                     shotSetName={activeShotSet?.name ?? ''}
@@ -1192,13 +1210,13 @@ export default function MixcutPanel({
                     }}
                     onRefresh={() => void refreshWorkspace()}
                     onImportFiles={activeShotSetId ? importFiles : undefined}
-                    onContinue={() => setActiveStep(1)}
+                    onContinue={() => selectStep(1)}
                     importDisabledReason={activeShotSetId ? undefined : '请先选择一个分镜组'}
                     loading={loading || Boolean(activeShotSetId && uploadingShotSetIds.includes(activeShotSetId))}
                     quietLoading={loading && context === initialPreview}
                   />
-                </div>
-                <div className={activeStep === 1 ? styles.stepWrap : styles.stepHidden}>
+                </div>}
+                {stepMounted(1) && <div className={activeStep === 1 ? styles.stepWrap : styles.stepHidden}>
                   <CreationStep
                     drafts={activeDrafts}
                     activeDraftId={scriptEditor.activeDraftId}
@@ -1240,16 +1258,16 @@ export default function MixcutPanel({
                     job={activeJob}
                     elapsedSec={elapsedSec}
                     onStart={() => void startCreation()}
-                    onBack={() => setActiveStep(0)}
+                    onBack={() => selectStep(0)}
                     submitting={submitting || loading || Boolean(pendingTarget)}
                     startDisabledReason={startDisabledReason}
                     previewReady={isPreviewGroupReady(preparedGroup)}
                     onPreview={() => {
                       if (preparedGroup) setPreviewEnteredGroupId(preparedGroup.id);
-                      setActiveStep(2);
+                      selectStep(2);
                     }}
                   />
-                </div>
+                </div>}
                 {activeStep === 2 && !previewMounted && preparedGroup && (
                   <div className={styles.stepWrap}>
                     <div className={styles.loadingState}><span /><strong>正在打开预览调整…</strong></div>
@@ -1260,7 +1278,7 @@ export default function MixcutPanel({
                     <div className={styles.emptyState}><strong>预览草稿尚未准备完成</strong><span>完成四阶段智能创作后，第三步会自动开放。</span></div>
                   </div>
                 )}
-                <div className={activeStep === 3 ? styles.stepWrap : styles.stepHidden}>
+                {stepMounted(3) && <div className={activeStep === 3 ? styles.stepWrap : styles.stepHidden}>
                   {preparedGroup && context
                     ? (
                       <ExportStep
@@ -1272,20 +1290,20 @@ export default function MixcutPanel({
                         onGroupChange={updatePreparedGroup}
                         onBack={() => {
                           if (preparedGroup) setPreviewEnteredGroupId(preparedGroup.id);
-                          setActiveStep(2);
+                          selectStep(2);
                         }}
                         onProjectInfoChange={onProjectInfoChange}
                       />
                     )
                     : <div className={styles.emptyState}><strong>还没有可导出的成片草稿</strong><span>完成智能创作并检查预览后再导出。</span></div>}
-                </div>
+                </div>}
               </>
             )}
           </main>
         )}
         {!failedSwitch && previewMounted && preparedGroup && (
           <div
-            className={previewVisible ? styles.stepContents : styles.stepHidden}
+            className={previewVisible ? styles.stepContents : styles.previewHidden}
             data-mixcut-preview-keepalive=""
             data-mixcut-preview-active={active && previewVisible && !loading && !pendingTarget ? 'true' : 'false'}
           >
@@ -1300,7 +1318,7 @@ export default function MixcutPanel({
               group={preparedGroup}
               active={active && previewVisible && !loading && !pendingTarget}
               onGroupChange={updatePreparedGroup}
-              onExport={(variantId) => { setExportVariantId(variantId); setActiveStep(3); }}
+              onExport={(variantId) => { setExportVariantId(variantId); selectStep(3); }}
               onRepCollapse={controls.onRepCollapse}
               onRgtCollapse={controls.onRgtCollapse}
               onResizeStart={controls.onResizeStart}

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { TeamViewCache } from '../lib/team-view-cache.ts';
-import { TeamStepPrefetchController } from '../lib/team-step-prefetch.ts';
+import {
+  TEAM_STEP_PREFETCH_START_DELAY_MS,
+  TeamStepPrefetchController,
+} from '../lib/team-step-prefetch.ts';
 
 interface PendingRequest {
   init: RequestInit;
@@ -15,6 +18,7 @@ const idleTasks: Array<() => void> = [];
 const requests: PendingRequest[] = [];
 let activeRequests = 0;
 let maxActiveRequests = 0;
+const preloadedSteps: string[] = [];
 
 function responseFor(url: URL): Response {
   if (url.pathname.endsWith('/shot-sets')) {
@@ -45,6 +49,7 @@ const controller = new TeamStepPrefetchController({
   projectId,
   cache,
   scheduleIdle: (run) => { idleTasks.push(run); },
+  preloadStep: async (step) => { preloadedSteps.push(step); },
   fetch: async (input, init) => {
     const url = String(input);
     const pending = Promise.withResolvers<Response>();
@@ -65,7 +70,7 @@ const controller = new TeamStepPrefetchController({
 
 async function waitForRequest(count: number) {
   for (let attempt = 0; attempt < 100 && requests.length < count; attempt += 1) await sleep(2);
-  assert.equal(requests.length, count, `expected ${count} prefetch request(s)`);
+  assert.ok(requests.length >= count, `expected at least ${count} prefetch request(s)`);
   return requests[count - 1];
 }
 
@@ -81,29 +86,30 @@ idleTasks.shift()!();
 
 const storyboard = await waitForRequest(1);
 assert.match(storyboard.url, /\/shot-sets\?include=first-detail$/);
-
 const hover = controller.prefetch('script', 'hover');
-await releaseRequest(0);
 const script = await waitForRequest(2);
 assert.match(script.url, /\/script-studio\/workspace$/);
-assert.equal(maxActiveRequests, 1, 'prefetch never exceeds one in-flight request');
-assert.equal(requests[0].init.method, 'GET');
-assert.equal(script.init.method, 'GET');
-assert.deepEqual(requests.slice(0, 2).map((request) => request.init.method), ['GET', 'GET']);
-await releaseRequest(1);
-assert.equal(await hover, true);
+assert.equal(maxActiveRequests, 2, 'prefetch fills up to two in-flight requests');
+const videoHover = controller.prefetch('video', 'hover');
+assert.equal(requests.length, 2, 'hover work waits for a free prefetch slot');
 
+await releaseRequest(0);
 const video = await waitForRequest(3);
 assert.match(video.url, /include=video-initial/);
-await releaseRequest(2);
-
+await releaseRequest(1);
 const context = await waitForRequest(4);
 assert.match(context.url, /\/final-edit\/context\?prefetch=1$/);
+await releaseRequest(2);
+assert.equal(await videoHover, true);
 await releaseRequest(3);
-
 const summary = await waitForRequest(5);
 assert.match(summary.url, /\/final-edit\/groups\?shotSetId=set-a&summary=1&prefetch=1$/);
 await releaseRequest(4);
+
+assert.equal(requests[0].init.method, 'GET');
+assert.equal(script.init.method, 'GET');
+assert.deepEqual(requests.slice(0, 2).map((request) => request.init.method), ['GET', 'GET']);
+assert.equal(await hover, true);
 
 assert.ok(cache.peek('step:storyboard-initial', projectId));
 assert.ok(cache.peek('step:script-workspace', projectId));
@@ -111,10 +117,32 @@ assert.ok(cache.peek('step:video-initial', projectId));
 assert.ok(cache.peek('step:mixcut-default', projectId));
 assert.ok(cache.peek('step:mixcut-shot-set:set-a', projectId));
 assert.ok(cache.peek('step:mixcut-summary:set-a', projectId));
-assert.equal(maxActiveRequests, 1);
+assert.equal(maxActiveRequests, 2);
+assert.deepEqual(new Set(preloadedSteps), new Set(['storyboard', 'script', 'video', 'final-edit']));
+assert.equal(preloadedSteps.length, 4, 'each step module is preloaded once');
 assert.ok(requests.every((request) => request.init.method === 'GET'));
 assert.ok(requests.every((request) => !request.url.includes('use-mixcut')));
 assert.ok(requests.every((request) => !request.url.includes('/recover')));
+
+const timingCache = new TeamViewCache('employee-a/timing');
+const timingRequests: Array<{ at: number; url: string }> = [];
+const timingController = new TeamStepPrefetchController({
+  projectId: 'project-timing',
+  cache: timingCache,
+  fetch: async (input) => {
+    const url = String(input);
+    timingRequests.push({ at: performance.now(), url });
+    return responseFor(new URL(url, 'http://localhost'));
+  },
+});
+const timingStartedAt = performance.now();
+timingController.start();
+await sleep(TEAM_STEP_PREFETCH_START_DELAY_MS + 220);
+assert.ok(timingRequests.length >= 2, 'default warmup starts both nearest and next-step reads');
+const firstWarmupDelay = timingRequests[0].at - timingStartedAt;
+assert.ok(firstWarmupDelay >= 80 && firstWarmupDelay <= 300,
+  `default warmup must start within 300ms, actual ${firstWarmupDelay.toFixed(1)}ms`);
+timingController.stop();
 
 const cancelledCache = new TeamViewCache('employee-a/session-1');
 let cancelRelease!: (response: Response) => void;

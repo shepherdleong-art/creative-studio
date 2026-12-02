@@ -45,6 +45,7 @@ export interface PackagingPreviewResources {
   baseHref: string;
   /** Frozen + verified built-in resources get a project-independent URL. */
   sharedAssetUrl: (relative: string) => string | null;
+  stickerPreviewUrl: (relative: string) => string | null;
   previewWoff2: (fontRelative: string) => { relative: string; sha256: string } | null;
   readAsset: (relative: string) => Buffer | null;
 }
@@ -78,6 +79,16 @@ export function packagingPreviewResources(config: FinalEditPackagingConfig, reso
     return { packagingDir: bundleDir, templateDir: path.join(bundleDir, 'templates', config.template),
       fontRoot: path.join(bundleDir, 'user-fonts'), baseHref: `${resourceUrl}/${resolution.geometryManifestHash}/`,
       sharedAssetUrl,
+      stickerPreviewUrl: (relative: string) => {
+        if (!relative.endsWith('.webp')) return null;
+        const absolute = path.resolve(livePackagingDir, 'stickers', ...relative.split('/'));
+        if (!absolute.startsWith(`${path.resolve(livePackagingDir, 'stickers')}${path.sep}`)
+          || !fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()) return null;
+        return packagingSharedAssetUrl(
+          packagingSharedFileSha256(absolute),
+          `stickers/${relative}`,
+        );
+      },
       previewWoff2: (fontRelative: string) => {
         const hash = manifest.files[fontRelative];
         return hash ? resolvePackagingPreviewWoff2(livePackagingDir, fontRelative, hash) : null;
@@ -87,7 +98,7 @@ export function packagingPreviewResources(config: FinalEditPackagingConfig, reso
   const packagingDir = resolvePackagingDir();
   return { packagingDir, templateDir: resolvePackagingTemplateDir(packagingDir, config.template),
     fontRoot: userFontDir(), baseHref: `/api/packaging/templates/${encodeURIComponent(config.template)}/`,
-    sharedAssetUrl: () => null, previewWoff2: () => null,
+    sharedAssetUrl: () => null, stickerPreviewUrl: () => null, previewWoff2: () => null,
     readAsset: (relative: string) => {
       const file = path.join(packagingDir, ...relative.split('/'));
       return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ? fs.readFileSync(file) : null;
@@ -163,12 +174,13 @@ export function rewritePackagingPreviewResources(html: string, resources: Packag
   return next;
 }
 
-export function sharedPackagingStickerAssets<T extends { file: string }>(
+export function sharedPackagingStickerAssets<T extends { file: string; previewFile?: string; previewSha256?: string }>(
   assets: Record<string, T>,
   resources: PackagingPreviewResources,
 ): Record<string, T & { url?: string }> {
   return Object.fromEntries(Object.entries(assets).map(([id, asset]) => {
-    const url = resources.sharedAssetUrl(`stickers/${asset.file}`);
+    const url = (asset.previewFile ? resources.stickerPreviewUrl(asset.previewFile) : null)
+      ?? resources.sharedAssetUrl(`stickers/${asset.file}`);
     return [id, url ? { ...asset, url } : asset];
   }));
 }

@@ -238,12 +238,19 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       ? [[styles.coverPrimary, group.coverTitle.primary.text], [styles.coverSecondary, group.coverTitle.secondary.text]] as const
       : cue ? [[styles.subtitle, cue.text]] as const : [];
     let cancelled = false;
+    const draw = () => {
+      if (!cancelled) drawEditorOverlay(canvas, group, variant.outputPreset, cue, showTitle);
+    };
+    // Paint with the available/system fallback immediately. Loading a multi-megabyte
+    // registered font must not hold the entire cover behind a blank canvas; repaint
+    // once the requested faces are ready.
+    draw();
     void Promise.all(fonts.map(async ([style, text]) => {
       await ensureServerFontLoaded(style.fontFamily);
       await document.fonts.load(textStyleFont(style), text);
     }))
       .catch(() => undefined)
-      .then(() => { if (!cancelled) drawEditorOverlay(canvas, group, variant.outputPreset, cue, showTitle); });
+      .then(draw);
     return () => { cancelled = true; };
   }, [activeCue, group, playheadSec, showSelectedMaterial, variant.outputPreset]);
 

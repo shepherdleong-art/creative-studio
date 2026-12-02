@@ -61,6 +61,7 @@ const {
 const { registerReadyTeamFile } = await import('../lib/team-service/files/index.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { runFfmpeg } = await import('../lib/ffmpeg.ts');
+const { materializePreviewVideoFrame } = await import('../lib/final-edit/video-frame.ts');
 const { checkBatchProductionReadiness } = await import('../lib/batch-production/readiness.ts');
 const { createAsset } = await import('../lib/batch-production/assets.ts');
 const { computeFileSha256 } = await import('../lib/batch-production/media-catalog.ts');
@@ -201,6 +202,28 @@ await runFfmpeg([
 ], { timeoutMs: 20_000 });
 const batchFingerprint = await computeFileSha256(batchVideoPath);
 const contextA = createTeamAccessContext({ db, principal: userA.principal });
+const duplicateVideoPath = path.join(videoDirectory, 'video-a-copy.mp4');
+fs.copyFileSync(videoPath, duplicateVideoPath);
+registerReadyTeamFile(db, {
+  storageRoot, absolutePath: duplicateVideoPath, mimeType: 'video/mp4', ownerUserId: userA.principal.userId,
+  references: [{ resourceType: 'video_job', resourceId: 'video-a', role: 'output' }],
+});
+const originalFrame = await runWithAccessContext(contextA, () => materializePreviewVideoFrame({
+  storageRoot,
+  sourcePath: videoPath,
+  sourceFingerprint: videoFingerprint,
+  frameUs: 0,
+  maxEdge: 480,
+}));
+const duplicateFrame = await runWithAccessContext(contextA, () => materializePreviewVideoFrame({
+  storageRoot,
+  sourcePath: duplicateVideoPath,
+  sourceFingerprint: videoFingerprint,
+  frameUs: 0,
+  maxEdge: 480,
+}));
+assert.notEqual(originalFrame.absolutePath, duplicateFrame.absolutePath,
+  'identical content under distinct managed file identities must not reuse one immutable derivative registration');
 const batchAssetId = runWithAccessContext(contextA, () => createAsset(db, {
   projectId,
   sourceKind: 'managed',
