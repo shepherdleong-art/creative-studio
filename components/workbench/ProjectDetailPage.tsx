@@ -48,7 +48,10 @@ async function preloadStepModule(step: TeamStepPrefetchStep): Promise<unknown> {
   if (step === 'storyboard') return import('@/components/workbench/ShotSetStep');
   if (step === 'script') return import('@/components/script-studio/ScriptStudioPanel');
   if (step === 'video') return import('@/components/VideoGenerationPanel');
-  return import('@/components/mixcut/MixcutWorkspace');
+  return Promise.all([
+    import('@/components/mixcut/MixcutWorkspace'),
+    import('@/components/mixcut/MixcutPanel'),
+  ]);
 }
 
 interface Project {

@@ -56,6 +56,7 @@ const builtInWoff2 = Buffer.from('wOF2 built-in preview companion');
 const tinyFont = Buffer.from('small built-in font');
 const userFont = Buffer.from('private user font');
 const stickerBytes = Buffer.from('png sticker bytes');
+const stickerThumbBytes = Buffer.from('webp sticker thumb bytes');
 const gsapBytes = Buffer.from('gsap built-in bytes');
 const replayBytes = Buffer.from('auto-layout replay bytes');
 const indexHtml = `<!doctype html><html><head>
@@ -81,10 +82,12 @@ write(path.join(packagingDir, 'fonts/preview-woff2.json'), JSON.stringify({
   }],
 }));
 write(path.join(packagingDir, 'stickers/comic/highlight.png'), stickerBytes);
+write(path.join(packagingDir, 'stickers/thumbs/comic/highlight.webp'), stickerThumbBytes);
 write(path.join(packagingDir, 'stickers/catalog.json'), JSON.stringify({
   assets: [{
     id: 'highlight',
     file: 'comic/highlight.png',
+    thumbnail: 'thumbs/comic/highlight.webp',
     width: 10,
     height: 10,
     alpha_gt8_bbox: [0, 0, 10, 10],
@@ -107,6 +110,7 @@ write(path.join(root, 'storage/packaging/fonts/user-point-test.ttf'), userFont);
 const fontHash = sha256(builtInFont);
 const woff2Hash = sha256(builtInWoff2);
 const stickerHash = sha256(stickerBytes);
+const stickerThumbHash = sha256(stickerThumbBytes);
 const gsapHash = sha256(gsapBytes);
 const replayHash = sha256(replayBytes);
 
@@ -287,7 +291,12 @@ try {
   assert.match(html, new RegExp(`/api/packaging/shared-assets/${fontHash}/fonts/BuiltIn\\.otf`));
   assert.match(html, new RegExp(`/api/packaging/shared-assets/${gsapHash}/templates/overlay-poster/gsap\\.min\\.js`));
   assert.match(html, new RegExp(`/api/packaging/shared-assets/${replayHash}/auto-layout/replay\\.js`));
-  assert.match(html, new RegExp(`/api/packaging/shared-assets/${stickerHash}/stickers/comic/highlight\\.png`));
+  assert.match(html, new RegExp(`/api/packaging/shared-assets/${stickerThumbHash}/stickers/thumbs/comic/highlight\\.webp`));
+  assert.doesNotMatch(html, new RegExp(`/api/packaging/shared-assets/${stickerHash}/stickers/comic/highlight\\.png`),
+    'preview must use the thumbnail, not the full-size sticker PNG');
+  const previewStickerAsset = await sharedRead(stickerThumbHash, ['stickers', 'thumbs', 'comic', 'highlight.webp']);
+  assert.equal(previewStickerAsset.status, 200);
+  assert.deepEqual(Buffer.from(await previewStickerAsset.arrayBuffer()), stickerThumbBytes);
   assert.match(html, /fonts\/user\/user-point-test\.ttf/);
   assert.doesNotMatch(html, /api\/packaging\/shared-assets\/[a-f0-9]{64}\/fonts\/user\//);
   assert.doesNotMatch(html, /url\("fonts\/BuiltIn\.otf"\)/);

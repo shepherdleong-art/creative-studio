@@ -552,9 +552,8 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
                 if (!tab?.textContent?.includes('混剪')) return;
                 const clickedAt = event.timeStamp;
                 const observer = new MutationObserver(() => {
-                  const next = [...document.querySelectorAll('button')]
-                    .find((button) => button.textContent?.includes('下一步：AI 智能创作'));
-                  if (!next || next.disabled) return;
+                  const heading = document.getElementById('mixcut-material-heading');
+                  if (!heading?.closest('[aria-busy="true"]')) return;
                   window.__finalEditCachedReadyMs = performance.now() - clickedAt;
                   observer.disconnect();
                 });
@@ -570,8 +569,8 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             const cachedInteractiveMs = await page.waitForFunction(
               () => Number.isFinite(window.__finalEditCachedReadyMs),
             ).then((handle) => handle.jsonValue());
-            assert.ok(cachedInteractiveMs <= 120,
-              `cached final-edit business view must be interactive within 120ms, actual ${cachedInteractiveMs}ms`);
+            assert.ok(cachedInteractiveMs <= 50,
+              `cached final-edit shell must paint within 50ms, actual ${cachedInteractiveMs}ms`);
             const cachedSession = page.getByRole('button', { name: /切换到会话 真实组 A 脚本/ });
             await expect(cachedSession).toBeVisible({ timeout: 2_000 });
             assert.equal(detailRequests.length, 0,
