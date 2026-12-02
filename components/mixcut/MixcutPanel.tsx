@@ -215,7 +215,7 @@ export default function MixcutPanel({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialPreview);
   const [uploadingShotSetIds, setUploadingShotSetIds] = useState<string[]>([]);
   const [message, setMessageValue] = useState('');
   const [messageTone, setMessageTone] = useState<'error' | 'info' | 'success'>('error');
@@ -226,6 +226,7 @@ export default function MixcutPanel({
   const [persistVersion, setPersistVersion] = useState(0);
 
   const activeRef = useRef(active);
+  const hasVisibleContextRef = useRef(Boolean(initialPreview));
   const onTargetChangeRef = useRef(onTargetChange);
   const publishPreviewRef = useRef(publishPreview);
   const committedTargetRef = useRef<MixcutTarget | null>(null);
@@ -287,7 +288,7 @@ export default function MixcutPanel({
     const controller = new AbortController();
     requestRef.current = controller;
     const publish = publishPreviewRef.current;
-    if (!refreshOnly) setLoading(true);
+    if (!refreshOnly && !hasVisibleContextRef.current) setLoading(true);
     try {
       const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
         : readTeamModels<MixcutTtsProviderView>(cache, 'tts', controller.signal)
@@ -333,6 +334,7 @@ export default function MixcutPanel({
       if (controller.signal.aborted || !addressIsCurrent()) return;
       if (refreshOnly) {
         if (next.currentShotSetId !== committedTargetRef.current?.shotSetId) return;
+        hasVisibleContextRef.current = true;
         setContext(next);
         const currentShotSetId = next.currentShotSetId;
         if (currentShotSetId) setExternalByShotSet((current) => ({ ...current, [currentShotSetId]: external.assets }));
@@ -383,6 +385,7 @@ export default function MixcutPanel({
       setActiveJob(null);
       setDurationReviewGroup(null);
       setPreparedGroup(null);
+      hasVisibleContextRef.current = true;
       setContext(next);
       setRecentGroups(mergeGroupList(fullGroups, groupsResult.summaries));
       setTtsProviders(providersResult);

@@ -544,8 +544,34 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
               && url.searchParams.get('prefetch') !== '1';
           }, '混剪会话列表');
           try {
-            await page.getByRole('tab', { name: /混剪/ }).click();
+            const finalEditTab = page.getByRole('tab', { name: /混剪/ });
+            await page.evaluate(() => {
+              window.__finalEditCachedReadyMs = null;
+              window.addEventListener('click', (event) => {
+                const tab = event.target instanceof Element ? event.target.closest('[role="tab"]') : null;
+                if (!tab?.textContent?.includes('混剪')) return;
+                const clickedAt = event.timeStamp;
+                const observer = new MutationObserver(() => {
+                  const next = [...document.querySelectorAll('button')]
+                    .find((button) => button.textContent?.includes('下一步：AI 智能创作'));
+                  if (!next || next.disabled) return;
+                  window.__finalEditCachedReadyMs = performance.now() - clickedAt;
+                  observer.disconnect();
+                });
+                observer.observe(document.documentElement, {
+                  childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'],
+                });
+              }, { capture: true, once: true });
+            });
+            await finalEditTab.click();
             assert.equal((await heldGroups.arrived).status(), 200);
+            await expect(page.locator('#mixcut-material-heading')).toBeVisible({ timeout: 2_000 });
+            await expect(page.getByRole('button', { name: /下一步：AI 智能创作/ })).toBeEnabled({ timeout: 2_000 });
+            const cachedInteractiveMs = await page.waitForFunction(
+              () => Number.isFinite(window.__finalEditCachedReadyMs),
+            ).then((handle) => handle.jsonValue());
+            assert.ok(cachedInteractiveMs <= 120,
+              `cached final-edit business view must be interactive within 120ms, actual ${cachedInteractiveMs}ms`);
             const cachedSession = page.getByRole('button', { name: /切换到会话 真实组 A 脚本/ });
             await expect(cachedSession).toBeVisible({ timeout: 2_000 });
             assert.equal(detailRequests.length, 0,
