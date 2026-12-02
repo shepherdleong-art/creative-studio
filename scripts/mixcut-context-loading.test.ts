@@ -41,6 +41,9 @@ try {
     const load = vm.runInNewContext(compiled, {
       AbortController, DOMException, Error,
       projectId: 'project-test', requestRef,
+      hasVisibleContextRef: { current: false },
+      cache: undefined,
+      readTeamModels: async () => [],
       publishPreviewRef: { current: () => {} },
       committedTargetRef: { current: null },
       addressIsCurrent: () => true,
