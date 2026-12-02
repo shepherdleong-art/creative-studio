@@ -20,6 +20,11 @@ assert.match(
   /fullIds\.map\(\(id\) => load\(id\)\)/,
   '仅目标组使用 workspace.load() 完整投影，历史组只返回摘要',
 );
+assert.match(
+  workspace,
+  /row\.status === 'editing' \|\| row\.status === 'ready' \|\| row\.status === 'partial'/,
+  '目标分镜组只完整加载可预览状态，失败或排队中的组必须保留为摘要',
+);
 
 const jobRoute = fs.readFileSync('app/api/final-edit-jobs/[id]/route.ts', 'utf8');
 assert.match(jobRoute, /renderRevision/, '单 job API 必须返回 renderRevision 双 revision 标量');

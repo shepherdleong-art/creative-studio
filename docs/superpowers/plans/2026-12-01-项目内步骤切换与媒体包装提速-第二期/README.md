@@ -53,7 +53,7 @@
 
 **状态：** 全部产品性能、安全与回归门槛通过；第二期置为 `ready-for-human`。
 
-- 最终源码：`d431aa44e9873d7594bf31b2df39bf7d031eb727`（clean）；优化提交链 `28402176`、`e17962f0`、`61e6d0c1`、`06134744`、`d431aa44`。
+- 性能验收集：`d431aa44e9873d7594bf31b2df39bf7d031eb727`；优化提交链 `28402176`、`e17962f0`、`61e6d0c1`、`06134744`、`d431aa44`。此后仅做评审加固：prepare 预热取消信号、受管预览源 symlink 校验、目标分镜组预热/并发、混剪配置缓存刷新与 `listGroups` 状态过滤；未重跑长测，也不把这些修订冒充为新的性能样本。
 - 改前基线：`outputs/2026-12-01-project-workflow-speed-baseline/local-before.json`，SHA-256 `64290f0d13085aa2f671936e9d1b16a315b3d61e9d920865667aac75da006cd7`；冻结副本在最终证据目录中，复测前后未改动。
 - 冻结测速：`outputs/2026-12-03-project-workflow-speed-after-definitive2/local-after.json`，`complete`，240/240 有效样本，SHA-256 `145850ebef9acb78bc681b4f477b4e1283d84d0cb714d8c858545c2535c1e8ab`；逐场景/逐步骤表见同目录 `comparison.md`。
 - 缓存权威补充：`outputs/2026-12-03-project-workflow-speed-after-definitive2/cache-aware-summary.json`，SHA-256 `f31329de4872b0900172e645df5206444214317b645059e7d4b7ae5295d48ef7`。该项无 `context.route()`、无 CDP 网络模拟，专门测量真实浏览器缓存。

@@ -1307,11 +1307,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     if (options.shotSetId) {
       const target = rows.filter((row) => row.shotSetId === options.shotSetId);
       const selected = new Set<string>();
-      if (target[0]) selected.add(target[0].id);
-      const latestReady = target.find((row) => row.status === 'ready' || row.status === 'partial');
-      if (latestReady) selected.add(latestReady.id);
-      const editing = target.find((row) => row.status === 'editing');
-      if (editing) selected.add(editing.id);
+      const latestPreviewable = target.find((row) =>
+        row.status === 'editing' || row.status === 'ready' || row.status === 'partial');
+      if (latestPreviewable) selected.add(latestPreviewable.id);
       fullIds = [...selected];
       return {
         groups: fullIds.map((id) => load(id)),
