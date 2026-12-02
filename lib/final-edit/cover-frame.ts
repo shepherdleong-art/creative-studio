@@ -141,6 +141,7 @@ function resolveCoverFrameSourceRecord(input: {
   storageRoot: string;
   groupId: string;
   sourceKey: string;
+  allowPendingGroup?: boolean;
 }): CoverFrameSource {
   const parsed = parseSourceKey(input.sourceKey);
   if (parsed.kind === 'module4') {
@@ -151,8 +152,8 @@ function resolveCoverFrameSourceRecord(input: {
         ON vj.id=? AND vj.projectId=g.projectId AND vj.shotSetId=g.shotSetId AND vj.status='succeeded'
       JOIN final_edit_asset_analysis a
         ON a.videoJobId=vj.id AND a.shotSetId=g.shotSetId AND a.status='succeeded'
-      WHERE g.id=? AND g.status IN ('ready','partial')
-    `).get(parsed.id, input.groupId) as {
+      WHERE g.id=? AND (g.status IN ('ready','partial') OR (?=1 AND g.status='running'))
+    `).get(parsed.id, input.groupId, input.allowPendingGroup ? 1 : 0) as {
       localVideoPath: string | null;
       fileFingerprint: string;
       mediaJson: string;
@@ -182,8 +183,8 @@ function resolveCoverFrameSourceRecord(input: {
       AND e.status='ready' AND e.mediaKind='video'
     JOIN final_edit_asset_analysis a
       ON a.videoJobId=? AND a.shotSetId=g.shotSetId AND a.status='succeeded'
-    WHERE g.id=? AND g.status IN ('ready','partial')
-  `).get(parsed.id, analysisKey, input.groupId) as {
+    WHERE g.id=? AND (g.status IN ('ready','partial') OR (?=1 AND g.status='running'))
+  `).get(parsed.id, analysisKey, input.groupId, input.allowPendingGroup ? 1 : 0) as {
     projectId: string;
     shotSetId: string;
     relativePath: string;
@@ -267,6 +268,8 @@ export async function materializeCoverFrame(input: {
   timeUs: number;
   preset: OutputPresetId;
   preview?: boolean;
+  allowPendingGroup?: boolean;
+  signal?: AbortSignal;
 }): Promise<MaterializedCoverFrame> {
   if (!(input.preset in OUTPUT_PRESETS)) throw new CoverFrameError('invalid_output_preset', '不支持的输出比例');
   const source = await resolveCoverFrameSourceAsync(input);
@@ -279,6 +282,7 @@ export async function materializeCoverFrame(input: {
         frameUs: frameTimeUs,
         maxEdge: 960,
         cacheTag: `cover-${input.preset}`,
+        signal: input.signal,
       })
     : {
         ...await materializeVideoFrame({
@@ -288,6 +292,7 @@ export async function materializeCoverFrame(input: {
           cacheKey: `${source.fingerprint}:${bucket}:${input.preset}`,
           frameUs: frameTimeUs,
           preserveSource: true,
+          signal: input.signal,
         }),
         mimeType: 'image/jpeg' as const,
       };
