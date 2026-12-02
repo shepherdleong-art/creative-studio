@@ -7,9 +7,9 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 async function __teamRouteGET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    recoverFinalEditPrepareJobs();
     const { id: projectId } = await params;
     const query = new URL(request.url).searchParams;
+    if (query.get('prefetch') !== '1') recoverFinalEditPrepareJobs();
     return NextResponse.json(getFinalEditWorkspace().listGroups(projectId, {
       shotSetId: query.get('shotSetId'),
       summaryOnly: query.get('summary') === '1',

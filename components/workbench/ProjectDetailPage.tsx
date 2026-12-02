@@ -16,6 +16,7 @@ import PageToolbar from '@/components/team/PageToolbar';
 import { useTeamView, useTeamViewCache, type TeamViewIdentity } from '@/components/team/TeamViewContext';
 import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import type { WorkbenchProgress } from '@/lib/project-progress-query';
+import { TeamStepPrefetchController, type TeamStepPrefetchStep } from '@/lib/team-step-prefetch';
 
 import { StepEmptyBanner } from '@/components/workbench/StepEmpty';
 import type { ShotSetSceneGeneration } from '@/components/workbench/ShotSetStep';
@@ -38,6 +39,10 @@ const ReassembledReworkPanel = dynamic(() => import('@/components/mixcut/Reassem
 
 const EMPTY_SCENE_REFERENCES: SceneReferenceRecord[] = [];
 type QueueStatus = 'idle' | 'running' | 'paused';
+
+function prefetchStepForTab(tab: WorkbenchTabId): TeamStepPrefetchStep | null {
+  return tab === 'scene' ? null : tab;
+}
 
 interface Project {
   id: string;
@@ -199,6 +204,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   );
   const progressRequest = useRef<AbortController | null>(null);
   const projectRequest = useRef<AbortController | null>(null);
+  const stepPrefetch = useRef<TeamStepPrefetchController | null>(null);
   const initialWorkbench = useRef<{ read?: ReturnType<NonNullable<typeof cache>['beginRead']>; pending: Promise<ProjectWorkbenchBundle> } | null>(null);
   const currentBundle = useRef(initialBundle);
   const bundleVerified = useRef(false);
@@ -207,6 +213,39 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const running = queueStatus === 'running';
   const showImageQueue = activeTab === 'scene' || activeTab === 'storyboard';
   const allowBackgroundProgress = !team || queueStatus === 'idle';
+  const projectReady = Boolean(project && project.id === id);
+
+  useEffect(() => {
+    if (!team || !cache || !projectReady || loading) return;
+    let preferredVideoSetId = '';
+    try {
+      preferredVideoSetId = window.localStorage.getItem(`creative-studio:video-shot-set:${id}`) ?? '';
+    } catch {
+      // Storage is optional; the read-only warmup does not depend on it.
+    }
+    const controller = new TeamStepPrefetchController({
+      cache,
+      preferredVideoSetId,
+      projectId: id,
+    });
+    stepPrefetch.current?.stop();
+    stepPrefetch.current = controller;
+    controller.start();
+    return () => {
+      if (stepPrefetch.current === controller) stepPrefetch.current = null;
+      controller.stop();
+    };
+  }, [cache, id, loading, projectReady, team]);
+
+  useEffect(() => {
+    const step = prefetchStepForTab(activeTab);
+    if (step) stepPrefetch.current?.markVisited(step);
+  }, [activeTab]);
+
+  const prefetchStep = useCallback((tab: WorkbenchTabId) => {
+    const step = prefetchStepForTab(tab);
+    if (step) void stepPrefetch.current?.prefetch(step, 'hover');
+  }, []);
 
   const handleProjectInfoSaved = useCallback((nextProject: ProjectInfoValue) => {
     projectRequest.current?.abort();
@@ -744,6 +783,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         <WorkbenchStepNav
           active={activeTab}
           onChange={goTab}
+          onPrefetchStep={prefetchStep}
           progress={{ ...(progress?.projectId === id ? progress.counts : undefined), sceneRefs: sceneRefs.length }}
         />
         {showImageQueue && (running ? (

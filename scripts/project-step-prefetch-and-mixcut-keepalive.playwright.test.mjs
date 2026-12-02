@@ -1,0 +1,493 @@
+// Real standalone + real Mixcut fixture.
+// Run: node scripts/project-step-prefetch-and-mixcut-keepalive.playwright.test.mjs
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { chromium, expect } from '@playwright/test';
+import { prepareFixtures, withLocalService } from './team-server/page-speed-fixtures.mjs';
+import { createUiAcceptanceApi } from './team-server/ui-acceptance-fixtures.mjs';
+
+const timeout = 18_000;
+const projectPath = (id) => '/projects/' + encodeURIComponent(id);
+const apiPath = (project, suffix = '') => '/api' + projectPath(project) + suffix;
+
+function contextFor(browser, origin, session, javaScriptEnabled = true) {
+  return browser.newContext({
+    javaScriptEnabled,
+    serviceWorkers: 'block',
+    viewport: { width: 1536, height: 864 },
+  }).then(async (context) => {
+    await context.addCookies(session.cookies.map((cookie) => {
+      const separator = cookie.indexOf('=');
+      return { url: origin, name: cookie.slice(0, separator), value: cookie.slice(separator + 1) };
+    }));
+    await context.route('**/*', (route) => new URL(route.request().url()).origin === origin
+      ? route.continue() : route.abort('blockedbyclient'));
+    return context;
+  });
+}
+
+function trackPageErrors(page) {
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  return errors;
+}
+
+async function instrumentPage(page, { accelerateMixcutRefresh = false, holdIdle = false } = {}) {
+  await page.addInitScript(({ accelerateMixcutRefresh: accelerate, holdIdle: hold }) => {
+    const nativePlay = HTMLMediaElement.prototype.play;
+    window.__mediaPlayCalls = 0;
+    HTMLMediaElement.prototype.play = function patchedPlay(...args) {
+      window.__mediaPlayCalls += 1;
+      return nativePlay.apply(this, args);
+    };
+
+    window.__preloadStages = [];
+    window.__resourceTimings = [];
+    window.__setIntervalDelays = [];
+    const recordStages = () => {
+      for (const video of document.querySelectorAll('video[data-preload-stage]')) {
+        const stage = video.getAttribute('data-preload-stage');
+        if (window.__preloadStages.at(-1) !== stage) window.__preloadStages.push(stage);
+      }
+    };
+    const observeStages = () => {
+      if (!document.documentElement) {
+        window.setTimeout(observeStages, 0);
+        return;
+      }
+      recordStages();
+      new MutationObserver(recordStages).observe(document.documentElement, {
+        attributeFilter: ['data-preload-stage'],
+        childList: true,
+        subtree: true,
+      });
+    };
+    observeStages();
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.entryType !== 'resource') continue;
+        window.__resourceTimings.push({
+          name: entry.name,
+          initiatorType: entry.initiatorType,
+          responseEnd: entry.responseEnd,
+          startTime: entry.startTime,
+        });
+      }
+    }).observe({ type: 'resource', buffered: true });
+
+    if (hold) {
+      window.__heldIdleCallbacks = [];
+      window.requestIdleCallback = (callback) => {
+        window.__heldIdleCallbacks.push(callback);
+        return window.__heldIdleCallbacks.length;
+      };
+      window.cancelIdleCallback = () => undefined;
+    }
+    if (accelerate) {
+      const nativeSetInterval = window.setInterval.bind(window);
+      window.setInterval = (callback, delay, ...args) => {
+        window.__setIntervalDelays.push(delay);
+        return nativeSetInterval(callback, delay === 10_000 ? 250 : delay, ...args);
+      };
+    }
+  }, { accelerateMixcutRefresh, holdIdle });
+}
+
+function holdResponse(page, match, label) {
+  const arrived = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  const handler = async (route) => {
+    if (!match(route.request())) return route.fallback();
+    const response = await route.fetch({ maxRedirects: 0 });
+    const body = await response.body();
+    arrived.resolve(response);
+    await gate.promise;
+    await route.fulfill({ response, body }).catch(() => undefined);
+  };
+  return page.route('**/*', handler).then(() => ({
+    arrived: Promise.race([
+      arrived.promise,
+      sleep(timeout, null, { ref: false }).then(() => {
+        throw new Error(`等待拦截的${label}未发送`);
+      }),
+    ]),
+    release: async () => {
+      gate.resolve();
+      await page.unroute('**/*', handler);
+    },
+  }));
+}
+
+function warmupKind(url) {
+  const { pathname, searchParams } = new URL(url);
+  if (pathname.endsWith('/shot-sets') && searchParams.get('include') === 'first-detail') return 'storyboard';
+  if (pathname.endsWith('/shot-sets') && searchParams.get('include') === 'video-initial') return 'video';
+  if (pathname.endsWith('/script-studio/workspace')) return 'script';
+  if (pathname.endsWith('/final-edit/context') && searchParams.get('prefetch') === '1') return 'mixcut-context';
+  if (pathname.endsWith('/final-edit/groups') && searchParams.get('summary') === '1'
+    && searchParams.get('prefetch') === '1') return 'mixcut-summary';
+  return null;
+}
+
+function trackWarmup(page) {
+  const state = { active: 0, entries: [], maxActive: 0, methods: [] };
+  const pending = new Map();
+  page.on('request', (request) => {
+    const kind = warmupKind(request.url());
+    if (!kind) return;
+    const entry = { kind, method: request.method(), url: request.url() };
+    state.entries.push(entry);
+    state.methods.push(request.method());
+    pending.set(request, kind);
+    state.active += 1;
+    state.maxActive = Math.max(state.maxActive, state.active);
+  });
+  const finish = (request) => {
+    if (!pending.delete(request)) return;
+    state.active -= 1;
+  };
+  page.on('requestfinished', finish);
+  page.on('requestfailed', finish);
+  return state;
+}
+
+async function openMixcutPreview(page, origin, projectId, shotSetId) {
+  await page.goto(`${origin}${projectPath(projectId)}?tab=final-edit&filmShotSet=${encodeURIComponent(shotSetId)}`);
+  const nav = page.getByRole('navigation', { name: '智能混剪步骤' });
+  await expect(nav).toBeVisible({ timeout });
+  await nav.getByRole('button', { name: /预览调整/ }).click();
+  const preview = page.locator('[data-mixcut-preview-keepalive]');
+  await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'true', { timeout });
+  await expect(preview.locator('canvas[aria-label="封面预览"]')).toBeAttached({ timeout });
+  return { nav, preview };
+}
+
+test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (t) => {
+  await withLocalService(async (service) => {
+    const fixtures = await prepareFixtures(service, []);
+    const api = createUiAcceptanceApi(service.origin);
+    const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking'] });
+    const { a, mixcut, employeeSession, admin, provider } = fixtures;
+    const groupPath = `/api/final-edit-groups/${encodeURIComponent(mixcut.groupId)}`;
+
+    try {
+      await t.test('PreviewStep stays mounted and goes fully quiet while hidden', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page, { accelerateMixcutRefresh: true });
+          let groupReads = 0;
+          const groupReadUrls = [];
+          let coverReads = 0;
+          let writes = 0;
+          page.on('request', (request) => {
+            const url = new URL(request.url());
+            if (request.method() === 'GET' && url.pathname === groupPath) {
+              groupReads += 1;
+              groupReadUrls.push(request.url());
+            }
+            if (request.method() === 'GET' && url.pathname.endsWith('/cover-frame')
+              && url.searchParams.get('preview') === '1') coverReads += 1;
+            if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && url.pathname.startsWith('/api/final-edit')) {
+              writes += 1;
+            }
+          });
+
+          const { nav, preview } = await openMixcutPreview(page, service.origin, a.id, mixcut.shotSetA);
+          const cover = preview.locator('canvas[aria-label="封面预览"]');
+          const iframe = preview.locator('iframe[data-packaging-overlay]');
+          await expect(cover).toBeVisible();
+          await expect(iframe).toBeAttached();
+          await cover.evaluate((element) => { element.dataset.keepaliveMarker = 'cover'; });
+          await iframe.evaluate((element) => { element.dataset.keepaliveMarker = 'packaging'; });
+          const coverReadsWhenReady = coverReads;
+          assert.equal(coverReadsWhenReady, 1, 'the cover image should load once');
+
+          await sleep(700);
+          const activeReads = groupReads;
+          assert.ok(activeReads > 0, `the accelerated 10s asset check should run while visible; intervals=${JSON.stringify(await page.evaluate(() => window.__setIntervalDelays))} reads=${JSON.stringify(groupReadUrls)}`);
+
+          await page.getByRole('button', { name: '播放成片' }).click();
+          await page.getByRole('button', { name: '暂停' }).waitFor({ timeout });
+          await sleep(1_050);
+          await nav.getByRole('button', { name: /导入素材/ }).click();
+          await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'false');
+          const hiddenReads = groupReads;
+          const playheadBefore = await preview.locator('input[aria-label="播放位置"]').inputValue();
+          await sleep(900);
+          assert.equal(groupReads, hiddenReads, 'hidden preview must stop the 10s asset polling');
+          assert.equal(await preview.locator('input[aria-label="播放位置"]').inputValue(), playheadBefore,
+            'hidden preview must stop the playback clock');
+          assert.equal(await preview.getByRole('button', { name: '暂停' }).count(), 0,
+            'hidden preview must expose the paused state');
+          assert.equal(await preview.locator('video, audio').evaluateAll((media) => media.every((item) => item.paused)), true,
+            'hidden preview must pause every audio/video element');
+
+          const writesBeforeShortcut = writes;
+          await page.keyboard.press('Space');
+          await page.keyboard.press('Delete');
+          await sleep(150);
+          assert.equal(writes, writesBeforeShortcut, 'hidden preview shortcuts must be unbound');
+
+          assert.equal(await cover.getAttribute('data-keepalive-marker'), 'cover');
+          assert.equal(await iframe.getAttribute('data-keepalive-marker'), 'packaging');
+          assert.equal(coverReads, coverReadsWhenReady, 'hidden/reopened preview must not reload the cover image');
+          assert.equal(await iframe.count(), 1, 'packaging iframe must remain mounted');
+
+          await nav.getByRole('button', { name: /预览调整/ }).click();
+          await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'true');
+          assert.equal(await cover.getAttribute('data-keepalive-marker'), 'cover',
+            'returning to preview must reuse the same cover canvas');
+          assert.equal(await iframe.getAttribute('data-keepalive-marker'), 'packaging',
+            'returning to preview must reuse the same packaging iframe');
+          assert.equal(coverReads, coverReadsWhenReady, 'returning to preview must not reload cover media');
+
+          await page.setViewportSize({ width: 1024, height: 720 });
+          await expect(preview).toBeVisible();
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), true,
+            'the kept-alive preview must not overflow at 1024x720');
+          assert.deepEqual(errors, []);
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('video step starts static and FinalEditPreview lets cover/packaging load first', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page);
+          let mediaRequests = 0;
+          page.on('request', (request) => {
+            if (request.resourceType() === 'media') mediaRequests += 1;
+          });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=video`);
+          const resultCard = page.getByTestId('video-result-card').first();
+          await expect(resultCard).toBeVisible({ timeout });
+          const stageVideo = page.locator('.video-stage video');
+          await expect(stageVideo).toBeAttached();
+          assert.equal(await stageVideo.getAttribute('preload'), 'none');
+          assert.equal(await stageVideo.evaluate((video) => video.paused), true);
+          const poster = await stageVideo.getAttribute('poster');
+          assert.match(poster ?? '', /thumbnail=480/, 'the initial video poster must use the 480 thumbnail');
+          await sleep(600);
+          assert.equal(mediaRequests, 0, 'entering the video step must not start the video stream');
+          assert.equal(await page.evaluate(() => window.__mediaPlayCalls), 0, 'entering the video step must not call play()');
+
+          await resultCard.locator('.result-info').click();
+          await expect.poll(() => page.evaluate(() => window.__mediaPlayCalls), { timeout }).toBeGreaterThan(0);
+          await expect.poll(() => stageVideo.evaluate((video) => !video.paused), { timeout }).toBe(true);
+          assert.equal(await stageVideo.getAttribute('preload'), 'auto');
+
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=final-edit&filmShotSet=${encodeURIComponent(mixcut.shotSetA)}`);
+          const nav = page.getByRole('navigation', { name: '智能混剪步骤' });
+          await nav.getByRole('button', { name: /预览调整/ }).click();
+          const preview = page.locator('[data-mixcut-preview-keepalive]');
+          await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'true', { timeout });
+          await expect.poll(() => page.evaluate(() => window.__preloadStages.includes('metadata')), { timeout }).toBe(true);
+          const preloadState = await page.evaluate(() => ({
+            resources: window.__resourceTimings,
+            stages: window.__preloadStages,
+          }));
+          assert.equal(preloadState.stages[0], 'none', 'paused cover preview must start with preload=none');
+          const cover = preloadState.resources.find((entry) => entry.name.includes('/cover-frame?')
+            && entry.name.includes('preview=1'));
+          assert.ok(cover, 'cover image resource should be observed');
+          const firstVideo = preloadState.resources.find((entry) => entry.initiatorType === 'video'
+            || (entry.name.includes('preview=1') && !entry.name.includes('/cover-frame?')));
+          if (firstVideo) {
+            assert.ok(firstVideo.startTime + 50 >= cover.responseEnd,
+              'video streaming should begin only after the cover image has loaded');
+          }
+          await preview.getByRole('button', { name: '播放成片' }).click();
+          await expect(preview.locator('video').first()).toHaveAttribute('data-preload-stage', 'auto');
+          await expect.poll(() => preview.locator('video, audio').evaluateAll((media) => media.some((item) => !item.paused)), { timeout }).toBe(true);
+          assert.deepEqual(errors, []);
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('idle and hover warmups are read-only, serial, and cache-first', async () => {
+        const idleContext = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await idleContext.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page);
+          const warmup = trackWarmup(page);
+          const summaryResponse = page.waitForResponse((response) => warmupKind(response.url()) === 'mixcut-summary',
+            { timeout: timeout + 5_000 });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          await expect(page.getByRole('tab', { name: '分镜', exact: true })).toBeVisible({ timeout });
+          const response = await summaryResponse;
+          assert.equal(response.status(), 200);
+          await expect.poll(() => warmup.entries.length, { timeout }).toBeGreaterThanOrEqual(5);
+          assert.deepEqual(warmup.entries.map((entry) => entry.kind).slice(0, 5), [
+            'storyboard', 'script', 'video', 'mixcut-context', 'mixcut-summary',
+          ]);
+          assert.equal(warmup.maxActive, 1, 'idle warmup must keep one request in flight');
+          assert.ok(warmup.methods.every((method) => method === 'GET'), 'warmup must never send a write');
+          assert.ok(warmup.entries.every((entry) => !entry.url.includes('use-mixcut')));
+
+          const held = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return request.method() === 'GET'
+              && url.pathname === apiPath(a.id, '/shot-sets')
+              && url.searchParams.get('include') === 'first-detail';
+          }, '分镜静默校对');
+          try {
+            await page.getByRole('tab', { name: '分镜', exact: true }).click();
+            assert.equal((await held.arrived).status(), 200);
+            await sleep(300);
+            const cachedStoryboard = await page.evaluate(() => ({
+              images: [...document.querySelectorAll('main img')].map((image) => image.getAttribute('alt')),
+              text: document.querySelector('main')?.textContent?.slice(0, 800) ?? '',
+            }));
+            assert.ok(cachedStoryboard.images.includes('原图') && cachedStoryboard.text.includes('真实分镜组 A'),
+              `cached storyboard should render before revalidation completes: ${JSON.stringify(cachedStoryboard)}`);
+            await expect(page.getByText('真实分镜组 A', { exact: true }).first()).toBeVisible({ timeout: 2_000 });
+          } finally {
+            await held.release();
+          }
+          assert.deepEqual(errors, []);
+        } finally {
+          await idleContext.close();
+        }
+
+        const hoverContext = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await hoverContext.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page, { holdIdle: true });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          const storyboard = page.getByRole('tab', { name: '分镜', exact: true });
+          await expect(storyboard).toBeVisible({ timeout });
+          const hovered = page.waitForRequest((request) => {
+            const url = new URL(request.url());
+            return url.pathname === apiPath(a.id, '/shot-sets')
+              && url.searchParams.get('include') === 'first-detail';
+          }, { timeout });
+          await storyboard.hover();
+          const hoverRequest = await hovered;
+          assert.equal(hoverRequest.method(), 'GET');
+          await page.waitForResponse((response) => response.url() === hoverRequest.url() && response.ok());
+
+          const held = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return request.method() === 'GET'
+              && url.pathname === apiPath(a.id, '/shot-sets')
+              && url.searchParams.get('include') === 'first-detail';
+          }, '悬停预热后的分镜校对');
+          try {
+            await storyboard.click();
+            assert.equal((await held.arrived).status(), 200);
+            await sleep(300);
+            const cachedStoryboard = await page.evaluate(() => ({
+              images: [...document.querySelectorAll('main img')].map((image) => image.getAttribute('alt')),
+              text: document.querySelector('main')?.textContent?.slice(0, 800) ?? '',
+            }));
+            assert.ok(cachedStoryboard.images.includes('原图') && cachedStoryboard.text.includes('真实分镜组 A'),
+              `hover-warmed storyboard should render before revalidation completes: ${JSON.stringify(cachedStoryboard)}`);
+            await expect(page.getByText('真实分镜组 A', { exact: true }).first()).toBeVisible({ timeout: 2_000 });
+          } finally {
+            await held.release();
+          }
+
+          const video = page.getByRole('tab', { name: '视频', exact: true });
+          const focused = page.waitForRequest((request) => {
+            const url = new URL(request.url());
+            return url.pathname === apiPath(a.id, '/shot-sets')
+              && url.searchParams.get('include') === 'video-initial';
+          }, { timeout });
+          await video.focus();
+          assert.equal((await focused).method(), 'GET');
+          assert.deepEqual(errors, []);
+        } finally {
+          await hoverContext.close();
+        }
+      });
+
+      await t.test('leaving, deleting, or expiring the session aborts warmup and discards late bytes', async () => {
+        const leavingContext = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await leavingContext.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page, { holdIdle: true });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          const storyboard = page.getByRole('tab', { name: '分镜', exact: true });
+          await expect(storyboard).toBeVisible({ timeout });
+          const held = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return url.pathname === apiPath(a.id, '/shot-sets')
+              && url.searchParams.get('include') === 'first-detail';
+          }, '离开项目前的分镜预热');
+          await storyboard.hover();
+          assert.equal((await held.arrived).status(), 200);
+          await page.getByRole('button', { name: '返回', exact: true }).click();
+          await page.waitForURL(service.origin + '/projects');
+          await held.release();
+          await sleep(300);
+          assert.equal(await page.getByRole('heading', { name: a.name, exact: true }).count(), 0,
+            'a late warm response must not reopen the project');
+          assert.deepEqual(errors, []);
+        } finally {
+          await leavingContext.close();
+        }
+
+        const disposable = await api.createProject(employeeSession, {
+          editorName: '预热取消员工',
+          productCode: 'PREFETCH-DELETE',
+          providerId: provider.id,
+        });
+        const deletingContext = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await deletingContext.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page, { holdIdle: true });
+          await page.goto(`${service.origin}${projectPath(disposable.id)}?tab=scene`);
+          const storyboard = page.getByRole('tab', { name: '分镜', exact: true });
+          await expect(storyboard).toBeVisible({ timeout });
+          const held = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return url.pathname === apiPath(disposable.id, '/shot-sets')
+              && url.searchParams.get('include') === 'first-detail';
+          }, '软删项目前的分镜预热');
+          await storyboard.hover();
+          assert.equal((await held.arrived).status(), 200);
+          await api.json(employeeSession, '/api' + projectPath(disposable.id), 'DELETE');
+          await held.release();
+          await page.waitForURL(service.origin + '/', { timeout });
+          assert.deepEqual(errors, []);
+        } finally {
+          await deletingContext.close();
+        }
+
+        const sessionContext = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await sessionContext.newPage();
+          const errors = trackPageErrors(page);
+          await instrumentPage(page, { holdIdle: true });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          const script = page.getByRole('tab', { name: '脚本', exact: true });
+          await expect(script).toBeVisible({ timeout });
+          await sessionContext.clearCookies();
+          const denied = page.waitForResponse((response) => new URL(response.url()).pathname
+            === apiPath(a.id, '/script-studio/workspace') && response.status() === 401, { timeout });
+          await script.hover();
+          assert.equal((await denied).status(), 401);
+          await page.waitForURL((url) => url.pathname === '/team/login');
+          assert.deepEqual(errors, []);
+        } finally {
+          await sessionContext.close();
+        }
+      });
+
+      assert.ok(admin.password, 'fixture administrator remains available for isolation cleanup');
+    } finally {
+      await browser.close();
+    }
+  });
+});

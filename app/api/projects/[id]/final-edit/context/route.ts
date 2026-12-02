@@ -11,9 +11,9 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 // delegates to the pure, independently-testable lib/final-edit/mixcut-context.ts.
 async function __teamRouteGET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    recoverFinalEditPrepareJobs();
     const { id: projectId } = await params;
     const url = new URL(request.url);
+    if (url.searchParams.get('prefetch') !== '1') recoverFinalEditPrepareJobs();
     // JUDGMENT CALL (JC-1): optional ?shotSetId= query param — see
     // lib/final-edit/mixcut-context.ts's buildMixcutContext for the
     // fallback/echo rules.

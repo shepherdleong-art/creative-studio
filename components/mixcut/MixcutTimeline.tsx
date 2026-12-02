@@ -837,7 +837,7 @@ function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames,
       onDoubleClick={() => !disabled && tool === 'select' && onTrimClip(clip)}
       title={tool === 'split' ? '点击切开视频，两侧均需至少保留 0.5 秒' : '单击选中 · 拖拽排序 · 双击截取时段 · 右键更多操作'}
     >
-      {thumbnailUrl && <img src={thumbnailUrl} alt="" draggable={false} />}
+      {thumbnailUrl && <img src={thumbnailUrl} alt="" draggable={false} loading="lazy" decoding="async" />}
       {tool === 'split' && splitFrame !== null && <i data-testid="mixcut-video-split-preview" className={styles.subtitleSplitPreview} style={{ left: `${(splitFrame - clip.timelineInFrame) / (clip.timelineOutFrame - clip.timelineInFrame) * 100}%` }} aria-hidden="true" />}
       <span className={styles.clipNo}>#{index + 1}</span>
       <span className={styles.clipCd}>{durationSec.toFixed(1)}s · {videoPlaybackRate(clip)}x</span>
