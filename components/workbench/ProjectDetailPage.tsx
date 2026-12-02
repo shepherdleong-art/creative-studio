@@ -44,6 +44,13 @@ function prefetchStepForTab(tab: WorkbenchTabId): TeamStepPrefetchStep | null {
   return tab === 'scene' ? null : tab;
 }
 
+async function preloadStepModule(step: TeamStepPrefetchStep): Promise<unknown> {
+  if (step === 'storyboard') return import('@/components/workbench/ShotSetStep');
+  if (step === 'script') return import('@/components/script-studio/ScriptStudioPanel');
+  if (step === 'video') return import('@/components/VideoGenerationPanel');
+  return import('@/components/mixcut/MixcutWorkspace');
+}
+
 interface Project {
   id: string;
   name: string;
@@ -226,6 +233,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     const controller = new TeamStepPrefetchController({
       cache,
       preferredVideoSetId,
+      preloadStep: preloadStepModule,
       projectId: id,
     });
     stepPrefetch.current?.stop();

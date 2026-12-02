@@ -99,9 +99,11 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           sourceKey: variant.cover.sourceKey,
           timeUs: variant.cover.frameTimeUs,
           preset: variant.outputPreset,
+          preview: true,
         });
         const frameAbs = path.join(storageRoot, frame.relativePath);
         const frameStat = fs.statSync(frameAbs);
+        const frameBytes = fs.readFileSync(frameAbs);
         const hueMode = format === 'html' ? resolveTemplateHueMode(templateDir) : null;
         const needAccents = template === 'overlay-poster';
         const paletteKey = JSON.stringify([frameAbs, frameStat.size, frameStat.mtimeMs, needAccents, hueMode]);
@@ -112,8 +114,8 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           palette = cachedColors.palette;
         } else {
           [accents, palette] = await Promise.all([
-            needAccents ? extractAccentColorsFromImage(frameAbs) : [],
-            hueMode ? extractPackagingPalette(frameAbs, hueMode) : null,
+            needAccents ? extractAccentColorsFromImage(frameBytes) : [],
+            hueMode ? extractPackagingPalette(frameBytes, hueMode) : null,
           ]);
           cache.set(paletteKey, { accents, palette });
           if (cache.size > 128) cache.delete(cache.keys().next().value!);

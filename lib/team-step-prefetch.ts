@@ -1,6 +1,8 @@
 import type { TeamViewCache, TeamViewRead } from './team-view-cache.ts';
 
 export const TEAM_STEP_PREFETCH_ORDER = ['storyboard', 'script', 'video', 'final-edit'] as const;
+export const TEAM_STEP_PREFETCH_START_DELAY_MS = 120;
+export const TEAM_STEP_PREFETCH_CONCURRENCY = 2;
 
 export type TeamStepPrefetchStep = (typeof TEAM_STEP_PREFETCH_ORDER)[number];
 export type TeamStepPrefetchPriority = 'idle' | 'hover';
@@ -20,6 +22,7 @@ interface PrefetchOptions {
   projectId: string;
   scheduleIdle?: (run: () => void) => (() => void) | void;
   visited?: Iterable<TeamStepPrefetchStep>;
+  preloadStep?: (step: TeamStepPrefetchStep) => Promise<unknown>;
 }
 
 interface ReadResult<T> {
@@ -47,11 +50,11 @@ interface MixcutContext {
 
 function defaultScheduleIdle(run: () => void): () => void {
   if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-    const handle = window.requestIdleCallback(run, { timeout: 800 });
+    const handle = window.requestIdleCallback(run, { timeout: TEAM_STEP_PREFETCH_START_DELAY_MS * 2 + 10 });
     return () => window.cancelIdleCallback(handle);
   }
-  const timer = window.setTimeout(run, 300);
-  return () => window.clearTimeout(timer);
+  const timer = globalThis.setTimeout(run, TEAM_STEP_PREFETCH_START_DELAY_MS);
+  return () => globalThis.clearTimeout(timer);
 }
 
 /**
@@ -67,17 +70,19 @@ export class TeamStepPrefetchController {
   private readonly preferredVideoSetId: string;
   private readonly projectId: string;
   private readonly scheduleIdle: (run: () => void) => (() => void) | void;
+  private readonly preloadStep?: (step: TeamStepPrefetchStep) => Promise<unknown>;
   private readonly session: number;
   private readonly visited = new Set<TeamStepPrefetchStep>();
   private readonly idleQueue: TeamStepPrefetchStep[] = [];
   private readonly hoverQueue: TeamStepPrefetchStep[] = [];
   private readonly queued = new Map<TeamStepPrefetchStep, PrefetchTask>();
   private readonly inFlight = new Map<TeamStepPrefetchStep, PrefetchTask>();
+  private readonly preloadedSteps = new Map<TeamStepPrefetchStep, Promise<boolean>>();
   private readonly reads = new Set<TeamViewRead>();
   private idleCancel: (() => void) | null = null;
   private started = false;
   private stopped = false;
-  private running = false;
+  private running = 0;
 
   constructor({
     cache,
@@ -86,12 +91,14 @@ export class TeamStepPrefetchController {
     projectId,
     scheduleIdle = defaultScheduleIdle,
     visited = [],
+    preloadStep,
   }: PrefetchOptions) {
     this.cache = cache;
     this.fetchImpl = fetchImpl ?? fetch;
     this.preferredVideoSetId = preferredVideoSetId;
     this.projectId = projectId;
     this.scheduleIdle = scheduleIdle;
+    this.preloadStep = preloadStep;
     this.session = cache.generation();
     for (const step of visited) this.visited.add(step);
   }
@@ -102,7 +109,10 @@ export class TeamStepPrefetchController {
     const cancel = this.scheduleIdle(() => {
       this.idleCancel = null;
       if (this.stopped) return;
-      for (const step of TEAM_STEP_PREFETCH_ORDER) void this.prefetch(step, 'idle');
+      for (const step of TEAM_STEP_PREFETCH_ORDER) {
+        void this.preloadStepModule(step);
+        void this.prefetch(step, 'idle');
+      }
     });
     this.idleCancel = typeof cancel === 'function' ? cancel : null;
   }
@@ -115,6 +125,7 @@ export class TeamStepPrefetchController {
     for (const read of this.reads) read.controller.abort();
     this.reads.clear();
     for (const task of this.inFlight.values()) task.controller.abort();
+    this.preloadedSteps.clear();
     for (const task of this.queued.values()) task.resolve(false);
     this.queued.clear();
     this.idleQueue.length = 0;
@@ -160,30 +171,44 @@ export class TeamStepPrefetchController {
     };
     this.queued.set(step, task);
     (priority === 'hover' ? this.hoverQueue : this.idleQueue).push(step);
+    void this.preloadStepModule(step);
     this.pump();
     return task.promise;
   }
 
   private pump() {
-    if (this.running || this.stopped) return;
-    const step = this.hoverQueue.shift() ?? this.idleQueue.shift();
-    if (!step) return;
-    const task = this.queued.get(step);
-    if (!task) {
-      this.pump();
-      return;
+    if (this.stopped) return;
+    while (this.running < TEAM_STEP_PREFETCH_CONCURRENCY) {
+      const step = this.hoverQueue.shift() ?? this.idleQueue.shift();
+      if (!step) return;
+      const task = this.queued.get(step);
+      if (!task) continue;
+      this.queued.delete(step);
+      this.inFlight.set(step, task);
+      this.running += 1;
+      void Promise.all([
+        this.loadStep(step, task.controller.signal).catch(() => false),
+        this.preloadStepModule(step),
+      ])
+        .then(([loaded, preloaded]) => task.resolve(loaded && preloaded
+          && !this.stopped && !task.controller.signal.aborted))
+        .finally(() => {
+          if (this.inFlight.get(step) === task) this.inFlight.delete(step);
+          this.running = Math.max(0, this.running - 1);
+          if (!this.stopped) this.pump();
+        });
     }
-    this.queued.delete(step);
-    this.inFlight.set(step, task);
-    this.running = true;
-    void this.loadStep(step, task.controller.signal)
-      .catch(() => false)
-      .then((loaded) => task.resolve(loaded && !this.stopped && !task.controller.signal.aborted))
-      .finally(() => {
-        if (this.inFlight.get(step) === task) this.inFlight.delete(step);
-        this.running = false;
-        if (!this.stopped) this.pump();
-      });
+  }
+
+  private preloadStepModule(step: TeamStepPrefetchStep): Promise<boolean> {
+    if (!this.preloadStep || this.stopped) return Promise.resolve(true);
+    const existing = this.preloadedSteps.get(step);
+    if (existing) return existing;
+    const promise = this.preloadStep(step)
+      .then(() => !this.stopped)
+      .catch(() => false);
+    this.preloadedSteps.set(step, promise);
+    return promise;
   }
 
   private promoteQueued(step: TeamStepPrefetchStep, priority: TeamStepPrefetchPriority) {

@@ -20,7 +20,11 @@ import { calculateOverlapScore } from './overlap.ts';
 import { listReadyFinalEditBgmTracks, readAcceptedBgmTracks, scanFinalEditBgm } from './bgm.ts';
 import type { ScannedBgmTrack } from '../media-core/bgm-catalog.ts';
 import { parseCoverKey, resolveCoverCandidateFile } from './cover-candidates.ts';
-import { materializePreviewVideoFrame, materializeVideoFrame } from './video-frame.ts';
+import {
+  materializePreviewVideoFrame,
+  materializeVideoFrame,
+  videoPreviewFrameBucket,
+} from './video-frame.ts';
 import { runFinalEditHeavyJob } from './heavy-job-lock.ts';
 import { getFinalEditTtsAdapter } from './adapters/tts-registry.ts';
 import { resolveStoragePath, toStorageRelativePath } from './storage-path.ts';
@@ -1828,28 +1832,58 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
               storageRoot,
               sourcePath: asset.localVideoPath,
               sourceFingerprint: asset.fingerprint,
-              frameUs: Math.min(1_000_000, Math.floor(asset.durationUs * 0.1)),
+              frameUs: videoPreviewFrameBucket(asset.durationUs).frameTimeUs,
               maxEdge: 480,
             }),
           });
         }
         const coverKeys = new Set<string>();
         for (const variant of variants) {
-          if (!variant.cover.sourceKey) continue;
-          const key = `${variant.cover.sourceKey}:${variant.cover.frameTimeUs}:${variant.outputPreset}`;
+          let sourceKey = variant.cover.sourceKey;
+          let frameTimeUs = variant.cover.frameTimeUs;
+          let preset = variant.outputPreset;
+          if (variant.cover.sourceUrl) {
+            try {
+              const url = new URL(variant.cover.sourceUrl, 'http://localhost');
+              sourceKey = url.searchParams.get('sourceKey') || sourceKey;
+              const parsedTime = Number(url.searchParams.get('timeUs'));
+              if (Number.isFinite(parsedTime) && parsedTime >= 0) frameTimeUs = parsedTime;
+              const parsedPreset = url.searchParams.get('preset');
+              if (parsedPreset && parsedPreset in OUTPUT_PRESETS) preset = parsedPreset as typeof preset;
+            } catch {
+              // Fall back to the persisted cover fields if the URL is malformed.
+            }
+          }
+          if (!sourceKey) continue;
+          const key = `${sourceKey}:${frameTimeUs}:${preset}`;
           if (coverKeys.has(key)) continue;
           coverKeys.add(key);
+          const coverVideoJobId = sourceKey.startsWith('module4:')
+            ? sourceKey.slice('module4:'.length)
+            : sourceKey.startsWith('external:')
+              ? sourceKey.slice('external:'.length)
+              : sourceKey;
+          const coverAsset = prepared.find((asset) => asset.videoJobId === coverVideoJobId);
           tasks.push({
-            label: `默认封面 ${variant.cover.sourceKey}`,
-            run: () => materializeCoverFrame({
-              db,
-              storageRoot,
-              groupId,
-              sourceKey: variant.cover.sourceKey!,
-              timeUs: variant.cover.frameTimeUs,
-              preset: variant.outputPreset,
-              preview: true,
-            }),
+            label: `默认封面 ${sourceKey}`,
+            run: () => coverAsset
+              ? materializePreviewVideoFrame({
+                  storageRoot,
+                  sourcePath: coverAsset.localVideoPath,
+                  sourceFingerprint: coverAsset.fingerprint,
+                  frameUs: frameTimeUs,
+                  maxEdge: 960,
+                  cacheTag: `cover-${preset}`,
+                })
+              : materializeCoverFrame({
+                  db,
+                  storageRoot,
+                  groupId,
+                  sourceKey: sourceKey!,
+                  timeUs: frameTimeUs,
+                  preset,
+                  preview: true,
+                }),
           });
         }
         let cursor = 0;

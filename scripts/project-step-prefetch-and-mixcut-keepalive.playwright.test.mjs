@@ -139,15 +139,17 @@ function trackWarmup(page) {
   page.on('request', (request) => {
     const kind = warmupKind(request.url());
     if (!kind) return;
-    const entry = { kind, method: request.method(), url: request.url() };
+    const entry = { kind, method: request.method(), url: request.url(), at: Date.now(), finishedAt: null };
     state.entries.push(entry);
     state.methods.push(request.method());
-    pending.set(request, kind);
+    pending.set(request, entry);
     state.active += 1;
     state.maxActive = Math.max(state.maxActive, state.active);
   });
   const finish = (request) => {
-    if (!pending.delete(request)) return;
+    const entry = pending.get(request);
+    if (!entry || !pending.delete(request)) return;
+    entry.finishedAt = Date.now();
     state.active -= 1;
   };
   page.on('requestfinished', finish);
@@ -200,6 +202,45 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           await page.getByTestId('video-result-card').first().waitFor({ timeout });
           await sleep(300);
           assert.deepEqual(errors, []);
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('default warmup starts within 300 ms, fills two slots, and completes before the 1.5 s click window', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          await page.route('**/api/**', async (route) => {
+            const url = new URL(route.request().url());
+            if (url.pathname.startsWith('/api/images/') || url.pathname.startsWith('/api/videos/')
+              || url.pathname.startsWith('/api/system-fonts/')) return route.fallback();
+            try {
+              const response = await route.fetch();
+              const body = await response.body();
+              await sleep(200);
+              await route.fulfill({ response, body });
+            } catch {
+              await route.abort().catch(() => undefined);
+            }
+          });
+          const warmup = trackWarmup(page);
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          await page.getByTestId('workbench-scene').waitFor({ timeout });
+          const sceneReadyAt = Date.now();
+          await sleep(1_500);
+          assert.ok(warmup.entries.length >= 5, `expected all core warmup reads: ${JSON.stringify(warmup.entries)}`);
+          assert.ok(Math.min(...warmup.entries.map((entry) => entry.at)) - sceneReadyAt <= 300,
+            `warmup must start within 300 ms of scene ready: ${JSON.stringify(warmup.entries)}`);
+          assert.ok(warmup.maxActive <= 2, `warmup must stay within two concurrent reads: ${warmup.maxActive}`);
+          const byKind = new Map(warmup.entries.map((entry) => [entry.kind, entry]));
+          for (const kind of ['storyboard', 'script', 'video', 'mixcut-context', 'mixcut-summary']) {
+            const entry = byKind.get(kind);
+            assert.ok(entry?.finishedAt, `warmup ${kind} must finish before the click window: ${JSON.stringify(warmup.entries)}`);
+            assert.ok(entry.finishedAt <= sceneReadyAt + 1_500,
+              `warmup ${kind} finished too late: ${entry.finishedAt - sceneReadyAt}ms`);
+          }
+          assert.deepEqual([...new Set(warmup.methods)], ['GET']);
         } finally {
           await context.close();
         }
@@ -399,7 +440,35 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
         }
       });
 
-      await t.test('idle and hover warmups are read-only, serial, and cache-first', async () => {
+      await t.test('mixcut mounts step bodies on first visit and then keeps them alive', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const errors = trackPageErrors(page);
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=final-edit&filmShotSet=${encodeURIComponent(mixcut.shotSetA)}`);
+          await expect(page.locator('#mixcut-material-heading')).toBeVisible({ timeout });
+          assert.equal(await page.locator('#mixcut-export-heading').count(), 0,
+            'unvisited mixcut steps must not render their full bodies during first paint');
+
+          const nav = page.getByRole('navigation', { name: '智能混剪步骤' });
+          const exportButton = nav.getByRole('button', { name: /导出渲染/ });
+          await expect(exportButton).toBeEnabled({ timeout });
+          await exportButton.click();
+          await expect(page.locator('#mixcut-export-heading')).toBeVisible({ timeout });
+
+          await nav.getByRole('button', { name: /预览调整/ }).click();
+          await expect(page.locator('[data-mixcut-preview-keepalive]'))
+            .toHaveAttribute('data-mixcut-preview-active', 'true', { timeout });
+          assert.equal(await page.locator('#mixcut-export-heading').count(), 1,
+            'a previously visited mixcut step must stay mounted');
+          await expect(page.locator('#mixcut-export-heading')).not.toBeVisible();
+          assert.deepEqual(errors, []);
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('idle and hover warmups are read-only, two-slot, and cache-first', async () => {
         const idleContext = await contextFor(browser, service.origin, employeeSession);
         try {
           const page = await idleContext.newPage();
@@ -423,7 +492,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           assert.deepEqual(warmup.entries.map((entry) => entry.kind).slice(0, 5), [
             'storyboard', 'script', 'video', 'mixcut-context', 'mixcut-summary',
           ]);
-          assert.equal(warmup.maxActive, 1, 'idle warmup must keep one request in flight');
+          assert.equal(warmup.maxActive, 2, 'idle warmup must fill two bounded request slots');
           assert.ok(warmup.methods.every((method) => method === 'GET'), 'warmup must never send a write');
           assert.ok(warmup.entries.every((entry) => !entry.url.includes('use-mixcut')));
 
@@ -446,6 +515,26 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             await expect(page.getByText('真实分镜组 A', { exact: true }).first()).toBeVisible({ timeout: 2_000 });
           } finally {
             await held.release();
+          }
+
+          const videoRevalidation = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return request.method() === 'GET'
+              && url.pathname === apiPath(a.id, '/shot-sets')
+              && url.searchParams.get('include') === 'video-initial';
+          }, '视频聚合静默校对');
+          try {
+            await page.getByRole('tab', { name: '视频', exact: true }).click();
+            assert.equal((await videoRevalidation.arrived).status(), 200);
+            await sleep(250);
+            const videoSnapshot = await page.evaluate(() => ({
+              cards: document.querySelectorAll('[data-testid="video-result-card"]').length,
+              text: document.querySelector('main')?.innerText?.slice(0, 1200) ?? '',
+            }));
+            assert.ok(videoSnapshot.cards > 0,
+              `cached video aggregate must render before revalidation releases: ${JSON.stringify(videoSnapshot)}`);
+          } finally {
+            await videoRevalidation.release();
           }
 
           const heldGroups = await holdResponse(page, (request) => {
@@ -510,14 +599,6 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             await held.release();
           }
 
-          const video = page.getByRole('tab', { name: '视频', exact: true });
-          const focused = page.waitForRequest((request) => {
-            const url = new URL(request.url());
-            return url.pathname === apiPath(a.id, '/shot-sets')
-              && url.searchParams.get('include') === 'video-initial';
-          }, { timeout });
-          await video.focus();
-          assert.equal((await focused).method(), 'GET');
           assert.deepEqual(errors, []);
         } finally {
           await hoverContext.close();

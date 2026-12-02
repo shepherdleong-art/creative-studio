@@ -165,11 +165,12 @@ export default function VideoGenerationPanel({
     shotSetId || initialBootstrap?.initialSetId || (initialSets && preferredVideoSet(initialSets, storageKey)?.id) || ''
   ));
   const selectedSetIdRef = useRef(selectedSetId);
-  const [selectedSetShots, setSelectedSetShots] = useState<typeof shots>(() => shots ?? initialBootstrap?.initialShots);
+  const initialShotList = shots ?? initialBootstrap?.initialShots;
+  const [selectedSetShots, setSelectedSetShots] = useState<typeof shots>(() => initialShotList);
 
   // Per-shot form state (one active shot at a time)
-  const [selectedShot, setSelectedShot] = useState<string | null>(null);
-  const selectedShotRef = useRef<string | null>(null);
+  const [selectedShot, setSelectedShot] = useState<string | null>(() => initialShotList?.[0]?.id ?? null);
+  const selectedShotRef = useRef<string | null>(selectedShot);
   const [motionRows, setMotionRows] = useState<VideoMotionRow[]>([]);
   const motionRowsRef = useRef<VideoMotionRow[]>([]);
   const perShotMotionCache = useRef<Map<string, typeof motionRows>>(new Map());

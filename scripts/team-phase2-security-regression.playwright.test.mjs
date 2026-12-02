@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from '@playwright/test';
 import { prepareFixtures, withLocalService } from './team-server/page-speed-fixtures.mjs';
 import { createUiAcceptanceApi, makeSolidPng } from './team-server/ui-acceptance-fixtures.mjs';
@@ -33,18 +34,22 @@ async function openOrigin(page, origin) {
   await page.waitForURL(origin + '/projects');
 }
 
-async function browserFetch(page, requestPath, { cache = 'default', readBody = true } = {}) {
-  return page.evaluate(async ({ requestPath, cache, readBody }) => {
+async function browserFetch(page, requestPath, { cache = 'default', readBody = true, readText = false } = {}) {
+  return page.evaluate(async ({ requestPath, cache, readBody, readText }) => {
     const response = await fetch(requestPath, { cache });
     const headers = Object.fromEntries(response.headers.entries());
     let bytes = 0;
-    if (readBody) {
+    let text = null;
+    if (readText) {
+      text = await response.text();
+      bytes = new TextEncoder().encode(text).byteLength;
+    } else if (readBody) {
       bytes = (await response.arrayBuffer()).byteLength;
     } else {
       await response.body?.cancel();
     }
-    return { status: response.status, headers, bytes };
-  }, { requestPath, cache, readBody });
+    return { status: response.status, headers, bytes, text };
+  }, { requestPath, cache, readBody, readText });
 }
 
 async function browserConditionalFetch(page, requestPath, ifNoneMatch) {
@@ -283,7 +288,7 @@ test('phase-two browser security matrix', { timeout: 420_000 }, async (t) => {
             + `/packaging-preview?variantId=${encodeURIComponent(fixtures.mixcut.variantId)}`
             + '&format=html&sync=1&edit=1';
           const packagingHtml = await browserFetch(employeePage, packagingHtmlPath, { cache: 'no-store' });
-          assert.equal(packagingHtml.status, 200);
+          assert.equal(packagingHtml.status, 200, packagingHtml.text ?? '');
           assert.ok(packagingHtml.bytes > 0, 'packaging preview HTML must render');
           assertPrivateNoStoreOrNoStore(packagingHtml, 'packaging HTML');
 
@@ -311,6 +316,68 @@ test('phase-two browser security matrix', { timeout: 420_000 }, async (t) => {
         } finally {
           await employeeContext.close();
           await adminContext.close();
+        }
+      });
+
+      await t.test('no-route cache-aware packaging assets are zero-network and media revalidates with 304', async () => {
+        const context = await contextFor(browser, service.origin, fixtures.employeeSession);
+        try {
+          const page = await context.newPage();
+          await openOrigin(page, service.origin);
+          const sharedPaths = [
+            ['packaging/fonts/FZY4JW.TTF', '/fonts/FZY4JW.TTF'],
+            ['packaging/templates/overlay-poster/gsap.min.js', '/templates/overlay-poster/gsap.min.js'],
+          ].map(([file, suffix]) => {
+            const bytes = fs.readFileSync(path.resolve(file));
+            return `/api/packaging/shared-assets/${createHash('sha256').update(bytes).digest('hex')}${suffix}`;
+          });
+
+          const cdp = await cdpFor(page);
+          for (const sharedPath of sharedPaths) {
+            const first = await browserFetch(page, sharedPath);
+            assert.equal(first.status, 200, sharedPath);
+            assert.match(first.headers['cache-control'] ?? '', /max-age=31536000,\s*immutable/);
+          }
+          await sleep(100);
+          for (const sharedPath of sharedPaths) {
+            const absolute = new URL(sharedPath, service.origin).href;
+            const cachedResponse = waitForCdpResponse(
+              cdp,
+              (event) => event.response.url === absolute,
+              `shared asset cache hit ${sharedPath}`,
+            );
+            const second = await browserFetch(page, sharedPath, { cache: 'force-cache' });
+            assert.equal(second.status, 200);
+            const hit = await cachedResponse;
+            assert.ok(hit.response.fromMemoryCache || hit.response.fromDiskCache,
+              `${sharedPath} must be served by the browser cache`);
+            assert.equal(Number(hit.response.encodedDataLength ?? 0), 0,
+              `${sharedPath} cache hit must not transfer an encoded body`);
+          }
+
+          const conditionalMedia = await api.uploadProjectImage(fixtures.employeeSession, fixtures.a.id, {
+            bytes: makeSolidPng(149, 191, [72, 128, 96]),
+            name: '二期缓存感知条件媒体.png',
+          });
+          const conditionalFirst = await browserFetch(page, conditionalMedia.imageUrl);
+          assert.equal(conditionalFirst.status, 200);
+          assert.equal(conditionalFirst.headers['cache-control'], 'private, no-cache');
+          await sleep(100);
+          const media304 = waitForCdpResponse(
+            cdp,
+            (event) => event.response.url === new URL(conditionalMedia.imageUrl, service.origin).href
+              && event.response.status === 304,
+            'cache-aware managed media 304',
+          );
+          assert.match(conditionalFirst.headers.etag ?? '', /^"[a-f0-9]{64}"$/);
+          await page.setExtraHTTPHeaders({ 'If-None-Match': conditionalFirst.headers.etag });
+          const conditionalSecond = await browserFetch(page, conditionalMedia.imageUrl, { cache: 'no-store' });
+          await page.setExtraHTTPHeaders({});
+          const mediaWire = await media304;
+          assert.equal(mediaWire.response.status, 304, 'managed media must revalidate with the browser cache');
+          assert.equal(conditionalSecond.bytes, 0, 'a 304 response must transfer no body');
+        } finally {
+          await context.close();
         }
       });
 

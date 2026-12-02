@@ -33,6 +33,16 @@ export async function register(): Promise<void> {
     });
     const { startTeamServiceRuntime } = await import('./lib/team-service/runtime/index.ts');
     await startTeamServiceRuntime();
+    // Pay the one-time route-module load before readiness instead of on the
+    // first employee document after a service restart.
+    try {
+      await import('./app/layout.tsx');
+      await import('./app/(workspace)/layout.tsx');
+      await import('./app/(workspace)/projects/[id]/page.tsx');
+      await import('./components/workbench/ProjectDetailPage.tsx');
+    } catch {
+      // Route warming is best-effort; do not gate service readiness on it.
+    }
     return;
   }
   const { gracefulShutdown } = await import('./lib/shutdown');

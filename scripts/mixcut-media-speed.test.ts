@@ -169,6 +169,8 @@ const groupThumbnailRoute = await import('../app/api/final-edit-groups/[id]/asse
 const groupsRoute = await import('../app/api/projects/[id]/final-edit/groups/route.ts');
 const contextRoute = await import('../app/api/projects/[id]/final-edit/context/route.ts');
 const coverFrameRoute = await import('../app/api/final-edit-groups/[id]/cover-frame/route.ts');
+const packagingPreviewRoute = await import('../app/api/final-edit-groups/[id]/packaging-preview/route.ts');
+const { OUTPUT_PRESETS } = await import('../lib/final-edit/types.ts');
 
 try {
   assert.equal(toPreviewThumbnailUrl('/api/images/inputs/source.png', 1280), '/api/images/inputs/source.png?thumbnail=1280');
@@ -381,6 +383,47 @@ try {
   assert.equal(ffmpegSpawns, 2, 'prepare prewarm should extract exactly the missing thumbnail and cover preview');
   const spawnedAfterPrewarm = ffmpegSpawns;
 
+  const currentPreparedGroup = prepareWorkspace.load(preparedJob.groupId);
+  const preparedVariant = currentPreparedGroup.variants[0];
+  assert.ok(preparedVariant.layoutInputHash);
+  const presetSize = OUTPUT_PRESETS[preparedVariant.outputPreset];
+  prepareWorkspace.apply({
+    scope: 'group',
+    groupId: preparedJob.groupId,
+    expectedRevision: currentPreparedGroup.revision,
+    type: 'set_packaging_config',
+    variantId: preparedVariant.id,
+    config: {
+      ...currentPreparedGroup.packaging,
+      enabled: true,
+      template: 'overlay-poster',
+      pointCues: [],
+      pointCuesEdited: true,
+      pointCuesLayoutVersion: 2,
+      layoutRuntimeBundleVersion: 1,
+      layoutResolution: {
+        schemaVersion: 1,
+        status: 'resolved',
+        inputHash: preparedVariant.layoutInputHash,
+        runtimeBundleVersion: 2,
+        geometryManifestHash: 'a'.repeat(64),
+        outputWidth: presetSize.width,
+        outputHeight: presetSize.height,
+        elements: {},
+        validation: { frameCount: 0, digest: 'prewarm-parity' },
+      },
+    },
+  });
+  const packagingPreview = await packagingPreviewRoute.GET(
+    new Request(`http://localhost/api/final-edit-groups/${preparedJob.groupId}/packaging-preview?variantId=${encodeURIComponent(preparedVariant.id)}&template=overlay-poster&format=html&sync=1&edit=1`),
+    { params: Promise.resolve({ id: preparedJob.groupId }) },
+  );
+  const packagingPreviewBody = await packagingPreview.text();
+  assert.equal(packagingPreview.status, 200, packagingPreviewBody);
+  assert.doesNotMatch(packagingPreviewBody, /data-packaging-layout-pending/);
+  assert.equal(ffmpegSpawns, spawnedAfterPrewarm,
+    'packaging preview must reuse the prepared lightweight cover instead of extracting a second full-resolution frame');
+
   const handle = await open(videoFile);
   const handlePrototype = Object.getPrototypeOf(handle) as { readFile(this: typeof handle): Promise<Buffer> };
   await handle.close();
@@ -488,5 +531,5 @@ try {
   await stopPreviewThumbnailWarmup();
   db.close();
   closeDb();
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }
