@@ -93,7 +93,7 @@ UI 分片：`outputs/ui-phase2-final4/shard-01-core/ui-acceptance.json`、`shard
 | `?filmShotSet=` 预热 | PASS：使用目标 `shotSetId` context，写入目标缓存键，不污染 default；空闲并发 1、悬停总并发最多 2 | `team-step-prefetch.test.ts`=0 |
 | 模型/模板缓存失效 | PASS：版本变化重新读取 TTS/视觉供应商并刷新 workspace | `mixcut-context-loading.test.ts`=0、`mixcut-session-config-refresh.test.ts`=0 |
 
-静态检查：`npx tsc --noEmit`=0。
+静态检查：`npx tsc --noEmit`=0；改动文件 `npx eslint ...`=0。
 
 按 05:30 checkpoint 指令，本修订后**未重跑完整冻结基准、完整安全矩阵和 UI 分片**。上表及其上方的 `d431aa44` 240/240 样本、7/7 安全矩阵和 416/416 UI 证据仍是该构建的最终测量，不冒充本修订 HEAD 的新测量；新提交只声明上述定向回归。`workspace.listGroups` 的标准/判定项（非允许状态目标组是否完整加载）按 checkpoint 指令暂缓，未标成已修复。
 
