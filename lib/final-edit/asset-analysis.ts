@@ -1,8 +1,8 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import { FinalEditError } from './errors.ts';
 import { isExecutionControlError } from '../media-core/execution/waiting.ts';
+import { fileIdentityJson, inspectFileContent } from '../media-core/file-identity.ts';
 
 export const FINAL_EDIT_ANALYZER_VERSION = '2';
 
@@ -56,7 +56,13 @@ export async function analyzeFinalEditAsset(deps: AssetAnalysisDependencies, inp
   const { db } = deps;
   const { videoJobId, shotSetId, providerId } = input;
   input.signal?.throwIfAborted();
-  const fingerprint = crypto.createHash('sha256').update(fs.readFileSync(input.filePath)).digest('hex');
+  const stat = fs.statSync(input.filePath);
+  const inspection = inspectFileContent(input.filePath, stat.size, true);
+  const fingerprint = inspection.sha256!;
+  const sourceIdentityJson = JSON.stringify({
+    fingerprint,
+    identity: JSON.parse(fileIdentityJson(stat, inspection.witness)),
+  });
   // 媒体不可读不是 AI 分析降级：探测失败直接抛出，不调用供应商、不覆盖旧记录。
   const media = await deps.probeVideo({ filePath: input.filePath, videoJobId });
   input.signal?.throwIfAborted();
@@ -84,13 +90,13 @@ export async function analyzeFinalEditAsset(deps: AssetAnalysisDependencies, inp
     const timestamp = new Date().toISOString();
     db.prepare(`
       INSERT INTO final_edit_asset_analysis
-        (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, generatedJson, updatedAt, analyzedAt)
-      VALUES (?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?)
+        (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, generatedJson, sourceIdentityJson, updatedAt, analyzedAt)
+      VALUES (?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?)
       ON CONFLICT(videoJobId) DO UPDATE SET shotSetId=excluded.shotSetId, fileFingerprint=excluded.fileFingerprint,
         providerId=excluded.providerId, model=excluded.model, analyzerVersion=excluded.analyzerVersion, status='succeeded',
-        mediaJson=excluded.mediaJson, generatedJson=excluded.generatedJson,
+        mediaJson=excluded.mediaJson, generatedJson=excluded.generatedJson, sourceIdentityJson=excluded.sourceIdentityJson,
         errorCode=NULL, errorMessage=NULL, analyzedAt=excluded.analyzedAt, updatedAt=excluded.updatedAt
-    `).run(videoJobId, shotSetId, fingerprint, providerId, model, FINAL_EDIT_ANALYZER_VERSION, JSON.stringify(media), JSON.stringify(analysis), timestamp, timestamp);
+    `).run(videoJobId, shotSetId, fingerprint, providerId, model, FINAL_EDIT_ANALYZER_VERSION, JSON.stringify(media), JSON.stringify(analysis), sourceIdentityJson, timestamp, timestamp);
     return { fingerprint, media, analysis, status: 'succeeded' as const, cacheHit };
   } catch (error) {
     input.signal?.throwIfAborted();
@@ -98,12 +104,13 @@ export async function analyzeFinalEditAsset(deps: AssetAnalysisDependencies, inp
     if (input.mode === 'refresh') throw error;
     db.prepare(`
       INSERT INTO final_edit_asset_analysis
-        (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, generatedJson, errorCode, errorMessage, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, 'failed', ?, '{}', 'analysis_failed', ?, ?)
+        (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, generatedJson, sourceIdentityJson, errorCode, errorMessage, updatedAt)
+      VALUES (?, ?, ?, ?, ?, ?, 'failed', ?, '{}', ?, 'analysis_failed', ?, ?)
       ON CONFLICT(videoJobId) DO UPDATE SET fileFingerprint=excluded.fileFingerprint, providerId=excluded.providerId,
         model=excluded.model, analyzerVersion=excluded.analyzerVersion, status='failed', mediaJson=excluded.mediaJson,
-        generatedJson='{}', errorCode='analysis_failed', errorMessage=excluded.errorMessage, updatedAt=excluded.updatedAt
-    `).run(videoJobId, shotSetId, fingerprint, providerId, model, FINAL_EDIT_ANALYZER_VERSION, JSON.stringify(media), error instanceof Error ? error.message : String(error), new Date().toISOString());
+        generatedJson='{}', sourceIdentityJson=excluded.sourceIdentityJson, errorCode='analysis_failed',
+        errorMessage=excluded.errorMessage, updatedAt=excluded.updatedAt
+    `).run(videoJobId, shotSetId, fingerprint, providerId, model, FINAL_EDIT_ANALYZER_VERSION, JSON.stringify(media), sourceIdentityJson, error instanceof Error ? error.message : String(error), new Date().toISOString());
     const analysis: VideoAnalysisResult = { summary: '', sellingPoints: [], semanticTags: [], usableRanges: [], qualityIssues: ['analysis_failed'], coverFrameTimesUs: [] };
     return { fingerprint, media, analysis, status: 'failed' as const, cacheHit: false };
   }

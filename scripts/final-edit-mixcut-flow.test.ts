@@ -143,7 +143,11 @@ db.exec(`
   CREATE TABLE final_edit_asset_analysis (
     videoJobId TEXT PRIMARY KEY,
     generatedJson TEXT NOT NULL DEFAULT '{}',
-    manualOverrideJson TEXT NOT NULL DEFAULT '{}'
+    manualOverrideJson TEXT NOT NULL DEFAULT '{}',
+    fileFingerprint TEXT,
+    mediaJson TEXT DEFAULT '{}',
+    sourceIdentityJson TEXT,
+    status TEXT NOT NULL DEFAULT 'succeeded'
   );
 `);
 
@@ -495,7 +499,7 @@ persistedDb.exec(`
     id TEXT PRIMARY KEY, name TEXT NOT NULL, createdAt TEXT NOT NULL, productCode TEXT DEFAULT '',
     productName TEXT DEFAULT '', productCategory TEXT DEFAULT '', storeCode TEXT DEFAULT '',
     productSubmodel TEXT DEFAULT '', productionType TEXT DEFAULT '', editorName TEXT DEFAULT '',
-    namingDate TEXT DEFAULT '', currentExportIdentityId TEXT
+    namingDate TEXT DEFAULT '', currentExportIdentityId TEXT, sellingPointsJson TEXT DEFAULT '[]'
   );
   CREATE TABLE shot_sets (
     id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT NOT NULL

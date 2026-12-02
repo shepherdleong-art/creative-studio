@@ -14,9 +14,10 @@ import {
   TEAM_PRIVATE_REVALIDATE,
 } from './conditional-cache.ts';
 
-const SIZES = [240, 480] as const;
-type ThumbnailSize = typeof SIZES[number];
+export const SIZES = [240, 480, 1280] as const;
+export type ThumbnailSize = typeof SIZES[number];
 const CACHE_DIRECTORY = '.preview-thumbnails';
+const CACHE_SUBDIRECTORIES = [...SIZES.map(String), 'video-frames'] as const;
 const FINGERPRINT = /^[a-f0-9]{64}$/;
 const DEFAULT_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 
@@ -59,19 +60,30 @@ async function renderPreview(bytes: Buffer, size: ThumbnailSize): Promise<Buffer
   const { default: sharp } = await import('sharp');
   return sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
     fit: 'inside', withoutEnlargement: true,
-  }).webp({ quality: 76 }).toBuffer();
+  }).webp({ quality: size === 1280 ? 82 : 76 }).toBuffer();
 }
 
 function cacheFile(storageRoot: string, fingerprint: string, size: ThumbnailSize): string {
   return assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, String(size), fingerprint + '.webp'));
 }
 
-async function readCached(file: string): Promise<Buffer | null> {
+export function previewThumbnailCachePath(storageRoot: string, relativePath: string): string {
+  return assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, relativePath));
+}
+
+export async function readPreviewThumbnailCache(
+  file: string,
+  options: { preserveMtime?: boolean } = {},
+): Promise<Buffer | null> {
   try {
     const [bytes, digest] = await Promise.all([readFile(file), readFile(file + '.sha256', 'utf8')]);
     if (sha256(bytes) !== digest) return null;
     const access = new Date();
-    await utimes(file, access, access).catch(() => undefined);
+    if (options.preserveMtime) {
+      await writeFile(file + '.access', access.toISOString(), { mode: 0o600 }).catch(() => undefined);
+    } else {
+      await utimes(file, access, access).catch(() => undefined);
+    }
     return bytes;
   } catch {
     return null;
@@ -85,8 +97,8 @@ function maxCacheBytes(): number {
 
 async function pruneDiskCache(storageRoot: string, budget: number): Promise<number> {
   const entries: { file: string; size: number; lastAccess: number }[] = [];
-  for (const size of SIZES) {
-    const dir = assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, String(size)));
+  for (const directory of CACHE_SUBDIRECTORIES) {
+    const dir = assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, directory));
     const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return [];
       throw error;
@@ -95,12 +107,12 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
     for (const name of present) {
       // Only the serving process publishes previews. Keep its in-flight files while
       // reclaiming private staging files left by an interrupted publication.
-      const temp = /^([a-f0-9]{64}\.webp\.[a-f0-9-]{36}\.tmp)(?:\.sha256)?$/.exec(name);
+      const temp = /^([a-f0-9]{64}(?:-[a-z0-9._-]+)?\.webp\.[a-f0-9-]{36}\.tmp(?:\.jpg)?)(?:\.sha256)?$/i.exec(name);
       if (temp && !writing.has(path.join(dir, temp[1]))) {
         await rm(path.join(dir, name), { force: true });
         continue;
       }
-      if (name.endsWith('.webp.sha256') && FINGERPRINT.test(name.slice(0, -12))) {
+      if (name.endsWith('.webp.sha256') && /^(?:[a-f0-9]{64}(?:-[a-z0-9._-]+)?)$/i.test(name.slice(0, -12))) {
         const previewName = name.slice(0, -7);
         if (present.has(previewName)) continue;
         const preview = path.join(dir, previewName);
@@ -110,10 +122,19 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
         await yieldToRequests();
         continue;
       }
-      if (!name.endsWith('.webp') || !FINGERPRINT.test(name.slice(0, -5))) continue;
+      if (name.endsWith('.webp.access')) {
+        const previewName = name.slice(0, -7);
+        if (present.has(previewName)) continue;
+        await rm(path.join(dir, name), { force: true });
+        continue;
+      }
+      if (!name.endsWith('.webp') || !/^(?:[a-f0-9]{64}(?:-[a-z0-9._-]+)?)\.webp$/i.test(name)) continue;
       const file = path.join(dir, name);
       const info = await stat(file).catch(() => null);
-      if (info?.isFile()) entries.push({ file, size: info.size + 64, lastAccess: info.mtimeMs });
+      if (info?.isFile()) {
+        const access = await stat(file + '.access').catch(() => null);
+        entries.push({ file, size: info.size + 64, lastAccess: access?.mtimeMs ?? info.mtimeMs });
+      }
     }
   }
   let bytes = entries.reduce((total, entry) => total + entry.size, 0);
@@ -121,14 +142,18 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
   const target = Math.floor(budget * 0.9);
   entries.sort((a, b) => a.lastAccess - b.lastAccess);
   for (const entry of entries) {
-    await Promise.all([rm(entry.file, { force: true }), rm(entry.file + '.sha256', { force: true })]);
+    await Promise.all([
+      rm(entry.file, { force: true }),
+      rm(entry.file + '.sha256', { force: true }),
+      rm(entry.file + '.access', { force: true }),
+    ]);
     bytes -= entry.size;
     if (bytes <= target) break;
   }
   return bytes;
 }
 
-function scheduleCachePrune(storageRoot: string, addedBytes = 0): void {
+export function schedulePreviewThumbnailCachePrune(storageRoot: string, addedBytes = 0): void {
   if (state.stopping) return;
   const limit = maxCacheBytes();
   let usage = state.usage.get(storageRoot);
@@ -156,33 +181,28 @@ function assertOriginal(source: ThumbnailSource, originalIdentity: string): void
   if (!current?.isFile() || statIdentity(current) !== originalIdentity) throw missing();
 }
 
-async function writeCached(
-  file: string,
-  bytes: Buffer,
-  source: ThumbnailSource,
-  originalIdentity: string,
-  mayPublish: () => boolean,
-): Promise<void> {
+export async function writePreviewThumbnailCache(input: {
+  file: string;
+  bytes: Buffer;
+  storageRoot: string;
+  mayPublish?(): boolean;
+  beforePublish?(): void | Promise<void>;
+  afterPublish?(): void | Promise<void>;
+}): Promise<void> {
+  const { file, bytes } = input;
   const temporary = file + '.' + randomUUID() + '.tmp';
   writing.add(temporary);
   try {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
     await writeFile(temporary + '.sha256', sha256(bytes), { flag: 'wx', mode: 0o600 });
-    assertOriginal(source, originalIdentity);
-    if (!mayPublish()) return;
+    await input.beforePublish?.();
+    if (input.mayPublish && !input.mayPublish()) return;
     fs.renameSync(temporary + '.sha256', file + '.sha256');
     fs.renameSync(temporary, file);
-    // The independent maintenance process removes the original before the previews.
-    // Recheck after renaming too, in case unlink landed between the first check and rename.
-    try {
-      assertOriginal(source, originalIdentity);
-    } catch (error) {
-      fs.rmSync(file, { force: true });
-      fs.rmSync(file + '.sha256', { force: true });
-      throw error;
-    }
-    scheduleCachePrune(source.storageRoot, bytes.length + 64);
+    fs.rmSync(file + '.access', { force: true });
+    await input.afterPublish?.();
+    schedulePreviewThumbnailCachePrune(input.storageRoot, bytes.length + 64);
   } finally {
     try {
       await Promise.all([rm(temporary, { force: true }), rm(temporary + '.sha256', { force: true })]);
@@ -222,17 +242,32 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Prom
     if (!originalStat.isFile()) throw missing();
     const originalIdentity = statIdentity(originalStat);
     const verifiedBytes = await verifySource(handle, source, originalStat, originalIdentity);
-    scheduleCachePrune(source.storageRoot);
+    schedulePreviewThumbnailCachePrune(source.storageRoot);
     const file = cacheFile(source.storageRoot, source.fingerprint, size);
     let entry = state.inflight.get(file);
     if (!entry) {
       const preview = (async () => {
-        const cached = await readCached(file);
+        const cached = await readPreviewThumbnailCache(file);
         if (cached) return cached;
         const original = verifiedBytes ?? await handle.readFile();
         if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
         const result = await renderPreview(original, size);
-        await writeCached(file, result, source, originalIdentity, () => !entry?.invalidated).catch(() => {
+        await writePreviewThumbnailCache({
+          file,
+          bytes: result,
+          storageRoot: source.storageRoot,
+          mayPublish: () => !entry?.invalidated,
+          beforePublish: () => assertOriginal(source, originalIdentity),
+          afterPublish: () => {
+            try {
+              assertOriginal(source, originalIdentity);
+            } catch (error) {
+              fs.rmSync(file, { force: true });
+              fs.rmSync(file + '.sha256', { force: true });
+              throw error;
+            }
+          },
+        }).catch(() => {
           // Cache write failures are recoverable, provided the authorized source still exists.
           assertOriginal(source, originalIdentity);
         });
@@ -347,5 +382,21 @@ export function removePreviewThumbnails(storageRoot: string, fingerprint: string
     if (inflight) inflight.invalidated = true;
     fs.rmSync(file, { force: true });
     fs.rmSync(file + '.sha256', { force: true });
+    fs.rmSync(file + '.access', { force: true });
+  }
+  const videoFrameDirectory = previewThumbnailCachePath(storageRoot, 'video-frames');
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(videoFrameDirectory);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(`${fingerprint}-`)) continue;
+    const file = path.join(videoFrameDirectory, name);
+    const inflight = state.inflight.get(file);
+    if (inflight) inflight.invalidated = true;
+    fs.rmSync(file, { force: true });
+    fs.rmSync(file + '.access', { force: true });
   }
 }

@@ -193,6 +193,7 @@ const workspace = createFinalEditWorkspace({
     warmedPreviewPaths.push(relativePath);
     return { relativePath };
   },
+  prewarmPreviewMedia: async () => { throw new Error('模拟预览预热失败'); },
   estimateAnalysisCost: ({ requestCount }) => requestCount * 0.1,
   fitNarrationDuration: async ({ script }) => {
     return {
@@ -251,6 +252,8 @@ assert.equal(analysisPeak, 2, '两个选中素材必须实际并行分析');
 assert.equal(lastSynthesisProjectId, 'p1', '成片 TTS usage 必须沿 seam 传递 projectId');
 assert.equal((db.prepare(`SELECT estimatedCost FROM final_edit_jobs WHERE id=?`).get(job.id) as { estimatedCost: number }).estimatedCost, 0.2);
 assert.equal(semanticScoreCalls, 1, '一次 prepare 只能生成一次句段 × 场景语义矩阵');
+assert.ok(semanticLogs.some((entry) => entry.level === 'warn' && entry.message.includes('预览素材预热失败')),
+  '预览预热失败只能告警，不能改变 prepare 成功结果');
 
 const group = workspace.load(job.groupId);
 assert.equal(group.coverTitle.enabled, false, '新混剪组默认关闭旧封面标题，避免与包装标题叠加');

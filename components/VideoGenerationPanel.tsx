@@ -14,6 +14,7 @@ import { Icon } from '@/components/ui/Icon';
 import type { ToastNotify } from '@/components/ui/Toast';
 import type { WorkbenchTabId } from '@/lib/project-progress';
 import { FREE_SHOT_SET_NAME } from '@/lib/shot-set-domain';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 import { resolveVideoGenerationSelection, type VideoGenerationProvider } from '@/lib/video-generation-options';
 import { normalizeVideoDraftDuration } from '@/lib/video-duration';
 import { describeDurationIntersection, intersectDurations } from '@/lib/video-duration-intersection';
@@ -1697,7 +1698,8 @@ export default function VideoGenerationPanel({
                           {row.tailImageUrl ? (
                             <HoverZoomImage
                               active={active}
-                              src={row.tailImageUrl}
+                              src={toPreviewThumbnailUrl(row.tailImageUrl, 480)}
+                              zoomSrc={row.tailImageUrl}
                               alt="尾帧预览"
                               className="video-frame-image"
                               zoomMaxWidth={520}
@@ -2034,7 +2036,8 @@ export default function VideoGenerationPanel({
                           <div className="video-bulk-shot-image">
                             {tailPreviewRow.tailImageUrl ? (
                               <HoverZoomImage
-                                src={tailPreviewRow.tailImageUrl}
+                                src={toPreviewThumbnailUrl(tailPreviewRow.tailImageUrl, 480)}
+                                zoomSrc={tailPreviewRow.tailImageUrl}
                                 alt={`分镜 ${shot.indexNum} 尾帧`}
                                 className="video-bulk-shot-thumb"
                                 zoomMaxWidth={520}

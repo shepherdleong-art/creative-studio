@@ -463,7 +463,13 @@ export default function SceneStep({
               <figure className={s.figure}>
                 <div className={s.frameBox}>
                   {selectedSeed?.imageUrl
-                    ? <ImagePreview active={active} src={selectedSeed.imageUrl} alt="原始场景图" />
+                    ? <ImagePreview
+                        active={active}
+                        src={toPreviewThumbnailUrl(selectedSeed.imageUrl, 1280)}
+                        previewSrc={toPreviewThumbnailUrl(selectedSeed.imageUrl, 480)}
+                        zoomSrc={selectedSeed.imageUrl}
+                        alt="原始场景图"
+                      />
                     : <span className={s.placeholder}><Icon name="image" size={22} /><span>原图不可用</span></span>}
                 </div>
                 <figcaption className={s.caption}>
@@ -475,7 +481,13 @@ export default function SceneStep({
                 <div className={s.frameBox}>
                   {selectedJob ? (
                     selectedResultUrl
-                      ? <ImagePreview active={active} src={selectedResultUrl} alt="候选结果" />
+                      ? <ImagePreview
+                          active={active}
+                          src={toPreviewThumbnailUrl(selectedResultUrl, 1280)}
+                          previewSrc={toPreviewThumbnailUrl(selectedResultUrl, 480)}
+                          zoomSrc={selectedResultUrl}
+                          alt="候选结果"
+                        />
                       : <span className={`${s.placeholder} ${selectedKind === 'failed' ? s.placeholderFail : ''}`}>
                           {selectedKind === 'failed'
                             ? <><b>这张没生成出来</b><span>{selectedJob.errorMessage || '可以重新生成'}</span>

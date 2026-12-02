@@ -109,6 +109,8 @@ try {
   fs.writeFileSync(configPath, '{"version":"config-1","fixtureSecret":"not-logged"}');
   const previewPath = '.preview-thumbnails/480/' + fileA.sha256 + '.webp';
   media(previewPath, 'cache-only media preview');
+  const videoFramePreviewPath = `.preview-thumbnails/video-frames/${fileA.sha256}-4-480.webp`;
+  media(videoFramePreviewPath, 'cache-only video frame preview');
   let copied = 0;
   const result = await createTeamBackup({
     db, principal: admin, dataRoot, storageRoot, backupRoot, deploymentId: 'deployment-b01', type: 'manual',
@@ -144,6 +146,7 @@ try {
   assert.equal(fs.readFileSync(path.join(result.directory, 'config', 'deployment.json'), 'utf8').includes('config-1'), true);
   assert.equal(fs.existsSync(path.join(result.directory, 'files', 'media', 'after.bin')), false);
   assert.equal(fs.existsSync(path.join(result.directory, 'files', previewPath)), false);
+  assert.equal(fs.existsSync(path.join(result.directory, 'files', videoFramePreviewPath)), false);
   assert.equal(result.manifest.files.some((entry) => entry.relativePath.startsWith('.preview-thumbnails/')), false);
   assert.equal(fs.readFileSync(path.join(result.directory, 'files', 'media', 'a.bin'), 'utf8'), 'immutable-A');
   assert.equal(JSON.stringify(result.manifest).includes('not-logged'), false);

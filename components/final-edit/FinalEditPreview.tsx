@@ -11,6 +11,13 @@ import styles from './FinalEditEditor.module.css';
 import { useBrowserPreviewRecovery } from '@/components/media/use-browser-preview-recovery';
 import { ensureServerFontLoaded } from '@/components/system-fonts';
 
+function coverPreviewUrl(url: string | null): string | null {
+  if (!url || !url.includes('/cover-frame?')) return url;
+  const parsed = new URL(url, 'http://localhost');
+  parsed.searchParams.set('preview', '1');
+  return parsed.pathname + parsed.search + parsed.hash;
+}
+
 const FPS = 24;
 const INTRO_SEC = 20 / FPS;
 
@@ -238,13 +245,14 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
     const context = canvas.getContext('2d');
     if (!context) return;
     context.clearRect(0, 0, canvas.width, canvas.height);
-    if (!variant.cover.sourceUrl) return;
+    const sourceUrl = coverPreviewUrl(variant.cover.sourceUrl);
+    if (!sourceUrl) return;
     let cancelled = false;
     const image = new Image();
     image.onload = () => {
       if (!cancelled) drawFramedImage(context, image, variant.cover.framing);
     };
-    image.src = variant.cover.sourceUrl;
+    image.src = sourceUrl;
     return () => { cancelled = true; };
   }, [previewSize.height, previewSize.width, variant.cover.framing, variant.cover.sourceUrl]);
 
