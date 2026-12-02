@@ -205,7 +205,7 @@ try {
   for (const iteration of ['first frame', 'cached frame']) {
     const thumbnail = await thumbnailRoute.GET(get(thumbnailUrl, userA.cookie), thumbnailParams());
     assert.equal(thumbnail.status, 200, `${iteration}: ${thumbnail.status === 200 ? '' : await thumbnail.text()}`);
-    assert.equal(thumbnail.headers.get('Content-Type'), 'image/jpeg');
+    assert.equal(thumbnail.headers.get('Content-Type'), 'image/webp');
     assert.ok((await thumbnail.arrayBuffer()).byteLength > 100);
   }
   const thumbnailFile = db.prepare('SELECT id, relativePath FROM team_files WHERE derivedFromFileId = ?').get(videoFile.id) as { id: string; relativePath: string };
@@ -216,7 +216,7 @@ try {
   try {
     const cached = await thumbnailRoute.GET(get(thumbnailUrl, userA.cookie), thumbnailParams());
     assert.equal(cached.status, 200, `cached frame during backup: ${cached.status === 200 ? '' : await cached.text()}`);
-    assert.equal(cached.headers.get('Content-Type'), 'image/jpeg');
+    assert.equal(cached.headers.get('Content-Type'), 'image/webp');
     assert.deepEqual(Buffer.from(await cached.arrayBuffer()), thumbnailBytes);
     assert.equal(db.prepare('SELECT verifiedIdentityJson FROM team_files WHERE id = ?').pluck().get(thumbnailFile.id), null);
     assert.equal((await thumbnailRoute.GET(get(thumbnailUrl, userB.cookie), thumbnailParams())).status, 404);

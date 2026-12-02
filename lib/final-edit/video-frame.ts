@@ -201,18 +201,21 @@ export async function materializePreviewVideoFrame(input: {
   const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
   const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
   const sourceIdentity = statIdentity(fs.statSync(sourceAbsolutePath));
+  const sourceGrant = authorizeManagedFileRead(sourceAbsolutePath);
+  const sourceScope = sourceGrant
+    ? crypto.createHash('sha256').update(sourceGrant.fileId).digest('hex').slice(0, 12)
+    : 'unmanaged';
   const frameBucket = Math.max(0, Math.floor(input.frameUs * 24 / 1_000_000));
   const tag = input.cacheTag && /^[a-z0-9-]{1,64}$/i.test(input.cacheTag) ? `-${input.cacheTag}` : '';
-  const cacheFileName = `${input.sourceFingerprint}-${frameBucket}-${input.maxEdge}${tag}.webp`;
+  const cacheFileName = `${input.sourceFingerprint.slice(0, 40)}-${sourceScope}-${frameBucket}-${input.maxEdge}${tag}.webp`;
   const relativePath = path.join('.preview-thumbnails', 'video-frames', cacheFileName);
   const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-frames', cacheFileName));
   const register = () => {
-    const originalFileId = authorizeManagedFileRead(sourceAbsolutePath)?.fileId ?? null;
-    if (originalFileId) {
+    if (sourceGrant) {
       registerManagedFile({
         absolutePath,
         mimeType: 'image/webp',
-        derivedFromFileId: originalFileId,
+        derivedFromFileId: sourceGrant.fileId,
       });
     }
   };

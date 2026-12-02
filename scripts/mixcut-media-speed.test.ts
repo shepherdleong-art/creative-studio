@@ -419,7 +419,8 @@ try {
   assert.equal((await sharp(Buffer.from(await repairedThumbnail.arrayBuffer())).metadata()).format, 'webp');
 
   removePreviewThumbnails(storageRoot, videoFingerprint);
-  assert.equal(fs.readdirSync(videoFrameDir).filter((name) => name.startsWith(`${videoFingerprint}-`)).length, 0);
+  assert.equal(fs.existsSync(videoFrameDir)
+    ? fs.readdirSync(videoFrameDir).filter((name) => name.endsWith('.webp')).length : 0, 0);
 
   const imageHash = digest(fs.readFileSync(imagePath));
   const teamImageContext = {

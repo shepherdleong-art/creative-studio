@@ -175,6 +175,36 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
     const groupPath = `/api/final-edit-groups/${encodeURIComponent(mixcut.groupId)}`;
 
     try {
+      await t.test('leaving script while its workspace is in flight does not emit AbortError', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const errors = trackPageErrors(page);
+          const workspaceSeen = Promise.withResolvers();
+          await page.route('**/api/projects/*/script-studio/workspace', async (route) => {
+            const response = await route.fetch();
+            const body = await response.body();
+            workspaceSeen.resolve();
+            await sleep(500);
+            await route.fulfill({ response, body }).catch(() => undefined);
+          });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          await page.getByRole('tab', { name: '脚本', exact: true }).click();
+          await Promise.race([
+            workspaceSeen.promise,
+            sleep(5_000, null, { ref: false }).then(() => {
+              throw new Error('script workspace request was not observed');
+            }),
+          ]);
+          await page.getByRole('tab', { name: '视频', exact: true }).click();
+          await page.getByTestId('video-result-card').first().waitFor({ timeout });
+          await sleep(300);
+          assert.deepEqual(errors, []);
+        } finally {
+          await context.close();
+        }
+      });
+
       await t.test('PreviewStep stays mounted and goes fully quiet while hidden', async () => {
         const context = await contextFor(browser, service.origin, employeeSession);
         try {
@@ -184,6 +214,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           let groupReads = 0;
           const groupReadUrls = [];
           let coverReads = 0;
+          let packagingMetadataReads = 0;
           let writes = 0;
           page.on('request', (request) => {
             const url = new URL(request.url());
@@ -193,6 +224,8 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             }
             if (request.method() === 'GET' && url.pathname.endsWith('/cover-frame')
               && url.searchParams.get('preview') === '1') coverReads += 1;
+            if (request.method() === 'GET' && url.pathname.endsWith('/packaging-preview')
+              && url.searchParams.get('metadata') === '1') packagingMetadataReads += 1;
             if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method()) && url.pathname.startsWith('/api/final-edit')) {
               writes += 1;
             }
@@ -234,6 +267,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           await page.getByRole('button', { name: '播放成片' }).click();
           await page.getByRole('button', { name: '暂停' }).waitFor({ timeout });
           await sleep(1_050);
+          const metadataReadsWhenReady = packagingMetadataReads;
           await nav.getByRole('button', { name: /导入素材/ }).click();
           await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'false');
           const hiddenReads = groupReads;
@@ -283,6 +317,8 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           assert.equal(await iframe.getAttribute('data-keepalive-marker'), 'packaging',
             'returning to preview must reuse the same packaging iframe');
           assert.equal(coverReads, coverReadsWhenReady, 'returning to preview must not reload cover media');
+          assert.equal(packagingMetadataReads, metadataReadsWhenReady,
+            'returning to preview must reuse loaded packaging metadata');
 
           await page.setViewportSize({ width: 1024, height: 720 });
           await expect(preview).toBeVisible();

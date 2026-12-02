@@ -100,6 +100,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
   const [packagingPreviewError, setPackagingPreviewError] = useState('');
   const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
+  const packagingMetadataLoadedKey = useRef('');
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
   const closeDiagnostics = useCallback(() => {
@@ -1252,6 +1253,10 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   // 包装设置和卖点补提取与画面加载并行。
   useEffect(() => {
     if (!active || !packagingEnabled || !previewVariantId) return;
+    const metadataKey = JSON.stringify([
+      group.id, group.revision, previewVariantId, packagingTemplate, packagingPreviewRefreshId,
+    ]);
+    if (packagingMetadataLoadedKey.current === metadataKey) return;
     const controller = new AbortController();
     void (async () => {
       try {
@@ -1260,6 +1265,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
           await fetch(`/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?${query}`, { signal: controller.signal }),
         );
         if (!controller.signal.aborted) {
+          packagingMetadataLoadedKey.current = metadataKey;
           setPackagingPreview(next);
           setPackagingPreviewError('');
           // 预览端点会按需补提取卖点并静默落库（派生缓存不 bump revision，组视图感知不到）：
@@ -1283,7 +1289,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
       }
     })();
     return () => controller.abort();
-  }, [active, packagingEnabled, packagingTemplate, group.id, previewVariantId, packagingPreviewRefreshId]);
+  }, [active, packagingEnabled, packagingTemplate, group.id, group.revision, previewVariantId, packagingPreviewRefreshId]);
 
   // 播放头转发（暂停态 rAF 节流 seek；播放态仅更新漂移基准）——沿用既有 playheadSec state，不新增订阅
   useEffect(() => {

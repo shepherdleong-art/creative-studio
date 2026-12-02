@@ -750,7 +750,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     const { signal } = controller;
     void loadWorkspace(signal).then(() => {
       if (!signal.aborted) loadedProjectRef.current = projectId;
-    });
+    }).catch(() => undefined);
     return () => controller.abort();
   }, [active, loadWorkspace, projectId]);
 
