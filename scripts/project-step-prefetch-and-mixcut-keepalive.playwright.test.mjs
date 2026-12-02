@@ -236,8 +236,26 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           assert.equal(coverReads, coverReadsWhenReady, 'hidden/reopened preview must not reload the cover image');
           assert.equal(await iframe.count(), 1, 'packaging iframe must remain mounted');
 
+          await page.evaluate(() => {
+            const root = document.querySelector('[data-mixcut-preview-keepalive]');
+            window.__previewReenterMs = null;
+            window.addEventListener('click', (event) => {
+              const button = event.target instanceof Element ? event.target.closest('button') : null;
+              if (!button || !button.textContent?.includes('预览调整') || !root) return;
+              const started = performance.now();
+              const observer = new MutationObserver(() => {
+                if (root.getAttribute('data-mixcut-preview-active') !== 'true') return;
+                window.__previewReenterMs = performance.now() - started;
+                observer.disconnect();
+              });
+              observer.observe(root, { attributes: true, attributeFilter: ['data-mixcut-preview-active'] });
+            }, { capture: true, once: true });
+          });
           await nav.getByRole('button', { name: /预览调整/ }).click();
           await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'true');
+          const reenterMs = await page.waitForFunction(() => window.__previewReenterMs !== null)
+            .then((handle) => handle.jsonValue());
+          assert.ok(reenterMs <= 50, `returning to preview must render in <=50ms (actual ${reenterMs}ms)`);
           assert.equal(await cover.getAttribute('data-keepalive-marker'), 'cover',
             'returning to preview must reuse the same cover canvas');
           assert.equal(await iframe.getAttribute('data-keepalive-marker'), 'packaging',
