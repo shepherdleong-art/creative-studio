@@ -457,8 +457,12 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
     ],
   }),
   base('mixcut-single', '项目工作台 · 第 5 步 智能混剪（单条精准混剪）', 'ui-09', {
-    href: ({ project }) => `/projects/${project.id}?tab=final-edit`,
+    href: ({ singleMixcut }) => `/projects/${singleMixcut.projectId}?tab=final-edit`,
+    skipUnless: 'singleMixcutPreview',
     ready: async (page) => {
+      await page.getByRole('heading', { name: '确认本次混剪要用的素材' }).waitFor({ timeout: 60_000 });
+      await page.getByLabel('选择分镜组').selectOption('mixcut-real-shot-set-a');
+      await page.locator('[data-mixcut-shot-set-id="mixcut-real-shot-set-a"]').waitFor({ timeout: 60_000 });
       await page.getByText('当前素材组').first().waitFor({ timeout: 60_000 });
       // 09 号票：混剪页必须占满侧栏右侧的内容区，不被侧栏盖住、不横向滚动。
       // 这是「团队版宽度」的硬事实，只量几何不放宽尺寸阈值（阈值仍在 checks 里）。
@@ -487,6 +491,14 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
         throw new Error(`混剪外壳必须占满内容区：外壳宽 ${Math.round(shell.width)}px，内容区宽 ${Math.round(shell.contentWidth ?? -1)}px`);
       }
     },
+    actions: [async (page) => {
+      await page.getByRole('navigation', { name: '智能混剪步骤' })
+        .getByRole('button', { name: /预览调整/ }).click({ timeout: 60_000 });
+      await page.locator('[data-mixcut-preview-keepalive][data-mixcut-preview-active="true"]')
+        .waitFor({ timeout: 60_000 });
+      await page.locator('[data-mixcut-preview-keepalive] [data-output-preset]').first()
+        .waitFor({ state: 'visible', timeout: 60_000 });
+    }],
   }),
   base('mixcut-batch', '项目工作台 · 第 5 步 批量生产', 'ui-10', {
     href: ({ project }) => `/projects/${project.id}?tab=final-edit`,

@@ -45,7 +45,7 @@ function seekMedia(element: HTMLMediaElement | null, timeSec: number) {
   }
 }
 
-export function FinalEditPreview({ group, variant, assets, selectedAsset, playheadSec, seekRequestId, stopRequestId, active = true, textTarget, overlay, narrationGainDb: narrationGainDbOverride, bgmGainDb: bgmGainDbOverride, onPlaybackStart, onPlayheadChange, onPlayingChange, onTextPositionChange }: {
+export function FinalEditPreview({ group, variant, assets, selectedAsset, playheadSec, seekRequestId, stopRequestId, active = true, textTarget, overlay, overlayReady = true, trimPreviewActive = false, narrationGainDb: narrationGainDbOverride, bgmGainDb: bgmGainDbOverride, onPlaybackStart, onPlayheadChange, onPlayingChange, onTextPositionChange }: {
   group: FinalEditGroupView;
   variant: FinalEditVariantView;
   assets: FinalEditAssetView[];
@@ -59,6 +59,9 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   bgmGainDb?: number;
   /** 叠加层（如包装透明 iframe）：渲染在字幕画布之后、安全区/角标之前（后两者 z-index 更高保持在上层）；调用方保证 absolute inset:0。 */
   overlay?: ReactNode;
+  /** 包装 iframe 已完成 load；封面底图先就绪时也要等它再抬升视频预热。 */
+  overlayReady?: boolean;
+  trimPreviewActive?: boolean;
   onPlaybackStart?: () => void;
   onPlayheadChange: (timeSec: number) => void;
   /** 播放状态变化上报（开始/暂停/停止/播完自然结束均覆盖）。 */
@@ -69,6 +72,9 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   const fullscreenDialogRef = useRef<HTMLDialogElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState('');
+  const [coverImageReady, setCoverImageReady] = useState(false);
+  const preloadResetKey = `${group.id}:${variant.id}`;
+  const [preloadFallback, setPreloadFallback] = useState<{ key: string; ready: boolean }>({ key: '', ready: false });
   useEffect(() => {
     const update = () => setFullscreen(document.fullscreenElement === previewRootRef.current || Boolean(fullscreenDialogRef.current?.open));
     document.addEventListener('fullscreenchange', update);
@@ -143,6 +149,10 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   const previewSize = OUTPUT_PRESETS[variant.outputPreset];
   const narrationGainDb = narrationGainDbOverride ?? group.script.narrationConfig.gainDb;
   const bgmGainDb = bgmGainDbOverride ?? variant.bgm.gainDb;
+  const forceAutoPreload = active && (playing || playheadSec >= INTRO_SEC || trimPreviewActive);
+  const metadataPreloadReady = (preloadFallback.key === preloadResetKey && preloadFallback.ready)
+    || (coverImageReady && overlayReady);
+  const videoPreload = !active ? 'none' : forceAutoPreload ? 'auto' : metadataPreloadReady ? 'metadata' : 'none';
 
   const setAudioLevels = useCallback((timeSec: number) => {
     const graph = audioGraphRef.current;
@@ -246,15 +256,24 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
     if (!context) return;
     context.clearRect(0, 0, canvas.width, canvas.height);
     const sourceUrl = coverPreviewUrl(variant.cover.sourceUrl);
+    setCoverImageReady(false);
     if (!sourceUrl) return;
     let cancelled = false;
     const image = new Image();
     image.onload = () => {
-      if (!cancelled) drawFramedImage(context, image, variant.cover.framing);
+      if (!cancelled) {
+        setCoverImageReady(true);
+        drawFramedImage(context, image, variant.cover.framing);
+      }
     };
     image.src = sourceUrl;
     return () => { cancelled = true; };
   }, [previewSize.height, previewSize.width, variant.cover.framing, variant.cover.sourceUrl]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPreloadFallback({ key: preloadResetKey, ready: true }), 400);
+    return () => window.clearTimeout(timer);
+  }, [preloadResetKey]);
 
   // 常驻 seeked 监听:seek 在途期间被跳过的最新目标,在 seeked 后补一次赋值,实现「最新目标获胜」。
   useEffect(() => {
@@ -580,8 +599,8 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
         <div className={`${styles.previewStage} ${previewClass}`} data-output-preset={variant.outputPreset}>
           {showSelectedMaterial && selectedAsset && <img className={`${styles.previewMedia} ${variant.outputPreset === '16x9' ? styles.previewContain : ''}`} src={selectedAsset.thumbnailUrl} alt="当前素材预览" />}
           <canvas ref={coverImageCanvasRef} width={previewSize.width} height={previewSize.height} className={`${styles.previewMedia} ${showSelectedMaterial || playheadSec >= INTRO_SEC || !variant.cover.sourceUrl ? styles.previewInactive : ''}`} aria-label="封面预览" />
-          <video ref={videoARef} src={videoAAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload="auto" aria-hidden="true" />
-          <video ref={videoBRef} src={videoBAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload="auto" aria-hidden="true" />
+          <video ref={videoARef} src={videoAAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload={videoPreload} data-preload-stage={videoPreload} aria-hidden="true" />
+          <video ref={videoBRef} src={videoBAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload={videoPreload} data-preload-stage={videoPreload} aria-hidden="true" />
           <canvas ref={foregroundCanvasRef} width={previewSize.width} height={previewSize.height} className={`${styles.previewMedia} ${showSelectedMaterial || playheadSec < INTRO_SEC || !activeAsset ? styles.previewInactive : ''}`} />
           {!showSelectedMaterial && playheadSec >= INTRO_SEC && !activeAsset && <div className={styles.previewGap} style={{ background: 'black' }} aria-label="视频空位" />}
           <canvas ref={canvasRef} className={`${styles.previewCanvas} ${canDragText ? styles.draggableOverlay : ''}`} onPointerDown={beginTextDrag} />

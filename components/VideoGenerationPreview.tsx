@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
 interface VideoJob {
   id: string;
@@ -42,9 +43,11 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
   const pausedPlaySignal = useRef<number | undefined>(undefined);
 
   const [isPlaying, setIsPlaying] = useState(false);
+  const [armedSelection, setArmedSelection] = useState<{ currentJobId: string | null; videoUrl: string | null } | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
+  const playbackArmed = armedSelection?.currentJobId === currentJobId && armedSelection?.videoUrl === videoUrl;
 
   const succeededJobs = videoJobs.filter((j) => j.status === 'succeeded' && j.filename && !j.rejectedAt);
   const currentIndex = currentJobId ? succeededJobs.findIndex((j) => j.id === currentJobId) : -1;
@@ -95,10 +98,14 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
     return () => video?.pause();
   }, [active, videoUrl]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = lastPlayRequest.current;
     lastPlayRequest.current = { videoUrl, currentJobId, playSignal };
     if (!active) {
+      pausedPlaySignal.current = playSignal;
+      return;
+    }
+    if (playSignal <= 0) {
       pausedPlaySignal.current = playSignal;
       return;
     }
@@ -106,6 +113,7 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
     pausedPlaySignal.current = undefined;
     if (previous?.videoUrl === videoUrl && previous.currentJobId === currentJobId && previous.playSignal === playSignal) return;
     const video = videoRef.current;
+    setArmedSelection({ currentJobId, videoUrl });
     video.currentTime = 0;
     setCurrentTime(0);
     setIsMuted(false);
@@ -129,18 +137,20 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
     if (!active || !video) return;
     if (video.paused) {
       pausedPlaySignal.current = undefined;
+      setArmedSelection({ currentJobId, videoUrl });
       video.play().catch(() => {});
     }
     else video.pause();
-  }, [active]);
+  }, [active, currentJobId, videoUrl]);
 
   const handleSeek = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const video = videoRef.current;
     if (!video) return;
+    setArmedSelection({ currentJobId, videoUrl });
     const t = Number(e.target.value);
     video.currentTime = t;
     setCurrentTime(t);
-  }, []);
+  }, [currentJobId, videoUrl]);
 
   const handleMuteToggle = useCallback(() => {
     const video = videoRef.current;
@@ -185,7 +195,9 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
               key={videoUrl}
               ref={videoRef}
               src={videoUrl}
-              poster={posterUrl || undefined}
+              poster={posterUrl ? toPreviewThumbnailUrl(posterUrl, 480) : undefined}
+              preload={playbackArmed ? 'auto' : 'none'}
+              data-video-preload={playbackArmed ? 'auto' : 'none'}
               playsInline
               className="video-player"
               onLoadStart={() => {
@@ -208,6 +220,11 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
               <Icon name="video" size={40} />
               <span>{placeholderText}</span>
             </div>
+          )}
+          {videoUrl && !playbackArmed && (
+            <button type="button" className="stage-play-overlay" aria-label="播放视频" onClick={handlePlayPause}>
+              <Icon name="play" size={36} />
+            </button>
           )}
         </div>
 

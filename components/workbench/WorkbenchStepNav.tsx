@@ -35,16 +35,19 @@ export function getWorkbenchStepLabel(id: WorkbenchTabId): string {
 export function WorkbenchStepNav({
   active,
   onChange,
+  onPrefetchStep,
   progress,
 }: {
   active: WorkbenchTabId;
   onChange: (id: WorkbenchTabId) => void;
+  onPrefetchStep?: (id: WorkbenchTabId) => void;
   progress?: Partial<WorkbenchProgress>;
 }) {
   return (
     <Segmented<WorkbenchTabId>
       value={active}
       onChange={onChange}
+      onOptionIntent={onPrefetchStep}
       label="项目工作台分区"
       options={WORKBENCH_STEPS.map((step) => {
         const count = progress?.[PROGRESS_KEY[step.id]] ?? 0;

@@ -253,7 +253,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
       } catch { /* Keep the local edit on a transient refresh failure. */ }
       finally { refreshing = false; }
     };
-    void refreshAssets();
     const timer = window.setInterval(() => void refreshAssets(), 10_000);
     const refresh = () => void refreshAssets();
     window.addEventListener('focus', refresh);
@@ -1312,9 +1311,17 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   // 与批量共用 PR #14 的原地同步，布局保存和撤销不重建 iframe。
   const overlayStructureKey = JSON.stringify([previewVariantId, packagingDocumentConfig(packagingConfig)]);
   const packagingOverlayKey = usePackagingPreviewGeometry(packagingIframeRef, packagingConfig, overlayStructureKey, busy, overlayMounted);
-  const packagingOverlaySrc = active && packagingEnabled && previewVariantId
+  const packagingOverlaySrc = packagingEnabled && previewVariantId
     ? `/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?variantId=${encodeURIComponent(previewVariantId)}&template=${encodeURIComponent(packagingTemplate)}&format=html&sync=1&edit=1`
     : '';
+  const overlayReadyKey = `${packagingOverlayKey}|${packagingOverlaySrc}`;
+  const [readyOverlay, setReadyOverlay] = useState<{ key: string; ready: boolean }>({ key: '', ready: false });
+  const overlayReady = readyOverlay.key === overlayReadyKey && readyOverlay.ready;
+
+  useEffect(() => {
+    if (active) return;
+    packagingSyncRef.current?.setPlaying(false);
+  }, [active]);
 
   // §6 编辑模式三态：封面段（播放头 < coverSec）封面 point1-3 可拖（only=null）——封面段正片气泡本就不可见，
   // 封面编辑必须优先于选中态（否则选中过正片卖点后封面全部被 only 过滤锁死，2026-10-09 实锤）；
@@ -1465,7 +1472,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                     title={`选择素材「${materialName(asset)}」`}
                   >
                     <span className={styles.repThumb}>
-                      {asset.thumbnailUrl ? <img src={asset.thumbnailUrl} alt="" /> : <Icon name="video" size={14} />}
+                      {asset.thumbnailUrl ? <img src={asset.thumbnailUrl} alt="" loading="lazy" decoding="async" /> : <Icon name="video" size={14} />}
                     </span>
                     <span className={styles.repInfo}>
                       <span className={styles.repN}>{materialName(asset)}</span>
@@ -1650,7 +1657,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                       />
                     ) : previewMaterial?.thumbnailUrl ? (
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img className={styles.materialPreviewImage} src={previewMaterial.thumbnailUrl} alt={materialName(previewMaterial)} />
+                      <img className={styles.materialPreviewImage} src={previewMaterial.thumbnailUrl} alt={materialName(previewMaterial)} loading="lazy" decoding="async" />
                     ) : (
                       <p className={styles.materialPreviewEmpty}>请从左侧素材列表点击“预览”</p>
                     )}
@@ -1668,6 +1675,8 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                     seekRequestId={seekRequestId}
                     stopRequestId={previewStopRequestId}
                     active={active}
+                    overlayReady={!packagingOverlaySrc || overlayReady}
+                    trimPreviewActive={Boolean(trimClip)}
                     textTarget={null}
                     narrationGainDb={effectiveNarrationGainDb}
                     bgmGainDb={effectiveBgmGainDb}
@@ -1678,6 +1687,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                       ref={attachPackagingOverlay}
                       data-packaging-overlay=""
                       src={packagingOverlaySrc}
+                      onLoad={() => setReadyOverlay({ key: overlayReadyKey, ready: true })}
                       title="包装效果叠加层"
                       aria-hidden="true"
                       tabIndex={-1}

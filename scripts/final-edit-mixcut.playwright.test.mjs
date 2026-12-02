@@ -1693,16 +1693,18 @@ try {
     await playButton.click();
     await page.getByRole('button', { name: '暂停' }).waitFor();
     await page.getByRole('button', { name: /AI 智能创作/ }).click();
-    // V2 第 3 步只在 activeStep===2 时挂载 PreviewStep（不再是全步骤常驻 + CSS 隐藏），
-    // 离开第三步会把预览连同播放器一起卸载，而不是仅仅停止播放。
-    await expectEventually(async () => await page.locator('button[aria-label="播放成片"]').count() === 0, '切出第三步必须卸载预览播放器');
+    // 第二步保活后，离开预览只切换可见态并暂停媒体，不销毁时间轴/播放器。
+    await expectEventually(async () => await page.locator('[data-mixcut-preview-keepalive][data-mixcut-preview-active="false"]').count() === 1,
+      '切出第三步必须保留预览容器并标记为隐藏');
+    await expectEventually(async () => await page.locator('button[aria-label="暂停"]:visible').count() === 0,
+      '切出第三步必须暂停播放器');
     // 此刻第 2 步 CreationStep 可见，其「去预览调整」CTA 文案也含「预览调整」子串，
     // 与左侧步骤条按钮同名，必须限定在步骤条 nav 内点击以消除歧义。
     const stepNav = page.getByRole('navigation', { name: '智能混剪步骤' });
     await stepNav.getByRole('button', { name: /预览调整/ }).click();
     await page.locator('[data-track="video"]').waitFor();
     await page.getByRole('button', { name: '播放成片' }).waitFor();
-    assert.equal(await page.getByRole('button', { name: '暂停' }).count(), 0, '重新进入第三步后播放器必须以暂停状态重新挂载');
+    assert.equal(await page.getByRole('button', { name: '暂停' }).count(), 0, '重新进入第三步后播放器必须保持暂停');
 
     savedGroup = { ...savedGroup, variants: [...savedGroup.variants, { ...savedGroup.variants[0], id: 'variant-e2e-b', indexNum: 2 }] };
     await page.reload({ waitUntil: 'networkidle' });

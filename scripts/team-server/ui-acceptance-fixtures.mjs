@@ -198,6 +198,23 @@ export function createUiAcceptanceApi(baseUrl) {
   };
 }
 
+async function createSingleMixcutFixture(ctx) {
+  if (ctx.singleMixcut) return ctx.singleMixcut;
+  const path = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  // Keep the HTTP client's event loop alive while FFmpeg prepares the fixture.
+  const seeded = await promisify(execFile)(process.execPath, ['--no-warnings', '--experimental-loader',
+    pathToFileURL(path.resolve('scripts/typescript-extension-loader.mjs')).href,
+    path.resolve('scripts/final-edit-mixcut-real-project.fixture.ts')], {
+    env: { ...process.env, ...ctx.serverEnv, CREATIVE_STUDIO_DATA_ROOT: ctx.dataRoot,
+      STICKER_FIXTURE_TEAM_EMPLOYEE: ctx.employee.employeeId },
+    encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
+  });
+  return JSON.parse(seeded.stdout.trim().split(/\r?\n/).at(-1));
+}
+
 /**
  * 数据钩子。按声明顺序执行，每个钩子拿到同一个 ctx 并可往上追加字段。
  * 后续票只往这里加自己的钩子，不要改别的钩子。
@@ -434,6 +451,12 @@ export const FIXTURE_HOOKS = {
     return ctx;
   },
 
+  /** 真实单条混剪成片，供预览三栏与封面/轨道/包装尺寸验收。 */
+  async singleMixcutPreview(ctx) {
+    ctx.singleMixcut = await createSingleMixcutFixture(ctx);
+    return ctx;
+  },
+
   /**
    * 贴纸接入票：批量统一审片要有「已开启包装、已有贴纸」的成片，才量得出
    * 贴纸页签、动效浮窗、时间轴贴纸轨道和跨片复制弹窗。
@@ -444,19 +467,8 @@ export const FIXTURE_HOOKS = {
    * 正文 8 秒 = 192 帧，满足自动布置 144 帧门禁与复制目标时长要求。
    */
   async singleStickerStates(ctx) {
-    const path = await import('node:path');
-    const { pathToFileURL } = await import('node:url');
-    const { execFile } = await import('node:child_process');
-    const { promisify } = await import('node:util');
-    // Keep the HTTP client's event loop alive while FFmpeg prepares the fixture.
-    const seeded = await promisify(execFile)(process.execPath, ['--no-warnings', '--experimental-loader',
-      pathToFileURL(path.resolve('scripts/typescript-extension-loader.mjs')).href,
-      path.resolve('scripts/final-edit-mixcut-real-project.fixture.ts')], {
-      env: { ...process.env, ...ctx.serverEnv, CREATIVE_STUDIO_DATA_ROOT: ctx.dataRoot,
-        STICKER_FIXTURE_TEAM_EMPLOYEE: ctx.employee.employeeId },
-      encoding: 'utf8', windowsHide: true, timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
-    });
-    const fixture = JSON.parse(seeded.stdout.trim().split(/\r?\n/).at(-1));
+    const fixture = ctx.singleMixcut ?? await createSingleMixcutFixture(ctx);
+    ctx.singleMixcut = fixture;
     const group = await ctx.api.json(ctx.employeeSession, `/api/final-edit-groups/${fixture.groupId}`, 'GET');
     await ctx.api.json(ctx.employeeSession, `/api/final-edit-groups/${fixture.groupId}`, 'PATCH', {
       type: 'set_packaging_config', variantId: fixture.variantId, expectedRevision: group.revision,

@@ -167,6 +167,7 @@ const { materializePreviewVideoFrame } = await import('../lib/final-edit/video-f
 const module4ThumbnailRoute = await import('../app/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail/route.ts');
 const groupThumbnailRoute = await import('../app/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail/route.ts');
 const groupsRoute = await import('../app/api/projects/[id]/final-edit/groups/route.ts');
+const contextRoute = await import('../app/api/projects/[id]/final-edit/context/route.ts');
 const coverFrameRoute = await import('../app/api/final-edit-groups/[id]/cover-frame/route.ts');
 
 try {
@@ -224,6 +225,34 @@ try {
   assert.deepEqual(context?.videoAssets.map(({ videoJobId, durationUs, width, height }) => ({ videoJobId, durationUs, width, height })), [
     { videoJobId: 'video-a', durationUs: 2_000_000, width: 640, height: 360 },
   ]);
+
+  db.prepare(`UPDATE final_edit_asset_analysis SET sourceIdentityJson=NULL WHERE videoJobId='video-a'`).run();
+  const identityBeforePrefetch = db.prepare(`
+    SELECT videoJobId, sourceIdentityJson, updatedAt
+    FROM final_edit_asset_analysis WHERE videoJobId='video-a'
+  `).get();
+  const prefetchContextResponse = await contextRoute.GET(
+    new Request('http://localhost/api/projects/project-a/final-edit/context?shotSetId=set-a&prefetch=1'),
+    { params: Promise.resolve({ id: 'project-a' }) },
+  );
+  assert.equal(prefetchContextResponse.status, 200, await prefetchContextResponse.clone().text());
+  const identityAfterPrefetch = db.prepare(`
+    SELECT videoJobId, sourceIdentityJson, updatedAt
+    FROM final_edit_asset_analysis WHERE videoJobId='video-a'
+  `).get();
+  assert.deepEqual(identityAfterPrefetch, identityBeforePrefetch,
+    'prefetch context must verify the source witness without writing the analysis row');
+
+  const normalContextResponse = await contextRoute.GET(
+    new Request('http://localhost/api/projects/project-a/final-edit/context?shotSetId=set-a'),
+    { params: Promise.resolve({ id: 'project-a' }) },
+  );
+  assert.equal(normalContextResponse.status, 200, await normalContextResponse.clone().text());
+  const identityAfterNormalRead = db.prepare(`
+    SELECT sourceIdentityJson FROM final_edit_asset_analysis WHERE videoJobId='video-a'
+  `).get() as { sourceIdentityJson: string | null };
+  assert.ok(identityAfterNormalRead.sourceIdentityJson,
+    'normal context reads may persist a refreshed source witness');
 
   const allGroupsResponse = await groupsRoute.GET(
     new Request('http://localhost/api/projects/project-a/final-edit/groups'),
