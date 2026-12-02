@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { probeVideoMedia } from '../ffmpeg.ts';
 import { inspectFileContent } from '../media-core/file-identity.ts';
@@ -28,6 +29,38 @@ interface PreviewVideoRow {
   mediaJson: string | null;
   sourceIdentityJson: string | null;
   analysisStatus: string | null;
+}
+
+function assertSafePreviewVideoPath(storageRoot: string, absolutePath: string): void {
+  const root = path.resolve(storageRoot);
+  const relativePath = path.relative(root, absolutePath);
+  if (!relativePath || relativePath === '..' || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
+    throw new PreviewVideoSourceError('unsafe_path', '视频素材路径不安全', 400);
+  }
+  let cursor = root;
+  for (const segment of relativePath.split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, segment);
+    const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (!stat) {
+      throw new PreviewVideoSourceError('asset_missing', '视频文件已丢失，请返回第 4 步重新生成视频', 404);
+    }
+    if (stat.isSymbolicLink()) {
+      throw new PreviewVideoSourceError('unsafe_path', '视频素材路径包含符号链接', 400);
+    }
+  }
+  const stat = fs.lstatSync(absolutePath, { throwIfNoEntry: false });
+  if (!stat) {
+    throw new PreviewVideoSourceError('asset_missing', '视频文件已丢失，请返回第 4 步重新生成视频', 404);
+  }
+  if (!stat.isFile()) {
+    throw new PreviewVideoSourceError('unsafe_path', '视频素材路径不是普通文件', 400);
+  }
+  const realRoot = fs.realpathSync(root);
+  const realSource = fs.realpathSync(absolutePath);
+  const relativeRealPath = path.relative(realRoot, realSource);
+  if (!relativeRealPath || relativeRealPath === '..' || relativeRealPath.startsWith(`..${path.sep}`) || path.isAbsolute(relativeRealPath)) {
+    throw new PreviewVideoSourceError('unsafe_path', '视频素材路径越界', 400);
+  }
 }
 
 function parseMedia(value: string | null): { durationUs: number; width: number; height: number } | null {
@@ -78,6 +111,7 @@ export async function resolveVerifiedPreviewVideoSource(input: {
   } catch {
     throw new PreviewVideoSourceError('unsafe_path', '视频素材路径不安全', 400);
   }
+  assertSafePreviewVideoPath(input.storageRoot, absolutePath);
   let stat: fs.Stats;
   try {
     stat = fs.statSync(absolutePath);
