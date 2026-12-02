@@ -302,11 +302,18 @@ export default function MixcutPanel({
           .then((response) => readJson<FinalEditGroupView>(response))
         : Promise.resolve(null);
       const contextQuery = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
-      const [selectedDetail, next] = await Promise.all([
-        selectedDetailPromise,
-        fetch(`/api/projects/${projectId}/final-edit/context${contextQuery}`, { signal: controller.signal })
-          .then((response) => readJson<MixcutContextResponse>(response)),
-      ]);
+      const contextPromise = (query: string) => fetch(`/api/projects/${projectId}/final-edit/context${query}`, { signal: controller.signal })
+        .then((response) => readJson<MixcutContextResponse>(response));
+      let selectedDetail: FinalEditGroupView | null;
+      let next: MixcutContextResponse | null;
+      if (shotSetId) {
+        [selectedDetail, next] = await Promise.all([selectedDetailPromise, contextPromise(contextQuery)]);
+      } else {
+        selectedDetail = await selectedDetailPromise;
+        if (controller.signal.aborted) return;
+        shotSetId = selectedDetail?.shotSetId;
+        next = await contextPromise(shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '');
+      }
       if (selectedDetail) {
         if (shotSetId && selectedDetail.shotSetId !== shotSetId) throw new Error('找不到指定的成片组，请重新选择或重试。');
         shotSetId = selectedDetail.shotSetId;

@@ -280,7 +280,7 @@ test('team warm views preserve role boundaries and click history against standal
           const retry = page.getByRole('button', { name: '重新读取分镜组' });
           await expect(retry).toBeVisible();
           assert.ok(contexts.every(id => id === shotSetA),
-            'only the explicitly addressed shot set may be read before a failed group lookup resolves');
+            `only the explicitly addressed shot set may be read before a failed group lookup resolves: ${JSON.stringify(contexts)}`);
           assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);
           await retry.click();
           await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetA) + ']').first()).toBeVisible();

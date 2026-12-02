@@ -127,7 +127,7 @@ interface CachedStoryboardPreview {
   initialDetail?: { shots?: unknown[] } | null;
 }
 
-function CachedStoryboardShell({ projectId }: { projectId: string }) {
+function CachedStoryboardShell({ projectId, marker = true }: { projectId: string; marker?: boolean }) {
   const [preview] = useTeamStepPreview<CachedStoryboardPreview>(projectId, 'storyboard-initial');
   const [cachedSets] = useTeamStepPreview<CachedStoryboardPreview['sets']>(projectId, 'storyboard-sets');
   const sets = preview?.sets ?? cachedSets ?? [];
@@ -136,9 +136,9 @@ function CachedStoryboardShell({ projectId }: { projectId: string }) {
   return (
     <div
       className="flex min-h-[320px] flex-col gap-3 rounded-xl border border-line bg-surface p-6"
-      data-testid="workbench-storyboard"
-      data-empty={activeSet ? 'false' : 'true'}
-      data-cached-shell="storyboard"
+      data-testid={marker ? 'workbench-storyboard' : undefined}
+      data-empty={marker ? (activeSet ? 'false' : 'true') : undefined}
+      data-cached-shell={marker ? 'storyboard' : undefined}
       aria-busy="true"
     >
       <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-tertiary">STEP 02</p>
@@ -886,7 +886,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
           className="pointer-events-none absolute inset-0 z-30 flex min-h-0 flex-col bg-surface p-4"
           style={{ visibility: storyboardShellVisible ? 'visible' : 'hidden' }}
         >
-          <CachedStoryboardShell projectId={project.id} />
+          <CachedStoryboardShell projectId={project.id} marker={storyboardShellVisible} />
         </div>
         {visited.has('scene') && <StepContainer active={panelKey === 'scene'}>
           <SceneStep
@@ -924,7 +924,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         ))}
 
         <StepContainer active={panelKey === 'storyboard'}>
-          <ProgressiveStep enabled={visited.has('storyboard')} shell={<CachedStoryboardShell projectId={project.id} />}>
+          <ProgressiveStep enabled={visited.has('storyboard')} shell={<CachedStoryboardShell projectId={project.id} marker={false} />}>
             <ShotSetStep active={panelKey === 'storyboard'}
               team={team}
               projectId={project.id}
@@ -971,7 +971,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         </StepContainer>}
 
         <StepContainer active={panelKey === 'final-edit'}>
-            {!hasAnyMaterial ? (
+            {panelKey === 'final-edit' && !hasAnyMaterial ? (
               <StepEmptyBanner
                 title="还没有可用视频"
                 description="先在「视频」做好视频，这里才能混剪。"
