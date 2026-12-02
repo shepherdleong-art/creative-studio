@@ -288,6 +288,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     }
     const controller = new TeamStepPrefetchController({
       cache,
+      preferredShotSetId: filmShotSet ?? '',
       preferredVideoSetId,
       preloadStep: preloadStepModule,
       projectId: id,
@@ -299,7 +300,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
       if (stepPrefetch.current === controller) stepPrefetch.current = null;
       controller.stop();
     };
-  }, [cache, id, loading, projectReady, team]);
+  }, [cache, filmShotSet, id, loading, projectReady, team]);
 
   useEffect(() => {
     const step = prefetchStepForTab(activeTab);
