@@ -11,7 +11,8 @@ let csrfPromise: Promise<string> | null = null;
 // These collections return an empty list for an authorized project with no children.
 const READS_PROJECT = /^\/api\/projects\/([^/]+)(?:\/(?:run|workbench-progress|scene-references|shot-sets))?$/;
 const MUTATES_PRODUCTION = /^\/api\/(?:projects(?:\/|$)|jobs(?:\/|$)|shot-sets(?:\/|$)|shots(?:\/|$)|images(?:\/|$)|scene-references(?:\/|$)|video-jobs(?:\/|$)|one-click-film(?:\/|$)|batch-production(?:\/|$)|final-edit-(?:groups|jobs|variants|assets)(?:\/|$)|canvas(?:\/|$)|reassembled-films(?:\/|$))/;
-const MUTATES_IMAGE_MODELS = /^\/api\/(?:providers(?:\/(?!script$|video$|tts$)[^/]+(?:\/activate-only)?)?|team\/(?:channel-health|pools))$/;
+const MUTATES_SESSION_MODELS = /^\/api\/(?:providers(?:\/|$)|team\/(?:channel-health|pools|production-control)(?:\/|$))/;
+const MUTATES_VIDEO_PROMPT_TEMPLATES = /^\/api\/video-prompt-templates(?:\/|$)/;
 const CHILD_DELETE = /^\/api\/(images|scene-references)\/([^/]+)$/;
 
 export default function TeamFetchBridge() {
@@ -110,8 +111,10 @@ export default function TeamFetchBridge() {
             cache?.restoreProjectAsset(target.resourceType, target.resourceId);
           }
           cache?.invalidateBusiness(target?.resourceType === 'project' ? target.resourceId : undefined);
-        } else if (MUTATES_IMAGE_MODELS.test(path)) {
+        } else if (MUTATES_SESSION_MODELS.test(path)) {
           cache?.invalidateModels();
+        } else if (MUTATES_VIDEO_PROMPT_TEMPLATES.test(path)) {
+          cache?.invalidateVideoPromptTemplates();
         } else if (MUTATES_PRODUCTION.test(path)) {
           cache?.invalidateBusiness(projectId);
           const submitted = isTeamProductionSubmission(path, method, command && await command);

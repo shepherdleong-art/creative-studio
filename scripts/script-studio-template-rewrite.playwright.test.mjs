@@ -151,6 +151,11 @@ try {
       } else body = { tasks: ['queued', 'running'].includes(state.status) ? [taskSnapshot()] : [] };
     }
     else if (pathname.endsWith('/script-studio/scripts')) body = { scripts: Array.from({ length: state.succeededCount }, (_, i) => script(i + 1)) };
+    else if (pathname.endsWith('/script-studio/workspace')) body = {
+      scripts: Array.from({ length: state.succeededCount }, (_, i) => script(i + 1)),
+      library,
+      tasks: ['queued', 'running'].includes(state.status) ? [taskSnapshot()] : [],
+    };
     else if (pathname.endsWith('/script-studio/library')) {
       if (method === 'POST') {
         savedSelection = route.request().postDataJSON();

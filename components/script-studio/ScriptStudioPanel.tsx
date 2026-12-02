@@ -3,7 +3,7 @@
 import { uploadImages } from '@/lib/image-upload-client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useTeamStepPreview } from '@/components/team/TeamViewContext';
+import { useTeamStepPreview, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { Icon } from '@/components/ui/Icon';
 import { ToolbarButton } from '@/components/ui/Appearance';
 import type {
@@ -24,6 +24,7 @@ import {
   scriptLiveMetrics,
   summarizeSellingPoints,
 } from '@/lib/script-studio/panel-rules';
+import { readTeamModels } from '@/lib/team-session-config';
 
 interface Props {
   projectId: string;
@@ -136,6 +137,12 @@ interface LibraryRevisionViewLite {
     detailText?: string;
     detailStatus?: 'missing' | 'verified' | 'unverified';
   }>;
+}
+
+interface ScriptWorkspaceProjection {
+  scripts: ScriptView[];
+  library: LibraryRevisionViewLite | null;
+  tasks: ScriptStudioTaskSnapshot[];
 }
 
 function parseEvidenceRefsDisplay(evidenceRefsJson?: string): string {
@@ -451,20 +458,31 @@ function activityLines(stages: StageView[]): Array<{ time: string; text: string 
 }
 
 export default function ScriptStudioPanel({ projectId, active = true, hideTechnicalDetails = false, onGoStep }: Props) {
+  const cache = useTeamViewCache();
+  const sessionModelVersion = cache?.modelVersion();
   const [initialTask, publishTask] = useTeamStepPreview<ScriptStudioTaskSnapshot | null>(projectId, 'script-task');
+  const [initialWorkspace, publishWorkspace] = useTeamStepPreview<ScriptWorkspaceProjection>(projectId, 'script-workspace');
   const publishTaskRef = useRef(publishTask);
-  const [taskVerified, setTaskVerified] = useState(!initialTask);
-  const [step, setStep] = useState<1 | 2 | 3>(initialTask ? 2 : 1);
+  const restoredTask = initialWorkspace?.tasks[0] ?? initialTask ?? null;
+  const restoredTaskStatus = restoredTask?.status;
+  const [taskVerified, setTaskVerified] = useState(!restoredTask);
+  const [step, setStep] = useState<1 | 2 | 3>(restoredTask
+    ? ['succeeded', 'partial'].includes(restoredTaskStatus ?? '') && restoredTask?.inputSnapshot?.extractOnly !== true ? 3
+      : !['queued', 'running'].includes(restoredTaskStatus ?? '') ? 1 : 2
+    : 1);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [sourceMode, setSourceMode] = useState<'upload' | 'directory'>('upload');
   const [directoryPath, setDirectoryPath] = useState('');
   const [importedDirectory, setImportedDirectory] = useState('');
   const analyzeInFlight = useRef(false);
   const pendingDirectory = sourceMode === 'directory' && (!importedDirectory || directoryPath.trim() !== importedDirectory);
-  const [libraryReady, setLibraryReady] = useState(false);
-  const [libraryRevisionId, setLibraryRevisionId] = useState('');
-  const [scripts, setScripts] = useState<ScriptView[]>([]);
-  const [task, setTask] = useState<ScriptStudioTaskSnapshot | null>(() => initialTask ?? null);
+  const [libraryReady, setLibraryReady] = useState(Boolean(initialWorkspace?.library));
+  const [libraryRevisionId, setLibraryRevisionId] = useState(initialWorkspace?.library?.id ?? '');
+  const [scripts, setScripts] = useState<ScriptView[]>(() => initialWorkspace?.scripts ?? []);
+  const [task, setTask] = useState<ScriptStudioTaskSnapshot | null>(() => restoredTask);
+  const [recentTasks, setRecentTasks] = useState<ScriptStudioTaskSnapshot[]>(() => (
+    initialWorkspace?.tasks ?? (initialTask ? [initialTask] : [])
+  ));
   const [productionMode, setProductionMode] = useState<ScriptProductionMode>('template_rewrite');
   const [regenerateMode, setRegenerateMode] = useState<ScriptProductionMode>('standard');
   const [targetDurationSec, setTargetDurationSec] = useState(15);
@@ -499,23 +517,40 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
   const [libraryExpanded, setLibraryExpanded] = useState(false);
   const [organizingLibrary, setOrganizingLibrary] = useState(false);
   const organizeInFlight = useRef(false);
-  const [libraryRevision, setLibraryRevision] = useState<LibraryRevisionViewLite | null>(null);
+  const [libraryRevision, setLibraryRevision] = useState<LibraryRevisionViewLite | null>(
+    () => initialWorkspace?.library ?? null,
+  );
   const [dragOver, setDragOver] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loadedProjectRef = useRef<string | null>(null);
   const loadedTaskProgress = useRef<{ taskId: string; succeededCount: number } | null>(null);
+  const loadedProviderVersion = useRef('');
+  const workspaceLoaded = useRef(Boolean(initialWorkspace));
 
   useLayoutEffect(() => { publishTaskRef.current = publishTask; }, [publishTask]);
 
+  const updateTask = useCallback((next: ScriptStudioTaskSnapshot | null) => {
+    setTask(next);
+    if (next) {
+      setRecentTasks((current) => {
+        const index = current.findIndex((item) => item.id === next.id);
+        if (index < 0) return [next, ...current].slice(0, 10);
+        return current.map((item, itemIndex) => itemIndex === index ? next : item);
+      });
+    }
+  }, []);
+
   const loadProviders = useCallback(async (signal: AbortSignal) => {
-    const response = await fetch('/api/team/models?kind=script', { cache: 'no-store', signal });
-    const data = await response.json().catch(() => []);
-    if (signal.aborted) return;
-    if (!response.ok || !Array.isArray(data)) {
+    let data: ScriptProviderView[];
+    try {
+      data = await readTeamModels<ScriptProviderView>(cache, 'script', signal);
+    } catch {
+      if (signal.aborted) return;
       setError('无法读取脚本模型配置，请稍后重试');
       return;
     }
+    if (signal.aborted) return;
     const next = data as ScriptProviderView[];
     const available = next.filter((provider) => provider.configured && provider.supportsVision);
     setProviders(next);
@@ -536,7 +571,8 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         ?? available[0]?.id
         ?? '';
     });
-  }, [projectId]);
+    loadedProviderVersion.current = `${cache?.modelVersion() ?? 'local'}`;
+  }, [cache, projectId]);
 
   const loadScripts = useCallback(async (signal?: AbortSignal) => {
     const response = await fetch(`/api/projects/${projectId}/script-studio/scripts?limit=100`, { signal });
@@ -553,6 +589,36 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     setLibraryRevisionId(data.current?.id || '');
     setLibraryRevision(data.current || null);
   }, [projectId]);
+
+  const applyTaskList = useCallback((tasks: ScriptStudioTaskSnapshot[], verified = true) => {
+    const publish = publishTaskRef.current;
+    const latest = tasks[0];
+    setRecentTasks(tasks);
+    setTaskVerified(verified);
+    publish(latest ? scriptTaskPreview(latest) : null);
+    if (latest && ['queued', 'running'].includes(latest.status)) {
+      setTask(latest);
+      setStep(2);
+    } else if (latest && ['succeeded', 'partial'].includes(latest.status)) {
+      if (latest.inputSnapshot?.extractOnly === true) {
+        setTask(null);
+        setStep(1);
+        return;
+      }
+      setTask(latest);
+      setStep(3);
+    } else if (latest?.status === 'failed') {
+      setTask(latest);
+      setError(latest.errorMessage || '生成失败，请返回检查素材后重试');
+      setStep(2);
+    } else if (latest?.status === 'cancelled') {
+      setTask(latest);
+      setStep(2);
+    } else {
+      setTask(null);
+      setStep(1);
+    }
+  }, []);
 
   const organizeLibrary = async () => {
     if (!libraryRevision || organizeInFlight.current) return;
@@ -608,7 +674,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
           loadedCount = next.succeededCount;
           loadedTaskProgress.current = { taskId: pollingTaskId, succeededCount: loadedCount };
         }
-        setTask(next);
+        updateTask(next);
         publish(scriptTaskPreview(next));
         if (finished) {
           if (next.inputSnapshot?.extractOnly === true) {
@@ -636,50 +702,57 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
       controller.abort();
       clearInterval(timer);
     };
-  }, [active, pollingTaskId, projectId, loadScripts, loadLibrary]);
+  }, [active, pollingTaskId, projectId, loadScripts, loadLibrary, updateTask]);
 
-  const loadTasks = useCallback(async (signal: AbortSignal) => {
-    const publish = publishTaskRef.current;
-    const response = await fetch(`/api/projects/${projectId}/script-studio/tasks?limit=10`, { signal });
-    const data = await response.json().catch(() => ({ tasks: [] }));
-    if (signal.aborted) return;
-    const latest = Array.isArray(data.tasks) ? data.tasks[0] as ScriptStudioTaskSnapshot | undefined : undefined;
-    setTaskVerified(true);
-    publish(latest ? scriptTaskPreview(latest) : null);
-    if (latest && ['queued', 'running'].includes(latest.status)) {
-      setTask(latest);
-      setStep(2);
-    } else if (latest && ['succeeded', 'partial'].includes(latest.status)) {
-      // 仅提取卖点库的前置任务完成后不占用结果页；第 1 步表单已可直接勾选爆文模板。
-      if (latest.inputSnapshot?.extractOnly === true) {
-        setTask(null);
-        setStep(1);
-        return;
-      }
-      setTask(latest);
+  const loadWorkspace = useCallback(async (signal: AbortSignal) => {
+    const response = await fetch(`/api/projects/${projectId}/script-studio/workspace`, { signal });
+    const data = await response.json().catch(() => null) as ScriptWorkspaceProjection | null;
+    if (signal.aborted || !response.ok || !data) return;
+    setScripts(Array.isArray(data.scripts) ? data.scripts : []);
+    setLibraryReady(Boolean(data.library));
+    setLibraryRevisionId(data.library?.id || '');
+    setLibraryRevision(data.library || null);
+    applyTaskList(Array.isArray(data.tasks) ? data.tasks : []);
+    workspaceLoaded.current = true;
+  }, [applyTaskList, projectId]);
+
+  const advanceStartedTask = useCallback(async (nextTask: ScriptStudioTaskSnapshot | null | undefined) => {
+    if (nextTask && ['succeeded', 'partial'].includes(nextTask.status)
+      && nextTask.inputSnapshot?.extractOnly !== true) {
+      await Promise.allSettled([loadScripts(), loadLibrary()]);
       setStep(3);
-    } else if (latest?.status === 'failed') {
-      setTask(latest);
-      setError(latest.errorMessage || '生成失败，请返回检查素材后重试');
-      setStep(2);
-    } else if (latest?.status === 'cancelled') {
-      setTask(latest);
-      setStep(2);
-    } else {
-      setTask(null);
-      setStep(1);
+      return;
     }
-  }, [projectId]);
+    setStep(2);
+  }, [loadLibrary, loadScripts]);
+
+  useLayoutEffect(() => {
+    if (!workspaceLoaded.current) return;
+    publishWorkspace({
+      scripts,
+      library: libraryRevision,
+      tasks: recentTasks,
+    });
+  }, [libraryRevision, publishWorkspace, recentTasks, scripts]);
+
+  useEffect(() => {
+    if (!active) return;
+    const version = cache ? String(sessionModelVersion) : 'local';
+    if (loadedProviderVersion.current === version) return;
+    const controller = new AbortController();
+    void loadProviders(controller.signal);
+    return () => controller.abort();
+  }, [active, cache, loadProviders, sessionModelVersion]);
 
   useEffect(() => {
     if (!active || loadedProjectRef.current === projectId) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void Promise.allSettled([loadScripts(signal), loadLibrary(signal), loadTasks(signal), loadProviders(signal)]).then(() => {
+    void loadWorkspace(signal).then(() => {
       if (!signal.aborted) loadedProjectRef.current = projectId;
     });
     return () => controller.abort();
-  }, [active, projectId, loadScripts, loadLibrary, loadTasks, loadProviders]);
+  }, [active, loadWorkspace, projectId]);
 
   // 过程页总已用时长的秒级走表；任务终态后停止。
   useEffect(() => {
@@ -780,8 +853,8 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         return false;
       }
       const nextTask = data.task as ScriptStudioTaskSnapshot;
-      setTask(nextTask);
-      setStep(2);
+      updateTask(nextTask);
+      await advanceStartedTask(nextTask);
       setNotice(data.schedulerEnabled ? '' : '任务已创建；真实供应商调用尚未授权，需启用调度器后执行');
       return true;
     } catch (err) {
@@ -790,7 +863,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     } finally {
       setSubmitting(false);
     }
-  }, [projectId]);
+  }, [advanceStartedTask, projectId, updateTask]);
 
   /** 切换到一个新结果组时，把「再生成一组」的条数/秒数控件按该任务 inputSnapshot 初始化一次。 */
   useEffect(() => {
@@ -824,8 +897,8 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
       const data = await response.json().catch(() => ({}));
       if (response.ok && response.status === 202) {
         const nextTask = data.task as ScriptStudioTaskSnapshot;
-        setTask(nextTask);
-        setStep(2);
+        updateTask(nextTask);
+        await advanceStartedTask(nextTask);
         setNotice(data.schedulerEnabled ? '' : '任务已创建；真实供应商调用尚未授权，需启用调度器后执行');
         pendingRegenerationRef.current = null;
         setRegeneratePending(false);
@@ -846,7 +919,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
       inFlightRegenerationRef.current = false;
       setSubmitting(false);
     }
-  }, [projectId]);
+  }, [advanceStartedTask, projectId, updateTask]);
 
   const handleAnalyze = useCallback(async () => {
     if (analyzeInFlight.current) return;
@@ -1021,12 +1094,12 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         return;
       }
       const nextTask = data.task as ScriptStudioTaskSnapshot;
-      setTask(nextTask);
-      setStep(2);
+      updateTask(nextTask);
+      await advanceStartedTask(nextTask);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, providerId]);
+  }, [advanceStartedTask, projectId, providerId, updateTask]);
 
   // 「换一个框架/钩子」：排除当前组合后创建新任务，新推荐进入任务快照（方案 §2.7）。
   const switchRecommendation = useCallback(async (script: ScriptView, content: ScriptStudioScriptContent | null) => {
@@ -1080,12 +1153,12 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         return;
       }
       const nextTask = data.task as ScriptStudioTaskSnapshot;
-      setTask(nextTask);
-      setStep(2);
+      updateTask(nextTask);
+      await advanceStartedTask(nextTask);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, libraryRevisionId, providerId]);
+  }, [advanceStartedTask, projectId, libraryRevisionId, providerId, updateTask]);
 
   const retryTask = useCallback(async () => {
     if (!task) return;
@@ -1102,12 +1175,12 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         return;
       }
       const nextTask = data.task as ScriptStudioTaskSnapshot;
-      setTask(nextTask);
-      setStep(2);
+      updateTask(nextTask);
+      await advanceStartedTask(nextTask);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, task]);
+  }, [advanceStartedTask, projectId, task, updateTask]);
 
   const regenerateGroup = useCallback(() => {
     if (!libraryRevisionId) {
@@ -1159,13 +1232,13 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         setError(data.message || data.error || '停止任务失败');
         return;
       }
-      if (data.task) setTask(data.task as ScriptStudioTaskSnapshot);
+      if (data.task) updateTask(data.task as ScriptStudioTaskSnapshot);
       setNotice('正在停止任务…');
       window.setTimeout(() => setNotice(''), 2000);
     } catch (err) {
       setError(String(err));
     }
-  }, [projectId, task]);
+  }, [projectId, task, updateTask]);
 
   const stepTo = useCallback((next: 1 | 2 | 3) => {
     // 爆文模板改写的第 2 步是挑选爆文模板：卖点库就绪即可进入，不要求已有任务。
@@ -1945,7 +2018,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
           onCreated={(nextTask) => {
             setTemplateSwitchScript(null);
             setProductionMode('template_rewrite');
-            setTask(nextTask);
+            updateTask(nextTask);
             setStep(2);
           }}
         />

@@ -229,6 +229,30 @@ async function installRoutes(page) {
     })();
     const json = (value, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
     const png = () => route.fulfill({ status: 200, contentType: 'image/png', body: PNG });
+    const currentShotSets = () => [
+      { id: 'set-1', name: '验收分镜组', shotCount: groupGenerationState === 'running' ? 4 : 3, generatedCount: groupGenerationState === 'ungenerated' ? 0 : 1, approvedCount: shotReviewMarks.size, sceneReferenceId: groupGenerationState === 'ungenerated' ? undefined : existingSetSceneReferenceId, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
+      { id: 'set-2', name: '第二分镜组', shotCount: 1, generatedCount: 0, approvedCount: 0, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
+      ...createdShotSets.map((set) => ({
+        ...set, shotCount: set.shotImageIds.length, generatedCount: 0, approvedCount: 0, status: 'draft',
+        sceneReferenceId: appliedScenes.findLast((scene) => scene.setId === set.id)?.sceneReferenceId,
+      })),
+    ].filter((set) => !deletedShotSets.includes(set.id));
+    const shotSetDetailFor = (set) => {
+      if (!set) return null;
+      if (set.id === 'set-1') return { id: 'set-1', name: '验收分镜组', ...shotDetail() };
+      if (set.id === 'set-2') {
+        const asset = uploads.find((item) => item.filename === NAMES.c);
+        return { id: 'set-2', shots: [{ id: 'second-group-shot', indexNum: 1, sourceImageId: asset.id, sourceFilename: asset.filename, sourceImageUrl: asset.imageUrl }] };
+      }
+      return {
+        ...set,
+        status: 'draft',
+        shots: set.shotImageIds.map((id, index) => {
+          const asset = uploads.find((item) => item.id === id);
+          return { id: `${set.id}-shot-${index + 1}`, indexNum: index + 1, sourceImageId: id, sourceFilename: asset.filename, sourceImageUrl: asset.imageUrl };
+        }),
+      };
+    };
 
     if (pathname === `/api/projects/${PROJECT_ID}`) {
       if (method === 'PATCH') {
@@ -281,14 +305,16 @@ async function installRoutes(page) {
         createdShotSets.push(created);
         return json(created);
       }
-      return json([
-        { id: 'set-1', name: '验收分镜组', shotCount: groupGenerationState === 'running' ? 4 : 3, generatedCount: groupGenerationState === 'ungenerated' ? 0 : 1, approvedCount: shotReviewMarks.size, sceneReferenceId: groupGenerationState === 'ungenerated' ? undefined : existingSetSceneReferenceId, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
-        { id: 'set-2', name: '第二分镜组', shotCount: 1, generatedCount: 0, approvedCount: 0, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
-        ...createdShotSets.map((set) => ({
-          ...set, shotCount: set.shotImageIds.length, generatedCount: 0, approvedCount: 0, status: 'draft',
-          sceneReferenceId: appliedScenes.findLast((scene) => scene.setId === set.id)?.sceneReferenceId,
-        })),
-      ].filter((set) => !deletedShotSets.includes(set.id)));
+      const sets = currentShotSets();
+      if (new URL(request.url()).searchParams.get('include') === 'first-detail') {
+        const initialSet = sets.find((set) => set.kind !== 'free') ?? null;
+        return json({
+          sets,
+          initialSetId: initialSet?.id ?? null,
+          initialDetail: shotSetDetailFor(initialSet),
+        });
+      }
+      return json(sets);
     }
     if (pathname === '/api/shot-sets/set-1' && method === 'GET') {
       if (delayedShotSet) await delayedShotSet;

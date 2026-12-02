@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import { playTtsVoicePreview } from '@/components/media/play-tts-voice-preview';
-import { useTeamStepPreview } from '@/components/team/TeamViewContext';
+import { useTeamStepPreview, useTeamViewCache } from '@/components/team/TeamViewContext';
 import { defaultTtsVoice, type TtsVoice } from '@/lib/media-core/tts-voice';
 import { ProjectInfoDialog, type ProjectInfoValue } from '@/components/ProjectInfoDialog';
 import {
@@ -41,6 +41,7 @@ import { PreviewStep } from './PreviewStep';
 import { AdoptFilmStep } from './AdoptFilmStep';
 import { ExportStep } from './ExportStep';
 import styles from './mixcut-shell.module.css';
+import { readTeamModels } from '@/lib/team-session-config';
 
 async function readJson<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => ({}));
@@ -152,6 +153,7 @@ function scriptSourceFromGroup(script: FinalEditGroupView['script'] | undefined)
 export default function MixcutPanel({
   projectId, projectName, projectInfo, onProjectInfoChange, active = true, target, onTargetChange,
 }: MixcutPanelProps) {
+  const cache = useTeamViewCache();
   const [preview, publishPreview] = useTeamStepPreview<MixcutContextResponse>(projectId, 'mixcut-default');
   const [initialPreview] = useState(() => target?.shotSetId || target?.groupId ? undefined : preview);
   const [context, setContext] = useState<MixcutContextResponse | null>(initialPreview ?? null);
@@ -259,12 +261,10 @@ export default function MixcutPanel({
     if (!refreshOnly) setLoading(true);
     try {
       const providersPromise = refreshOnly ? Promise.resolve([] as MixcutTtsProviderView[])
-        : fetch('/api/team/models?kind=tts', { signal: controller.signal })
-          .then(readJson<MixcutTtsProviderView[]>)
+        : readTeamModels<MixcutTtsProviderView>(cache, 'tts', controller.signal)
           .catch(() => []);
       const visionPromise = refreshOnly ? Promise.resolve([] as VisionProviderView[])
-        : fetch('/api/team/models?kind=script', { signal: controller.signal })
-          .then(readJson<VisionProviderView[]>)
+        : readTeamModels<VisionProviderView>(cache, 'script', controller.signal)
           .catch(() => []);
       let shotSetId = requested.shotSetId;
       let selectedDetail: FinalEditGroupView | null = null;
@@ -444,7 +444,7 @@ export default function MixcutPanel({
     } finally {
       if (!refreshOnly && requestRef.current === controller && !controller.signal.aborted) setLoading(false);
     }
-  }, [addressIsCurrent, projectId, setMessage, updateTarget]);
+  }, [addressIsCurrent, cache, projectId, setMessage, updateTarget]);
 
   useEffect(() => {
     if (!active || loading || pendingTarget || !activeJobId || !['queued', 'running'].includes(activeJobStatus)) return;

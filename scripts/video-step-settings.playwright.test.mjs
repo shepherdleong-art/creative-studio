@@ -180,7 +180,27 @@ try {
         };
       }
     } else if (pathname === '/api/projects/p1/shot-sets') {
-      body = shotSets.map((set) => set.id === freeSet.id ? { ...set, shotCount: freeShots.length } : set);
+      const sets = shotSets.map((set) => set.id === freeSet.id ? { ...set, shotCount: freeShots.length } : set);
+      if (url.searchParams.get('include') === 'video-initial') {
+        const preferredSetId = url.searchParams.get('preferredSetId');
+        const initialSet = sets.find((set) => set.id === preferredSetId)
+          ?? sets.find((set) => set.kind !== 'free')
+          ?? sets[0]
+          ?? null;
+        const initialShots = initialSet?.id === freeSet.id
+          ? freeShots.map((shot) => ({ ...shot, imageUrl: shot.sourceImageUrl }))
+          : initialSet?.id === 'set-1'
+            ? shots.map((shot) => ({ ...shot, imageUrl: shot.sourceImageUrl }))
+            : [];
+        body = {
+          sets,
+          initialSetId: initialSet?.id ?? null,
+          initialShots,
+          initialVideoJobs: initialSet?.id === 'set-1' ? videoJobs : [],
+        };
+      } else {
+        body = sets;
+      }
     } else if (pathname === '/api/projects/p1/free-shot-set' && method === 'POST') {
       freeSetOpenAttempts += 1;
       if (freeSetOpenAttempts === 1) {
