@@ -114,14 +114,14 @@ UI 分片：`outputs/ui-phase2-final4/shard-01-core/ui-acceptance.json`、`shard
 
 | 检查 | 结果 / 证据 |
 | --- | --- |
-| 跨员工合法/伪造 ETag、软删/撤权旧 ETag | PASS：`scripts/team-phase2-security-regression.playwright.test.mjs` 6/6；受管媒体返回 404，绝不 304 |
+| 跨员工合法/伪造 ETag、软删/撤权旧 ETag | PASS：`scripts/team-phase2-security-regression.playwright.test.mjs` 7/7；受管媒体返回 404，绝不 304 |
 | 登出/换号清缓存、用户字体隔离、动态 no-store | PASS：同上；`Clear-Site-Data: "cache"`，`fonts/user/` 404，JSON/HTML/ZIP/CSV/错误 no-store |
 | 一期与二期业务回归 | PASS：主流程、文件路由、预览缓存、读路径、workspace shell、error resolution、页面保活、审片回归、混剪初始帧、媒体导出与包装渲染等均退出 0 |
 | 静态与边界 | PASS：`tsc --noEmit`、改动文件 ESLint（0 error）、`check:main-path`、standalone/windows payload |
 | 本地模式 / 导出保真 | PASS：`check:main-path` 使用本地主流程；`packaging-render`、`final-edit-render`、`final-edit-mixcut-flow`、字体度量/自动布局回归均 0 |
 | UI 尺寸 | PASS：52 屏 × 2 内核 × 1024×720/1536×864 × 浅/深 = 416/416 单元；0 failure/blocked，8 个清理弹窗 precondition gap |
 
-UI 汇总：`outputs/ui-phase2-final/combined-summary.json`。分片 JSON：`outputs/ui-phase2-final/shard-01-core/ui-acceptance.json`、`shard-02-scene-storyboard/ui-acceptance.json`、`shard-03-project-steps/ui-acceptance.json`、`shard-04-mixcut-stickers/ui-acceptance.json`、`shard-05-batch-misc/ui-acceptance.json`、`shard-06-admin-core/ui-acceptance.json`、`shard-07-admin-rest/ui-acceptance.json`。`shard-07` 的 8 个 gap 是隔离根无“可清理项”导致清理确认弹窗不可达，基础态 56/56 已测。
+UI 汇总：`outputs/ui-phase2-final4/combined-summary.json`。分片 JSON：`outputs/ui-phase2-final4/shard-01-core/ui-acceptance.json`、`shard-02-scene-storyboard/ui-acceptance.json`、`shard-03-project-steps/ui-acceptance.json`、`shard-04-mixcut-stickers/ui-acceptance.json`、`shard-05-batch-misc/ui-acceptance.json`、`shard-06-admin-core/ui-acceptance.json`、`shard-07-admin-rest/ui-acceptance.json`。`shard-07` 的 8 个 gap 是隔离根无“可清理项”导致清理确认弹窗不可达，基础态 56/56 已测。
 
 ## Comments
 
