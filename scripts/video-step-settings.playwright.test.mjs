@@ -513,8 +513,25 @@ try {
     await expect(motionCard.getByTestId('video-generation-mode')).toContainText('全能参考');
     await expect(motionCard.getByText('添加尾帧图', { exact: true })).toBeVisible();
     await expect(motionCard.getByTestId('video-frame-pair')).toBeVisible();
+    const tailOriginalUrl = '/api/images/uploads/tail.png';
+    const tailPreviewUrl = `${tailOriginalUrl}?thumbnail=480`;
+    const tailPreviewRequestsBefore = imageRequests.filter((url) => url === tailPreviewUrl).length;
+    const tailOriginalRequestsBefore = imageRequests.filter((url) => url === tailOriginalUrl).length;
     await motionCard.locator('input[type=file]').first().setInputFiles({ name: 'tail.png', mimeType: 'image/png', buffer: imageFixture });
-    await expect(motionCard.getByAltText('尾帧预览', { exact: true })).toBeVisible();
+    const tailTile = motionCard.getByAltText('尾帧预览', { exact: true });
+    await expect(tailTile).toBeVisible();
+    await expect(tailTile).toHaveAttribute('src', tailPreviewUrl);
+    if (model === 'minimax-h3') {
+      await expect.poll(() => imageRequests.filter((url) => url === tailPreviewUrl).length)
+        .toBeGreaterThan(tailPreviewRequestsBefore);
+      assert.equal(imageRequests.filter((url) => url === tailOriginalUrl).length, tailOriginalRequestsBefore,
+        'tail-frame small tile must not request the full-resolution original');
+      await tailTile.hover();
+      await expect.poll(() => imageRequests.filter((url) => url === tailOriginalUrl).length)
+        .toBe(tailOriginalRequestsBefore + 1);
+      await expect(page.locator('.theme-preview-popover img')).toHaveAttribute('src', tailOriginalUrl);
+      await page.mouse.move(0, 0);
+    }
     await expect(motionCard.getByTestId('video-generation-mode')).toHaveText('首尾帧生成');
     await promptInput.fill('从首帧平滑过渡到尾帧');
     const before = submittedBatches.length;

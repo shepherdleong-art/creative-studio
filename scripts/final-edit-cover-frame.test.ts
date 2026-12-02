@@ -49,6 +49,21 @@ db.prepare(`
   ) VALUES ('video-a', 'set-a', ?, 'test', 'test', '2', 'succeeded', ?, '{}', ?)
 `).run(moduleFingerprint, JSON.stringify({ durationUs: 2_000_000, fps: 24, width: 640, height: 360 }), '2026-07-24T00:00:00.000Z');
 
+const largeVideo = path.join(storageRoot, 'videos', 'module-large.mp4');
+await runFfmpeg([
+  '-f', 'lavfi', '-i', 'testsrc2=duration=2:size=1600x1000:rate=24',
+  '-pix_fmt', 'yuv420p', '-y', largeVideo,
+]);
+const largeFingerprint = crypto.createHash('sha256').update(fs.readFileSync(largeVideo)).digest('hex');
+db.prepare(`INSERT INTO video_jobs (id, projectId, shotSetId, status, localVideoPath)
+  VALUES ('video-large', 'project-a', 'set-a', 'succeeded', ?)`).run(largeVideo);
+db.prepare(`
+  INSERT INTO final_edit_asset_analysis (
+    videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion,
+    status, mediaJson, generatedJson, updatedAt
+  ) VALUES ('video-large', 'set-a', ?, 'test', 'test', '2', 'succeeded', ?, '{}', ?)
+`).run(largeFingerprint, JSON.stringify({ durationUs: 2_000_000, fps: 24, width: 1600, height: 1000 }), '2026-07-24T00:00:00.000Z');
+
 const externalRelativePath = path.join('final-edits', 'projects', 'project-a', 'groups', 'set-a', 'materials', 'external.mp4');
 const externalVideo = path.join(storageRoot, externalRelativePath);
 fs.mkdirSync(path.dirname(externalVideo), { recursive: true });
@@ -85,6 +100,36 @@ assert.deepEqual(
   '预览封面必须是不放大源画面的轻量 WebP',
 );
 assert.notEqual(preview.relativePath, first.relativePath, '预览封面不得覆盖导出用原分辨率帧');
+const largePreview = await materializeCoverFrame({
+  db,
+  storageRoot,
+  groupId: 'group-a',
+  sourceKey: 'module4:video-large',
+  timeUs: 410_000,
+  preset: '3x4',
+  preview: true,
+});
+assert.deepEqual(
+  await sharp(fs.readFileSync(largePreview.absolutePath)).metadata()
+    .then(({ width, height, format }) => ({ width, height, format })),
+  { width: 960, height: 600, format: 'webp' },
+  '预览封面必须把大于 960px 的源画面缩到最大边 960',
+);
+const largeDefault = await materializeCoverFrame({
+  db,
+  storageRoot,
+  groupId: 'group-a',
+  sourceKey: 'module4:video-large',
+  timeUs: 410_000,
+  preset: '3x4',
+});
+assert.equal(largeDefault.mimeType, 'image/jpeg');
+assert.deepEqual(
+  await sharp(fs.readFileSync(largeDefault.absolutePath)).metadata()
+    .then(({ width, height, format }) => ({ width, height, format })),
+  { width: 1600, height: 1000, format: 'jpeg' },
+  '默认/导出封面必须保留完整原分辨率',
+);
 
 const sameBucket = await materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'video-a', timeUs: 416_000, preset: '3x4' });
 assert.equal(sameBucket.relativePath, first.relativePath, '内部兼容 sourceKey 和同一 1/24 秒桶必须复用缓存');
