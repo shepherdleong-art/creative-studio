@@ -97,6 +97,7 @@ async function instrumentPage(page, { accelerateMixcutRefresh = false, holdIdle 
 function holdResponse(page, match, label) {
   const arrived = Promise.withResolvers();
   const gate = Promise.withResolvers();
+  let released = false;
   const handler = async (route) => {
     if (!match(route.request())) return route.fallback();
     const response = await route.fetch({ maxRedirects: 0 });
@@ -113,6 +114,8 @@ function holdResponse(page, match, label) {
       }),
     ]),
     release: async () => {
+      if (released) return;
+      released = true;
       gate.resolve();
       await page.unroute('**/*', handler);
     },
@@ -200,6 +203,25 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           const iframe = preview.locator('iframe[data-packaging-overlay]');
           await expect(cover).toBeVisible();
           await expect(iframe).toBeAttached();
+          const previewGrid = await preview.evaluate((root) => {
+            const main = root.querySelector(':scope > main');
+            const right = root.querySelector(':scope > aside:last-of-type');
+            const stage = root.querySelector('[data-output-preset]');
+            const mainBox = main?.getBoundingClientRect();
+            const rightBox = right?.getBoundingClientRect();
+            const stageBox = stage?.getBoundingClientRect();
+            return {
+              display: getComputedStyle(root).display,
+              main: mainBox ? { height: mainBox.height, width: mainBox.width } : null,
+              right: rightBox ? { height: rightBox.height, width: rightBox.width } : null,
+              stage: stageBox ? { height: stageBox.height, width: stageBox.width } : null,
+            };
+          });
+          assert.equal(previewGrid.display, 'contents', 'the keepalive wrapper must not create a grid item');
+          assert.ok(previewGrid.main && previewGrid.main.width > 300, JSON.stringify(previewGrid));
+          assert.ok(previewGrid.right && previewGrid.right.width > 200, JSON.stringify(previewGrid));
+          assert.ok(previewGrid.stage && previewGrid.stage.width > 100 && previewGrid.stage.height > 100,
+            JSON.stringify(previewGrid));
           await cover.evaluate((element) => { element.dataset.keepaliveMarker = 'cover'; });
           await iframe.evaluate((element) => { element.dataset.keepaliveMarker = 'packaging'; });
           const coverReadsWhenReady = coverReads;
@@ -264,6 +286,18 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
 
           await page.setViewportSize({ width: 1024, height: 720 });
           await expect(preview).toBeVisible();
+          const compactGrid = await preview.evaluate((root) => {
+            const main = root.querySelector(':scope > main')?.getBoundingClientRect();
+            const right = root.querySelector(':scope > aside:last-of-type')?.getBoundingClientRect();
+            const stage = root.querySelector('[data-output-preset]')?.getBoundingClientRect();
+            return {
+              mainWidth: main?.width ?? 0,
+              rightWidth: right?.width ?? 0,
+              stageWidth: stage?.width ?? 0,
+            };
+          });
+          assert.ok(compactGrid.mainWidth > 150 && compactGrid.rightWidth > 150 && compactGrid.stageWidth > 120,
+            `compact preview grid must keep all three columns visible: ${JSON.stringify(compactGrid)}`);
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), true,
             'the kept-alive preview must not overflow at 1024x720');
           assert.deepEqual(errors, []);
@@ -335,6 +369,13 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           const page = await idleContext.newPage();
           const errors = trackPageErrors(page);
           await instrumentPage(page);
+          const detailRequests = [];
+          page.on('request', (request) => {
+            if (request.method() === 'GET'
+              && new URL(request.url()).pathname === `/api/final-edit-groups/${encodeURIComponent(mixcut.groupId)}`) {
+              detailRequests.push(request.url());
+            }
+          });
           const warmup = trackWarmup(page);
           const summaryResponse = page.waitForResponse((response) => warmupKind(response.url()) === 'mixcut-summary',
             { timeout: timeout + 5_000 });
@@ -369,6 +410,25 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             await expect(page.getByText('真实分镜组 A', { exact: true }).first()).toBeVisible({ timeout: 2_000 });
           } finally {
             await held.release();
+          }
+
+          const heldGroups = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return request.method() === 'GET'
+              && url.pathname === apiPath(a.id, '/final-edit/groups')
+              && url.searchParams.get('prefetch') !== '1';
+          }, '混剪会话列表');
+          try {
+            await page.getByRole('tab', { name: /混剪/ }).click();
+            assert.equal((await heldGroups.arrived).status(), 200);
+            const cachedSession = page.getByRole('button', { name: /切换到会话 真实组 A 脚本/ });
+            await expect(cachedSession).toBeVisible({ timeout: 2_000 });
+            assert.equal(detailRequests.length, 0,
+              'prefetched summaries must render sessions without eagerly loading group detail');
+            await cachedSession.click();
+            await expect.poll(() => detailRequests.length, { timeout }).toBe(1);
+          } finally {
+            await heldGroups.release();
           }
           assert.deepEqual(errors, []);
         } finally {

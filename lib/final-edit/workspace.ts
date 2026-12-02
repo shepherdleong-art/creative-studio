@@ -358,7 +358,11 @@ export interface FinalEditWorkspace {
   // populate videoAssets[] duration/width/height — genuinely async I/O — so
   // this is Promise-returning like the other read/command methods that touch
   // the filesystem or a job pipeline (start/enqueueRender).
-  getMixcutContext(projectId: string, requestedShotSetId?: string | null): Promise<MixcutContextResponse>;
+  getMixcutContext(
+    projectId: string,
+    requestedShotSetId?: string | null,
+    options?: { readOnly?: boolean },
+  ): Promise<MixcutContextResponse>;
   listShotSetExternalAssets(projectId: string, shotSetId: string): FinalEditExternalAssetView[];
   importShotSetExternalAssets(input: ShotSetExternalAssetImportInput): Promise<ExternalAssetImportResult>;
   resolveShotSetExternalAssetMedia(projectId: string, shotSetId: string, assetId: string, kind: 'video' | 'thumbnail'): { relativePath: string; mimeType: string };
@@ -2988,7 +2992,11 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     return load(groupId);
   };
 
-  const getMixcutContext = async (projectId: string, requestedShotSetId?: string | null): Promise<MixcutContextResponse> => {
+  const getMixcutContext = async (
+    projectId: string,
+    requestedShotSetId?: string | null,
+    options?: { readOnly?: boolean },
+  ): Promise<MixcutContextResponse> => {
     // Query/aggregation logic lives in ./mixcut-context.ts so it can be
     // exercised directly by scripts/final-edit-mixcut-flow.test.ts against an
     // isolated in-memory db, without going through this closure's full
@@ -2997,7 +3005,13 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     // -> FinalEditError translation, since FinalEditError is owned by this
     // file (see mixcut-context.ts's file header for why that split avoids a
     // circular import).
-    const context = await buildMixcutContext(db, storageRoot, projectId, requestedShotSetId ?? null);
+    const context = await buildMixcutContext(
+      db,
+      storageRoot,
+      projectId,
+      requestedShotSetId ?? null,
+      { readOnly: options?.readOnly === true },
+    );
     if (!context) throw new FinalEditError('project_not_found', '项目不存在', 404);
     return context;
   };

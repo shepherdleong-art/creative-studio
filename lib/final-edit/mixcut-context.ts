@@ -78,6 +78,8 @@ interface VideoJobRow {
 
 export interface MixcutContextDependencies {
   probeVideo?(filePath: string): Promise<{ durationUs: number; width: number; height: number; fps?: number }>;
+  /** Verify source identity for display, but never persist refreshed witnesses. */
+  readOnly?: boolean;
 }
 
 function verifiedMedia(value: string | null): { durationUs: number; width: number; height: number } | null {
@@ -366,7 +368,7 @@ export async function buildMixcutContext(
               expectedFingerprint: entry.row.fileFingerprint,
               persistedIdentityJson: entry.row.sourceIdentityJson,
             });
-            if (verified.refreshed) {
+            if (verified.refreshed && !dependencies.readOnly) {
               db.prepare(`
                 UPDATE final_edit_asset_analysis SET sourceIdentityJson=?
                 WHERE videoJobId=? AND fileFingerprint=?

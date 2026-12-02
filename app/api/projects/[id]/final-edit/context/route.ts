@@ -13,12 +13,13 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
   try {
     const { id: projectId } = await params;
     const url = new URL(request.url);
-    if (url.searchParams.get('prefetch') !== '1') recoverFinalEditPrepareJobs();
+    const readOnly = url.searchParams.get('prefetch') === '1';
+    if (!readOnly) recoverFinalEditPrepareJobs();
     // JUDGMENT CALL (JC-1): optional ?shotSetId= query param — see
     // lib/final-edit/mixcut-context.ts's buildMixcutContext for the
     // fallback/echo rules.
     const requestedShotSetId = url.searchParams.get('shotSetId');
-    const context = await getFinalEditWorkspace().getMixcutContext(projectId, requestedShotSetId);
+    const context = await getFinalEditWorkspace().getMixcutContext(projectId, requestedShotSetId, { readOnly });
     return NextResponse.json(context);
   } catch (error) {
     return finalEditErrorResponse(error);

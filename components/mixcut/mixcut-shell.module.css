@@ -237,6 +237,7 @@
 .bodyPreview .mainCol { padding-left: 0; }
 .mainCol > .errorBanner { display: flex; flex: none; }
 .stepWrap { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.stepContents { display: contents; }
 .stepHidden { display: none !important; }
 .stepScroll { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 16px; padding: 2px 2px 12px; overflow-y: auto; }
 .stepScrollGap24 { gap: 24px; }
