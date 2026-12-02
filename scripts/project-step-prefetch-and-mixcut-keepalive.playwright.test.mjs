@@ -468,6 +468,32 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
         }
       });
 
+      await t.test('mixcut context loads in parallel with the selected group detail', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const heldDetail = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return request.method() === 'GET' && url.pathname === groupPath;
+          }, '混剪成片组详情');
+          try {
+            const contextRequest = page.waitForRequest((request) => {
+              const url = new URL(request.url());
+              return request.method() === 'GET'
+                && url.pathname === apiPath(a.id, '/final-edit/context');
+            }, { timeout: 2_000 });
+            await page.goto(`${service.origin}${projectPath(a.id)}?tab=final-edit&filmShotSet=${encodeURIComponent(mixcut.shotSetA)}&filmGroup=${encodeURIComponent(mixcut.groupId)}`);
+            assert.equal((await heldDetail.arrived).status(), 200);
+            assert.equal((await contextRequest).method(), 'GET',
+              'context prefetch must start before group-detail loading completes');
+          } finally {
+            await heldDetail.release();
+          }
+        } finally {
+          await context.close();
+        }
+      });
+
       await t.test('idle and hover warmups are read-only, two-slot, and cache-first', async () => {
         const idleContext = await contextFor(browser, service.origin, employeeSession);
         try {
@@ -503,8 +529,28 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
               && url.searchParams.get('include') === 'first-detail';
           }, '分镜静默校对');
           try {
-            await page.getByRole('tab', { name: '分镜', exact: true }).click();
+            const storyboardTab = page.getByRole('tab', { name: '分镜', exact: true });
+            await page.evaluate(() => {
+              window.__storyboardShellReadyMs = null;
+              window.addEventListener('click', (event) => {
+                const tab = event.target instanceof Element ? event.target.closest('[role="tab"]') : null;
+                if (!tab?.textContent?.includes('分镜')) return;
+                const clickedAt = event.timeStamp;
+                const observer = new MutationObserver(() => {
+                  if (!document.querySelector('[data-cached-shell="storyboard"]')) return;
+                  window.__storyboardShellReadyMs = performance.now() - clickedAt;
+                  observer.disconnect();
+                });
+                observer.observe(document.documentElement, { childList: true, subtree: true });
+              }, { capture: true, once: true });
+            });
+            await storyboardTab.click();
             assert.equal((await held.arrived).status(), 200);
+            const cachedShellMs = await page.waitForFunction(
+              () => Number.isFinite(window.__storyboardShellReadyMs),
+            ).then((handle) => handle.jsonValue());
+            assert.ok(cachedShellMs <= 40,
+              `cached storyboard shell must paint within 40ms, actual ${cachedShellMs}ms`);
             await sleep(300);
             const cachedStoryboard = await page.evaluate(() => ({
               images: [...document.querySelectorAll('main img')].map((image) => image.getAttribute('alt')),
@@ -512,7 +558,10 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             }));
             assert.ok(cachedStoryboard.images.includes('原图') && cachedStoryboard.text.includes('真实分镜组 A'),
               `cached storyboard should render before revalidation completes: ${JSON.stringify(cachedStoryboard)}`);
-            await expect(page.getByText('真实分镜组 A', { exact: true }).first()).toBeVisible({ timeout: 2_000 });
+            await expect(
+              page.locator('[data-testid="workbench-storyboard"]:visible')
+                .getByText('真实分镜组 A', { exact: true }).first(),
+            ).toBeVisible({ timeout: 2_000 });
           } finally {
             await held.release();
           }
@@ -619,7 +668,10 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             }));
             assert.ok(cachedStoryboard.images.includes('原图') && cachedStoryboard.text.includes('真实分镜组 A'),
               `hover-warmed storyboard should render before revalidation completes: ${JSON.stringify(cachedStoryboard)}`);
-            await expect(page.getByText('真实分镜组 A', { exact: true }).first()).toBeVisible({ timeout: 2_000 });
+            await expect(
+              page.locator('[data-testid="workbench-storyboard"]:visible')
+                .getByText('真实分镜组 A', { exact: true }).first(),
+            ).toBeVisible({ timeout: 2_000 });
           } finally {
             await held.release();
           }

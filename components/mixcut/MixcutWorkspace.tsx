@@ -48,19 +48,21 @@ interface MixcutWorkspaceProps {
   projectInfo: ProjectInfoValue;
   onProjectInfoChange: (project: ProjectInfoValue) => void;
   active?: boolean;
+  enabled?: boolean;
   target?: MixcutTarget;
   onTargetChange?: (target: MixcutTarget) => void;
 }
 
-export default function MixcutWorkspace({ active = true, ...props }: MixcutWorkspaceProps) {
+export default function MixcutWorkspace({ active = true, enabled = true, ...props }: MixcutWorkspaceProps) {
   const [mode, setMode] = useState<'single' | 'batch'>('single');
   const [panelReady, setPanelReady] = useState(false);
   const requestedTarget = JSON.stringify([props.target?.shotSetId, props.target?.groupId, props.target?.clipId]);
   const [lastTarget, setLastTarget] = useState(requestedTarget);
   useEffect(() => {
+    if (!enabled) return;
     const frame = requestAnimationFrame(() => setPanelReady(true));
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [enabled]);
   if (active && lastTarget !== requestedTarget) {
     setLastTarget(requestedTarget);
     if (props.target?.shotSetId || props.target?.groupId) setMode('single');
@@ -93,7 +95,7 @@ export default function MixcutWorkspace({ active = true, ...props }: MixcutWorks
           Tailwind 的 hidden 工具类会被未分层全局样式压过,导致批量模式下
           单条内容仍参与排版、把统一审片同屏工作台顶出视口(实测页面溢出 171px)。 */}
       <div style={{ display: mode === 'single' ? undefined : 'none' }} aria-hidden={mode !== 'single'}>
-        {panelReady
+        {enabled && panelReady
           ? <Suspense fallback={<CachedMixcutShell projectId={props.projectId} target={props.target} />}>
               <MixcutPanel {...props} active={active && mode === 'single'} />
             </Suspense>

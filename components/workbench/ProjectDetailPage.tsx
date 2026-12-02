@@ -13,7 +13,7 @@ import { ProjectInfoDialog, type ProjectInfoValue } from '@/components/ProjectIn
 import { ToolbarButton } from '@/components/ui/Appearance';
 import { ToastViewport, useToast } from '@/components/ui/Toast';
 import PageToolbar from '@/components/team/PageToolbar';
-import { useTeamView, useTeamViewCache, type TeamViewIdentity } from '@/components/team/TeamViewContext';
+import { useTeamStepPreview, useTeamView, useTeamViewCache, type TeamViewIdentity } from '@/components/team/TeamViewContext';
 import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import type { WorkbenchProgress } from '@/lib/project-progress-query';
 import { TeamStepPrefetchController, type TeamStepPrefetchStep } from '@/lib/team-step-prefetch';
@@ -97,10 +97,57 @@ async function readWorkbenchBundle(projectId: string, signal?: AbortSignal): Pro
 function StepContainer({ active, children }: { active: boolean; children: React.ReactNode }) {
   return <div
     className="flex min-h-0 w-full min-w-0 flex-1 flex-col gap-3"
-    hidden={!active}
+    aria-hidden={!active}
     data-workbench-inactive={active ? undefined : ''}
-    style={active ? undefined : { display: 'none' }}
+    style={active ? undefined : {
+      position: 'absolute',
+      inset: 0,
+      visibility: 'hidden',
+      pointerEvents: 'none',
+    }}
   >{children}</div>;
+}
+
+function ProgressiveStep({ enabled = true, shell, children }: {
+  enabled?: boolean;
+  shell: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setReady(true));
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  return enabled && ready ? children : shell;
+}
+
+interface CachedStoryboardPreview {
+  sets?: Array<{ id: string; name: string; shotCount?: number }>;
+  initialSetId?: string | null;
+  initialDetail?: { shots?: unknown[] } | null;
+}
+
+function CachedStoryboardShell({ projectId }: { projectId: string }) {
+  const [preview] = useTeamStepPreview<CachedStoryboardPreview>(projectId, 'storyboard-initial');
+  const [cachedSets] = useTeamStepPreview<CachedStoryboardPreview['sets']>(projectId, 'storyboard-sets');
+  const sets = preview?.sets ?? cachedSets ?? [];
+  const activeSet = sets.find((set) => set.id === preview?.initialSetId) ?? sets[0];
+  const shotCount = activeSet?.shotCount ?? preview?.initialDetail?.shots?.length ?? 0;
+  return (
+    <div
+      className="flex min-h-[320px] flex-col gap-3 rounded-xl border border-line bg-surface p-6"
+      data-testid="workbench-storyboard"
+      data-empty={activeSet ? 'false' : 'true'}
+      data-cached-shell="storyboard"
+      aria-busy="true"
+    >
+      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-tertiary">STEP 02</p>
+      <h1 className="text-xl font-semibold text-ink">
+        <span>{activeSet?.name || '正在打开分镜'}</span>
+      </h1>
+      <p className="text-sm text-ink-secondary">{shotCount ? `${shotCount} 张分镜` : '正在读取已缓存的分镜数量'}</p>
+    </div>
+  );
 }
 
 function projectSnapshot(bundle: ProjectWorkbenchBundle): ProjectWorkbenchBundle {
@@ -208,6 +255,8 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const [applySceneSubmitting, setApplySceneSubmitting] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [projectInfoOpen, setProjectInfoOpen] = useState(false);
+  const [storyboardShellVisible, setStoryboardShellVisible] = useState(false);
+  const storyboardShellTimer = useRef<number | null>(null);
   const [selectedSceneSeedIds, setSelectedSceneSeedIds] = useState<string[]>([]);
   const [progress, setProgress] = useState<{ projectId: string; counts: WorkbenchProgress } | undefined>(
     initialBundle && { projectId: id, counts: initialBundle.workbenchProgress },
@@ -219,6 +268,10 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const currentBundle = useRef(initialBundle);
   const bundleVerified = useRef(false);
   const { notify, toasts, dismiss } = useToast();
+
+  useEffect(() => () => {
+    if (storyboardShellTimer.current !== null) window.clearTimeout(storyboardShellTimer.current);
+  }, []);
 
   const running = queueStatus === 'running';
   const showImageQueue = activeTab === 'scene' || activeTab === 'storyboard';
@@ -695,6 +748,15 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     }
   };
 
+  const showStoryboardShell = useCallback(() => {
+    if (storyboardShellTimer.current !== null) window.clearTimeout(storyboardShellTimer.current);
+    setStoryboardShellVisible(true);
+    storyboardShellTimer.current = window.setTimeout(() => {
+      storyboardShellTimer.current = null;
+      setStoryboardShellVisible(false);
+    }, 200);
+  }, []);
+
   const goTab = (next: WorkbenchTabId, filmShotSet?: string) => {
     const nextParams = new URLSearchParams(searchParams.toString());
     nextParams.set('tab', next);
@@ -705,6 +767,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     }
     const search = nextParams.toString();
     if (search === searchParams.toString()) return;
+    if (next === 'storyboard') showStoryboardShell();
     setLocation({ route: paramsFromRoute, search });
     const href = `/projects/${encodeURIComponent(id)}?${search}`;
     if (updateProjectLocation) updateProjectLocation(href);
@@ -795,6 +858,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
           active={activeTab}
           onChange={goTab}
           onPrefetchStep={prefetchStep}
+          onPrepareStep={(next) => { if (next === 'storyboard') showStoryboardShell(); }}
           progress={{ ...(progress?.projectId === id ? progress.counts : undefined), sceneRefs: sceneRefs.length }}
         />
         {showImageQueue && (running ? (
@@ -817,7 +881,13 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         ) : null)}
       </div>
 
-      <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 w-full min-w-0 flex-1 flex-col">
+        <div
+          className="pointer-events-none absolute inset-0 z-30 flex min-h-0 flex-col bg-surface p-4"
+          style={{ visibility: storyboardShellVisible ? 'visible' : 'hidden' }}
+        >
+          <CachedStoryboardShell projectId={project.id} />
+        </div>
         {visited.has('scene') && <StepContainer active={panelKey === 'scene'}>
           <SceneStep
             active={panelKey === 'scene'}
@@ -853,27 +923,29 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
           </StepContainer>
         ))}
 
-        {visited.has('storyboard') && <StepContainer active={panelKey === 'storyboard'}>
-          <ShotSetStep active={panelKey === 'storyboard'}
-            team={team}
-            projectId={project.id}
-            providerOptions={providers}
-            shotSourceImages={shotSourceImages}
-            images={project.images}
-            sceneReferences={sceneRefs}
-            jobs={shotJobs}
-            onUploaded={loadProject}
-            defaultShotPrompt={project.shotPrompt || ''}
-            defaultProviderId={project.providerId}
-            onApplyScene={(shotSetId) => void openApplySceneModal(shotSetId)}
-            onGenerate={applySceneToShotSet}
-            onRefreshProgress={loadWorkbenchProgress}
-            onNotify={notify}
-            onGoStep={goTab}
-            onShotChanged={async () => { await Promise.all([ensureQueueRunning(), loadWorkbenchProgress()]); }}
-            onDeleteAsset={handleDeleteAsset}
-          />
-        </StepContainer>}
+        <StepContainer active={panelKey === 'storyboard'}>
+          <ProgressiveStep enabled={visited.has('storyboard')} shell={<CachedStoryboardShell projectId={project.id} />}>
+            <ShotSetStep active={panelKey === 'storyboard'}
+              team={team}
+              projectId={project.id}
+              providerOptions={providers}
+              shotSourceImages={shotSourceImages}
+              images={project.images}
+              sceneReferences={sceneRefs}
+              jobs={shotJobs}
+              onUploaded={loadProject}
+              defaultShotPrompt={project.shotPrompt || ''}
+              defaultProviderId={project.providerId}
+              onApplyScene={(shotSetId) => void openApplySceneModal(shotSetId)}
+              onGenerate={applySceneToShotSet}
+              onRefreshProgress={loadWorkbenchProgress}
+              onNotify={notify}
+              onGoStep={goTab}
+              onShotChanged={async () => { await Promise.all([ensureQueueRunning(), loadWorkbenchProgress()]); }}
+              onDeleteAsset={handleDeleteAsset}
+            />
+          </ProgressiveStep>
+        </StepContainer>
 
         {visited.has('script') && <StepContainer active={panelKey === 'script'}>
           <ScriptStudioPanel active={panelKey === 'script'}
@@ -898,7 +970,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
             </div>
         </StepContainer>}
 
-        {visited.has('final-edit') && <StepContainer active={panelKey === 'final-edit'}>
+        <StepContainer active={panelKey === 'final-edit'}>
             {!hasAnyMaterial ? (
               <StepEmptyBanner
                 title="还没有可用视频"
@@ -907,6 +979,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
             ) : null}
             <MixcutWorkspace
               active={panelKey === 'final-edit'}
+              enabled={visited.has('final-edit')}
               target={{ shotSetId: filmShotSet ?? undefined, groupId: filmGroup ?? undefined, clipId: filmClip ?? undefined }}
               onTargetChange={onMixcutTargetChange}
               projectId={project.id}
@@ -914,7 +987,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
               projectInfo={projectInfo}
               onProjectInfoChange={handleProjectInfoSaved}
             />
-        </StepContainer>}
+        </StepContainer>
       </div>
 
       <LogDrawer open={logOpen} projectId={project.id} autoRefresh={logOpen} onClose={() => setLogOpen(false)} />

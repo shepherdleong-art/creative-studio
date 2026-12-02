@@ -297,19 +297,21 @@ export default function MixcutPanel({
         : readTeamModels<VisionProviderView>(cache, 'script', controller.signal)
           .catch(() => []);
       let shotSetId = requested.shotSetId;
-      let selectedDetail: FinalEditGroupView | null = null;
-      if (!refreshOnly && requested.groupId) {
-        selectedDetail = await readJson<FinalEditGroupView>(
-          await fetch(`/api/final-edit-groups/${encodeURIComponent(requested.groupId)}`, { signal: controller.signal }),
-        );
+      const selectedDetailPromise = !refreshOnly && requested.groupId
+        ? fetch(`/api/final-edit-groups/${encodeURIComponent(requested.groupId)}`, { signal: controller.signal })
+          .then((response) => readJson<FinalEditGroupView>(response))
+        : Promise.resolve(null);
+      const contextQuery = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
+      const [selectedDetail, next] = await Promise.all([
+        selectedDetailPromise,
+        fetch(`/api/projects/${projectId}/final-edit/context${contextQuery}`, { signal: controller.signal })
+          .then((response) => readJson<MixcutContextResponse>(response)),
+      ]);
+      if (selectedDetail) {
         if (shotSetId && selectedDetail.shotSetId !== shotSetId) throw new Error('找不到指定的成片组，请重新选择或重试。');
         shotSetId = selectedDetail.shotSetId;
       }
       if (controller.signal.aborted) return;
-      const contextQuery = shotSetId ? `?shotSetId=${encodeURIComponent(shotSetId)}` : '';
-      const next = await readJson<MixcutContextResponse>(
-        await fetch(`/api/projects/${projectId}/final-edit/context${contextQuery}`, { signal: controller.signal }),
-      );
       if (!shotSetId && next.currentShotSetId) {
         shotSetId = next.currentShotSetId;
       }

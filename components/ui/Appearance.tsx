@@ -111,6 +111,7 @@ export function Segmented<T extends string>({
   onChange,
   label,
   onOptionIntent,
+  onOptionPress,
   size = 'default',
   semantics = 'tabs',
 }: {
@@ -118,6 +119,7 @@ export function Segmented<T extends string>({
   options: { value: T; label: ReactNode; description?: string }[];
   onChange: (value: T) => void;
   onOptionIntent?: (value: T) => void;
+  onOptionPress?: (value: T) => void;
   label: string;
   size?: 'default' | 'small';
   semantics?: 'tabs' | 'toggle';
@@ -139,6 +141,7 @@ export function Segmented<T extends string>({
           aria-pressed={toggling ? option.value === value : undefined}
           onClick={() => onChange(option.value)}
           onFocus={() => onOptionIntent?.(option.value)}
+          onPointerDown={() => onOptionPress?.(option.value)}
           onPointerEnter={() => onOptionIntent?.(option.value)}
         >
           {option.label}
