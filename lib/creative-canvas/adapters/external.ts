@@ -359,7 +359,8 @@ export function createExternalCanvasAdapter(options: ExternalCanvasAdapterOption
       }
 
       const capability = capabilityFor(context.capabilityKey);
-      routeFor(context);
+      const route = routeFor(context);
+      const directSeedance25 = route.type === 'jimeng' && context.modelAlias === SEEDANCE_25;
       const referenceMode = isReferenceMode(context.generationMode);
       const mediaInputs = context.inputs.filter((entry) => entry.kind !== 'text');
 
@@ -405,7 +406,9 @@ export function createExternalCanvasAdapter(options: ExternalCanvasAdapterOption
           input.deliveryRef = await deliverer.deliver(delivery, signal);
           continue;
         }
-        if (referenceMode) {
+        // 方舟 2.5 的参考图与首尾帧都优先走 COS；画布素材不能通过 /api/images 交付。
+        if (directSeedance25 && input.kind === 'image') delivery.imageFallback = 'data-url';
+        if (referenceMode || delivery.imageFallback === 'data-url') {
           try {
             input.deliveryRef = await deliverer.deliver(delivery, signal);
             continue;
