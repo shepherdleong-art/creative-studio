@@ -4,8 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  COMPANY_PROVIDER_HEALTH_TIMEOUT_MS,
   COMPANY_PROVIDER_HEALTH_URL,
+  clearCompanyProviderRuntimeCache,
   inspectCompanyProviderRuntime,
+  inspectCompanyProviderRuntimeCached,
   type CompanyProviderRuntimeStatus,
 } from '../lib/company-provider-runtime.ts';
 
@@ -352,5 +355,153 @@ test('console health publishes shared snapshots every 15 seconds and aborts on s
   assert.equal(health.readConsoleRuntimeHealth().proxyAvailable, false);
   t.mock.timers.tick(30_000);
   await health.refreshConsoleRuntimeHealth();
+  assert.equal(calls, 3);
+});
+
+test('健康检查单次超时会自动重试一次；外部 signal 取消时不重试', async (t) => {
+  const root = makeRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeConfiguredRoot(root, { litellmPid: 101 });
+  assert.equal(COMPANY_PROVIDER_HEALTH_TIMEOUT_MS, 5_000);
+
+  let attempts = 0;
+  const recovered = await inspectCompanyProviderRuntime({
+    root,
+    timeoutMs: 15,
+    processCheck: processIsAlive,
+    fetchImpl: (_input, init) => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('timeout abort')));
+        });
+      }
+      return Promise.resolve(new Response('ok', { status: 200 }));
+    },
+  });
+  assert.equal(recovered.status, 'ready');
+  assert.equal(recovered.proxyAvailable, true);
+  assert.equal(attempts, 2);
+
+  let abortedAttempts = 0;
+  const external = new AbortController();
+  const pending = inspectCompanyProviderRuntime({
+    root,
+    timeoutMs: 1_000,
+    signal: external.signal,
+    processCheck: processIsAlive,
+    fetchImpl: (_input, init) => {
+      abortedAttempts += 1;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('caller abort')));
+      });
+    },
+  });
+  external.abort();
+  const aborted = await pending;
+  assert.equal(aborted.status, 'unavailable');
+  assert.equal(abortedAttempts, 1);
+});
+
+test('执行门禁缓存合并并发探测、短时复用 ready 且永不缓存失败', async (t) => {
+  const root = makeRoot();
+  const savedEnv = { ...process.env };
+  t.after(() => {
+    clearCompanyProviderRuntimeCache();
+    process.env = savedEnv;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  clearCompanyProviderRuntimeCache();
+  clearCosEnv();
+  writeConfiguredRoot(root, { litellmPid: 101 });
+
+  let clock = 1_000;
+  let calls = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+  const concurrent = Promise.all([
+    inspectCompanyProviderRuntimeCached({
+      root,
+      cacheTtlMs: 10_000,
+      now: () => clock,
+      processCheck: processIsAlive,
+      fetchImpl: async () => {
+        calls += 1;
+        await firstGate;
+        return new Response('ok', { status: 200 });
+      },
+    }),
+    inspectCompanyProviderRuntimeCached({
+      root,
+      cacheTtlMs: 10_000,
+      now: () => clock,
+      processCheck: processIsAlive,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response('ok', { status: 200 });
+      },
+    }),
+    inspectCompanyProviderRuntimeCached({
+      root,
+      cacheTtlMs: 10_000,
+      now: () => clock,
+      processCheck: processIsAlive,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response('ok', { status: 200 });
+      },
+    }),
+  ]);
+  releaseFirst();
+  const firstBatch = await concurrent;
+  assert.equal(calls, 1, '并发检查必须合并为单次本机探测');
+  assert.equal(firstBatch.every((item) => item.status === 'ready'), true);
+
+  // TTL 内直接命中正向缓存，且实时反映 COS 环境变化
+  clock = 6_000;
+  process.env.CREATIVE_STUDIO_COS_SECRET_ID = 'id';
+  process.env.CREATIVE_STUDIO_COS_SECRET_KEY = 'key';
+  process.env.CREATIVE_STUDIO_COS_DOMAIN = 'cos.example.com';
+  const cachedHit = await inspectCompanyProviderRuntimeCached({
+    root,
+    cacheTtlMs: 10_000,
+    now: () => clock,
+    processCheck: processIsAlive,
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response('unexpected', { status: 503 });
+    },
+  });
+  assert.equal(cachedHit.status, 'ready');
+  assert.equal(cachedHit.cosConfigured, true);
+  assert.equal(calls, 1);
+
+  // 超过 TTL 后重新探测；失败结果不得缓存，恢复后立刻生效
+  clock = 11_000;
+  const failed = await inspectCompanyProviderRuntimeCached({
+    root,
+    cacheTtlMs: 10_000,
+    now: () => clock,
+    processCheck: processIsAlive,
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response('down', { status: 503 });
+    },
+  });
+  assert.equal(failed.status, 'unavailable');
+  assert.equal(calls, 2);
+
+  const recovered = await inspectCompanyProviderRuntimeCached({
+    root,
+    cacheTtlMs: 10_000,
+    now: () => clock,
+    processCheck: processIsAlive,
+    fetchImpl: async () => {
+      calls += 1;
+      return new Response('ok', { status: 200 });
+    },
+  });
+  assert.equal(recovered.status, 'ready');
   assert.equal(calls, 3);
 });

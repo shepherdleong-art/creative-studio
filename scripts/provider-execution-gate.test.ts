@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { clearCompanyProviderRuntimeCache } from '../lib/company-provider-runtime.ts';
 import {
   ProviderExecutionGateError,
   assertProviderExecutionAvailable,
@@ -128,5 +132,32 @@ await assert.rejects(
   (error: unknown) => error instanceof ProviderExecutionGateError && error.code === 'provider_unconfigured',
 );
 assert.equal(unconfiguredInspectCalls, 0, '供应商配置已失效时不得先检查 sidecar');
+
+const cachedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-gate-cache-'));
+const previousFetch = globalThis.fetch;
+try {
+  fs.mkdirSync(path.join(cachedRoot, 'storage', 'run'), { recursive: true });
+  fs.writeFileSync(path.join(cachedRoot, 'config.yaml'), 'model_list: []\n', 'utf8');
+  fs.writeFileSync(path.join(cachedRoot, 'storage', 'run', 'stack.json'), JSON.stringify({ litellmPid: process.pid }), 'utf8');
+  clearCompanyProviderRuntimeCache();
+
+  let healthFetches = 0;
+  globalThis.fetch = async () => {
+    healthFetches += 1;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return new Response('ok', { status: 200 });
+  };
+  await Promise.all([
+    assertProviderExecutionAvailable(companyProvider, { root: cachedRoot, capability: 'model' }),
+    assertProviderExecutionAvailable(companyProvider, { root: cachedRoot, capability: 'model' }),
+    assertProviderExecutionAvailable(companyProvider, { root: cachedRoot, capability: 'model' }),
+  ]);
+  await assertProviderExecutionAvailable(companyProvider, { root: cachedRoot, capability: 'model' });
+  assert.equal(healthFetches, 1, '并发及短时连续的门禁检查应复用单次 LiteLLM 健康探测');
+} finally {
+  clearCompanyProviderRuntimeCache();
+  globalThis.fetch = previousFetch;
+  fs.rmSync(cachedRoot, { recursive: true, force: true });
+}
 
 console.log('provider execution gate tests passed');

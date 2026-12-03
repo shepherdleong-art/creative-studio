@@ -1,6 +1,6 @@
 import { dataRoot } from './data-root.ts';
 import {
-  inspectCompanyProviderRuntime,
+  inspectCompanyProviderRuntimeCached,
   type CompanyProviderRuntimeStatus,
   type InspectCompanyProviderRuntimeOptions,
 } from './company-provider-runtime.ts';
@@ -152,7 +152,9 @@ export async function assertProviderExecutionAvailable(
     throw new ProviderExecutionGateError(preflight.code, preflight.message, preflight.executionScope);
   }
   const companyRuntime = provider.executionScope === 'company'
-    ? await (options.inspectRuntime ?? inspectCompanyProviderRuntime)({ root: options.root ?? dataRoot() })
+    ? options.inspectRuntime
+      ? await options.inspectRuntime({ root: options.root ?? dataRoot() })
+      : await inspectCompanyProviderRuntimeCached({ root: options.root ?? dataRoot() })
     : undefined;
   const result = evaluateProviderExecutionGate({
     provider,

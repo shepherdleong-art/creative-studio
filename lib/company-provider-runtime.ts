@@ -3,7 +3,9 @@ import path from 'node:path';
 import { isCosMediaConfigured } from './cos-media.ts';
 
 export const COMPANY_PROVIDER_HEALTH_URL = 'http://127.0.0.1:4000/health/liveliness';
-export const COMPANY_PROVIDER_HEALTH_TIMEOUT_MS = 1500;
+export const COMPANY_PROVIDER_HEALTH_TIMEOUT_MS = 5_000;
+export const COMPANY_PROVIDER_HEALTH_RETRY_DELAY_MS = 250;
+export const COMPANY_PROVIDER_READY_CACHE_TTL_MS = 10_000;
 
 export type CompanyProviderStatus = 'not_configured' | 'stopped' | 'unavailable' | 'ready';
 
@@ -108,41 +110,88 @@ function hasLiveProcess(
   }
 }
 
+type ProxyProbeOutcome = 'ready' | 'unhealthy' | 'retryable';
+
+async function delayWithSignal(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  if (ms <= 0) return true;
+  return await new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function probeProxyOnce(
+  fetchImpl: CompanyProviderFetch,
+  timeoutMs: number,
+  healthUrl: string,
+  signal?: AbortSignal,
+): Promise<ProxyProbeOutcome> {
+  if (signal?.aborted) return 'unhealthy';
+  const controller = new AbortController();
+  const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  if (probeSignal.aborted) return 'unhealthy';
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<'aborted'>((resolve) => {
+    onAbort = () => resolve('aborted');
+    probeSignal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const request = fetchImpl(healthUrl, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      redirect: 'error',
+      signal: probeSignal,
+    }).then(
+      (response) => {
+        void response.body?.cancel().catch(() => {});
+        return response.status === 200 ? 'ready' as const : 'unhealthy' as const;
+      },
+      () => (signal?.aborted ? 'unhealthy' as const : 'retryable' as const),
+    );
+    const outcome = await Promise.race([request, aborted]);
+    if (outcome === 'aborted') {
+      return timedOut && !signal?.aborted ? 'retryable' : 'unhealthy';
+    }
+    return outcome;
+  } catch {
+    return signal?.aborted ? 'unhealthy' : 'retryable';
+  } finally {
+    clearTimeout(timer);
+    probeSignal.removeEventListener('abort', onAbort);
+  }
+}
+
 async function isProxyReady(
   fetchImpl: CompanyProviderFetch,
   timeoutMs: number,
   proxyPort: number,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const controller = new AbortController();
-  const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  if (probeSignal.aborted) return false;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let onAbort: () => void = () => {};
-  const aborted = new Promise<false>((resolve) => {
-    onAbort = () => resolve(false);
-    probeSignal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    const healthUrl = proxyPort === 4000
-      ? COMPANY_PROVIDER_HEALTH_URL
-      : `http://127.0.0.1:${proxyPort}/health/liveliness`;
-    const request = fetchImpl(healthUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      redirect: 'error',
-      signal: probeSignal,
-    }).then((response) => {
-      void response.body?.cancel().catch(() => {});
-      return response.status === 200;
-    });
-    return await Promise.race([request, aborted]);
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-    probeSignal.removeEventListener('abort', onAbort);
+  const healthUrl = proxyPort === 4000
+    ? COMPANY_PROVIDER_HEALTH_URL
+    : `http://127.0.0.1:${proxyPort}/health/liveliness`;
+  const retryDelayMs = Math.min(COMPANY_PROVIDER_HEALTH_RETRY_DELAY_MS, timeoutMs);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const outcome = await probeProxyOnce(fetchImpl, timeoutMs, healthUrl, signal);
+    if (outcome === 'ready') return true;
+    if (outcome === 'unhealthy' || attempt === 1) return false;
+    const shouldContinue = await delayWithSignal(retryDelayMs, signal);
+    if (!shouldContinue) return false;
   }
+  return false;
 }
 
 async function inspectInstalledRuntime(
@@ -225,4 +274,93 @@ export async function inspectCompanyProviderRuntime({
   }
 
   return result('ready', 'LiteLLM 已就绪', { proxyAvailable: true, startedAt });
+}
+
+const READY_CACHE_KEY = Symbol.for('creative-studio.company-provider-runtime-cache');
+const MAX_CACHE_ENTRIES = 64;
+
+interface CachedRuntimeEntry {
+  readyStatus?: CompanyProviderRuntimeStatus;
+  expiresAt: number;
+  inFlight?: Promise<CompanyProviderRuntimeStatus>;
+}
+
+function runtimeCacheMap(): Map<string, CachedRuntimeEntry> {
+  const scope = globalThis as typeof globalThis & { [READY_CACHE_KEY]?: Map<string, CachedRuntimeEntry> };
+  return (scope[READY_CACHE_KEY] ??= new Map());
+}
+
+function runtimeCacheKey(root: string, env: Record<string, string | undefined>): string {
+  return JSON.stringify([
+    path.resolve(root),
+    env.CREATIVE_STUDIO_DEPLOYMENT_MODE?.trim() ?? '',
+    env.CREATIVE_STUDIO_SERVICE_ROOT?.trim() ?? '',
+    env.CREATIVE_STUDIO_DEPLOYMENT_ID?.trim() ?? '',
+  ]);
+}
+
+function pruneRuntimeCache(cache: Map<string, CachedRuntimeEntry>): void {
+  if (cache.size <= MAX_CACHE_ENTRIES) return;
+  for (const [key, entry] of cache) {
+    if (!entry.inFlight) {
+      cache.delete(key);
+      if (cache.size <= MAX_CACHE_ENTRIES) break;
+    }
+  }
+}
+
+export interface InspectCompanyProviderRuntimeCachedOptions
+  extends Omit<InspectCompanyProviderRuntimeOptions, 'signal'> {
+  /** 正向 ready 缓存时长（毫秒），默认 10 秒；非 ready 结果永不缓存。 */
+  cacheTtlMs?: number;
+  now?: () => number;
+}
+
+export function clearCompanyProviderRuntimeCache(): void {
+  runtimeCacheMap().clear();
+}
+
+/**
+ * 面向执行门禁的带短时正向缓存与并发合并（single-flight）检查：
+ * - 仅缓存 `ready` 状态，非 `ready` 结果立即透出且不缓存；
+ * - 同部署根下并发到达的检查共享同一次本机探测，避免多路并发任务同时反复轰炸单进程 LiteLLM。
+ */
+export async function inspectCompanyProviderRuntimeCached(
+  options: InspectCompanyProviderRuntimeCachedOptions,
+): Promise<CompanyProviderRuntimeStatus> {
+  const env = options.env ?? process.env;
+  const now = options.now ?? Date.now;
+  const ttlMs = Number.isFinite(options.cacheTtlMs) && (options.cacheTtlMs ?? 0) >= 0
+    ? options.cacheTtlMs!
+    : COMPANY_PROVIDER_READY_CACHE_TTL_MS;
+  const cache = runtimeCacheMap();
+  const key = runtimeCacheKey(options.root, env);
+  let entry = cache.get(key);
+  if (!entry) {
+    entry = { expiresAt: 0 };
+    cache.set(key, entry);
+    pruneRuntimeCache(cache);
+  }
+  if (entry.readyStatus && now() < entry.expiresAt) {
+    return { ...entry.readyStatus, cosConfigured: isCosMediaConfigured() };
+  }
+  if (entry.inFlight) {
+    return await entry.inFlight;
+  }
+  const probe = inspectCompanyProviderRuntime(options)
+    .then((status) => {
+      if (status.status === 'ready' && ttlMs > 0) {
+        entry.readyStatus = status;
+        entry.expiresAt = now() + ttlMs;
+      } else {
+        entry.readyStatus = undefined;
+        entry.expiresAt = 0;
+      }
+      return status;
+    })
+    .finally(() => {
+      if (entry.inFlight === probe) entry.inFlight = undefined;
+    });
+  entry.inFlight = probe;
+  return await probe;
 }
