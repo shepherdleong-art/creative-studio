@@ -92,6 +92,16 @@ async function readJson<T>(response: Response): Promise<T> {
   return body as T;
 }
 
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (star?.[1]) {
+    try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')); } catch { /* fallback */ }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return plain?.[1]?.trim() || fallback;
+}
+
 export function ExportStep({ project, group, initialVariantId, active, onBack, onGroupChange, onProjectInfoChange }: {
   project: MixcutContextResponse['project'];
   group: FinalEditGroupView;
@@ -109,6 +119,8 @@ export function ExportStep({ project, group, initialVariantId, active, onBack, o
   const [message, setMessage] = useState('');
   const [revealAvailable, setRevealAvailable] = useState(false);
   const [revealError, setRevealError] = useState('');
+  const [zipDownloading, setZipDownloading] = useState<'group' | 'project' | null>(null);
+  const [zipError, setZipError] = useState('');
   const [projectInfoIntent, setProjectInfoIntent] = useState<ProjectInfoDialogIntent | null>(null);
   const [packagingJob, setPackagingJob] = useState<PackagingJobView | null>(null);
   const [skipping, setSkipping] = useState(false);
@@ -361,6 +373,34 @@ export function ExportStep({ project, group, initialVariantId, active, onBack, o
     }
   };
 
+  const downloadZipArchive = async (kind: 'group' | 'project', url: string, fallbackFilename: string) => {
+    if (zipDownloading) return;
+    setZipDownloading(kind);
+    setZipError('');
+    try {
+      const response = await fetch(url, { cache: 'no-store' });
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!response.ok || contentType.includes('application/json') || contentType.startsWith('text/')) {
+        const body = await response.json().catch(() => null) as { message?: string; error?: string } | null;
+        throw new Error(body?.message || body?.error || `打包下载失败（HTTP ${response.status}）`);
+      }
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filenameFromDisposition(response.headers.get('content-disposition'), fallbackFilename);
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    } catch (error) {
+      setZipError(error instanceof Error ? error.message : '打包下载失败，请稍后重试');
+    } finally {
+      setZipDownloading(null);
+    }
+  };
+
   const effectiveTarget = target || {
     taskName: project.name,
     productCode: project.productCode,
@@ -581,9 +621,30 @@ export function ExportStep({ project, group, initialVariantId, active, onBack, o
               </div>
             )}
             <div className={styles.dlRow}>
-              <a className={styles.secondaryButton} href={`/api/final-edit-groups/${encodeURIComponent(group.id)}/download`}><Icon name="download" size={14} />下载整组 ZIP</a>
-              <a className={styles.secondaryButton} href={`/api/projects/${encodeURIComponent(project.id)}/creative-package`}><Icon name="download" size={14} />下载项目创意包</a>
+              <a
+                className={styles.secondaryButton}
+                href={`/api/final-edit-groups/${encodeURIComponent(group.id)}/download`}
+                aria-disabled={zipDownloading !== null}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void downloadZipArchive('group', `/api/final-edit-groups/${encodeURIComponent(group.id)}/download`, `${predictedBaseName || '成片组'}-成片组.zip`);
+                }}
+              >
+                <Icon name="download" size={14} />{zipDownloading === 'group' ? '正在打包整组 ZIP…' : '下载整组 ZIP'}
+              </a>
+              <a
+                className={styles.secondaryButton}
+                href={`/api/projects/${encodeURIComponent(project.id)}/creative-package`}
+                aria-disabled={zipDownloading !== null}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void downloadZipArchive('project', `/api/projects/${encodeURIComponent(project.id)}/creative-package`, `${project.name || '项目'}-创作包.zip`);
+                }}
+              >
+                <Icon name="download" size={14} />{zipDownloading === 'project' ? '正在打包项目创意包…' : '下载项目创意包'}
+              </a>
             </div>
+            {zipError && <p className={styles.exportBlocker} role="alert"><Icon name="alert" size={14} />{zipError}</p>}
           </div>
         </section>
 

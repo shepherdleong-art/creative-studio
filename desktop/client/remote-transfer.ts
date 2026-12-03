@@ -21,6 +21,8 @@ export interface TeamFileDownloadManifest {
    * 缺省时仍落在 `<账号>/downloads/<transferId>/`（旧行为不变）。
    */
   relativeDirectory?: string;
+  /** 用户主动发起的批量导出下载：直接保存到用户选定目录，不写入自动交付回执。 */
+  manual?: boolean;
 }
 
 export interface RemoteUploadTarget {
@@ -51,6 +53,8 @@ interface TransferRecord {
   partSize?: number;
   missingParts?: number[];
   manifest?: TeamFileDownloadManifest;
+  /** 主进程目录选择框选定的用户保存根目录（仅由主进程写入）。 */
+  customRoot?: string;
   localPath?: string;
   partPath?: string;
   serverDeviceId?: string;
@@ -62,6 +66,7 @@ interface TransferRecord {
 interface AccountState {
   schemaVersion: 1;
   serverDeviceId?: string;
+  lastDownloadDirectory?: string;
   transfers: TransferRecord[];
 }
 
@@ -157,6 +162,20 @@ function safeFailureCode(value: string): string {
 function contained(root: string, candidate: string): boolean {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/** 选定根目录须仍在原位置，已存在的子目录及目标文件均不能是链接。 */
+function checkDownloadTarget(root: string, target: string): void {
+  if (!contained(root, target) || path.relative(root, fs.realpathSync(root)) !== '') {
+    throw new Error('保存路径不在选定目录内');
+  }
+  let current = root;
+  for (const segment of path.relative(root, target).split(path.sep)) {
+    current = path.join(current, segment);
+    if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('保存路径包含链接，请重新选择文件夹');
+    }
+  }
 }
 
 /**
@@ -416,13 +435,28 @@ export class RemoteTransferController {
       const nextKey = this.keyFor(userId);
       this.accountKey = nextKey;
       this.account = this.loadAccount(nextKey);
+      // 异常退出不会触发 stop()；恢复已持久化但已没有执行器的主动下载。
+      for (const record of this.account.transfers) {
+        if (record.customRoot && (record.state === 'running' || record.state === 'queued')) {
+          record.state = 'paused';
+          record.pauseReason = this.updateBlocked ? 'update' : 'identity';
+        }
+      }
       if (!this.updateBlocked) this.resumeReason('identity');
     })();
     try { await this.synchronizing; } finally { this.synchronizing = null; }
   }
 
   private track(record: TransferRecord, operation: () => Promise<void>): void {
-    if (this.running.has(record.id) || record.state !== 'queued' || this.updateBlocked || !this.accountKey) return;
+    if (record.state !== 'queued' || this.updateBlocked || !this.accountKey) return;
+    const finishing = this.running.get(record.id);
+    if (finishing) {
+      // 上一轮暂停正在关闭文件；等待它释放句柄后再接续同一项。
+      void finishing.then(() => {
+        if (this.account.transfers.includes(record)) this.track(record, operation);
+      });
+      return;
+    }
     const key = this.accountKey;
     const abort = new AbortController();
     this.aborts.set(record.id, abort);
@@ -583,9 +617,32 @@ export class RemoteTransferController {
     return body.id;
   }
 
-  async createDownloads(manifests: TeamFileDownloadManifest[]): Promise<string[]> {
+  getLastDownloadDirectory(): string | undefined {
+    const candidate = this.account.lastDownloadDirectory;
+    if (!candidate || !path.isAbsolute(candidate)) return undefined;
+    try {
+      return fs.statSync(candidate).isDirectory() ? candidate : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async createDownloads(
+    manifests: TeamFileDownloadManifest[],
+    options?: { targetRoot?: string },
+  ): Promise<string[]> {
     this.requireActive();
     if (!Array.isArray(manifests)) throw new Error('下载清单无效');
+    let customRoot: string | undefined;
+    if (options?.targetRoot !== undefined) {
+      if (typeof options.targetRoot !== 'string' || !path.isAbsolute(options.targetRoot)) {
+        throw new Error('保存目录无效');
+      }
+      customRoot = fs.realpathSync(options.targetRoot);
+      if (!fs.statSync(customRoot).isDirectory()) throw new Error('保存目录无效');
+      this.account.lastDownloadDirectory = customRoot;
+      this.save();
+    }
     const ids: string[] = [];
     for (const manifest of manifests) {
       if (!manifest || typeof manifest.fileId !== 'string' || !Number.isSafeInteger(manifest.size) || manifest.size < 0
@@ -594,8 +651,51 @@ export class RemoteTransferController {
       }
       const displayName = safeDisplayName(manifest.displayName);
       const relativeDirectory = safeRelativeDirectory(manifest.relativeDirectory ?? '');
+      if (customRoot) {
+        const directory = relativeDirectory ? path.join(customRoot, relativeDirectory) : customRoot;
+        const desiredPath = path.join(directory, displayName);
+        const existing = this.account.transfers.find((record) => record.kind === 'download'
+          && record.manifest?.fileId === manifest.fileId && record.manifest.version === manifest.version
+          && record.customRoot === customRoot
+          && record.manifest.displayName === displayName && record.manifest.relativeDirectory === relativeDirectory
+          && record.state !== 'cancelled');
+        if (existing) {
+          if (existing.state === 'queued' || existing.state === 'running') {
+            ids.push(existing.id);
+            continue;
+          }
+          // runDownload 重新校验上次实际发布名（可能有同名后缀）。
+          existing.state = 'queued';
+          delete existing.pauseReason;
+          delete existing.failureCode;
+          delete existing.diagnosticEventId;
+          delete existing.diagnosticPhase;
+          existing.manifest = { ...manifest, displayName, relativeDirectory };
+          existing.localPath ??= desiredPath;
+          ids.push(existing.id);
+          this.save();
+          this.track(existing, () => this.runDownload(existing));
+          continue;
+        }
+        const id = randomUUID();
+        const record: TransferRecord = {
+          id,
+          kind: 'download',
+          state: 'queued',
+          manifest: { ...manifest, displayName, relativeDirectory },
+          customRoot,
+          localPath: desiredPath,
+          diagnosticActorUserId: this.currentUserId!,
+        };
+        this.account.transfers.push(record);
+        ids.push(id);
+        this.save();
+        this.track(record, () => this.runDownload(record));
+        continue;
+      }
       const existing = this.account.transfers.find((record) => record.kind === 'download'
         && record.manifest?.fileId === manifest.fileId && record.manifest.version === manifest.version
+        && !record.customRoot
         && record.state !== 'cancelled');
       if (existing) { ids.push(existing.id); continue; }
       const id = randomUUID();
@@ -620,8 +720,12 @@ export class RemoteTransferController {
   private async runDownload(record: TransferRecord): Promise<void> {
     const manifest = record.manifest!;
     const abort = this.aborts.get(record.id)!;
+    // 手选目录中的同名 .part 可能属于用户或旧版本，永远不接管它。
+    const partPath = this.downloadPartPath(record);
+    if (record.customRoot) checkDownloadTarget(record.customRoot, record.localPath!);
     record.diagnosticPhase = 'receipt';
     const receipt = async (): Promise<void> => {
+      if (manifest.manual) return;
       record.diagnosticPhase = 'receipt';
       await this.request('/api/team/downloads/receipts', {
         method: 'POST', signal: abort.signal, headers: { 'content-type': 'application/json' },
@@ -633,33 +737,54 @@ export class RemoteTransferController {
     };
     if (fs.existsSync(record.localPath!)) {
       record.diagnosticPhase = 'verification';
-      if (fs.statSync(record.localPath!).size !== manifest.size || hashFile(record.localPath!) !== manifest.sha256) {
+      if (fs.statSync(record.localPath!).size === manifest.size && hashFile(record.localPath!) === manifest.sha256) {
+        await receipt();
+        record.state = 'ready';
+        return;
+      }
+      if (!record.customRoot) {
         throw new Error('既有交付文件与当前版本清单不符，拒绝覆盖');
       }
+    }
+    fs.mkdirSync(path.dirname(partPath), { recursive: true });
+    record.diagnosticPhase = 'content';
+    const part = fs.statSync(partPath, { throwIfNoEntry: false });
+    let offset = part?.size ?? 0;
+    const publish = async () => {
+      abort.signal.throwIfAborted();
+      if (record.customRoot) checkDownloadTarget(record.customRoot, record.localPath!);
+      fs.mkdirSync(path.dirname(record.localPath!), { recursive: true });
+      record.diagnosticPhase = 'publication';
+      record.localPath = publishWithoutOverwrite(partPath, record.localPath!);
       await receipt();
       record.state = 'ready';
-      return;
+    };
+    if (part && offset >= manifest.size) {
+      if (offset === manifest.size && hashFile(partPath) === manifest.sha256) {
+        await publish();
+        return;
+      }
+      fs.unlinkSync(partPath);
+      offset = 0;
     }
-    fs.mkdirSync(path.dirname(record.partPath!), { recursive: true });
-    record.diagnosticPhase = 'content';
-    let offset = fs.existsSync(record.partPath!) ? fs.statSync(record.partPath!).size : 0;
-    if (offset > manifest.size) { fs.rmSync(record.partPath!); offset = 0; }
     const headers: Record<string, string> = {};
     if (offset > 0) { headers.range = `bytes=${offset}-`; headers['if-range'] = manifest.etag; }
     const response = await this.request(`/api/team/files/${encodeURIComponent(manifest.fileId)}`, {
       signal: abort.signal, headers,
     });
-    if (offset > 0 && response.status !== 206) { fs.rmSync(record.partPath!); offset = 0; }
+    abort.signal.throwIfAborted();
+    if (offset > 0 && response.status !== 206) { fs.unlinkSync(partPath); offset = 0; }
     if (offset === 0 && response.status !== 200 && response.status !== 206) throw new Error('下载响应无效');
     if (!response.body) throw new Error('下载响应没有内容');
-    const fd = fs.openSync(record.partPath!, offset > 0 ? 'a' : 'w');
+    const fd = fs.openSync(partPath, offset > 0 ? 'a' : 'w');
     const hash = createHash('sha256');
-    if (offset > 0) updateHashWithFile(hash, record.partPath!);
+    if (offset > 0) updateHashWithFile(hash, partPath);
     let total = offset;
     try {
       const reader = response.body.getReader();
       for (;;) {
         const { done, value } = await reader.read();
+        abort.signal.throwIfAborted();
         if (done) break;
         if (!value) continue;
         total += value.byteLength;
@@ -668,14 +793,18 @@ export class RemoteTransferController {
         hash.update(value);
       }
     } finally { fs.closeSync(fd); }
-    if (total !== manifest.size || hash.digest('hex') !== manifest.sha256) throw new Error('下载哈希校验失败');
-    record.diagnosticPhase = 'publication';
-    // 同名不覆盖：与 `lib/team-service/transfers/local-download.ts` 的发布语义一致 ——
-    // 目标已存在就换名（`名字 (2).ext`），绝不覆盖已有文件。
-    const destination = publishWithoutOverwrite(record.partPath!, record.localPath!);
-    record.localPath = destination;
-    await receipt();
-    record.state = 'ready';
+    if (total !== manifest.size) throw new Error('下载内容不完整');
+    if (hash.digest('hex') !== manifest.sha256) {
+      fs.unlinkSync(partPath);
+      throw new Error('下载哈希校验失败');
+    }
+    await publish();
+  }
+
+  private downloadPartPath(record: TransferRecord): string {
+    return record.customRoot
+      ? path.join(this.accountRoot(), 'download-staging', `${record.id}.part`)
+      : record.partPath!;
   }
 
   async syncDeliveries(): Promise<string[]> {
@@ -695,8 +824,9 @@ export class RemoteTransferController {
   async revealDownload(downloadId: string): Promise<boolean> {
     const record = this.requireRecord(downloadId, 'download');
     if (record.state !== 'ready' || !record.localPath || !fs.existsSync(record.localPath)) throw new Error('下载尚未完成或文件不存在');
-    const downloadsRoot = path.join(this.accountRoot(), 'downloads');
-    if (!contained(downloadsRoot, record.localPath)) throw new Error('只允许定位受管下载目录内的文件');
+    const allowedRoot = record.customRoot ? path.resolve(record.customRoot) : path.join(this.accountRoot(), 'downloads');
+    if (record.customRoot) checkDownloadTarget(allowedRoot, record.localPath);
+    if (!contained(allowedRoot, record.localPath)) throw new Error('只允许定位受管下载目录内的文件');
     await this.reveal(record.localPath);
     return true;
   }
@@ -729,7 +859,8 @@ export class RemoteTransferController {
     if (record.kind === 'upload' && record.uploadId) {
       await this.request(`/api/team/uploads/${encodeURIComponent(record.uploadId)}`, { method: 'DELETE' });
     }
-    if (record.partPath && fs.existsSync(record.partPath)) fs.rmSync(record.partPath);
+    const partPath = record.kind === 'download' ? this.downloadPartPath(record) : record.partPath;
+    if (partPath && fs.existsSync(partPath)) fs.rmSync(partPath);
     this.save();
   }
 

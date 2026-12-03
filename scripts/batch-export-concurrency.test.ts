@@ -29,7 +29,8 @@ const { orchestrateBatchExport } = await import('../lib/batch-production/export-
 const { createOutputPlansForSnapshot, createOutputVersion } = await import('../lib/batch-production/plans.ts');
 const { setBatchPlanReviews } = await import('../lib/batch-production/review.ts');
 const { BATCH_SCHEMA_MIGRATIONS } = await import('../lib/batch-production/schema.ts');
-const { createBatchTask } = await import('../lib/batch-production/tasks.ts');
+const { createBatchTask, startTaskAttempt, finishTaskAttempt } = await import('../lib/batch-production/tasks.ts');
+const { retryTask } = await import('../lib/batch-production/scheduler.ts');
 const { addAssetToPool, createBatchProduction, createBatchProductionVersion } = await import('../lib/batch-production/versions.ts');
 const { createProjectScript, snapshotScriptIntoBatch } = await import('../lib/batch-production/scripts.ts');
 const { resolveFullRenderContractHash } = await import('../lib/batch-production/cover-contract.ts');
@@ -240,7 +241,7 @@ try {
   db.prepare(`UPDATE batch_production_versions SET currentAllocationRunId = ? WHERE id = ?`)
     .run(allocationRunId, batchVersionId);
 
-  await createSucceededRenderWithContractKey(db, {
+  const renderTaskId = await createSucceededRenderWithContractKey(db, {
     projectId,
     batchId,
     batchVersionId,
@@ -289,43 +290,65 @@ try {
   // 恢复审核,回到可发布状态。
   setBatchPlanReviews(db, projectId, batchId, { planIds: [planId], decision: 'approved' });
 
-  // --- 回归 2:并发重复 POST 只注册一对 artifact、只留一份正式文件 ---
-  // 用屏障保证两个请求都已复制完文件、即将进入最终注册事务，再同时放行。
-  // 这样测试命中的一定是最终事务竞态，而不是第二个请求较晚启动后在前置
-  // already_published 检查处提前返回。
+  // 复制期间重试：保留已成功的候选，新尝试完成前不能发布旧尝试。
+  const interruptedPublish = await orchestrateBatchExport(db, projectId, batchId, [planId], {
+    storageRoot,
+    beforeRegister: () => retryTask(conn, projectId, renderTaskId),
+  });
+  assert.equal(interruptedPublish.items[0]?.status, 'skipped');
+  assert.equal(walk(storageRoot, '.mp4').length, mp4sBefore);
+  assert.equal(walk(storageRoot, '.jpg').length, jpgsBefore);
+
+  // 当前契约的任务建得更早。重试成功后，发布必须使用第二次尝试，
+  // 即使另一份过期契约也有成功结果且任务创建时间更晚。
+  const originalResult = JSON.parse(db.prepare('SELECT resultJson FROM batch_task_attempts WHERE taskId=?')
+    .pluck().get(renderTaskId) as string);
+  const staleTask = createBatchTask(db, projectId, {
+    batchId, workType: 'render', targetKind: 'output_version', targetId: outputVersionId,
+    requestKey: `render:${outputVersionId}:rnd_${'0'.repeat(32)}`,
+    now: () => new Date('2026-08-02'),
+  });
+  finishTaskAttempt(db, staleTask, startTaskAttempt(db, staleTask), { status: 'succeeded', resultJson: originalResult });
+  const retryAttemptId = startTaskAttempt(db, renderTaskId);
+  finishTaskAttempt(db, renderTaskId, retryAttemptId, { status: 'succeeded', resultJson: originalResult });
+
+  // 两次手动导出与渲染后的自动发布同时完成复制，再竞争注册同一对正式产物。
   let releaseRegistration!: () => void;
   const registrationGate = new Promise<void>((resolve) => { releaseRegistration = resolve; });
   let arrivals = 0;
-  let resolveBothArrived!: () => void;
+  let resolveAllArrived!: () => void;
   let arrivalTimeout: ReturnType<typeof setTimeout>;
-  const bothArrived = new Promise<void>((resolve, reject) => {
-    resolveBothArrived = resolve;
-    arrivalTimeout = setTimeout(() => reject(new Error('两个并发请求没有同时到达最终注册屏障')), 2_000);
+  const allArrived = new Promise<void>((resolve, reject) => {
+    resolveAllArrived = resolve;
+    arrivalTimeout = setTimeout(() => reject(new Error('并发发布未全部到达注册事务')), 2_000);
   });
   const raceOptions = {
     storageRoot,
     wakeScheduler: () => undefined,
     beforeRegister: async () => {
       arrivals += 1;
-      if (arrivals === 2) {
+      if (arrivals === 3) {
         clearTimeout(arrivalTimeout);
-        resolveBothArrived();
+        resolveAllArrived();
       }
       await registrationGate;
     },
   } as Parameters<typeof orchestrateBatchExport>[4] & { beforeRegister: () => Promise<void> };
   const raceAPromise = orchestrateBatchExport(db, projectId, batchId, [planId], raceOptions);
   const raceBPromise = orchestrateBatchExport(db, projectId, batchId, [planId], raceOptions);
-  await bothArrived;
+  const autoPublish = publishSelectedBatchOutputs(db, projectId, batchId, [planId], {
+    storageRoot, beforeRegister: raceOptions.beforeRegister, requireRenderContract: true, renderAttemptId: retryAttemptId,
+  });
+  await allArrived;
   releaseRegistration();
-  const [raceA, raceB] = await Promise.all([raceAPromise, raceBPromise]);
-  const statuses = [raceA.items[0]?.status, raceB.items[0]?.status].sort();
+  const results = await Promise.all([raceAPromise, raceBPromise, autoPublish]);
+  const statuses = results.map(result => result.items[0]?.status).sort();
   assert.deepEqual(
     statuses,
-    ['already_published', 'published'],
-    '并发重复 POST:一个注册成功、一个幂等命中,不允许两个都 published',
+    ['already_published', 'already_published', 'published'],
+    '只有一个发布者可以注册正式成片',
   );
-  const publishCount = [raceA, raceB].reduce((sum, result) => sum + result.published, 0);
+  const publishCount = results.reduce((sum, result) => sum + result.published, 0);
   assert.equal(publishCount, 1);
   assert.equal(
     (db.prepare(`SELECT COUNT(*) AS n FROM batch_artifacts WHERE outputPlanId = ?`).get(planId) as { n: number }).n,

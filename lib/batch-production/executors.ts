@@ -80,6 +80,11 @@ export interface BatchTaskExecutor {
       discard?: () => Promise<void> | void;
       progress?: BatchTaskProgress;
     };
+    /**
+     * 任务成功提交后的异步后置动作（例如整片渲染完成后自动发布为正式产物）。
+     * 后置失败只记告警，不得回滚或改写已经成功的任务结果。
+     */
+    afterSucceeded?: () => Promise<void> | void;
   }>;
 }
 
