@@ -1,6 +1,12 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-import type { DesktopBridge, RemoteUploadTarget, ClientDiagnosticInput } from './bridge-types';
+import type {
+  DesktopBridge,
+  RemoteUploadTarget,
+  ClientDiagnosticInput,
+  ClientDownloadManifest,
+  CreateDownloadsOptions,
+} from './bridge-types';
 
 // Keep the sandboxed preload's runtime dependency surface limited to Electron.
 // The shared bridge-types file is intentionally type-only here; importing its
@@ -68,9 +74,10 @@ const desktopBridge: DesktopBridge = Object.freeze({
     preference,
   ),
   chooseUploadFiles: (target: RemoteUploadTarget) => ipcRenderer.invoke(CHOOSE_UPLOAD_FILES_CHANNEL, target),
-  createDownloads: (manifests: import('./bridge-types').ClientDownloadManifest[]) => ipcRenderer.invoke(
+  createDownloads: (manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions) => ipcRenderer.invoke(
     CREATE_DOWNLOADS_CHANNEL,
     manifests,
+    options,
   ),
   pauseTransfer: (transferId: string) => ipcRenderer.invoke(PAUSE_TRANSFER_CHANNEL, transferId),
   resumeTransfer: (transferId: string) => ipcRenderer.invoke(RESUME_TRANSFER_CHANNEL, transferId),

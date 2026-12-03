@@ -6,7 +6,7 @@ export interface RemoteUploadTarget {
   targetKind?: string;
 }
 
-/** 轻客户端「一键下载全部」交给现有交付下载的清单项（11 号票）。 */
+/** 轻客户端「一键下载全部」交给受管下载的清单项（11 号票）。 */
 export interface ClientDownloadManifest {
   fileId: string;
   seriesId: string;
@@ -17,6 +17,20 @@ export interface ClientDownloadManifest {
   displayName: string;
   /** 下载根下的受管相对子目录（按项目与导出版本分目录）。 */
   relativeDirectory?: string;
+  /** 用户主动点「一键下载全部」时为 true：只走主动导出下载，不写入自动交付队列与回执。 */
+  manual?: boolean;
+}
+
+export interface CreateDownloadsOptions {
+  /** 为 true 时由桌面主进程弹出系统文件夹选择框，直接保存到用户选定目录。 */
+  chooseFolder?: boolean;
+}
+
+export interface CreateDownloadsResult {
+  transferIds: string[];
+  canceled?: boolean;
+  /** 用户选定目录的展示名（只返回文件夹名，不向渲染层暴露完整路径）。 */
+  targetFolderName?: string;
 }
 
 export interface ClientTransferStatus {
@@ -62,8 +76,8 @@ export interface DesktopBridge {
   revealItem(relativePath: string): Promise<{ revealed: boolean; message?: string }>;
   setThemePreference(preference: ThemePreference): Promise<void>;
   chooseUploadFiles(target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
-  /** 一键下载全部：把服务器清单交给现有交付下载（11 号票）。 */
-  createDownloads(manifests: ClientDownloadManifest[]): Promise<{ transferIds: string[] }>;
+  /** 一键下载全部：把服务器清单交给受管下载，可选由主进程弹框选保存文件夹。 */
+  createDownloads(manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): Promise<void>;
   resumeTransfer(transferId: string): Promise<void>;
   cancelTransfer(transferId: string): Promise<void>;

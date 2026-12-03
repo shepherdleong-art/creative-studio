@@ -21,6 +21,8 @@ export interface TeamFileDownloadManifest {
    * 缺省时仍落在 `<账号>/downloads/<transferId>/`（旧行为不变）。
    */
   relativeDirectory?: string;
+  /** 用户主动发起的批量导出下载：直接保存到用户选定目录，不写入自动交付回执。 */
+  manual?: boolean;
 }
 
 export interface RemoteUploadTarget {
@@ -51,6 +53,8 @@ interface TransferRecord {
   partSize?: number;
   missingParts?: number[];
   manifest?: TeamFileDownloadManifest;
+  /** 主进程目录选择框选定的用户保存根目录（仅由主进程写入）。 */
+  customRoot?: string;
   localPath?: string;
   partPath?: string;
   serverDeviceId?: string;
@@ -62,6 +66,7 @@ interface TransferRecord {
 interface AccountState {
   schemaVersion: 1;
   serverDeviceId?: string;
+  lastDownloadDirectory?: string;
   transfers: TransferRecord[];
 }
 
@@ -583,9 +588,31 @@ export class RemoteTransferController {
     return body.id;
   }
 
-  async createDownloads(manifests: TeamFileDownloadManifest[]): Promise<string[]> {
+  getLastDownloadDirectory(): string | undefined {
+    const candidate = this.account.lastDownloadDirectory;
+    if (!candidate || !path.isAbsolute(candidate)) return undefined;
+    try {
+      return fs.statSync(candidate).isDirectory() ? candidate : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async createDownloads(
+    manifests: TeamFileDownloadManifest[],
+    options?: { targetRoot?: string },
+  ): Promise<string[]> {
     this.requireActive();
     if (!Array.isArray(manifests)) throw new Error('下载清单无效');
+    let customRoot: string | undefined;
+    if (options?.targetRoot !== undefined) {
+      if (typeof options.targetRoot !== 'string' || !path.isAbsolute(options.targetRoot)) {
+        throw new Error('保存目录无效');
+      }
+      customRoot = path.resolve(options.targetRoot);
+      this.account.lastDownloadDirectory = customRoot;
+      this.save();
+    }
     const ids: string[] = [];
     for (const manifest of manifests) {
       if (!manifest || typeof manifest.fileId !== 'string' || !Number.isSafeInteger(manifest.size) || manifest.size < 0
@@ -594,8 +621,57 @@ export class RemoteTransferController {
       }
       const displayName = safeDisplayName(manifest.displayName);
       const relativeDirectory = safeRelativeDirectory(manifest.relativeDirectory ?? '');
+      if (customRoot) {
+        const directory = relativeDirectory ? path.join(customRoot, relativeDirectory) : customRoot;
+        const desiredPath = path.join(directory, displayName);
+        if (!contained(customRoot, desiredPath)) throw new Error('交付目录超出选定保存目录范围');
+        const existing = this.account.transfers.find((record) => record.kind === 'download'
+          && record.manifest?.fileId === manifest.fileId && record.manifest.version === manifest.version
+          && record.customRoot === customRoot
+          && record.state !== 'cancelled');
+        if (existing) {
+          if (existing.state === 'queued' || existing.state === 'running') {
+            ids.push(existing.id);
+            continue;
+          }
+          if (existing.state === 'ready' && existing.localPath && fs.existsSync(existing.localPath)) {
+            ids.push(existing.id);
+            continue;
+          }
+          // 之前失败、暂停或磁盘文件被移走时，重新拉取到用户选定目录。
+          existing.state = 'queued';
+          delete existing.pauseReason;
+          delete existing.failureCode;
+          delete existing.diagnosticEventId;
+          delete existing.diagnosticPhase;
+          existing.manifest = { ...manifest, displayName, relativeDirectory };
+          existing.localPath = desiredPath;
+          existing.partPath = path.join(directory, `${displayName}.part`);
+          ids.push(existing.id);
+          this.save();
+          this.track(existing, () => this.runDownload(existing));
+          continue;
+        }
+        const id = randomUUID();
+        const record: TransferRecord = {
+          id,
+          kind: 'download',
+          state: 'queued',
+          manifest: { ...manifest, displayName, relativeDirectory },
+          customRoot,
+          localPath: desiredPath,
+          partPath: path.join(directory, `${displayName}.part`),
+          diagnosticActorUserId: this.currentUserId!,
+        };
+        this.account.transfers.push(record);
+        ids.push(id);
+        this.save();
+        this.track(record, () => this.runDownload(record));
+        continue;
+      }
       const existing = this.account.transfers.find((record) => record.kind === 'download'
         && record.manifest?.fileId === manifest.fileId && record.manifest.version === manifest.version
+        && !record.customRoot
         && record.state !== 'cancelled');
       if (existing) { ids.push(existing.id); continue; }
       const id = randomUUID();
@@ -622,6 +698,7 @@ export class RemoteTransferController {
     const abort = this.aborts.get(record.id)!;
     record.diagnosticPhase = 'receipt';
     const receipt = async (): Promise<void> => {
+      if (manifest.manual) return;
       record.diagnosticPhase = 'receipt';
       await this.request('/api/team/downloads/receipts', {
         method: 'POST', signal: abort.signal, headers: { 'content-type': 'application/json' },
@@ -633,12 +710,14 @@ export class RemoteTransferController {
     };
     if (fs.existsSync(record.localPath!)) {
       record.diagnosticPhase = 'verification';
-      if (fs.statSync(record.localPath!).size !== manifest.size || hashFile(record.localPath!) !== manifest.sha256) {
+      if (fs.statSync(record.localPath!).size === manifest.size && hashFile(record.localPath!) === manifest.sha256) {
+        await receipt();
+        record.state = 'ready';
+        return;
+      }
+      if (!record.customRoot) {
         throw new Error('既有交付文件与当前版本清单不符，拒绝覆盖');
       }
-      await receipt();
-      record.state = 'ready';
-      return;
     }
     fs.mkdirSync(path.dirname(record.partPath!), { recursive: true });
     record.diagnosticPhase = 'content';
@@ -695,8 +774,8 @@ export class RemoteTransferController {
   async revealDownload(downloadId: string): Promise<boolean> {
     const record = this.requireRecord(downloadId, 'download');
     if (record.state !== 'ready' || !record.localPath || !fs.existsSync(record.localPath)) throw new Error('下载尚未完成或文件不存在');
-    const downloadsRoot = path.join(this.accountRoot(), 'downloads');
-    if (!contained(downloadsRoot, record.localPath)) throw new Error('只允许定位受管下载目录内的文件');
+    const allowedRoot = record.customRoot ? path.resolve(record.customRoot) : path.join(this.accountRoot(), 'downloads');
+    if (!contained(allowedRoot, record.localPath)) throw new Error('只允许定位受管下载目录内的文件');
     await this.reveal(record.localPath);
     return true;
   }
