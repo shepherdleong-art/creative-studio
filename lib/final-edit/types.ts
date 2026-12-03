@@ -54,6 +54,7 @@ export interface SubtitleCue {
 
 export interface CoverEditorDraft {
   sourceKey: string;
+  sourceFingerprint?: string;
   frameTimeUs: number;
   framing: CoverFraming;
   /** §4：封面标题开关（点选启用，默认关闭）；关闭时渲染端跳过 title.png 合成。 */
@@ -121,6 +122,7 @@ export interface FinalEditVariantView {
     sourceUrl: string | null;
     framing: CoverFraming;
     sourceKey: string | null;
+    sourceFingerprint?: string;
     frameTimeUs: number;
   };
   issues: FinalEditIssue[];

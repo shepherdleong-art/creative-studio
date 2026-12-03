@@ -23,11 +23,17 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
       storageRoot: path.join(dataRoot(), 'storage'),
       groupId: id,
       sourceKey,
+      expectedFingerprint: query.get('fingerprint') ?? undefined,
       timeUs,
       preset,
       preview,
     });
-    return preview ? previewVideoFrameResponse(request, frame) : mediaResponse(request, frame.relativePath, frame.mimeType);
+    const response = preview ? previewVideoFrameResponse(request, frame) : mediaResponse(request, frame.relativePath, frame.mimeType);
+    if (response.ok || response.status === 304) {
+      response.headers.set('X-Source-Fingerprint', frame.sourceFingerprint);
+      response.headers.set('Cache-Control', 'private, no-cache');
+    }
+    return response;
   } catch (error) {
     if (error instanceof ResourceAccessError) {
       return NextResponse.json({ error: 'not_found', message: '封面帧不存在或不可用。' }, {

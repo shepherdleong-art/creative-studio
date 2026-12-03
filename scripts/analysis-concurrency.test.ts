@@ -53,4 +53,35 @@ const admission = waitForAnalysisAdmission(async () => {
 }, waiting.signal);
 waiting.abort();
 await assert.rejects(admission, { name: 'AbortError' });
+
+attempts = 0;
+await assert.rejects(waitForAnalysisAdmission(async () => {
+  attempts++;
+  throw Object.assign(new Error('cost unknown'), { code: 'llm_execution_deferred', waitReason: 'cost_unknown' });
+}, undefined, {}), /cost unknown/);
+assert.equal(attempts, 1, 'non-transient waitReason must fail immediately without looping forever');
+
+for (const waitReason of ['currency_mismatch', 'cost_unknown']) {
+  attempts = 0;
+  const queued = async () => {
+    if (++attempts === 1) throw Object.assign(new Error(waitReason), { code: 'llm_execution_deferred', waitReason });
+    return 'admitted';
+  };
+  await assert.rejects(waitForAnalysisAdmission(queued, undefined, {}), { message: waitReason });
+  attempts = 0;
+  assert.equal(await waitForAnalysisAdmission(queued), 'admitted', '后台任务继续等候原请求');
+}
+
+attempts = 0;
+await assert.rejects(waitForAnalysisAdmission(async () => {
+  attempts++;
+  throw Object.assign(new Error('pool full'), { code: 'llm_execution_deferred', waitReason: 'pool_capacity' });
+}, undefined, { maxWaitMs: 0 }), /pool full/);
+assert.equal(attempts, 1, 'bounded maxWaitMs must stop retrying when deadline is exceeded');
+attempts = 0;
+await assert.rejects(waitForAnalysisAdmission(async () => {
+  if (++attempts > 1) return 'late submission';
+  throw Object.assign(new Error('pool remains full'), { code: 'llm_execution_deferred', waitReason: 'pool_capacity' });
+}, undefined, { maxWaitMs: 20 }), /pool remains full/);
+assert.equal(attempts, 1, 'do not submit new work after the last admission wait expires');
 console.log('analysis concurrency: 4 slots, stable order, failure drain, cancellation and admission passed');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -521,7 +522,8 @@ initFinalEditSchema(persistedDb);
 const persistedStorageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mixcut-flow-persisted-test-'));
 const persistedVideoPath = path.join(persistedStorageRoot, 'videos', 'video-real.mp4');
 fs.mkdirSync(path.dirname(persistedVideoPath), { recursive: true });
-fs.writeFileSync(persistedVideoPath, 'persisted video fixture');
+fs.copyFileSync(realVideoPath, persistedVideoPath);
+const persistedFingerprint = createHash('sha256').update(fs.readFileSync(persistedVideoPath)).digest('hex');
 persistedDb.prepare(`INSERT INTO projects (id, name, createdAt, productCode) VALUES ('project-a', '智能加湿器投放项目', '2026-01-05 10:00:00', 'JSQ-A1')`).run();
 persistedDb.prepare(`INSERT INTO shot_sets (id, projectId, name) VALUES ('ss-a', 'project-a', '客厅场景')`).run();
 persistedDb.prepare(`INSERT INTO shots (id, shotSetId, indexNum) VALUES ('shot-a1', 'ss-a', 1)`).run();
@@ -529,8 +531,9 @@ persistedDb.prepare(`INSERT INTO video_jobs (id, projectId, shotSetId, shotId, s
 persistedDb.prepare(`
   INSERT INTO final_edit_asset_analysis
     (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, generatedJson, analyzedAt, updatedAt)
-  VALUES ('video-real', 'ss-a', 'persisted-fingerprint', '', '', '2', 'succeeded', ?, ?, ?, ?)
+  VALUES ('video-real', 'ss-a', ?, '', '', '2', 'succeeded', ?, ?, ?, ?)
 `).run(
+  persistedFingerprint,
   JSON.stringify({ durationUs: 1_000_000, width: 320, height: 240, fps: 24 }),
   JSON.stringify({ summary: '已用素材', sellingPoints: [], semanticTags: [], usableRanges: [{ startUs: 0, endUs: 1_000_000, qualityScore: 1 }], qualityIssues: [], coverFrameTimesUs: [0] }),
   '2026-08-30T13:00:00.000Z',
@@ -551,7 +554,7 @@ persistedDb.prepare(`
 const persistedTimeline = {
   fps: 24, introFrames: 20, bodyFrames: 24,
   clips: [{
-    id: 'clip-used-material', videoJobId: 'video-real', sourceFingerprint: 'persisted-fingerprint',
+    id: 'clip-used-material', videoJobId: 'video-real', sourceFingerprint: persistedFingerprint,
     sourceInFrame: 0, sourceOutFrame: 24, timelineInFrame: 0, timelineOutFrame: 24,
     boundSegmentId: null, framing: { scale: 1, offsetX: 0, offsetY: 0 }, manualUseOverride: false,
   }],

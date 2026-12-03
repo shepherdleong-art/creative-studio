@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mock } from 'node:test';
+import { runFfmpeg } from '../lib/ffmpeg.ts';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { FinalEditVariantView } from '../lib/final-edit/types.ts';
 import { releaseReservedExportTarget, type ReservedProjectExportTarget } from '../lib/final-edit/export-naming.ts';
 import { createLocalAccessContext, runWithAccessContext, setTaskAccessContextFactory } from '../lib/media-core/access-context.ts';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-final-edit-'));
+process.env.CREATIVE_STUDIO_DATA_ROOT = root;
 
 const {
   createFinalEditWorkspace,
@@ -69,7 +75,6 @@ assert.deepEqual(longLineCues.map(cue => cue.text.length), [8, 7]);
 assert.equal(longLineCues.map(cue => cue.text).join(''), longLine);
 assert.deepEqual(longLineCues.map(cue => [cue.startUs, cue.endUs]), [[0, 1_600_000], [1_600_000, 3_000_000]]);
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-final-edit-'));
 const storageRoot = path.join(root, 'storage');
 fs.mkdirSync(path.join(storageRoot, 'videos'), { recursive: true });
 
@@ -515,7 +520,7 @@ for (const [id, shotSetId] of [['external-a', 'set-a'], ['external-b', 'set-b']]
   const relativePath = path.join('final-edits', 'projects', 'p1', 'groups', shotSetId, 'materials', `${id}.mp4`);
   fs.mkdirSync(path.dirname(path.join(storageRoot, relativePath)), { recursive: true });
   fs.writeFileSync(path.join(storageRoot, relativePath), `video-${id}`);
-  db.prepare(`INSERT INTO final_edit_external_assets (id, projectId, shotSetId, originalFilename, relativePath, mimeType, mediaKind, durationUs, width, height, fileFingerprint, status, createdAt) VALUES (?, 'p1', ?, ?, ?, 'video/mp4', 'video', 12000000, 720, 960, ?, 'ready', datetime('now'))`).run(id, shotSetId, `${id}.mp4`, relativePath, `fingerprint-${id}`);
+  db.prepare(`INSERT INTO final_edit_external_assets (id, projectId, shotSetId, originalFilename, relativePath, mimeType, mediaKind, durationUs, width, height, fileFingerprint, status, createdAt) VALUES (?, 'p1', ?, ?, ?, 'video/mp4', 'video', 12000000, 720, 960, ?, 'ready', datetime('now'))`).run(id, shotSetId, `${id}.mp4`, relativePath, createHash('sha256').update(`video-${id}`).digest('hex'));
 }
 await assert.rejects(
   workspace.start({ projectId: 'p1', scriptDraftId: 'script-1', shotSetId: 'set-a', selectedMaterialKeys: ['external:external-b'], count: 1, outputPreset: '3x4', providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1 }),
@@ -567,6 +572,72 @@ if (symlinkCreated) {
 const editableExternal = workspace.load(externalGroup.id);
 const externalVariant = editableExternal.variants[0];
 const externalClip = [...externalVariant.timeline.clips].sort((left, right) => left.timelineInFrame - right.timelineInFrame)[0];
+{
+  const originalGroup = workspace.load(group.id);
+  const variant = originalGroup.variants[0];
+  const replace = (groupVariant: FinalEditVariantView, fingerprint: string, videoJobId = 'external-asset-external-a') => workspace.apply({
+    scope: 'variant', variantId: groupVariant.id, expectedRevision: groupVariant.revision,
+    type: 'replace_clip', clipId: groupVariant.timeline.clips[0].id, videoJobId,
+    sourceFingerprint: fingerprint, sourceInFrame: 0, sourceOutFrame: 24,
+  });
+  const fingerprint = editableExternal.assets[0].fingerprint;
+  assert.throws(() => replace(externalVariant, JSON.parse('null')), (e: unknown) => e instanceof FinalEditError && e.code === 'shot_set_mismatch',
+    'a JSON null cannot stand in for the selected file fingerprint');
+  assert.ok(originalGroup.assets.some(asset => asset.videoJobId === 'external-asset-external-a'));
+  assert.ok(!originalGroup.script.selectedMaterialKeys.includes('external:external-a'));
+  assert.ok(!originalGroup.assets.some(asset => asset.videoJobId === 'external-asset-external-b'));
+  assert.throws(() => replace(variant, createHash('sha256').update('video-external-b').digest('hex'), 'external-asset-external-b'),
+    (e: unknown) => e instanceof FinalEditError && e.code === 'shot_set_mismatch');
+  await assert.rejects(workspace.reanalyzeAsset(group.id, 'external-asset-external-b'), /不属于当前成片/);
+
+  db.exec('SAVEPOINT edit_later_import');
+  try {
+    db.prepare("DELETE FROM final_edit_asset_analysis WHERE videoJobId='external-asset-external-a'").run();
+    assert.equal(workspace.load(group.id).assets.find(asset => asset.videoJobId === 'external-asset-external-a')?.analysisStatus, 'pending');
+    const updated = replace(variant, fingerprint).view as FinalEditVariantView;
+    assert.equal(updated.timeline.clips[0].videoJobId, 'external-asset-external-a',
+      'an import made after group creation can be selected in the same project and shot set');
+    const removed = workspace.apply({ scope: 'variant', variantId: variant.id, expectedRevision: updated.revision,
+      type: 'delete_clip', clipId: updated.timeline.clips[0].id }).view as FinalEditVariantView;
+    const slot = updated.timeline.clips[0];
+    const inserted = workspace.apply({ scope: 'variant', variantId: variant.id, expectedRevision: removed.revision,
+      type: 'insert_clip', videoJobId: 'external-asset-external-a', sourceFingerprint: fingerprint,
+      sourceInFrame: 0, sourceOutFrame: 24, timelineInFrame: slot.timelineInFrame, timelineOutFrame: slot.timelineOutFrame,
+    }).view as FinalEditVariantView;
+    assert.ok(inserted.timeline.clips.some(clip => clip.videoJobId === 'external-asset-external-a'));
+    const covered = workspace.apply({
+      scope: 'group', groupId: group.id, expectedRevision: originalGroup.revision, type: 'apply_cover_editor',
+      variantId: variant.id, expectedVariantRevision: inserted.revision,
+      draft: {
+        sourceKey: 'external:external-a', frameTimeUs: 0, framing: { scale: 1, offsetX: 0, offsetY: 0 }, coverTitleEnabled: true,
+        primary: { text: '外部封面', style: originalGroup.textStyles['3x4'].coverPrimary },
+        secondary: { text: '', style: originalGroup.textStyles['3x4'].coverSecondary },
+      },
+    }).view as typeof originalGroup;
+    assert.equal(covered.variants.find(item => item.id === variant.id)?.cover.sourceFingerprint, fingerprint);
+    assert.deepEqual(covered.script.selectedMaterialKeys, originalGroup.script.selectedMaterialKeys);
+  } finally { db.exec('ROLLBACK TO edit_later_import; RELEASE edit_later_import'); }
+  const denied = new Error('fixture denied file read');
+  const opens = mock.method(fs, 'openSync', fs.openSync);
+  try {
+    assert.throws(() => runWithAccessContext({
+      ...createLocalAccessContext(), kind: 'team', authorizeFileRead: () => { throw denied; },
+    }, () => replace(externalVariant, fingerprint)), error => error === denied);
+    assert.ok(opens.mock.calls.every(call => call.arguments[0] !== externalAPath), 'deny before any source content read');
+  } finally { opens.mock.restore(); }
+  const aborted = AbortSignal.abort();
+  const calls = analyzeVideoCalls;
+  await assert.rejects(workspace.reanalyzeAsset(externalGroup.id, 'external-asset-external-a', { signal: aborted }),
+    (error: unknown) => error === aborted.reason);
+  assert.equal(analyzeVideoCalls, calls);
+  db.prepare("UPDATE final_edit_external_assets SET fileFingerprint=? WHERE id='external-a'").run('0'.repeat(64));
+  assert.throws(() => replace(externalVariant, fingerprint), (e: unknown) => e instanceof FinalEditError && e.code === 'shot_set_mismatch');
+  db.prepare("UPDATE final_edit_external_assets SET fileFingerprint=? WHERE id='external-a'").run(fingerprint);
+  fs.writeFileSync(externalAPath, 'video-external-z');
+  assert.throws(() => replace(externalVariant, fingerprint), (e: unknown) => e instanceof FinalEditError && e.code === 'shot_set_mismatch',
+    'matching import, analysis and client hashes still require verification of current file bytes');
+  fs.writeFileSync(externalAPath, 'video-external-a');
+}
 const externalAfterDelete = workspace.apply({
   scope: 'variant', variantId: externalVariant.id, expectedRevision: externalVariant.revision,
   type: 'delete_clip', clipId: externalClip.id,
@@ -1161,6 +1232,9 @@ db.prepare(`INSERT INTO team_resource_scopes VALUES ('bgm', 'public-bgm', 'admin
 const submittingAccess = {
   ...createLocalAccessContext(), kind: 'team' as const, actor: { userId: 'member', role: 'employee' as const },
   registerFile: () => 'fixture-file',
+  authorizeFileRead: (file: string) => ({
+    fileId: file, seriesId: file, version: 1, sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+  }),
   assertAccess(type: string, id: string) { if (type === 'bgm' && id !== 'public-bgm') throw new Error('private music'); },
 };
 const previousDeploymentMode = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE;
@@ -1173,6 +1247,14 @@ setTaskAccessContextFactory(() => ({
   assertAccess(type: string) { if (type === 'bgm') throw new Error('outside accepted project'); },
 }));
 try {
+  const filtered = runWithAccessContext({
+    ...submittingAccess,
+    assertAccess(type, id) {
+      if (type === 'final_external_asset' && id === 'external-a') throw new Error('private import');
+      return submittingAccess.assertAccess(type, id);
+    },
+  }, () => workspace.load(externalGroup.id));
+  assert.ok(!filtered.assets.some(asset => asset.videoJobId === 'external-asset-external-a'));
   const publicMusicJob = await runWithAccessContext(submittingAccess, () => workspace.start({
     projectId: 'p1', scriptDraftId: 'script-1', count: 1, outputPreset: '3x4',
     providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1,
@@ -1396,6 +1478,144 @@ assert.equal(await waitForFinalEditJobsIdle(100), 0, 'prepare 收尾后必须从
   const redone = workspace.apply({ scope: 'group', groupId: group.id, expectedRevision: restored.revision, type: 'restore_subtitle_revision', revision: deleted.revision }).view;
   assert.deepEqual((redone as typeof recovered).subtitleCues, (deleted as typeof recovered).subtitleCues, '字幕删除可重做');
   assert.throws(() => workspace.apply({ scope: 'group', groupId: group.id, expectedRevision: recovered.revision, type: 'restore_subtitle_revision', revision: deleted.revision }), (error: unknown) => error instanceof FinalEditError && error.code === 'revision_conflict');
+
+  // AI 分析失败（但媒体探测和指纹有效）或尚未 AI 分析的素材，进入预览页后应可直接替换和插入时间轴，无需重新分析。
+  const failedAssetId = 'manual-failed';
+  const failedFile = path.join(storageRoot, 'videos', 'manual-failed.mp4');
+  await runFfmpeg(['-f', 'lavfi', '-i', 'color=size=32x32:rate=24:duration=6', '-an', '-c:v', 'libx264', '-y', failedFile]);
+  db.prepare(`INSERT INTO video_jobs (id,projectId,shotSetId,shotId,status,filename,localVideoPath,durationSec)
+    VALUES (?,'p1','set-a','s1','succeeded','manual-failed.mp4',?,12)`).run(failedAssetId, failedFile);
+  db.prepare(`INSERT INTO final_edit_asset_analysis (videoJobId,shotSetId,fileFingerprint,providerId,model,analyzerVersion,status,mediaJson,generatedJson,updatedAt)
+    VALUES (?,'set-a',?,'vision','fixture','2','failed','{}','{}',datetime('now'))`)
+    .run(failedAssetId, createHash('sha256').update(fs.readFileSync(failedFile)).digest('hex'));
+  const withFailedAsset = workspace.load(group.id);
+  const failedAssetView = withFailedAsset.assets.find((asset) => asset.videoJobId === failedAssetId)!;
+  assert.equal(failedAssetView.analysisStatus, 'failed');
+  assert.ok(failedAssetView.fingerprint && failedAssetView.durationUs > 0, '分析失败的素材仍应保留有效指纹和时长');
+  const manualVariant = withFailedAsset.variants[0];
+  const manualClip = manualVariant.timeline.clips[0];
+  const manualLength = Math.min(manualClip.sourceOutFrame - manualClip.sourceInFrame, 6 * 24);
+  const replacedWithFailed = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: manualVariant.revision,
+    type: 'replace_clip', clipId: manualClip.id,
+    videoJobId: failedAssetView.videoJobId, sourceFingerprint: failedAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: manualLength,
+  }).view as FinalEditVariantView;
+  assert.equal(replacedWithFailed.timeline.clips.find((clip) => clip.id === manualClip.id)?.videoJobId, failedAssetView.videoJobId, '分析失败素材可直接替换时间轴片段');
+  const clearedForInsert = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: replacedWithFailed.revision,
+    type: 'delete_clip', clipId: manualClip.id,
+  }).view as FinalEditVariantView;
+  const insertedWithFailed = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: clearedForInsert.revision,
+    type: 'insert_clip', videoJobId: failedAssetView.videoJobId, sourceFingerprint: failedAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: manualLength,
+    timelineInFrame: manualClip.timelineInFrame, timelineOutFrame: manualClip.timelineInFrame + manualLength,
+  }).view as FinalEditVariantView;
+  assert.ok(insertedWithFailed.timeline.clips.some((clip) => clip.videoJobId === failedAssetView.videoJobId && clip.timelineInFrame === manualClip.timelineInFrame), '分析失败素材可直接插入时间轴空缺');
+
+  // 尚未跑过 AI 分析（无 final_edit_asset_analysis 行）的新增模块 4 素材也应直接可用。
+  const pendingVideoPath = path.join(storageRoot, 'videos', 'pending-v3.mp4');
+  await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=red:size=32x32:rate=24:duration=2', '-an', '-c:v', 'libx264', '-y', pendingVideoPath]);
+  db.prepare(`INSERT INTO video_jobs (id, projectId, shotSetId, shotId, status, filename, localVideoPath, durationSec) VALUES ('v-pending', 'p1', 'set-a', 'shot-1', 'succeeded', 'pending-v3.mp4', ?, 6)`).run(pendingVideoPath);
+  const originalOpen = fs.openSync;
+  const openVideo = mock.method(fs, 'openSync', originalOpen);
+  try {
+    workspace.listGroups('p1', { shotSetId: 'set-a' });
+    workspace.load(group.id);
+    assert.ok(openVideo.mock.calls.every(call => call.arguments[0] !== pendingVideoPath),
+      'listing groups must not open pending video bytes');
+  } finally { openVideo.mock.restore(); }
+  const withPendingAsset = workspace.load(group.id);
+  const pendingAssetView = withPendingAsset.assets.find((asset) => asset.videoJobId === 'v-pending')!;
+  assert.equal(pendingAssetView.analysisStatus, 'pending');
+  assert.ok(pendingAssetView.fingerprint && pendingAssetView.durationUs === 6_000_000, '待分析素材应自动提供文件指纹和时长');
+  const insertedClipAfterFailed = insertedWithFailed.timeline.clips.find((clip) => clip.timelineInFrame === manualClip.timelineInFrame)!;
+  assert.throws(() => workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: insertedWithFailed.revision,
+    type: 'replace_clip', clipId: insertedClipAfterFailed.id, videoJobId: 'v-pending', sourceFingerprint: pendingAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: 49,
+  }), (e: unknown) => e instanceof FinalEditError && e.code === 'source_out_of_range',
+  'a requested six seconds cannot authorize frame 49 of a two-second video');
+  const replacedWithPending = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: insertedWithFailed.revision,
+    type: 'replace_clip', clipId: insertedClipAfterFailed.id,
+    videoJobId: pendingAssetView.videoJobId, sourceFingerprint: pendingAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: Math.min(insertedClipAfterFailed.sourceOutFrame - insertedClipAfterFailed.sourceInFrame, 24),
+  }).view as FinalEditVariantView;
+  assert.equal(replacedWithPending.timeline.clips.find((clip) => clip.id === insertedClipAfterFailed.id)?.videoJobId, 'v-pending', '待分析素材可直接替换时间轴片段');
+  const verifiedClip = replacedWithPending.timeline.clips.find(clip => clip.id === insertedClipAfterFailed.id)!;
+  const digest = createHash('sha256').update(fs.readFileSync(pendingVideoPath)).digest('hex');
+  assert.equal(verifiedClip.sourceFingerprint, digest, 'persist a renderable SHA even for a previously unhashed selection');
+  const usage = db.prepare(`INSERT INTO final_edit_usage (scopeKind,scopeId,projectId,shotSetId,groupId,variantId,assetKind,assetKey,createdAt)
+    VALUES ('draft',?,?,?,'other-group','other-variant','video',?,datetime('now'))`);
+  for (const [projectId, setId] of [['p1', 'set-b'], ['p2', 'set-a']]) usage.run(`other-${projectId}`, projectId, setId, digest);
+  assert.equal(workspace.load(group.id).assets.find(asset => asset.videoJobId === 'v-pending')!.usageCount, 1);
+
+  const otherClip = replacedWithPending.timeline.clips.find(clip => clip.id !== verifiedClip.id)!;
+  workspace.apply({
+    scope: 'variant', variantId: replacedWithPending.id, expectedRevision: replacedWithPending.revision,
+    type: 'replace_clip', clipId: otherClip.id, videoJobId: failedAssetId, sourceFingerprint: failedAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: 24,
+  });
+  const exportGroup = workspace.load(group.id);
+  const exportVariant = exportGroup.variants.find(v => v.id === manualVariant.id)!;
+  db.prepare(`INSERT INTO final_edit_overlay_bundles (id,groupId,outputPreset,groupRevision,specHash,manifestJson,relativeDir,status,createdAt)
+    VALUES ('manual-export',?,'3x4',?,'manual-export','{}','final-edits/test/manual','ready',datetime('now'))`).run(group.id, exportGroup.revision);
+  // Freeze a storyboard cover to exercise only timeline source validation here.
+  db.prepare('UPDATE final_edit_variants SET coverJson=? WHERE id=?').run(JSON.stringify({
+    ...exportVariant.cover, coverKey: 'image:img-s1', kind: 'storyboard_image', sourceKey: null,
+  }), exportVariant.id);
+  const renderManual = () => workspace.enqueueRender({ groupId: group.id, variantId: exportVariant.id,
+    expectedGroupRevision: exportGroup.revision, expectedVariantRevision: exportVariant.revision, overlayBundleId: 'manual-export' });
+  const queued = await renderManual();
+  const snapshot = JSON.parse((db.prepare('SELECT inputSnapshotJson FROM final_edit_jobs WHERE id=?').get(queued.id) as { inputSnapshotJson: string }).inputSnapshotJson);
+  assert.equal(snapshot.sources.find((source: { videoJobId: string }) => source.videoJobId === 'v-pending').fingerprint, digest);
+  assert.equal(snapshot.sources.find((source: { videoJobId: string }) => source.videoJobId === failedAssetId).fingerprint, failedAssetView.fingerprint);
+  releaseReservedExportTarget(storageRoot, snapshot.exportTarget);
+
+  const overlong = structuredClone(exportVariant.timeline);
+  overlong.clips.find(clip => clip.id === verifiedClip.id)!.sourceOutFrame = 49;
+  const setTimeline = db.prepare('UPDATE final_edit_variants SET timelineJson=? WHERE id=?');
+  setTimeline.run(JSON.stringify(overlong), exportVariant.id);
+  try {
+    await assert.rejects(renderManual(), (e: unknown) => e instanceof FinalEditError && e.code === 'source_out_of_range',
+      'export must recheck stored clip bounds against the actual video stream');
+  } finally { setTimeline.run(JSON.stringify(exportVariant.timeline), exportVariant.id); }
+
+  fs.writeFileSync(pendingVideoPath, 'changed video bytes v3');
+  await assert.rejects(renderManual(), (e: unknown) => e instanceof FinalEditError && e.code === 'source_fingerprint_mismatch');
+  assert.throws(() => workspace.apply({ scope: 'variant', variantId: exportVariant.id, expectedRevision: exportVariant.revision,
+    type: 'replace_clip', clipId: verifiedClip.id, videoJobId: 'v-pending', sourceFingerprint: pendingAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: 24 }), (e: unknown) => e instanceof FinalEditError && e.code === 'shot_set_mismatch');
+
+  const unreadable = workspace.load(group.id).assets.find(asset => asset.videoJobId === 'v-pending')!;
+  assert.equal(unreadable.durationUs, 6_000_000);
+  assert.throws(() => workspace.apply({ scope: 'variant', variantId: exportVariant.id, expectedRevision: exportVariant.revision,
+    type: 'replace_clip', clipId: verifiedClip.id, videoJobId: 'v-pending', sourceFingerprint: unreadable.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: 24 }), (e: unknown) => e instanceof FinalEditError,
+  'positive requested duration must not admit an unreadable file');
+
+  await runFfmpeg(['-f', 'lavfi', '-i', 'color=size=32x32:rate=24:duration=2', '-an', '-c:v', 'libx264', '-y', pendingVideoPath]);
+  db.prepare("UPDATE video_jobs SET durationSec=-1 WHERE id='v-pending'").run();
+  const summary = await workspace.listGroupsForPreview('p1', { shotSetId: 'set-a', summaryOnly: true });
+  assert.deepEqual(summary.groups, []);
+  const coldAuto = workspace.load(group.id).assets.find(asset => asset.videoJobId === 'v-pending')!;
+  assert.equal(coldAuto.durationUs, 0, 'a synchronous projection never probes cold automatic durations');
+  const scopedPreviews = await workspace.listGroupsForPreview('p1', { shotSetId: 'set-a' });
+  assert.ok(scopedPreviews.groups.length > 0 && scopedPreviews.groups.every(item =>
+    item.shotSetId === 'set-a' && item.assets.find(asset => asset.videoJobId === 'v-pending')?.durationUs === 2_000_000));
+  const autoDuration = (await workspace.loadForPreview(group.id)).assets.find(asset => asset.videoJobId === 'v-pending')!;
+  assert.equal(autoDuration.durationUs, 2_000_000, 'automatic generation duration must be measured from the video');
+  const autoClip = workspace.apply({ scope: 'variant', variantId: exportVariant.id, expectedRevision: exportVariant.revision,
+    type: 'replace_clip', clipId: verifiedClip.id, videoJobId: 'v-pending', sourceFingerprint: autoDuration.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: 48 }).view as FinalEditVariantView;
+  assert.throws(() => workspace.apply({ scope: 'variant', variantId: exportVariant.id, expectedRevision: autoClip.revision,
+    type: 'replace_clip', clipId: verifiedClip.id, videoJobId: 'v-pending', sourceFingerprint: autoDuration.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: 49 }), (e: unknown) => e instanceof FinalEditError && e.code === 'source_out_of_range');
+  db.prepare(`DELETE FROM video_jobs WHERE id='v-pending'`).run();
+  db.prepare('DELETE FROM final_edit_asset_analysis WHERE videoJobId=?').run(failedAssetId);
+  db.prepare('DELETE FROM video_jobs WHERE id=?').run(failedAssetId);
 }
 
 // A film import can contain only fullScript; selection is a creation snapshot,

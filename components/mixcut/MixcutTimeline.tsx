@@ -5,7 +5,8 @@ import { createPortal } from 'react-dom';
 import { useTimelineZoom } from '@/components/timeline/use-timeline-zoom';
 import { TimelineShortcutsDialog } from '@/components/timeline/TimelineShortcutsDialog';
 import { Icon } from '@/components/ui/Icon';
-import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES, type FinalEditAssetView, type FinalEditVariantView, type SubtitleCue, type TimelineClip } from '@/lib/final-edit/types';
+import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES, FINAL_EDIT_MIN_CLIP_FRAMES, type FinalEditAssetView, type FinalEditVariantView, type SubtitleCue, type TimelineClip } from '@/lib/final-edit/types';
+import { timelineGaps } from '@/lib/final-edit/domain';
 import type { PointCue } from '@/lib/final-edit/packaging-cues';
 import type { GroupCommandInput, VariantCommandInput } from '@/components/final-edit/command-types';
 import { planSubtitleCueSplit, type SubtitleCueSplitPlan } from '@/components/final-edit/subtitle-split';
@@ -23,6 +24,7 @@ import styles from './mixcut-content.module.css';
 
 const FPS = FINAL_EDIT_FPS;
 const INTRO_FRAMES = FINAL_EDIT_INTRO_FRAMES;
+export const MATERIAL_DRAG_TYPE = 'application/x-creative-studio-material';
 const FRAME_US = Math.round(1_000_000 / FPS);
 const WAVEFORM_BAR_PITCH_PX = 4.5; // 2.5px 柱宽 + 2px 间距，与 CSS 保持一致
 const POINT_MIN_DURATION_SEC = 1.2; // 模板 MIN_DISPLAY_SEC：卖点最短展示时长
@@ -112,6 +114,9 @@ export function MixcutTimeline({
   onStickersChange,
   onDeleteSticker,
   resolveStickerCenter,
+  draggedMaterial = null,
+  onDropMaterialOnClip,
+  onDropMaterialInGap,
 }: {
   variant: FinalEditVariantView;
   cues: SubtitleCue[];
@@ -153,6 +158,9 @@ export function MixcutTimeline({
   onStickersChange: (next: PackagingStickerInstance[]) => void;
   onDeleteSticker: (stickerId: string) => void;
   resolveStickerCenter?: (stickerId: string) => { x: number; y: number } | null;
+  draggedMaterial?: { materialKey: string; token: string } | null;
+  onDropMaterialOnClip?: (materialKey: string, clipId: string) => void;
+  onDropMaterialInGap?: (materialKey: string, gap: { startFrame: number; endFrame: number }) => void;
 }) {
   const [stickerTracksExpanded, setStickerTracksExpanded] = useState(true);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -162,6 +170,11 @@ export function MixcutTimeline({
   const [contextMenu, setContextMenu] = useState<TimelineContextMenu | null>(null);
   const [tool, setTool] = useState<TimelineTool>('select');
   const [splitMessage, setSplitMessage] = useState('');
+  const [materialDropTarget, setMaterialDropTarget] = useState<
+    | { kind: 'clip'; clipId: string }
+    | { kind: 'gap'; startFrame: number; endFrame: number }
+    | null
+  >(null);
   const narrationPlaybackRatePendingRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const { zoom: pxPerSecond, changeZoom, inputRef: zoomInputRef } = useTimelineZoom({
@@ -207,8 +220,27 @@ export function MixcutTimeline({
   const contentWidth = timelineContentWidthPx({ totalUs, pxPerSecond, viewportWidth: Math.max(1, viewportWidth) });
   const introPx = INTRO_FRAMES / FPS * pxPerSecond;
   const playheadPx = Math.max(0, Math.min(totalSec, playheadSec)) * pxPerSecond;
+  useEffect(() => {
+    const clearDropTarget = () => setMaterialDropTarget(null);
+    window.addEventListener('dragend', clearDropTarget);
+    return () => window.removeEventListener('dragend', clearDropTarget);
+  }, []);
+
   const assetById = useMemo(() => new Map(assets.map((asset) => [asset.videoJobId, asset])), [assets]);
   const orderedClips = useMemo(() => [...variant.timeline.clips].sort((left, right) => left.timelineInFrame - right.timelineInFrame), [variant.timeline.clips]);
+  const insertableGaps = useMemo(() => timelineGaps(variant.timeline.bodyFrames, variant.timeline.clips)
+    .filter((gap) => gap.endFrame - gap.startFrame >= FINAL_EDIT_MIN_CLIP_FRAMES), [variant.timeline.bodyFrames, variant.timeline.clips]);
+  const resolveMaterialDropTarget = (event: React.DragEvent<HTMLDivElement>): typeof materialDropTarget => {
+    if (disabled || !draggedMaterial || !event.dataTransfer.types.includes(MATERIAL_DRAG_TYPE)) return null;
+    const x = event.clientX - event.currentTarget.getBoundingClientRect().left;
+    if (x < introPx || x >= (INTRO_FRAMES + variant.timeline.bodyFrames) / FPS * pxPerSecond) return null;
+    if (!(event.target instanceof Element)) return null;
+    const block = event.target.closest<HTMLElement>('[data-clip-id], [data-gap-start]');
+    if (block?.dataset.clipId) return { kind: 'clip', clipId: block.dataset.clipId };
+    const gap = insertableGaps.find((item) => item.startFrame === Number(block?.dataset.gapStart));
+    if (gap) return { kind: 'gap', ...gap };
+    return null;
+  };
   const laidOutStickers = useMemo(() => layoutPackagingStickerTracks(stickers), [stickers]);
   const stickerTrackCount = useMemo(() => laidOutStickers.reduce((count, sticker) => Math.max(count, sticker.trackIndex + 1), 1), [laidOutStickers]);
   const stickerSnapCandidates = useMemo(() => [
@@ -525,7 +557,41 @@ export function MixcutTimeline({
               resolveCenter={resolveStickerCenter}
             />
           )}
-          <div className={`${styles.tlTrack} ${styles.tlTrackVideo}`} data-track="video">
+          <div
+            className={`${styles.tlTrack} ${styles.tlTrackVideo} ${draggedMaterial ? styles.tlTrackVideoDropReady : ''}`}
+            data-track="video"
+            data-material-dragging={draggedMaterial ? 'true' : undefined}
+            onDragOver={(event) => {
+              const target = resolveMaterialDropTarget(event);
+              if (!target) {
+                setMaterialDropTarget(null);
+                return;
+              }
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'copy';
+              setMaterialDropTarget((current) => {
+                if (current?.kind === target.kind) {
+                  if (current.kind === 'clip' && target.kind === 'clip' && current.clipId === target.clipId) return current;
+                  if (current.kind === 'gap' && target.kind === 'gap' && current.startFrame === target.startFrame && current.endFrame === target.endFrame) return current;
+                }
+                return target;
+              });
+            }}
+            onDragLeave={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setMaterialDropTarget(null);
+              }
+            }}
+            onDrop={(event) => {
+              const target = resolveMaterialDropTarget(event);
+              setMaterialDropTarget(null);
+              if (!target || !draggedMaterial || event.dataTransfer.getData(MATERIAL_DRAG_TYPE) !== draggedMaterial.token) return;
+              event.preventDefault();
+              const { materialKey } = draggedMaterial;
+              if (target.kind === 'clip') onDropMaterialOnClip?.(materialKey, target.clipId);
+              else onDropMaterialInGap?.(materialKey, { startFrame: target.startFrame, endFrame: target.endFrame });
+            }}
+          >
             {orderedClips.map((clip, index) => (
               <VideoBlock
                 key={`${clip.id}-${clip.sourceInFrame}-${clip.sourceOutFrame}-${clip.timelineInFrame}-${clip.timelineOutFrame}`}
@@ -537,6 +603,7 @@ export function MixcutTimeline({
                 bodyFrames={variant.timeline.bodyFrames}
                 pxPerSecond={pxPerSecond}
                 selected={clip.id === selectedClipId}
+                dropReplaceTarget={!!draggedMaterial && materialDropTarget?.kind === 'clip' && materialDropTarget.clipId === clip.id}
                 tool={tool}
                 onSplitMessage={setSplitMessage}
                 disabled={disabled}
@@ -553,6 +620,24 @@ export function MixcutTimeline({
                 })}
               />
             ))}
+            {draggedMaterial && insertableGaps.map((gap) => {
+              const activeGap = materialDropTarget?.kind === 'gap' && materialDropTarget.startFrame === gap.startFrame && materialDropTarget.endFrame === gap.endFrame;
+              return (
+                <div
+                  key={`gap-${gap.startFrame}-${gap.endFrame}`}
+                  data-testid="mixcut-video-gap-dropzone"
+                  data-gap-start={gap.startFrame}
+                  data-drop-active={activeGap ? 'true' : undefined}
+                  className={`${styles.videoGapDropzone} ${activeGap ? styles.videoGapDropzoneActive : ''}`}
+                  style={{
+                    left: (INTRO_FRAMES + gap.startFrame) / FPS * pxPerSecond,
+                    width: (gap.endFrame - gap.startFrame) / FPS * pxPerSecond,
+                  }}
+                >
+                  <span>{activeGap ? '松开插入' : '拖入此处'}</span>
+                </div>
+              );
+            })}
             {bodySec > videoBodySec && orderedClips.at(-1)?.timelineOutFrame === variant.timeline.bodyFrames && (
               <div
                 className={styles.videoFreezeTail}
@@ -710,7 +795,7 @@ export function AudioBlock({ onSelect, selected, clip, track, playbackRate, body
   </button>;
 }
 
-function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames, thumbnailUrl, bodyFrames, pxPerSecond, selected, disabled, tool, onSplitMessage, onSelect, onCommand, onTrimClip, onOpenContextMenu }: {
+function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames, thumbnailUrl, bodyFrames, pxPerSecond, selected, dropReplaceTarget = false, disabled, tool, onSplitMessage, onSelect, onCommand, onTrimClip, onOpenContextMenu }: {
   snapEnabled: boolean; snapPoints: number[];
   clip: TimelineClip;
   index: number;
@@ -720,6 +805,7 @@ function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames,
   bodyFrames: number;
   pxPerSecond: number;
   selected: boolean;
+  dropReplaceTarget?: boolean;
   disabled: boolean;
   tool: TimelineTool;
   onSplitMessage: (message: string) => void;
@@ -805,7 +891,8 @@ function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames,
       data-clip-id={clip.id}
       data-selected={selected ? 'true' : undefined}
       data-reorder-active={reorderIds ? 'true' : undefined}
-      className={`${styles.clip} ${selected ? styles.clipSel : ''}`}
+      data-drop-target={dropReplaceTarget ? 'replace' : undefined}
+      className={`${styles.clip} ${selected ? styles.clipSel : ''} ${dropReplaceTarget ? styles.clipDropTarget : ''}`}
       style={{ left, width, background: 'linear-gradient(135deg,#3a3d46,#22242b)' }}
       onPointerMove={(event) => {
         if (tool === 'split' && !disabled) {
@@ -840,6 +927,7 @@ function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames,
       {thumbnailUrl && <img src={thumbnailUrl} alt="" draggable={false} loading="lazy" decoding="async" />}
       {tool === 'split' && splitFrame !== null && <i data-testid="mixcut-video-split-preview" className={styles.subtitleSplitPreview} style={{ left: `${(splitFrame - clip.timelineInFrame) / (clip.timelineOutFrame - clip.timelineInFrame) * 100}%` }} aria-hidden="true" />}
       <span className={styles.clipNo}>#{index + 1}</span>
+      {dropReplaceTarget && <span className={styles.clipDropBadge}>松开替换</span>}
       <span className={styles.clipCd}>{durationSec.toFixed(1)}s · {videoPlaybackRate(clip)}x</span>
       <i className={`${styles.clipHandle} ${styles.clipHandleL}`} aria-label="裁剪片段开头" onPointerDown={(event) => begin('start', event)} />
       <i className={`${styles.clipHandle} ${styles.clipHandleR}`} aria-label="裁剪片段结尾" onPointerDown={(event) => begin('end', event)} />

@@ -97,6 +97,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           storageRoot,
           groupId,
           sourceKey: variant.cover.sourceKey,
+          expectedFingerprint: variant.cover.sourceFingerprint,
           timeUs: variant.cover.frameTimeUs,
           preset: variant.outputPreset,
           preview: true,

@@ -16,13 +16,13 @@ import { NARRATION_GAIN_DB_DEFAULT } from '@/lib/media-core/audio-gain';
 import type { PackagingLayoutsPatch, PackagingPointLayout, PackagingVars } from '@/lib/final-edit/packaging-vars';
 import type { PointCue } from '@/lib/final-edit/packaging-cues';
 import { packagingLayoutNeedsRevalidation } from '@/lib/media-core/packaging-preview-state';
-import { MixcutTimeline } from './MixcutTimeline';
+import { MATERIAL_DRAG_TYPE, MixcutTimeline } from './MixcutTimeline';
 import { NarrationPlaybackRateControl } from './NarrationPlaybackRateControl';
 import { NarrationGainControl } from './NarrationGainControl';
 import { TrimEditor } from './TrimEditor';
 import { VideoPlaybackRateControl } from '@/components/mixcut/VideoPlaybackRateControl';
 import { ClipFramingControl } from './ClipFramingControl';
-import { CoverEditorDrawer } from './CoverEditorDrawer';
+import { CoverEditorDrawer, hasUsableMaterialFile as materialEditable } from './CoverEditorDrawer';
 import { preloadSystemFonts, ensureServerFontLoaded } from '@/components/system-fonts';
 import { useBrowserPreviewRecovery } from '@/components/media/use-browser-preview-recovery';
 import { BgmCard, type BgmImportUiResult } from './BgmCard';
@@ -115,7 +115,9 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const [coverOpen, setCoverOpen] = useState(false);
   const [trimClip, setTrimClip] = useState<TimelineClip | null>(null);
   const [trimPreviewInFrame, setTrimPreviewInFrame] = useState(0);
-  const [analyzingKey, setAnalyzingKey] = useState('');
+  const [materialDrag, setMaterialDrag] = useState<{
+    token: string; materialKey: string; fingerprint: string; variantId: string; revision: number;
+  } | null>(null);
   const [selectedStickerId, setSelectedStickerId] = useState('');
   const selectedStickerIdRef = useRef('');
   const [packagingCardTab, setPackagingCardTab] = useState<PackagingCardTab>('settings');
@@ -477,24 +479,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     setMessage(redo ? '已重做' : '已撤销');
   };
 
-  const reanalyzeMaterial = (asset: FinalEditAssetView) => {
-    if (busy) return;
-    const groupId = groupRef.current.id;
-    setAnalyzingKey(asset.assetKey || asset.videoJobId);
-    setMessage('正在重新分析素材…');
-    void enqueue(async () => {
-      try {
-        const next = await responseBody<FinalEditGroupView>(await fetch(`/api/final-edit-groups/${groupId}/assets/${encodeURIComponent(asset.videoJobId)}/reanalyze`, { method: 'POST' }));
-        if (groupRef.current.id === groupId) {
-          publishGroup(next);
-          setMessage('素材分析完成，可以添加或替换片段');
-        }
-      } catch (error) {
-        if (groupRef.current.id === groupId) setMessage(`素材分析失败，可再次重试：${error instanceof Error ? error.message : String(error)}`);
-      } finally { if (mountedRef.current) setAnalyzingKey(''); }
-    });
-  };
-
   const previewSubtitleStyle = (style: FinalEditGroupView['textStyles']['3x4']['subtitle']) => {
     const current = groupRef.current;
     publishGroup({
@@ -764,14 +748,21 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   };
   const closeCover = useCallback(() => setCoverOpen(false), []);
 
-  // 素材替换：把选中片段的素材换成另一个（规格 §6.5），保留片段时长、从 0 帧起截
-  const replaceClipAsset = (asset: FinalEditAssetView) => {
-    if (!selectedClip || busy) return;
-    const sourceFrames = Math.max(1, Math.round((asset.durationUs / 1_000_000) * FPS));
-    const length = selectedClip.sourceOutFrame - selectedClip.sourceInFrame;
+  const draggedMaterial = active && !busy && !coverOpen && materialDrag && variant?.id === materialDrag.variantId
+    && variant.revision === materialDrag.revision && materialEditable(selectedMaterial)
+    && selectedMaterialKey === materialDrag.materialKey && selectedMaterial.fingerprint === materialDrag.fingerprint
+    ? materialDrag : null;
+
+  // 素材替换：把指定（或选中）片段的素材换成另一个（规格 §6.5），保留片段时长、从 0 帧起截
+  const replaceClipWithAsset = (targetClip: TimelineClip, asset: FinalEditAssetView) => {
+    if (busy || !materialEditable(asset)) return;
+    const sourceFrames = Math.max(1, Math.floor((asset.durationUs / 1_000_000) * FPS));
+    const length = targetClip.sourceOutFrame - targetClip.sourceInFrame;
+    setSelectedClipId(targetClip.id);
+    setPreviewMode('output');
     void applyVariant({
       type: 'replace_clip',
-      clipId: selectedClip.id,
+      clipId: targetClip.id,
       videoJobId: asset.videoJobId,
       sourceFingerprint: asset.fingerprint,
       sourceInFrame: 0,
@@ -779,23 +770,54 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     });
   };
 
-  const insertClipAsset = (asset: FinalEditAssetView) => {
-    if (!firstInsertableGap || busy) return;
+  const replaceClipAsset = (asset: FinalEditAssetView) => {
+    if (!selectedClip) return;
+    replaceClipWithAsset(selectedClip, asset);
+  };
+
+  const insertClipAssetAtGap = (asset: FinalEditAssetView, gap: { startFrame: number; endFrame: number }) => {
+    if (busy || !materialEditable(asset)) return;
     const sourceFrames = Math.max(0, Math.floor((asset.durationUs / 1_000_000) * FPS));
-    const length = Math.min(firstInsertableGap.endFrame - firstInsertableGap.startFrame, sourceFrames);
+    const length = Math.min(gap.endFrame - gap.startFrame, sourceFrames);
     if (length < FINAL_EDIT_MIN_CLIP_FRAMES) {
-      setMessage('该素材不足 0.5 秒，无法插入时间轴');
+      setMessage('该素材或目标空缺不足 0.5 秒，无法插入时间轴');
       return;
     }
+    setPreviewMode('output');
     void applyVariant({
       type: 'insert_clip',
       videoJobId: asset.videoJobId,
       sourceFingerprint: asset.fingerprint,
       sourceInFrame: 0,
       sourceOutFrame: length,
-      timelineInFrame: firstInsertableGap.startFrame,
-      timelineOutFrame: firstInsertableGap.startFrame + length,
+      timelineInFrame: gap.startFrame,
+      timelineOutFrame: gap.startFrame + length,
     });
+  };
+
+  const insertClipAsset = (asset: FinalEditAssetView) => {
+    if (!firstInsertableGap) return;
+    insertClipAssetAtGap(asset, firstInsertableGap);
+  };
+
+  const findMaterialByKey = (materialKey: string): FinalEditAssetView | null =>
+    groupRef.current.assets.find((item) => (item.assetKey || item.videoJobId) === materialKey || item.videoJobId === materialKey) || null;
+
+  const handleDropMaterialOnClip = (materialKey: string, clipId: string) => {
+    setMaterialDrag(null);
+    const asset = findMaterialByKey(materialKey);
+    const targetClip = variant?.timeline.clips.find((clip) => clip.id === clipId);
+    if (!asset || !targetClip) return;
+    setSelectedMaterialKey(asset.assetKey || asset.videoJobId);
+    replaceClipWithAsset(targetClip, asset);
+  };
+
+  const handleDropMaterialInGap = (materialKey: string, gap: { startFrame: number; endFrame: number }) => {
+    setMaterialDrag(null);
+    const asset = findMaterialByKey(materialKey);
+    if (!asset) return;
+    setSelectedMaterialKey(asset.assetKey || asset.videoJobId);
+    insertClipAssetAtGap(asset, gap);
   };
 
   const openTrim = (clip: TimelineClip) => {
@@ -1436,29 +1458,29 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
         <section className={`${styles.panel} ${styles.panelGrow}`}>
           <h3><Icon name="retry" size={15} />素材调整</h3>
           <div className={styles.hintLine} style={{ color: '#B25E00' }}>{selectedClip && firstInsertableGap
-            ? `当前片段已选中，时间轴另有 ${((firstInsertableGap.endFrame - firstInsertableGap.startFrame) / FPS).toFixed(2)}s 缺口。先选素材，再明确选择替换或添加。`
+            ? `可直接将下方素材拖到时间轴片段上替换，或拖到 ${((firstInsertableGap.endFrame - firstInsertableGap.startFrame) / FPS).toFixed(2)}s 空缺处插入；也可单击选中后点下方按钮。`
             : selectedClip
-              ? '当前片段已选中。先选素材，再点击“替换当前片段”；裁剪或删除可腾出添加缺口。'
+              ? '可直接将下方素材拖到时间轴片段上替换，或单击选中后点“替换当前片段”；裁剪或删除可腾出插入空缺。'
               : firstInsertableGap
-                ? `时间轴有 ${((firstInsertableGap.endFrame - firstInsertableGap.startFrame) / FPS).toFixed(2)}s 缺口。先选素材，再点击“添加到缺口”。`
-                : '单击下方素材会高亮选中，点击“预览”查看视频；选中时间轴片段后可替换，右键片段可删除并腾出缺口。'}</div>
+                ? `时间轴有 ${((firstInsertableGap.endFrame - firstInsertableGap.startFrame) / FPS).toFixed(2)}s 空缺。可直接拖入素材到空缺处，或选中后点“添加到缺口”。`
+                : '可直接将下方素材拖到时间轴片段上替换；点“预览”查看视频，右键片段可删除并腾出插入空缺。'}</div>
           <div className={styles.replaceSelection} aria-live="polite">
             <span className={styles.replaceSelectionName} title={materialName(selectedMaterial)}>
-              {selectedMaterial ? `已选：${materialName(selectedMaterial)}${selectedMaterial.analysisStatus !== 'succeeded' ? '（请先重新分析）' : ''}` : '尚未选择素材'}
+              {selectedMaterial ? `已选：${materialName(selectedMaterial)}${!materialEditable(selectedMaterial) ? '（素材文件或时长未就绪）' : ''}` : '尚未选择素材'}
             </span>
             <div className={styles.replaceActions}>
               <button
                 type="button"
                 className={`${styles.btn} ${styles.small}`}
-                disabled={busy || !selectedMaterial || selectedMaterial.analysisStatus !== 'succeeded' || !selectedClip}
-                title={!selectedClip ? '先在时间轴单击选中要替换的片段' : !selectedMaterial ? '先在下方选择素材' : undefined}
+                disabled={busy || !materialEditable(selectedMaterial) || !selectedClip}
+                title={!selectedClip ? '先在时间轴单击选中要替换的片段' : !selectedMaterial ? '先在下方选择素材' : !materialEditable(selectedMaterial) ? '素材文件或时长未就绪' : undefined}
                 onClick={() => selectedMaterial && replaceClipAsset(selectedMaterial)}
               >替换当前片段</button>
               <button
                 type="button"
                 className={`${styles.btn} ${styles.small} ${styles.primary}`}
-                disabled={busy || !selectedMaterial || selectedMaterial.analysisStatus !== 'succeeded' || !firstInsertableGap}
-                title={!firstInsertableGap ? '时间轴当前没有可插入的缺口' : !selectedMaterial ? '先在下方选择素材' : undefined}
+                disabled={busy || !materialEditable(selectedMaterial) || !firstInsertableGap}
+                title={!firstInsertableGap ? '时间轴当前没有可插入的缺口' : !selectedMaterial ? '先在下方选择素材' : !materialEditable(selectedMaterial) ? '素材文件或时长未就绪' : undefined}
                 onClick={() => selectedMaterial && insertClipAsset(selectedMaterial)}
               ><Icon name="plus" size={12} />添加到缺口</button>
             </div>
@@ -1467,22 +1489,37 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
             {group.assets.map((asset) => {
               const materialKey = asset.assetKey || asset.videoJobId;
               const materialSelected = materialKey === selectedMaterialKey;
+              const canUseMaterial = materialEditable(asset);
               return (
-                <div className={styles.replaceItem} key={materialKey}>
+                <div
+                  className={`${styles.replaceItem} ${draggedMaterial?.materialKey === materialKey ? styles.replaceItemDragging : ''}`}
+                  key={materialKey}
+                  data-material-key={materialKey}
+                  draggable={!busy && canUseMaterial}
+                  onDragStart={(event) => {
+                    if (!active || coverOpen || busy || !canUseMaterial) { event.preventDefault(); return; }
+                    const token = crypto.getRandomValues(new Uint32Array(4)).join('-');
+                    event.dataTransfer.effectAllowed = 'copy';
+                    event.dataTransfer.setData(MATERIAL_DRAG_TYPE, token);
+                    setSelectedMaterialKey(materialKey);
+                    setMaterialDrag({ token, materialKey, fingerprint: asset.fingerprint, variantId: variant.id, revision: variant.revision });
+                  }}
+                  onDragEnd={() => setMaterialDrag(null)}
+                >
                   <button
                     type="button"
-                    className={`${styles.rep} ${materialSelected ? styles.repActive : ''}`}
+                    className={`${styles.rep} ${materialSelected ? styles.repActive : ''} ${canUseMaterial && !busy ? styles.repDraggable : ''}`}
                     disabled={busy}
                     aria-pressed={materialSelected}
                     onClick={() => setSelectedMaterialKey(materialKey)}
                     title={`选择素材「${materialName(asset)}」`}
                   >
                     <span className={styles.repThumb}>
-                      {asset.thumbnailUrl ? <img src={asset.thumbnailUrl} alt="" loading="lazy" decoding="async" /> : <Icon name="video" size={14} />}
+                      {asset.thumbnailUrl ? <img src={asset.thumbnailUrl} alt="" draggable={false} loading="lazy" decoding="async" /> : <Icon name="video" size={14} />}
                     </span>
                     <span className={styles.repInfo}>
                       <span className={styles.repN}>{materialName(asset)}</span>
-                      <span className={styles.repM}>{(asset.durationUs / 1_000_000).toFixed(1)}s · {asset.source === 'external' ? '外部导入' : '第 4 步视频'} · {asset.analysisStatus === 'succeeded' ? '已分析' : asset.analysisStatus === 'failed' ? '分析失败' : '待分析'}</span>
+                      <span className={styles.repM}>{(asset.durationUs / 1_000_000).toFixed(1)}s · {asset.source === 'external' ? '外部导入' : '第 4 步视频'} · {asset.analysisStatus === 'succeeded' ? '已分析' : asset.analysisStatus === 'failed' ? '分析失败' : '待分析'}{!canUseMaterial ? '（素材文件或时长未就绪）' : asset.analysisStatus !== 'succeeded' ? '（可直接使用）' : ''}</span>
                     </span>
                     {materialSelected
                       ? <span className={`${styles.chip} ${styles.chipBlue}`}><Icon name="check" size={10} />已选</span>
@@ -1496,10 +1533,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                       disabled={!asset.previewUrl && !asset.thumbnailUrl}
                       onClick={() => openMaterialPreview(materialKey)}
                     >预览</button>
-                    <button type="button" className={`${styles.btn} ${styles.small}`} disabled={busy}
-                      aria-label={`重新分析素材 ${materialName(asset)}`} onClick={() => reanalyzeMaterial(asset)}>
-                      {analyzingKey === materialKey ? '分析中…' : '重新分析'}
-                    </button>
                   </div>
                 </div>
               );
@@ -1822,6 +1855,9 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
             onStickersChange={handleTimelineStickersChange}
             onDeleteSticker={handleDeleteSticker}
             resolveStickerCenter={resolveStickerCenter}
+            draggedMaterial={draggedMaterial}
+            onDropMaterialOnClip={handleDropMaterialOnClip}
+            onDropMaterialInGap={handleDropMaterialInGap}
           />
         </div>
       </main>

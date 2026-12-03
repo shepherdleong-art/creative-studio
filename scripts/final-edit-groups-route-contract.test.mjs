@@ -10,7 +10,7 @@ assert.match(
 );
 assert.match(
   route,
-  /getFinalEditWorkspace\(\)\.listGroups\(projectId/,
+  /getFinalEditWorkspace\(\)\.listGroupsForPreview\(projectId/,
   'group 列表必须经 workspace 投影，renderRevision 等派生字段不得在路由层另写一份',
 );
 assert.match(route, /summaryOnly:/, 'summary=1 必须走轻摘要模式');

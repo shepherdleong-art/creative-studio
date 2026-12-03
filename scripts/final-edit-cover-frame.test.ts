@@ -7,12 +7,13 @@ import { mock } from 'node:test';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { runFfmpeg } from '../lib/ffmpeg.ts';
-import { materializeCoverFrame, CoverFrameError } from '../lib/final-edit/cover-frame.ts';
+import { materializeCoverFrame, resolveCoverFrameSource, CoverFrameError } from '../lib/final-edit/cover-frame.ts';
 import { initFinalEditSchema } from '../lib/final-edit/schema.ts';
 import { createLocalAccessContext, runWithAccessContext } from '../lib/media-core/access-context.ts';
 import { resolveVerifiedPreviewVideoSource } from '../lib/final-edit/video-preview-source.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-cover-frame-'));
+process.env.CREATIVE_STUDIO_DATA_ROOT = root;
 const storageRoot = path.join(root, 'storage');
 fs.mkdirSync(path.join(storageRoot, 'videos'), { recursive: true });
 
@@ -20,8 +21,12 @@ const db = new Database(':memory:');
 db.exec(`
   CREATE TABLE video_jobs (
     id TEXT PRIMARY KEY, projectId TEXT NOT NULL, shotSetId TEXT,
-    status TEXT NOT NULL, localVideoPath TEXT, rejectedAt TEXT, rejectReason TEXT
+    status TEXT NOT NULL, localVideoPath TEXT, rejectedAt TEXT, rejectReason TEXT,
+    durationSec INTEGER DEFAULT 99, shotId TEXT, displayName TEXT, filename TEXT,
+    sourceImageId TEXT, templateId TEXT, createdAt TEXT
   );
+  CREATE TABLE shots (id TEXT PRIMARY KEY, shotSetId TEXT, latestGeneratedImageId TEXT, indexNum INTEGER);
+  CREATE TABLE image_assets (id TEXT PRIMARY KEY, filename TEXT);
 `);
 initFinalEditSchema(db);
 
@@ -55,6 +60,12 @@ try {
   const unanalyzed = await resolveVerifiedPreviewVideoSource(sourceInput);
   assert.equal(unanalyzed.fingerprint, moduleFingerprint);
   assert.ok(unanalyzed.durationUs > 0);
+  const cover = await materializeCoverFrame({
+    db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: Infinity, preset: '3x4', preview: true,
+  });
+  assert.equal(cover.sourceFingerprint, moduleFingerprint);
+  assert.equal(cover.durationUs, 2_000_000);
+  assert.equal(cover.frameTimeUs, 1_958_333, 'manual covers clamp against the file, even when the requested job duration was 99s');
 } finally {
   syncOpen.mock.restore();
 }
@@ -244,6 +255,71 @@ await assert.rejects(
   '磁盘内容与分析指纹不一致时必须拒绝',
 );
 db.prepare(`UPDATE final_edit_asset_analysis SET fileFingerprint=? WHERE videoJobId='video-a'`).run(moduleFingerprint);
+
+db.prepare(`UPDATE final_edit_asset_analysis SET status='failed' WHERE videoJobId='video-a'`).run();
+const isChanged = (error: unknown) => error instanceof CoverFrameError && error.code === 'source_fingerprint_changed' && error.status === 409;
+for (const [sourceKey, analysisKey, expected] of [
+  ['module4:video-a', 'video-a', moduleFingerprint], ['external:external-a', 'external-asset-external-a', externalFingerprint],
+]) {
+  const input = { db, storageRoot, groupId: 'group-a', sourceKey, timeUs: Infinity, preset: '3x4' as const };
+  for (const status of ['failed', 'pending']) {
+    db.prepare('UPDATE final_edit_asset_analysis SET status=?, mediaJson=?, fileFingerprint=? WHERE videoJobId=?')
+      .run(status, '{"durationUs":99000000}', expected, analysisKey);
+    const frame = await materializeCoverFrame(input);
+    assert.equal(frame.sourceFingerprint, expected);
+    assert.equal(frame.durationUs, 2_000_000);
+    assert.equal(frame.frameTimeUs, 1_958_333);
+    db.prepare('UPDATE final_edit_asset_analysis SET fileFingerprint=? WHERE videoJobId=?').run('a'.repeat(64), analysisKey);
+    await assert.rejects(materializeCoverFrame(input), isChanged);
+    assert.throws(() => resolveCoverFrameSource(input), isChanged);
+  }
+  db.prepare('DELETE FROM final_edit_asset_analysis WHERE videoJobId=?').run(analysisKey);
+  const frame = await materializeCoverFrame(input);
+  assert.equal(frame.sourceFingerprint, expected);
+  assert.equal(frame.durationUs, 2_000_000);
+  await assert.rejects(runWithAccessContext(deniedContext, () => materializeCoverFrame(input)), error => error === denied);
+  const staleGrant = { ...createLocalAccessContext(), kind: 'team' as const,
+    authorizeFileRead: () => ({ fileId: 'fixture', seriesId: 'fixture', version: 1, sha256: 'a'.repeat(64) }) };
+  await assert.rejects(runWithAccessContext(staleGrant, () => materializeCoverFrame(input)), isChanged);
+}
+
+// A cover-only source never reaches timeline verification. Exercise its save, reload and export explicitly.
+const { createFinalEditWorkspace, FinalEditError } = await import('../lib/final-edit/workspace.ts');
+const unexpected = async (): Promise<never> => { throw new Error('cover editing must not start a generation job'); };
+const workspace = createFinalEditWorkspace({ db, storageRoot, probeVideo: unexpected, analyzeVideo: unexpected, synthesize: unexpected });
+db.prepare(`INSERT INTO final_edit_variants (id, groupId, indexNum, outputPreset, timelineJson, bgmJson, coverJson, createdAt, updatedAt)
+  VALUES ('cover-only', 'group-a', 1, '3x4', '{"fps":24,"introFrames":20,"bodyFrames":0,"clips":[]}', '{}', '{}', 'now', 'now')`).run();
+const styles = workspace.load('group-a').textStyles['3x4'];
+const frameInput = { db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 0, preset: '3x4' as const };
+const seen = await materializeCoverFrame({ ...frameInput, preview: true });
+const command = {
+  scope: 'group', groupId: 'group-a', expectedRevision: 0, type: 'apply_cover_editor', variantId: 'cover-only', expectedVariantRevision: 0,
+  draft: { sourceKey: frameInput.sourceKey, sourceFingerprint: seen.sourceFingerprint, frameTimeUs: 0,
+    framing: { scale: 1, offsetX: 0, offsetY: 0 }, coverTitleEnabled: false,
+    primary: { text: '', style: styles.coverPrimary }, secondary: { text: '', style: styles.coverSecondary } },
+} as const;
+const isWorkspaceChanged = (error: unknown) => error instanceof FinalEditError && error.code === 'source_fingerprint_changed' && error.status === 409;
+fs.copyFileSync(externalVideo, moduleVideo);
+assert.throws(() => workspace.apply(command), isWorkspaceChanged);
+assert.equal(workspace.load('group-a').revision, 0);
+assert.equal(workspace.load('group-a').variants[0].revision, 0);
+fs.copyFileSync(changedVideo, moduleVideo);
+workspace.apply(command);
+const saved = workspace.load('group-a').variants[0];
+assert.equal(saved.cover.sourceFingerprint, moduleFingerprint);
+const previewPin = new URL(saved.cover.sourceUrl!, 'http://localhost').searchParams.get('fingerprint');
+assert.equal(previewPin, moduleFingerprint);
+db.prepare(`UPDATE final_edit_groups SET narrationAudioPath='fixture.wav' WHERE id='group-a'`).run();
+db.prepare(`INSERT INTO final_edit_overlay_bundles (id, groupId, outputPreset, groupRevision, specHash, manifestJson, relativeDir, status, createdAt)
+  VALUES ('bundle', 'group-a', '3x4', 1, 'fixture', '{}', 'bundle', 'ready', 'now')`).run();
+fs.copyFileSync(externalVideo, moduleVideo);
+await assert.rejects(materializeCoverFrame({ ...frameInput, preview: true, expectedFingerprint: previewPin! }), isChanged);
+const render = { groupId: 'group-a', variantId: saved.id, expectedGroupRevision: 1, expectedVariantRevision: saved.revision, overlayBundleId: 'bundle' };
+await assert.rejects(workspace.enqueueRender(render), isWorkspaceChanged);
+db.prepare(`INSERT INTO final_edit_asset_analysis (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, updatedAt)
+  VALUES ('video-a', 'set-a', ?, 'fixture', 'fixture', '2', 'succeeded', '{"durationUs":2000000}', 'now')`).run(externalFingerprint);
+await assert.rejects(workspace.enqueueRender(render), isWorkspaceChanged, 'reanalysis of the replacement cannot change the saved cover');
+assert.equal(db.prepare("SELECT count(*) FROM final_edit_jobs WHERE kind='render'").pluck().get(), 0);
 
 const outside = path.join(root, 'outside.mp4');
 fs.copyFileSync(moduleVideo, outside);

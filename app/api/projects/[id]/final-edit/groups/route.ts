@@ -10,7 +10,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     const { id: projectId } = await params;
     const query = new URL(request.url).searchParams;
     if (query.get('prefetch') !== '1') recoverFinalEditPrepareJobs();
-    return NextResponse.json(getFinalEditWorkspace().listGroups(projectId, {
+    return NextResponse.json(await getFinalEditWorkspace().listGroupsForPreview(projectId, {
       shotSetId: query.get('shotSetId'),
       summaryOnly: query.get('summary') === '1',
     }));

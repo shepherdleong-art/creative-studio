@@ -28,6 +28,7 @@ interface VideoAnalysisInput {
   cacheDir: string;
   signal?: AbortSignal;
   waitForExecution?: boolean;
+  refreshAdmission?: { withdrawIfWaiting: () => boolean };
   executionScope?: { resourceType: string; resourceId: string };
   executionTaskId?: string;
   inputRevision?: string;
@@ -120,14 +121,14 @@ export async function analyzeVideoWithVision(input: VideoAnalysisInput) {
   }
   const { durationSec, durationUs, detectedScenes, frames, images } = prepared;
   const { completeJson } = await import('../../script-providers/index.ts');
-  const request = () => completeJson<RawAnalysis>({
+  const request = (signal = input.signal) => completeJson<RawAnalysis>({
     providerId: input.providerId,
     ...(input.model ? { model: input.model } : {}),
     systemPrompt: '你是视频素材分析器。只描述视频本身，严格返回 JSON，不推断脚本文案。',
     userPrompt: buildVideoAnalysisPrompt(detectedScenes, durationSec, frames),
     temperature: 0.2,
     images,
-    signal: input.signal,
+    signal,
     usageContext: {
       refType: 'video-analysis',
       refId: input.videoJobId,
@@ -141,7 +142,7 @@ export async function analyzeVideoWithVision(input: VideoAnalysisInput) {
     },
   });
   let result: RawAnalysis;
-  try { result = await (input.waitForExecution ? waitForAnalysisAdmission(request, input.signal) : request()); }
+  try { result = await (input.waitForExecution ? waitForAnalysisAdmission(request, input.signal, input.refreshAdmission) : request()); }
   catch (error) {
     if (!isExecutionDeferredError(error)) forgetPreparation(cacheKey, prepared);
     throw error;

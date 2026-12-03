@@ -19,7 +19,14 @@ export interface VideoAnalysisResult {
 interface AssetAnalysisDependencies {
   db: Database.Database;
   probeVideo(input: { filePath: string; videoJobId: string }): Promise<{ durationUs: number; width: number; height: number; fps: number }>;
-  analyzeVideo(input: { filePath: string; videoJobId: string; shotSetId: string; providerId: string; signal?: AbortSignal }): Promise<VideoAnalysisResult>;
+  analyzeVideo(input: {
+    filePath: string;
+    videoJobId: string;
+    shotSetId: string;
+    providerId: string;
+    signal?: AbortSignal;
+    refreshAttemptId?: string;
+  }): Promise<VideoAnalysisResult>;
 }
 
 interface AssetAnalysisInput {
@@ -31,6 +38,7 @@ interface AssetAnalysisInput {
   /** prepare 可复用成功缓存、记录失败并降级；refresh 强制重分析，失败保留旧记录。 */
   mode: 'prepare' | 'refresh';
   signal?: AbortSignal;
+  refreshAttemptId?: string;
 }
 
 function isVideoAnalysisResult(value: unknown): value is VideoAnalysisResult {
@@ -84,7 +92,14 @@ export async function analyzeFinalEditAsset(deps: AssetAnalysisDependencies, inp
       && isVideoAnalysisResult(cachedGenerated);
     const analysis = cacheHit
       ? cachedGenerated as VideoAnalysisResult
-      : await deps.analyzeVideo({ filePath: input.filePath, videoJobId, shotSetId, providerId, signal: input.signal });
+      : await deps.analyzeVideo({
+          filePath: input.filePath,
+          videoJobId,
+          shotSetId,
+          providerId,
+          signal: input.signal,
+          ...(input.mode === 'refresh' && input.refreshAttemptId ? { refreshAttemptId: input.refreshAttemptId } : {}),
+        });
     input.signal?.throwIfAborted();
     if (!isVideoAnalysisResult(analysis)) throw new FinalEditError('analysis_failed', '视频分析结果结构无效');
     const timestamp = new Date().toISOString();

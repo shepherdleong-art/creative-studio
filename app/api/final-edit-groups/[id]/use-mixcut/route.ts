@@ -22,7 +22,7 @@ async function __teamRoutePOST(request: Request, { params }: { params: Promise<{
     adoptFilmIntoMixcut(getDb(), path.join(dataRoot(), 'storage'), id, body.template === undefined ? undefined : {
       template: body.template as PackagingTemplateId, expectedRevision: body.expectedRevision, expectedGroupRevision: body.expectedGroupRevision,
     });
-    return NextResponse.json(getFinalEditWorkspace().load(id));
+    return NextResponse.json(await getFinalEditWorkspace().loadForPreview(id));
   } catch (error) { return finalEditErrorResponse(error); }
 }
 export const POST = withTeamRoute('/api/final-edit-groups/[id]/use-mixcut', 'POST', __teamRoutePOST);

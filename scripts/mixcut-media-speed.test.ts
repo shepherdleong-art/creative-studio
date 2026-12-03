@@ -309,6 +309,13 @@ try {
   );
   assert.equal(previewCover.status, 200);
   assert.equal(previewCover.headers.get('Content-Type'), 'image/webp');
+  assert.equal(previewCover.headers.get('X-Source-Fingerprint'), videoFingerprint);
+  const staleCover = await coverFrameRoute.GET(
+    new Request(`http://localhost/api/final-edit-groups/group-latest/cover-frame?sourceKey=module4%3Avideo-a&timeUs=500000&preset=3x4&preview=1&fingerprint=${'a'.repeat(64)}`),
+    { params: Promise.resolve({ id: 'group-latest' }) },
+  );
+  assert.equal(staleCover.status, 409);
+  assert.equal(staleCover.headers.get('X-Source-Fingerprint'), null);
   const previewCoverMetadata = await sharp(Buffer.from(await previewCover.arrayBuffer())).metadata();
   assert.deepEqual({ width: previewCoverMetadata.width, height: previewCoverMetadata.height, format: previewCoverMetadata.format }, {
     width: 640, height: 360, format: 'webp',
