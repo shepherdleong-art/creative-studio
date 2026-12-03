@@ -683,6 +683,12 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
               `cached final-edit material step must paint within 50ms, actual ${cachedInteractiveMs}ms`);
             const cachedSession = page.getByRole('button', { name: /切换到会话 真实组 A 脚本/ });
             await expect(cachedSession).toBeVisible({ timeout: 2_000 });
+            await expect(cachedSession).toContainText('真实分镜组 A');
+            const sessionLabels = await page.getByRole('button', { name: /^切换到会话 / }).evaluateAll(
+              (buttons) => buttons.map((button) => button.getAttribute('aria-label')),
+            );
+            assert.deepEqual(sessionLabels.map((label) => Number(label.match(/版本 (\d+)$/)?.[1])),
+              sessionLabels.map((_, index) => sessionLabels.length - index));
             assert.equal(detailRequests.length, 0,
               'prefetched summaries must render sessions without eagerly loading group detail');
             await cachedSession.click();

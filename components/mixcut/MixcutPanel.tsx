@@ -648,19 +648,22 @@ export default function MixcutPanel({
     { label: STEPS[2].label, detail: preparedGroup ? `${preparedGroup.variants.length} 条时间线草稿` : '等待 AI 创作完成' },
     { label: STEPS[3].label, detail: preparedGroup ? '可预检并导出' : '等待 AI 创作完成' },
   ];
-  const versionGroups = recentGroups
-    .filter((group) => group.shotSetId === activeShotSetId && group.status !== 'editing')
-    .sort((left, right) => prepareCreatedAt(right).localeCompare(prepareCreatedAt(left)));
-  const sessions = versionGroups.map((group, index) => ({
-    id: group.id,
-    title: group.script?.title || '未命名会话',
-    versionLabel: `版本 ${versionGroups.length - index}`,
-    shotSetName: context?.shotSets.find((shotSet) => shotSet.id === group.shotSetId)?.name || group.shotSetId,
-    status: group.status,
-    variantCount: groupVariantCount(group),
-    speed: group.script.narrationConfig.speed,
-    createdAt: prepareCreatedAt(group),
-  }));
+  const sessions = useMemo(() => {
+    if (!showSidebar) return [];
+    const versionGroups = recentGroups
+      .filter((group) => group.shotSetId === activeShotSetId && group.status !== 'editing')
+      .sort((left, right) => prepareCreatedAt(right).localeCompare(prepareCreatedAt(left)));
+    return versionGroups.map((group, index) => ({
+      id: group.id,
+      title: group.script?.title || '未命名会话',
+      versionLabel: `版本 ${versionGroups.length - index}`,
+      shotSetName: activeShotSet?.name || group.shotSetId,
+      status: group.status,
+      variantCount: groupVariantCount(group),
+      speed: group.script.narrationConfig.speed,
+      createdAt: prepareCreatedAt(group),
+    }));
+  }, [activeShotSet?.name, activeShotSetId, recentGroups, showSidebar]);
   const materials: MaterialCardView[] = [
     ...(context?.videoAssets ?? []).map((asset) => ({
       key: `module4:${asset.videoJobId}`,
