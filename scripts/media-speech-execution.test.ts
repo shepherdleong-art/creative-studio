@@ -9,6 +9,7 @@ register('./typescript-extension-loader.mjs', import.meta.url);
 
 const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-media-speech-execution-'));
 process.env.CREATIVE_STUDIO_DATA_ROOT = dataRoot;
+process.env.CREATIVE_STUDIO_MEDIA_CONCURRENCY = '1';
 delete process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE;
 
 const { getDb, closeDb } = await import('../lib/db.ts');

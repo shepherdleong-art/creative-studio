@@ -313,6 +313,19 @@ try {
   );
   assert.equal(missingProject.status, 400);
 
+  // ---- 2a. delivery=1&manual=1：主动选目录批量下载，只登记 export，不进入自动交付 ----
+  const manualBody = await readManifest(
+    await downloadsRoute.GET(
+      request(downloadsUrl(seeded.batchId, seeded.projectId, '&delivery=1&manual=1'), userA), params(seeded.batchId),
+    ),
+  ) as ManifestBody & { deliveryManifests: Array<{ fileId: string; version: number; manual?: boolean }> };
+  assert.equal(manualBody.deliveryManifests.length, manualBody.items.length);
+  assert.ok(manualBody.deliveryManifests.every((item) => item.manual === true), 'manual=1 必须标记 manual=true');
+  const deliveryRefCountAfterManual = (db.prepare(`
+    SELECT COUNT(*) AS cnt FROM team_file_references WHERE role = 'delivery' AND releasedAt IS NULL
+  `).get() as { cnt: number }).cnt;
+  assert.equal(deliveryRefCountAfterManual, 0, 'manual=1 不得写入 role=delivery，避免后台重复下载');
+
   // ---- 2b. delivery=1：轻客户端要的那份受管文件 manifest ----
   const deliveryBody = await readManifest(
     await downloadsRoute.GET(

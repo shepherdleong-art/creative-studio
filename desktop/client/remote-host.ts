@@ -2,7 +2,12 @@ import { app, dialog, session as electronSession, shell, type BrowserWindow, typ
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type { ClientStatus, RemoteUploadTarget } from '../bridge-types';
+import type {
+  ClientStatus,
+  RemoteUploadTarget,
+  CreateDownloadsOptions,
+  CreateDownloadsResult,
+} from '../bridge-types';
 import type { RemoteDesktopWindowHost } from '../window';
 import { RemoteTransferController, type TeamFileDownloadManifest } from './remote-transfer';
 import { checkClientUpdate } from './update-check';
@@ -184,6 +189,7 @@ export class RemoteClientController {
       reason: this.capabilities!.reason,
       updateAvailable: Boolean(this.capabilities!.update?.manifestUrl),
       updaterVersion: 2,
+      supportsDownloadFolder: true,
       transfers: this.transfers?.listTransfers() ?? [],
     };
   }
@@ -209,8 +215,35 @@ export class RemoteClientController {
   async revealDownload(id: string): Promise<{ revealed: boolean }> {
     return { revealed: await this.requireTransfers().revealDownload(id) };
   }
-  async createDownloads(manifests: TeamFileDownloadManifest[]): Promise<{ transferIds: string[] }> {
-    return { transferIds: await this.requireTransfers().createDownloads(manifests) };
+  async createDownloads(
+    window: BrowserWindow,
+    manifests: TeamFileDownloadManifest[],
+    options?: CreateDownloadsOptions,
+  ): Promise<CreateDownloadsResult> {
+    const transfers = this.requireTransfers();
+    let targetRoot: string | undefined;
+    if (options?.chooseFolder) {
+      const user = await transfers.currentUser();
+      if (!user) throw new Error('请先登录后再下载');
+      const defaultPath = transfers.getLastDownloadDirectory() || app.getPath('downloads');
+      const selection = await dialog.showOpenDialog(window, {
+        title: '选择成片保存文件夹',
+        defaultPath,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (selection.canceled || selection.filePaths.length === 0) return { transferIds: [], canceled: true };
+      if (user !== await transfers.currentUser()) throw new Error('登录账号已切换，请重新下载');
+      this.requireTransfers();
+      targetRoot = selection.filePaths[0];
+    }
+    const transferIds = await transfers.createDownloads(
+      manifests,
+      targetRoot ? { targetRoot } : undefined,
+    );
+    return {
+      transferIds,
+      ...(targetRoot ? { targetFolderName: path.basename(targetRoot) || '所选目录' } : {}),
+    };
   }
 
   async installClientUpdate(): Promise<{ started: boolean; message?: string; upToDate?: boolean }> {

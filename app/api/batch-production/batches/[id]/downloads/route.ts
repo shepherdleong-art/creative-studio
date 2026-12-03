@@ -1,7 +1,10 @@
+import path from 'node:path';
 import { NextResponse } from 'next/server';
+import { dataRoot } from '@/lib/data-root';
 import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { readRuntimeConfig } from '@/lib/team-service/config';
+import { resolveTeamFile, teamFileEtag } from '@/lib/team-service/files';
 import {
   BATCH_NO_EXPORTED_FILMS_MESSAGE,
   buildBatchDownloadManifest,
@@ -79,8 +82,11 @@ async function __teamRouteGET(request: Request, context: { params: Promise<{ id:
       if (readRuntimeConfig().mode !== 'server') {
         return NextResponse.json({ error: 'not_found' }, { status: 404 });
       }
+      // manual=1：轻客户端用户主动选文件夹批量下载，只登记 export 引用，
+      // 不写入自动交付队列，避免后台 syncDeliveries 再往内部目录重复下载一份。
+      const manual = searchParams.get('manual') === '1';
       const { manifest, files } = await registerBatchDownloadFiles(
-        getDb(), projectId, batchId, { scope, references: 'delivery' },
+        getDb(), projectId, batchId, { scope, references: manual ? 'export' : 'delivery' },
       );
       if (files.length === 0) {
         return NextResponse.json(
@@ -89,9 +95,25 @@ async function __teamRouteGET(request: Request, context: { params: Promise<{ id:
         );
       }
       const actor = requireAccessContext().actor;
+      const db = getDb();
+      const storageRoot = path.join(dataRoot(), 'storage');
       const deliveryManifests = files.map((file) => {
         if (!file.fileId) throw new Error('交付文件登记失败');
-        const delivered = teamFileDeliveryManifest(getDb(), actor, file.fileId);
+        const delivered = manual
+          ? (() => {
+              const resolved = resolveTeamFile(db, actor, { storageRoot, fileId: file.fileId });
+              return {
+                fileId: resolved.id,
+                seriesId: resolved.seriesId,
+                version: resolved.version,
+                size: resolved.byteSize,
+                sha256: resolved.sha256,
+                etag: teamFileEtag(resolved),
+                displayName: file.item.filename,
+                manual: true,
+              };
+            })()
+          : teamFileDeliveryManifest(db, actor, file.fileId);
         // 客户端分别校验单层文件名和相对子目录，不能把整个相对名当文件名。
         return {
           ...delivered,
