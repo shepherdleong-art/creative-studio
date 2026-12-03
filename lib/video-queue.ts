@@ -428,7 +428,7 @@ async function prepareReferenceSubmitRequest(
   const prepareThreeFour = supportsQiniuKling4Modes(providerType, job.model) && job.aspectRatio === '3:4';
   if (usesSourceReference) {
     const source = await readVideoSourceReference(db, job.sourceImageId, job.projectId);
-    let imageBuffer = job.model === SEEDANCE_25 ? await prepareSeedanceSourceReference(source.path, source.byteSize) : undefined;
+    let imageBuffer = job.model === SEEDANCE_25 ? await prepareSeedanceSourceReference(source.path, source.byteSize, signal) : undefined;
     const mimeType = imageBuffer ? 'image/jpeg' : source.mimeType;
     if (!isMiniMaxH3 && !prepareThreeFour && (imageBuffer?.length ?? source.byteSize) > capability.image.maxBytes) {
       imageBuffer = await encodeImageWithinByteBudget(

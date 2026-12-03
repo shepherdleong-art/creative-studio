@@ -1,6 +1,6 @@
 import { providerErrorMessage } from '../../provider-error-message.ts';
 import { assertDraftSourceMatches, canvasVideoMetadataForAsset, generationStage, requireCanvasDraftSource, sanitizeVideoMetadata } from '../video-metadata.ts';
-import { precheckSeedanceMedia } from './seedance-media.ts';
+import { prepareSeedanceMedia } from './seedance-media.ts';
 import { SEEDANCE_25, SeedanceRequestError } from '../../video-providers/seedance-contract.ts';
 /**
  * 外部（非公司）供应商的画布适配器。
@@ -37,7 +37,7 @@ import type { ReferenceVideoInput, SubmitVideoRequest } from '../../video-provid
 import { findCanvasCapability, type CanvasInputRule, type CanvasModelCapability } from '../capabilities.ts';
 import type { CanvasGenerationMode } from '../types.ts';
 import { resolveCompanyCanvasRoute } from './company-providers.ts';
-import { createDefaultCanvasDeliverer, precheckCanvasDeliveryMedia, type CanvasMediaDeliverer } from './media-delivery.ts';
+import { createDefaultCanvasDeliverer, precheckCanvasDeliveryMedia, type CanvasDeliveryRequest, type CanvasMediaDeliverer } from './media-delivery.ts';
 import {
   CanvasAdapterError,
   type CanvasPollOutcome,
@@ -359,7 +359,8 @@ export function createExternalCanvasAdapter(options: ExternalCanvasAdapterOption
       }
 
       const capability = capabilityFor(context.capabilityKey);
-      routeFor(context);
+      const route = routeFor(context);
+      const directSeedance25 = route.type === 'jimeng' && context.modelAlias === SEEDANCE_25;
       const referenceMode = isReferenceMode(context.generationMode);
       const mediaInputs = context.inputs.filter((entry) => entry.kind !== 'text');
 
@@ -377,18 +378,22 @@ export function createExternalCanvasAdapter(options: ExternalCanvasAdapterOption
             code: 'input_file_missing',
           });
         }
-        if (context.mediaKind === 'video') await precheckSeedanceMedia(input, context.modelAlias);
-        const problems = precheckCanvasDeliveryMedia({
+        const delivery: CanvasDeliveryRequest = {
           kind: input.kind as 'image' | 'video' | 'audio',
           mimeType: input.mimeType,
           byteSize: input.byteSize,
           durationSec: input.durationSec,
           absolutePath: input.absolutePath,
-        }, {
-          ...(rule.mimeTypes ? { mimeTypes: rule.mimeTypes } : {}),
-          ...(rule.maxBytes !== undefined ? { maxBytes: rule.maxBytes } : {}),
-          ...(rule.maxDurationSec !== undefined ? { maxDurationSec: rule.maxDurationSec } : {}),
-        });
+          role: input.role,
+          requireCos: Boolean(options.companySeedance),
+          isFrameImage: input.role === 'first-frame' || input.role === 'last-frame',
+        };
+        if (context.mediaKind === 'video') {
+          await prepareSeedanceMedia(delivery, context.modelAlias, input.refId, signal);
+          input.durationSec = delivery.durationSec;
+        }
+        // Check the accepted source formats even if the upload copy is now JPEG.
+        const problems = precheckCanvasDeliveryMedia({ ...delivery, mimeType: input.mimeType }, rule);
         if (problems.length > 0) {
           throw new CanvasAdapterError(
             'prepare',
@@ -397,51 +402,23 @@ export function createExternalCanvasAdapter(options: ExternalCanvasAdapterOption
           );
         }
 
-        if (options.companySeedance) {
-          input.deliveryRef = await deliverer.deliver({
-            kind: input.kind as 'image' | 'video' | 'audio', absolutePath: input.absolutePath,
-            mimeType: input.mimeType, byteSize: input.byteSize, durationSec: input.durationSec,
-            role: input.role, requireCos: true, isFrameImage: input.role === 'first-frame' || input.role === 'last-frame',
-          }, signal);
+        if (delivery.requireCos || (referenceMode && input.kind !== 'image')) {
+          input.deliveryRef = await deliverer.deliver(delivery, signal);
           continue;
         }
-        if (!referenceMode) {
-          // 首帧／尾帧图片按本机文件读取（提交时转 data URL），不经交付层
-          input.deliveryRef = input.absolutePath;
-          continue;
-        }
-
-        if (input.kind === 'image') {
-          // 参考图优先走交付层（COS 预签名 URL，避免多图 Base64 撑大请求体）；
-          // 交付层不可用时回退 data URL，由 submit 生成。
+        // 方舟 2.5 的参考图与首尾帧都优先走 COS；画布素材不能通过 /api/images 交付。
+        if (directSeedance25 && input.kind === 'image') delivery.imageFallback = 'data-url';
+        if (referenceMode || delivery.imageFallback === 'data-url') {
           try {
-            input.deliveryRef = await deliverer.deliver({
-              kind: 'image',
-              absolutePath: input.absolutePath,
-              mimeType: input.mimeType,
-              byteSize: input.byteSize,
-              durationSec: input.durationSec,
-              role: input.role,
-              requireCos: false,
-              isFrameImage: false,
-            }, signal);
+            input.deliveryRef = await deliverer.deliver(delivery, signal);
+            continue;
           } catch {
-            input.deliveryRef = null;
+            signal?.throwIfAborted();
           }
-          continue;
         }
-
-        // 视频／音频参考只接受上游可访问的 URL，没有本机回退通道：缺 COS 或上传失败一律 fail closed
-        input.deliveryRef = await deliverer.deliver({
-          kind: input.kind as 'video' | 'audio',
-          absolutePath: input.absolutePath,
-          mimeType: input.mimeType,
-          byteSize: input.byteSize,
-          durationSec: input.durationSec,
-          role: input.role,
-          requireCos: false,
-          isFrameImage: false,
-        }, signal);
+        // 直连首尾帧及参考图回退：有副本时固定其字节，原图可由 submit 按需读取。
+        input.deliveryRef = delivery.imageBuffer
+          ? `data:${delivery.mimeType};base64,${delivery.imageBuffer.toString('base64')}` : null;
       }
 
       if (referenceMode) {
@@ -706,13 +683,13 @@ export function createExternalCanvasAdapter(options: ExternalCanvasAdapterOption
         prompt: context.prompt,
         sourceImagePath: firstFrame.absolutePath,
         sourceMimeType: firstFrame.mimeType as SubmitVideoRequest['sourceMimeType'],
-        ...(options.companySeedance ? { sourceImageUrl: firstFrame.deliveryRef! } : {}),
+        sourceImageUrl: firstFrame.deliveryRef ?? undefined,
         durationSec: Number(context.parameters.durationSec ?? 5),
         ...(lastFrame?.absolutePath && lastFrame.mimeType
           ? {
             tailImagePath: lastFrame.absolutePath,
             tailMimeType: lastFrame.mimeType as NonNullable<SubmitVideoRequest['tailMimeType']>,
-            ...(options.companySeedance ? { tailImageUrl: lastFrame.deliveryRef! } : {}),
+            tailImageUrl: lastFrame.deliveryRef ?? undefined,
           }
           : {}),
       };
