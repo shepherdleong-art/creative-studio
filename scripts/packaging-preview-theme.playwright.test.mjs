@@ -6,6 +6,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { chromium } from 'playwright';
 import { packagingPreviewHtml } from '../lib/media-core/packaging-preview.ts';
+import * as stickerBridgeCallbacks from '../components/packaging/sticker-bridge-callbacks.ts';
 import ts from 'typescript';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -15,7 +16,9 @@ const compiled = ts.transpileModule(fs.readFileSync('components/packaging/Packag
   compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
 const overlayModule = { exports: {} };
-new Function('require', 'module', 'exports', compiled)(createRequire(import.meta.url), overlayModule, overlayModule.exports);
+const require = createRequire(import.meta.url);
+const requireOverlayDependency = (specifier) => specifier === './sticker-bridge-callbacks' ? stickerBridgeCallbacks : require(specifier);
+new Function('require', 'module', 'exports', compiled)(requireOverlayDependency, overlayModule, overlayModule.exports);
 const overlay = renderToStaticMarkup(React.createElement(overlayModule.exports.default, { src:'/overlay', timeSec:.4 }));
 
 const server = http.createServer((req, res) => {
@@ -52,7 +55,7 @@ try {
       const { data } = await sharp(await page.screenshot()).extract({left:180,top:240,width:1,height:1}).removeAlpha().raw().toBuffer({resolveWithObject:true});
       console.log(theme, time, [...data]);
       assert.deepEqual([...data], [0,180,60], `${theme} preview must show media through the packaging window`);
-      const evidence = path.resolve('outputs/04-测试与验收/2026-11-08-seven-fixes');
+      const evidence = path.resolve(process.env.PACKAGING_THEME_TEST_EVIDENCE_DIR ?? 'outputs/04-测试与验收/2026-11-08-seven-fixes');
       fs.mkdirSync(evidence, { recursive: true });
       await page.screenshot({ path: path.join(evidence, `packaging-f2-${theme}-${time}.png`) });
     }

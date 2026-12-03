@@ -12,11 +12,14 @@ import { videoJobNotRejectedSql } from '../media-core/video-job-rejection.ts';
 import {
   listReadableProjectScripts,
   readableScriptShotSetId,
-  type ReadableProjectScriptRow,
 } from '../media-core/project-script-reader.ts';
 import { isScriptVisibleInContext } from '../media-core/script-visibility.ts';
 import { resolveVideoJobDisplayNames } from '../video-output-filenames.ts';
 import type { MixcutContextResponse } from './types.ts';
+import {
+  verifyVideoSourceFingerprint,
+  VideoSourceChangedError,
+} from './video-frame.ts';
 
 // Pure, dependency-injected (db + storageRoot passed in — never getDb()/
 // dataRoot()) query/aggregation logic backing
@@ -67,6 +70,30 @@ interface VideoJobRow {
   shotSetId: string;
   filename: string | null;
   localVideoPath: string;
+  fileFingerprint: string | null;
+  mediaJson: string | null;
+  sourceIdentityJson: string | null;
+  analysisStatus: string | null;
+}
+
+export interface MixcutContextDependencies {
+  probeVideo?(filePath: string): Promise<{ durationUs: number; width: number; height: number; fps?: number }>;
+  /** Verify source identity for display, but never persist refreshed witnesses. */
+  readOnly?: boolean;
+}
+
+function verifiedMedia(value: string | null): { durationUs: number; width: number; height: number } | null {
+  try {
+    const parsed = JSON.parse(value || '{}') as Record<string, unknown>;
+    const durationUs = Number(parsed.durationUs);
+    const width = Number(parsed.width);
+    const height = Number(parsed.height);
+    if (!Number.isFinite(durationUs) || durationUs <= 0 || !Number.isFinite(width) || width <= 0
+      || !Number.isFinite(height) || height <= 0) return null;
+    return { durationUs: Math.round(durationUs), width: Math.round(width), height: Math.round(height) };
+  } catch {
+    return null;
+  }
 }
 
 function tableExists(db: Database.Database, table: string): boolean {
@@ -177,6 +204,7 @@ export async function buildMixcutContext(
   storageRoot: string,
   projectId: string,
   requestedShotSetId?: string | null,
+  dependencies: MixcutContextDependencies = {},
 ): Promise<MixcutContextResponse | null> {
   const projectRow = db.prepare(`
     SELECT id, name, productName, productCode, productCategory, createdAt,
@@ -307,11 +335,14 @@ export async function buildMixcutContext(
   const videoAssets: MixcutContextResponse['videoAssets'] = [];
   if (currentShotSetId) {
     const videoRows = db.prepare(`
-      SELECT id AS videoJobId, shotSetId, filename, localVideoPath
+      SELECT video_jobs.id AS videoJobId, video_jobs.shotSetId, video_jobs.filename, video_jobs.localVideoPath,
+             a.fileFingerprint, a.mediaJson, a.sourceIdentityJson, a.status AS analysisStatus
       FROM video_jobs
-      WHERE projectId = ? AND shotSetId = ? AND status = 'succeeded' AND localVideoPath IS NOT NULL
+      LEFT JOIN final_edit_asset_analysis a ON a.videoJobId=video_jobs.id
+      WHERE video_jobs.projectId = ? AND video_jobs.shotSetId = ? AND video_jobs.status = 'succeeded'
+        AND video_jobs.localVideoPath IS NOT NULL
         AND ${videoJobNotRejectedSql(db)}
-      ORDER BY createdAt, rowid
+      ORDER BY video_jobs.createdAt, video_jobs.rowid
     `).all(projectId, currentShotSetId) as VideoJobRow[];
 
     const safeRows = videoRows
@@ -328,7 +359,31 @@ export async function buildMixcutContext(
     const probes = await mapWithConcurrency(
       safeRows,
       MEDIA_PROBE_CONCURRENCY,
-      (entry) => probeVideoMedia(entry.absolutePath),
+      async (entry) => {
+        const analyzed = entry.row.analysisStatus === 'succeeded' ? verifiedMedia(entry.row.mediaJson) : null;
+        if (analyzed && entry.row.fileFingerprint && /^[a-f0-9]{64}$/i.test(entry.row.fileFingerprint)) {
+          try {
+            const verified = await verifyVideoSourceFingerprint({
+              absolutePath: entry.absolutePath,
+              expectedFingerprint: entry.row.fileFingerprint,
+              persistedIdentityJson: entry.row.sourceIdentityJson,
+            });
+            if (verified.refreshed && !dependencies.readOnly) {
+              db.prepare(`
+                UPDATE final_edit_asset_analysis SET sourceIdentityJson=?
+                WHERE videoJobId=? AND fileFingerprint=?
+              `).run(verified.identityJson, entry.row.videoJobId, entry.row.fileFingerprint);
+            }
+            return { ...analyzed, fps: 0 };
+          } catch (error) {
+            if (!(error instanceof VideoSourceChangedError)
+              && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+          }
+        }
+        return dependencies.probeVideo
+          ? dependencies.probeVideo(entry.absolutePath)
+          : probeVideoMedia(entry.absolutePath);
+      },
     );
 
     safeRows.forEach((entry, index) => {

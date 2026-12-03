@@ -41,6 +41,9 @@ try {
     const load = vm.runInNewContext(compiled, {
       AbortController, DOMException, Error,
       projectId: 'project-test', requestRef,
+      hasVisibleContextRef: { current: false },
+      cache: undefined,
+      readTeamModels: async () => [],
       publishPreviewRef: { current: () => {} },
       committedTargetRef: { current: null },
       addressIsCurrent: () => true,
@@ -53,7 +56,7 @@ try {
           if (failure === 'abort') throw new DOMException('cancelled', 'AbortError');
           return new Response('<html>Not Found</html>', { status: 404 });
         }
-        if (url.endsWith('/groups')) return groups;
+        if (url.includes('/final-edit/groups')) return groups;
         if (url.startsWith('/api/team/models?')) return Response.json([]);
         throw new Error(`Unexpected request: ${url}`);
       },

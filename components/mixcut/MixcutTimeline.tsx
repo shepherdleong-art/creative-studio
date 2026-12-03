@@ -24,6 +24,7 @@ import styles from './mixcut-content.module.css';
 
 const FPS = FINAL_EDIT_FPS;
 const INTRO_FRAMES = FINAL_EDIT_INTRO_FRAMES;
+export const MATERIAL_DRAG_TYPE = 'application/x-creative-studio-material';
 const FRAME_US = Math.round(1_000_000 / FPS);
 const WAVEFORM_BAR_PITCH_PX = 4.5; // 2.5px 柱宽 + 2px 间距，与 CSS 保持一致
 const POINT_MIN_DURATION_SEC = 1.2; // 模板 MIN_DISPLAY_SEC：卖点最短展示时长
@@ -157,7 +158,7 @@ export function MixcutTimeline({
   onStickersChange: (next: PackagingStickerInstance[]) => void;
   onDeleteSticker: (stickerId: string) => void;
   resolveStickerCenter?: (stickerId: string) => { x: number; y: number } | null;
-  draggedMaterial?: FinalEditAssetView | null;
+  draggedMaterial?: { materialKey: string; token: string } | null;
   onDropMaterialOnClip?: (materialKey: string, clipId: string) => void;
   onDropMaterialInGap?: (materialKey: string, gap: { startFrame: number; endFrame: number }) => void;
 }) {
@@ -229,25 +230,15 @@ export function MixcutTimeline({
   const orderedClips = useMemo(() => [...variant.timeline.clips].sort((left, right) => left.timelineInFrame - right.timelineInFrame), [variant.timeline.clips]);
   const insertableGaps = useMemo(() => timelineGaps(variant.timeline.bodyFrames, variant.timeline.clips)
     .filter((gap) => gap.endFrame - gap.startFrame >= FINAL_EDIT_MIN_CLIP_FRAMES), [variant.timeline.bodyFrames, variant.timeline.clips]);
-  const isMaterialDrag = (dataTransfer: DataTransfer | null) => Boolean(
-    draggedMaterial || (dataTransfer && Array.from(dataTransfer.types).includes('application/x-creative-studio-material')),
-  );
-  const resolveMaterialDropTarget = (clientX: number, trackElement: HTMLElement): { kind: 'clip'; clipId: string } | { kind: 'gap'; startFrame: number; endFrame: number } | null => {
-    const rect = trackElement.getBoundingClientRect();
-    const absoluteFrame = timelineAbsoluteFrameFromPointer({
-      clientX,
-      contentLeft: rect.left,
-      scrollLeft: 0,
-      pxPerSecond,
-      fps: FPS,
-      totalFrames: INTRO_FRAMES + variant.timeline.bodyFrames,
-    });
-    const bodyFrame = Math.max(0, Math.min(variant.timeline.bodyFrames, absoluteFrame - INTRO_FRAMES));
-    const hitClip = orderedClips.find((clip) => bodyFrame >= clip.timelineInFrame && bodyFrame < clip.timelineOutFrame)
-      ?? orderedClips.find((clip) => bodyFrame === clip.timelineOutFrame && !insertableGaps.some((gap) => gap.startFrame === bodyFrame));
-    if (hitClip) return { kind: 'clip', clipId: hitClip.id };
-    const hitGap = insertableGaps.find((gap) => bodyFrame >= gap.startFrame && bodyFrame <= gap.endFrame);
-    if (hitGap) return { kind: 'gap', startFrame: hitGap.startFrame, endFrame: hitGap.endFrame };
+  const resolveMaterialDropTarget = (event: React.DragEvent<HTMLDivElement>): typeof materialDropTarget => {
+    if (disabled || !draggedMaterial || !event.dataTransfer.types.includes(MATERIAL_DRAG_TYPE)) return null;
+    const x = event.clientX - event.currentTarget.getBoundingClientRect().left;
+    if (x < introPx || x >= (INTRO_FRAMES + variant.timeline.bodyFrames) / FPS * pxPerSecond) return null;
+    if (!(event.target instanceof Element)) return null;
+    const block = event.target.closest<HTMLElement>('[data-clip-id], [data-gap-start]');
+    if (block?.dataset.clipId) return { kind: 'clip', clipId: block.dataset.clipId };
+    const gap = insertableGaps.find((item) => item.startFrame === Number(block?.dataset.gapStart));
+    if (gap) return { kind: 'gap', ...gap };
     return null;
   };
   const laidOutStickers = useMemo(() => layoutPackagingStickerTracks(stickers), [stickers]);
@@ -571,8 +562,7 @@ export function MixcutTimeline({
             data-track="video"
             data-material-dragging={draggedMaterial ? 'true' : undefined}
             onDragOver={(event) => {
-              if (disabled || !isMaterialDrag(event.dataTransfer)) return;
-              const target = resolveMaterialDropTarget(event.clientX, event.currentTarget);
+              const target = resolveMaterialDropTarget(event);
               if (!target) {
                 setMaterialDropTarget(null);
                 return;
@@ -593,14 +583,11 @@ export function MixcutTimeline({
               }
             }}
             onDrop={(event) => {
-              if (disabled || !isMaterialDrag(event.dataTransfer)) return;
-              event.preventDefault();
-              const materialKey = draggedMaterial
-                ? (draggedMaterial.assetKey || draggedMaterial.videoJobId)
-                : (event.dataTransfer.getData('application/x-creative-studio-material') || event.dataTransfer.getData('text/plain'));
-              const target = resolveMaterialDropTarget(event.clientX, event.currentTarget);
+              const target = resolveMaterialDropTarget(event);
               setMaterialDropTarget(null);
-              if (!materialKey || !target) return;
+              if (!target || !draggedMaterial || event.dataTransfer.getData(MATERIAL_DRAG_TYPE) !== draggedMaterial.token) return;
+              event.preventDefault();
+              const { materialKey } = draggedMaterial;
               if (target.kind === 'clip') onDropMaterialOnClip?.(materialKey, target.clipId);
               else onDropMaterialInGap?.(materialKey, { startFrame: target.startFrame, endFrame: target.endFrame });
             }}
@@ -616,7 +603,7 @@ export function MixcutTimeline({
                 bodyFrames={variant.timeline.bodyFrames}
                 pxPerSecond={pxPerSecond}
                 selected={clip.id === selectedClipId}
-                dropReplaceTarget={materialDropTarget?.kind === 'clip' && materialDropTarget.clipId === clip.id}
+                dropReplaceTarget={!!draggedMaterial && materialDropTarget?.kind === 'clip' && materialDropTarget.clipId === clip.id}
                 tool={tool}
                 onSplitMessage={setSplitMessage}
                 disabled={disabled}
@@ -633,17 +620,18 @@ export function MixcutTimeline({
                 })}
               />
             ))}
-            {(draggedMaterial || materialDropTarget?.kind === 'gap') && insertableGaps.map((gap) => {
+            {draggedMaterial && insertableGaps.map((gap) => {
               const activeGap = materialDropTarget?.kind === 'gap' && materialDropTarget.startFrame === gap.startFrame && materialDropTarget.endFrame === gap.endFrame;
               return (
                 <div
                   key={`gap-${gap.startFrame}-${gap.endFrame}`}
                   data-testid="mixcut-video-gap-dropzone"
+                  data-gap-start={gap.startFrame}
                   data-drop-active={activeGap ? 'true' : undefined}
                   className={`${styles.videoGapDropzone} ${activeGap ? styles.videoGapDropzoneActive : ''}`}
                   style={{
                     left: (INTRO_FRAMES + gap.startFrame) / FPS * pxPerSecond,
-                    width: Math.max(24, (gap.endFrame - gap.startFrame) / FPS * pxPerSecond),
+                    width: (gap.endFrame - gap.startFrame) / FPS * pxPerSecond,
                   }}
                 >
                   <span>{activeGap ? '松开插入' : '拖入此处'}</span>
@@ -936,7 +924,7 @@ function VideoBlock({ snapEnabled, snapPoints, clip, index, clips, sourceFrames,
       onDoubleClick={() => !disabled && tool === 'select' && onTrimClip(clip)}
       title={tool === 'split' ? '点击切开视频，两侧均需至少保留 0.5 秒' : '单击选中 · 拖拽排序 · 双击截取时段 · 右键更多操作'}
     >
-      {thumbnailUrl && <img src={thumbnailUrl} alt="" draggable={false} />}
+      {thumbnailUrl && <img src={thumbnailUrl} alt="" draggable={false} loading="lazy" decoding="async" />}
       {tool === 'split' && splitFrame !== null && <i data-testid="mixcut-video-split-preview" className={styles.subtitleSplitPreview} style={{ left: `${(splitFrame - clip.timelineInFrame) / (clip.timelineOutFrame - clip.timelineInFrame) * 100}%` }} aria-hidden="true" />}
       <span className={styles.clipNo}>#{index + 1}</span>
       {dropReplaceTarget && <span className={styles.clipDropBadge}>松开替换</span>}

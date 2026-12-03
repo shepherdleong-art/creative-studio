@@ -610,8 +610,8 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     };
   }, [active, tasksRefresher, workspaceRefresher]);
 
-  // 同页会话内:渲染中的导出条目全部成功后自动再调一次导出接口完成发布。
-  // 关闭/刷新页面后服务端任务继续,但需要用户回到导出页再点一次「导出」。
+  // 同页会话内:服务端每条渲染完成后已自动发布为正式产物;
+  // 若有条目渲染完成但尚未自动发布,兜底再调一次导出接口完成发布。
   useEffect(() => {
     const pending = pendingAutoExportRef.current;
     if (!active || pending.length === 0 || phaseEBusy !== null || !workspace) return;
@@ -625,9 +625,20 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
       setFeedback({ kind: 'error', message: '渲染失败，已停止自动导出；请点「重试导出」或回检查成片修改。' });
       return;
     }
-    if (cards.every((card) => card.fullRenderTask?.status === 'succeeded')) {
+    if (cards.every((card) => card.exportStatus === 'exported')) {
       pendingAutoExportRef.current = [];
-      void publishPlansRef.current(pending);
+      setSelectedPlanIds((current) => current.filter((id) => !pending.includes(id)));
+      setFeedback({ kind: 'success', message: `已导出 ${cards.length} 条正式成片。` });
+      return;
+    }
+    if (cards.every((card) => card.exportStatus === 'exported' || card.fullRenderTask?.status === 'succeeded')) {
+      const remaining = cards
+        .filter((card) => card.exportStatus !== 'exported')
+        .map((card) => card.planId);
+      pendingAutoExportRef.current = [];
+      if (remaining.length > 0) {
+        void publishPlansRef.current(remaining);
+      }
     }
   }, [active, workspace, phaseEBusy]);
 
@@ -1889,7 +1900,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
       setFeedback({
         kind: exportedTotal > 0 ? 'success' : result.failed > 0 ? 'error' : result.pending > 0 ? 'success' : 'error',
         message: result.pending > 0
-          ? `已开始渲染 ${result.pending} 条成片并跳过 ${result.skipped} 条，渲染完成后自动导出（关闭或刷新页面后需再点一次导出）。`
+          ? `已开始渲染 ${result.pending} 条成片${result.skipped > 0 ? `并跳过 ${result.skipped} 条` : ''}，每条渲染完成后会自动发布为正式成片（离开或刷新页面也不影响）。`
           : `已导出 ${exportedTotal} 条${result.failed > 0 ? ` · 渲染失败 ${result.failed} 条` : ''}${result.skipped > 0 ? ` · 跳过 ${result.skipped} 条` : ''}${removed.length > 0 ? ` · 取消选择 ${removed.length} 条` : ''}`,
       });
       const exported = result.items.find(({ status }) => status === 'published');

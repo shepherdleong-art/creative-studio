@@ -4,6 +4,7 @@ import { PackagingError } from './packaging-runtime.ts';
 import type { PackagingStickerPlanningAsset } from './packaging-sticker-planner.ts';
 import { resolveStickerAssetFile, STICKER_STYLE_BY_TEMPLATE, type PackagingStickerInstance } from './packaging-stickers.ts';
 import type { PackagingTemplateId } from './packaging-vars.ts';
+import { packagingSharedFileSha256 } from './packaging-shared-assets.ts';
 
 export type ResolvedPackagingStickerAsset = {
   file: string;
@@ -11,6 +12,8 @@ export type ResolvedPackagingStickerAsset = {
   height: number;
   alpha_gt8_bbox: [number, number, number, number];
   sha256: string;
+  previewFile?: string;
+  previewSha256?: string;
 };
 
 export type PackagingStickerAssetMap = Record<string, ResolvedPackagingStickerAsset>;
@@ -44,7 +47,7 @@ export function readPackagingStickerPlanningAssets(packagingDir: string): Packag
   return readCatalog(path.join(packagingDir, 'stickers')) as PackagingStickerPlanningAsset[];
 }
 
-function parseAsset(raw: unknown, expectedFile: string): ResolvedPackagingStickerAsset {
+function parseAsset(raw: unknown, expectedFile: string, root: string): ResolvedPackagingStickerAsset {
   if (!isRecord(raw) || raw.file !== expectedFile) throw catalogError(`缺少 ${expectedFile}`);
   const bbox = raw.alpha_gt8_bbox;
   if (typeof raw.width !== 'number' || !Number.isSafeInteger(raw.width) || raw.width <= 0
@@ -57,12 +60,23 @@ function parseAsset(raw: unknown, expectedFile: string): ResolvedPackagingSticke
     throw catalogError(`${expectedFile} 的有效包围框越界`);
   }
   if (typeof raw.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(raw.sha256)) throw catalogError(`${expectedFile} 的 SHA-256 无效`);
+  let previewFile: string | undefined;
+  let previewSha256: string | undefined;
+  if (typeof raw.thumbnail === 'string' && raw.thumbnail.endsWith('.webp')) {
+    const absolute = resolveWithin(root, raw.thumbnail);
+    if (absolute) {
+      previewFile = raw.thumbnail;
+      if (fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()) previewSha256 = packagingSharedFileSha256(absolute);
+    }
+  }
   return {
     file: expectedFile,
     width: raw.width,
     height: raw.height,
     alpha_gt8_bbox: [left, top, right, bottom],
     sha256: raw.sha256,
+    ...(previewFile ? { previewFile } : {}),
+    ...(previewSha256 ? { previewSha256 } : {}),
   };
 }
 
@@ -86,7 +100,7 @@ export function resolvePackagingStickerAssets(input: {
   const result: PackagingStickerAssetMap = {};
   for (const sticker of stickers) {
     const file = resolveStickerAssetFile(sticker, input.template as PackagingTemplateId);
-    const asset = parseAsset(byFile.get(file), file);
+    const asset = parseAsset(byFile.get(file), file, root);
     const absolute = resolveWithin(root, file);
     if (!absolute || !fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()) {
       throw new PackagingError('sticker_asset_missing', `贴纸原图缺失：${file}`, 409);

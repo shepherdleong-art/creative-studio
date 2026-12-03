@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { useTeamView } from '@/components/team/TeamViewContext';
 import { isTeamProductionSubmission, teamSubmissionCommand } from '@/lib/team-production-submission';
 import { withTeamCsrf } from '@/lib/team-fetch-client';
+import { TEAM_SESSION_CONFIG_HEADER, teamSessionConfigMutation } from '@/lib/team-session-config';
 
 let csrfToken: string | null = null;
 let csrfPromise: Promise<string> | null = null;
@@ -11,7 +12,6 @@ let csrfPromise: Promise<string> | null = null;
 // These collections return an empty list for an authorized project with no children.
 const READS_PROJECT = /^\/api\/projects\/([^/]+)(?:\/(?:run|workbench-progress|scene-references|shot-sets))?$/;
 const MUTATES_PRODUCTION = /^\/api\/(?:projects(?:\/|$)|jobs(?:\/|$)|shot-sets(?:\/|$)|shots(?:\/|$)|images(?:\/|$)|scene-references(?:\/|$)|video-jobs(?:\/|$)|one-click-film(?:\/|$)|batch-production(?:\/|$)|final-edit-(?:groups|jobs|variants|assets)(?:\/|$)|canvas(?:\/|$)|reassembled-films(?:\/|$))/;
-const MUTATES_IMAGE_MODELS = /^\/api\/(?:providers(?:\/(?!script$|video$|tts$)[^/]+(?:\/activate-only)?)?|team\/(?:channel-health|pools))$/;
 const CHILD_DELETE = /^\/api\/(images|scene-references)\/([^/]+)$/;
 
 export default function TeamFetchBridge() {
@@ -26,6 +26,28 @@ export default function TeamFetchBridge() {
   useEffect(() => {
     if (document.documentElement.dataset.deploymentMode !== 'server') return;
     const originalFetch = window.fetch.bind(window);
+    const channel = scope && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('creative-studio:session-config') : null;
+    const configCheck = new AbortController();
+    if (channel) channel.onmessage = ({ data }) => {
+      if (typeof data === 'string' && !configCheck.signal.aborted) cache?.observeSessionConfigVersion(data);
+    };
+    let checkingConfig = false;
+    const checkConfig = async () => {
+      if (!cache?.isBound() || document.visibilityState !== 'visible' || checkingConfig) return;
+      const generation = cache.generation();
+      checkingConfig = true;
+      try {
+        const response = await originalFetch('/api/team/auth/session', { cache: 'no-store', signal: configCheck.signal });
+        const version = response.headers.get(TEAM_SESSION_CONFIG_HEADER);
+        if (version && !configCheck.signal.aborted && cache.generation() === generation) cache.observeSessionConfigVersion(version);
+      } catch { /* Keep the last authorized configuration during a transient network error. */ }
+      finally { checkingConfig = false; }
+    };
+    const configTimer = scope ? window.setInterval(checkConfig, 15_000) : undefined;
+    if (scope) {
+      window.addEventListener('focus', checkConfig);
+      document.addEventListener('visibilitychange', checkConfig);
+    }
     const tokenForWrite = async (): Promise<string> => {
       if (csrfToken) return csrfToken;
       csrfPromise ??= originalFetch('/api/team/auth/csrf', { credentials: 'same-origin' })
@@ -94,6 +116,7 @@ export default function TeamFetchBridge() {
         rejectProject?.(projectId);
       }
       if (response.ok && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+        const configKind = teamSessionConfigMutation(path);
         if (['/api/team/auth/logout', '/api/team/auth/login', '/api/team/auth/change-password'].includes(path)) {
           csrfToken = null;
           clearSession?.();
@@ -110,8 +133,11 @@ export default function TeamFetchBridge() {
             cache?.restoreProjectAsset(target.resourceType, target.resourceId);
           }
           cache?.invalidateBusiness(target?.resourceType === 'project' ? target.resourceId : undefined);
-        } else if (MUTATES_IMAGE_MODELS.test(path)) {
-          cache?.invalidateModels();
+        } else if (configKind) {
+          const version = response.headers.get(TEAM_SESSION_CONFIG_HEADER);
+          if (version && cache?.observeSessionConfigVersion(version)) channel?.postMessage(version);
+          else if (configKind === 'models') cache?.invalidateModels();
+          else cache?.invalidateVideoPromptTemplates();
         } else if (MUTATES_PRODUCTION.test(path)) {
           cache?.invalidateBusiness(projectId);
           const submitted = isTeamProductionSubmission(path, method, command && await command);
@@ -125,7 +151,14 @@ export default function TeamFetchBridge() {
       }
       return response;
     };
-    return () => { window.fetch = originalFetch; };
+    return () => {
+      window.fetch = originalFetch;
+      configCheck.abort();
+      channel?.close();
+      window.clearInterval(configTimer);
+      window.removeEventListener('focus', checkConfig);
+      document.removeEventListener('visibilitychange', checkConfig);
+    };
   }, [cache, clearSession, refreshCounts, refreshIdentity, rejectProject, scope, targetProject]);
   return null;
 }

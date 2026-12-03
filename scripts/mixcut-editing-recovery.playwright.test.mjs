@@ -1,8 +1,9 @@
-// Run: node scripts/batch-review-snapping.playwright.test.mjs
+// Run: node scripts/mixcut-editing-recovery.playwright.test.mjs
 // Real timeline + CSS in an isolated browser fixture; no app service or user DB.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
@@ -84,8 +85,8 @@ function createFormalGroup() {
       narrationConfig: { providerId: 'tts-e2e', voice: 'voice-e2e', speed: 1, playbackRate: 1, gainDb: 0 },
       selectedMaterialKeys: ['module4:video-a', 'module4:video-b'],
     },
-    narrationDurationUs: 10_000_000,
-    totalDurationUs: 10_833_333,
+    narrationDurationUs: 11_000_000,
+    totalDurationUs: 11_833_333,
     coverTitle: {
       primary: { id: 'primary', text: '正式页面测试', textSource: 'script' },
       secondary: { id: 'secondary', text: 'Mixcut Phase 4', textSource: 'script' },
@@ -105,7 +106,8 @@ function createFormalGroup() {
         bodyFrames: 240,
         clips: [
           { id: 'clip-a', videoJobId: 'video-a', sourceFingerprint: 'fingerprint-a', sourceInFrame: 0, sourceOutFrame: 120, timelineInFrame: 0, timelineOutFrame: 120, boundSegmentId: 'segment-a', framing: { scale: 1, offsetX: 0, offsetY: 0 }, manualUseOverride: false },
-          { id: 'clip-b', videoJobId: 'video-b', sourceFingerprint: 'fingerprint-b', sourceInFrame: 0, sourceOutFrame: 120, timelineInFrame: 120, timelineOutFrame: 240, boundSegmentId: 'segment-b', framing: { scale: 1, offsetX: 0, offsetY: 0 }, manualUseOverride: false },
+          { id: 'clip-b', videoJobId: 'video-b', sourceFingerprint: 'fingerprint-b', sourceInFrame: 0, sourceOutFrame: 36, timelineInFrame: 120, timelineOutFrame: 156, boundSegmentId: 'segment-b', framing: { scale: 1, offsetX: 0, offsetY: 0 }, manualUseOverride: false },
+          { id: 'clip-c', videoJobId: 'video-a', sourceFingerprint: 'fingerprint-a', sourceInFrame: 120, sourceOutFrame: 192, timelineInFrame: 168, timelineOutFrame: 240, boundSegmentId: 'segment-b', framing: { scale: 1, offsetX: 0, offsetY: 0 }, manualUseOverride: false },
         ],
       },
       bgm: { trackId: null, gainDb: -12, loop: true, fadeInSec: 0.5, fadeOutSec: 0.8 },
@@ -144,17 +146,41 @@ function load(id) { if(cache[id]) return cache[id].exports; const m=cache[id]={e
 const React=load(${reactId}), Preview=load(${previewId}).PreviewStep;
 ${fixture}
 window.group = createFormalGroup(); window.group.assets[1].analysisStatus = 'failed'; window.requests=[];
+window.group.assets.push(
+ {...window.group.assets[1], assetKey:'external:c', videoJobId:'external-asset-c', source:'external', filename:'c.mp4', fingerprint:'fingerprint-c', analysisStatus:'pending'},
+ {...window.group.assets[1], assetKey:'external:missing', videoJobId:'external-asset-missing', source:'external', filename:'missing.mp4', fingerprint:''},
+);
 window.revisions = { 7: structuredClone(window.group.variants[0]) };
+window.coverFingerprint = 'c'.repeat(64);
 window.fetch = async (url, options = {}) => {
  const body = options.body ? JSON.parse(options.body) : {};
  window.requests.push({url, ...body});
- if(url.includes('/reanalyze')) {
-  if(window.failAnalysis) return new Response(JSON.stringify({message:'模拟 400'}), {status:400});
-  window.group.assets[1].analysisStatus='succeeded';
-  return new Response(JSON.stringify(window.group));
+ if(url.includes('/cover-frame?')) {
+  const key = new URL(url, location.href).searchParams.get('sourceKey');
+  const headers = new Headers({'Content-Type':'image/gif'});
+  if(key === 'external:c') headers.set('X-Source-Fingerprint', window.coverFingerprint);
+  const bytes = window.badCover === key ? 'invalid image' : Uint8Array.from(atob(transparentPixel.split(',')[1]), c => c.charCodeAt(0));
+  return new Response(bytes, {headers});
+ }
+ if(body.type === 'apply_cover_editor') {
+  if(body.draft.sourceFingerprint && body.draft.sourceFingerprint !== window.coverFingerprint) {
+   return new Response(JSON.stringify({error:'source_fingerprint_changed'}), {status:409});
+  }
+  const group = structuredClone(window.group);
+  const variant = group.variants[0];
+  if(body.expectedRevision !== group.revision || body.expectedVariantRevision !== variant.revision) {
+   return new Response(JSON.stringify({error:'revision_conflict'}), {status:409});
+  }
+  group.revision++;
+  variant.revision++;
+  Object.assign(variant.cover, {sourceKey:body.draft.sourceKey, frameTimeUs:body.draft.frameTimeUs});
+  window.revisions[variant.revision] = structuredClone(variant);
+  window.group = group;
+  return new Response(JSON.stringify({view:group}));
  }
  if(options.method === 'PATCH' && url.includes('/final-edit-variants/')) {
   let v = structuredClone(window.group.variants[0]); const rev = v.revision+1;
+  if(body.expectedRevision !== v.revision) return new Response(JSON.stringify({error:'revision_conflict'}), {status:409});
   if(body.type==='delete_clip') v.timeline.clips=v.timeline.clips.filter(c=>c.id!==body.clipId);
   if(body.type==='replace_clip') v.timeline.clips=v.timeline.clips.map(c=>c.id===body.clipId?{...c,videoJobId:body.videoJobId,sourceFingerprint:body.sourceFingerprint,sourceInFrame:body.sourceInFrame,sourceOutFrame:body.sourceOutFrame}:c);
   if(body.type==='insert_clip') v.timeline.clips=[...v.timeline.clips,{id:'clip-inserted-'+rev,videoJobId:body.videoJobId,sourceFingerprint:body.sourceFingerprint,sourceInFrame:body.sourceInFrame,sourceOutFrame:body.sourceOutFrame,timelineInFrame:body.timelineInFrame,timelineOutFrame:body.timelineOutFrame,boundSegmentId:null,framing:{scale:1,offsetX:0,offsetY:0}}];
@@ -165,7 +191,7 @@ window.fetch = async (url, options = {}) => {
  if(url.includes('/final-edit-groups/')) return new Response(JSON.stringify(window.group));
  return new Response(JSON.stringify([]));
 };
-function App(){const [group,setGroup]=React.useState(window.group); return React.createElement(Preview,{group,active:true,onGroupChange:g=>{window.group=g;setGroup(g)},onExport:()=>{},onRepCollapse:()=>{},onRgtCollapse:()=>{},onResizeStart:()=>()=>{}});}
+function App(){const [group,setGroup]=React.useState(() => structuredClone(window.group)); return React.createElement(Preview,{group,active:true,onGroupChange:setGroup,onExport:()=>{},onRepCollapse:()=>{},onRgtCollapse:()=>{},onResizeStart:()=>()=>{}});}
 load(${domId}).createRoot(document.getElementById('root')).render(React.createElement(App));
 `;
 const server = http.createServer((req, res) => {
@@ -184,33 +210,105 @@ try {
  await page.locator('[data-clip-id="clip-a"]').click();
  assert.equal(await page.getByRole('button',{name:'重新分析素材 b.mp4',exact:true}).count(), 0, '预览页不应再显示重新分析按钮');
  assert.equal(await page.getByRole('button',{name:'替换当前片段',exact:true}).isEnabled(), true, '分析失败但文件完好的素材应可直接替换当前片段');
- // 直接拖动分析失败的素材 b.mp4 到时间轴片段 clip-a 上替换
- const dragMaterialTo = async (materialKey, targetX, targetY) => {
-  await page.evaluate(({ materialKey, targetX, targetY }) => {
-   const source = document.querySelector(`[data-material-key="${materialKey}"]`);
-   const track = document.querySelector('[data-track="video"]');
-   const dt = new DataTransfer();
-   source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
-   track.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, clientX: targetX, clientY: targetY, dataTransfer: dt }));
-   track.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, clientX: targetX, clientY: targetY, dataTransfer: dt }));
-   source.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
-  }, { materialKey, targetX, targetY });
- };
- const clipABox = await page.locator('[data-clip-id="clip-a"]').boundingBox();
- assert.ok(clipABox);
- await dragMaterialTo('module4:video-b', clipABox.x + clipABox.width / 2, clipABox.y + clipABox.height / 2);
+ const track = page.locator('[data-track="video"]');
+ const clipA = page.locator('[data-clip-id="clip-a"]');
+ const clipC = page.locator('[data-clip-id="clip-c"]');
+ const failed = page.locator('[data-material-key="module4:video-b"]');
+ const imported = page.locator('[data-material-key="external:c"]');
+ const missing = page.locator('[data-material-key="external:missing"]');
+ await missing.getByTitle('选择素材「missing.mp4」').click();
+ await expect(missing).toHaveAttribute('draggable', 'false');
+ await expect(missing).toContainText('素材文件或时长未就绪');
+ await expect(missing).not.toContainText('可直接使用');
+ await expect(page.getByRole('button', { name: '替换当前片段', exact: true })).toBeDisabled();
+
+ await page.getByRole('button', { name: /视频封面设置/ }).click();
+ const drawer = page.getByRole('dialog', { name: '精调封面' });
+ await expect(drawer.getByRole('button', { name: /b\.mp4/ })).toBeVisible();
+ await expect(drawer.getByRole('button', { name: /missing\.mp4/ })).toHaveCount(0);
+ const applyCover = drawer.getByRole('button', { name: '应用封面' });
+ await page.evaluate(() => { window.badCover = 'external:c'; });
+ await drawer.getByRole('button', { name: /c\.mp4/ }).click();
+ await expect(drawer.getByText('真实截帧读取失败，请调整时间或更换来源')).toBeVisible();
+ await expect(applyCover).toBeDisabled();
+ await page.evaluate(() => { window.badCover = null; });
+ await drawer.getByRole('button', { name: /b\.mp4/ }).click();
+ await expect(applyCover).toBeEnabled();
+ await drawer.getByRole('button', { name: /c\.mp4/ }).click();
+ await expect(applyCover).toBeEnabled();
+ // 预览成功之后替换磁盘文件。PATCH 必须携带刚才的帧指纹，冲突后抽屉仍打开。
+ await page.evaluate(() => { window.coverFingerprint = 'd'.repeat(64); });
+ await applyCover.click();
+ const coverCommands = () => page.evaluate(() => window.requests.filter(r => r.type === 'apply_cover_editor'));
+ assert.equal((await coverCommands()).at(-1)?.draft.sourceFingerprint, 'c'.repeat(64));
+ await expect(drawer.getByText('封面未保存，请重新取帧后再应用')).toBeVisible();
+ // 切到旧端无指纹响应的素材，不能沿用上一次真实帧的指纹。
+ await drawer.getByRole('button', { name: /b\.mp4/ }).click();
+ await applyCover.click();
+ await expect(drawer).toHaveCount(0);
+ const legacyDraft = (await coverCommands()).at(-1).draft;
+ assert.equal(legacyDraft.sourceKey, 'module4:video-b');
+ assert.ok(!Object.hasOwn(legacyDraft, 'sourceFingerprint'));
+ await page.getByRole('button', { name: /视频封面设置/ }).click();
+ await drawer.getByRole('button', { name: /c\.mp4/ }).click();
+ await applyCover.click();
+ await expect(drawer).toHaveCount(0);
+ assert.equal((await coverCommands()).at(-1).draft.sourceFingerprint, 'd'.repeat(64));
+
+ // 真正的浏览器拖放，由浏览器决定 dragover/drop 命中了哪个子元素。
+ const edits = () => page.evaluate(() => window.requests.filter(r => ['replace_clip', 'insert_clip'].includes(r.type)));
+ await page.getByLabel('时间轴缩放').fill('40');
+ const trackBox = await track.boundingBox();
+ const lastClip = await clipC.boundingBox();
+ // Chromium 的原生拖放事件采用整数像素。40 px/s 时片段右端落在子像素上。
+ const bodyEnd = Math.ceil(lastClip.x + lastClip.width) - Math.floor(trackBox.x);
+ await failed.dragTo(track, { targetPosition: { x: 12, y: 32 } }); // 片头
+ await failed.dragTo(track, { targetPosition: { x: bodyEnd, y: 32 } }); // 首个末帧延长像素
+ await expect(page.getByText('末帧延长', { exact: true })).toBeVisible();
+ await failed.dragTo(track, { targetPosition: { x: bodyEnd + 20, y: 32 } });
+ assert.ok(bodyEnd + 48 < trackBox.width, '缩小时间轴后，末帧延长右侧应有空白轨道');
+ await failed.dragTo(track, { targetPosition: { x: bodyEnd + 48, y: 32 } });
+ assert.deepEqual(await edits(), [], '片头、末帧延长和正文后的空白轨道不能接收替换或插入');
+
+ // 同一素材上一次拖拽的数据，即使在本次拖拽期间抵达，也不能触发编辑。
+ const previous = await page.evaluateHandle(() => new DataTransfer());
+ const current = await page.evaluateHandle(() => new DataTransfer());
+ await failed.dispatchEvent('dragstart', { dataTransfer: previous });
+ await expect(track).toHaveAttribute('data-material-dragging', 'true');
+ await failed.dispatchEvent('dragend', { dataTransfer: previous });
+ await expect(track).not.toHaveAttribute('data-material-dragging', 'true');
+ const target = await clipA.boundingBox();
+ const staleDrop = { dataTransfer: previous, clientX: target.x + target.width / 2, clientY: target.y + target.height / 2 };
+ await clipA.dispatchEvent('drop', staleDrop);
+ await failed.dispatchEvent('dragstart', { dataTransfer: current });
+ await expect(track).toHaveAttribute('data-material-dragging', 'true');
+ await clipA.dispatchEvent('drop', staleDrop);
+ await failed.dispatchEvent('dragend', { dataTransfer: current });
+ assert.deepEqual(await edits(), [], '过期拖拽不能修改时间轴');
+
+ const scroll = page.getByTestId('mixcut-timeline-scroll');
+ await page.getByLabel('时间轴缩放').fill('120');
+ await scroll.evaluate(el => { el.scrollLeft = 250; });
+ assert.ok(await scroll.evaluate(el => el.scrollLeft > 0));
+ const clipABox = await clipA.boundingBox();
+ await failed.dragTo(clipA, { targetPosition: { x: clipABox.width - 1, y: 25 } });
  await page.waitForFunction(() => window.group.variants[0].timeline.clips.find(c => c.id === 'clip-a')?.videoJobId === 'video-b');
  await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
- // 删除 clip-a 腾出空缺后，直接拖动素材 b.mp4 到空缺处插入
- await page.locator('[data-clip-id="clip-a"]').click();
+
+ await clipA.click();
  await page.keyboard.press('Delete');
- await page.waitForFunction(() => !window.group.variants[0].timeline.clips.some(c => c.id === 'clip-a'));
+ await expect(clipA).toHaveCount(0);
  await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
- await dragMaterialTo('module4:video-b', clipABox.x + clipABox.width / 2, clipABox.y + clipABox.height / 2);
- await page.waitForFunction(() => window.group.variants[0].timeline.clips.some(c => c.timelineInFrame === 0 && c.videoJobId === 'video-b'));
+ // 开头另有较大的缺口，拖到第二个缺口的最后一个像素应插入 [156, 168)。
+ const gapEnd = await clipC.evaluate(el => el.offsetLeft);
+ await imported.dragTo(track, { targetPosition: { x: gapEnd - 1, y: 32 } });
+ await page.waitForFunction(() => window.group.variants[0].timeline.clips.some(c => c.videoJobId === 'external-asset-c'));
+ const [replace, insert] = await edits();
+ assert.equal(replace.clipId, 'clip-a');
+ assert.deepEqual([insert.videoJobId, insert.timelineInFrame, insert.timelineOutFrame], ['external-asset-c', 156, 168]);
  // 撤销恢复初始 clip-a，保持后续快捷键用例起点一致
  await page.getByTitle('撤销 (⌘/Ctrl+Z)').click();
- await page.waitForFunction(() => !window.group.variants[0].timeline.clips.some(c => c.timelineInFrame === 0));
+ await page.waitForFunction(() => !window.group.variants[0].timeline.clips.some(c => c.videoJobId === 'external-asset-c'));
  await page.locator('[data-clip-id="clip-a"]').waitFor({ state: 'detached' });
  await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
  await page.getByTitle('撤销 (⌘/Ctrl+Z)').click();
@@ -237,13 +335,13 @@ try {
 
  await page.locator('[data-clip-id="clip-a"]').click();
  await page.keyboard.press('Delete');
- await page.waitForFunction(()=>!window.group.variants[0].timeline.clips.some(c=>c.id==='clip-a'));
+ await expect(clipA).toHaveCount(0);
  await expect(page.getByTitle('撤销 (⌘/Ctrl+Z)')).toBeEnabled();
  await page.keyboard.press('Control+z');
- await page.waitForFunction(()=>window.group.variants[0].timeline.clips.some(c=>c.id==='clip-a'));
+ await expect(clipA).toHaveCount(1);
  await expect(page.getByTitle('重做 (⌘/Ctrl+Shift+Z)')).toBeEnabled();
  await page.keyboard.press('Control+Shift+z');
- await page.waitForFunction(()=>!window.group.variants[0].timeline.clips.some(c=>c.id==='clip-a'));
+ await expect(clipA).toHaveCount(0);
  await expect(page.getByTitle('撤销 (⌘/Ctrl+Z)')).toBeEnabled();
  await page.keyboard.press('Control+z');
  await page.locator('[data-clip-id="clip-a"]').waitFor();
@@ -273,6 +371,7 @@ try {
  await page.keyboard.press('Escape');
  assert.equal(await page.getByRole('dialog',{name:'时间轴快捷键'}).count(),0);
  assert.deepEqual(errors,[]);
- await page.screenshot({path:'/tmp/mixcut-editing-recovery.png', fullPage:false});
- console.log('single reanalysis recovery, shortcuts, undo/redo, frame stepping and focus guards passed');
+ assert.ok(!(await page.evaluate(() => window.requests)).some(request => request.url.includes('/reanalyze')));
+ await page.screenshot({path:path.join(os.tmpdir(), 'mixcut-editing-recovery.png'), fullPage:false});
+ console.log('manual material drops, cover selection, shortcuts, undo/redo, frame stepping and focus guards passed');
 } finally {await browser?.close();await new Promise(resolve=>server.close(resolve));}

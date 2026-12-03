@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildTimelineVars } from './packaging-runtime.ts';
-import { packagingPreviewResources, registerPackagingPreviewBundle } from './packaging-preview-resources.ts';
+import {
+  packagingPreviewResources,
+  registerPackagingPreviewBundle,
+  rewritePackagingPreviewResources,
+  sharedPackagingStickerAssets,
+} from './packaging-preview-resources.ts';
 import { buildConfigFontFacesCss } from './packaging-font.ts';
 import type { FinalEditPackagingConfig, PackagingVars } from './packaging-vars.ts';
 import { PACKAGING_EDIT_BRIDGE_JS } from './packaging-edit-bridge.ts';
@@ -16,8 +21,12 @@ export function packagingPreviewHtml(input: {
   staticCover?: boolean;
   coverEnabled?: boolean;
 }): string {
-  const { packagingDir, templateDir: dir, fontRoot, baseHref } = packagingPreviewResources(input.config, input.resourceUrl);
-  const stickerAssets = resolvePackagingStickerAssets({ packagingDir, template: input.config.template, stickers: input.config.stickers });
+  const resources = packagingPreviewResources(input.config, input.resourceUrl);
+  const { packagingDir, templateDir: dir, fontRoot, baseHref } = resources;
+  const stickerAssets = sharedPackagingStickerAssets(
+    resolvePackagingStickerAssets({ packagingDir, template: input.config.template, stickers: input.config.stickers }),
+    resources,
+  );
   const vars = buildTimelineVars({ vars: input.vars, totalSec: input.totalSec, coverSec: input.coverSec,
     pointCues: input.config.pointCues ?? [], staticCover: input.staticCover,
     pointCuesMode: input.config.pointCuesMode ?? 'none', layouts: input.config.layouts,
@@ -37,9 +46,10 @@ export function packagingPreviewHtml(input: {
   const stickerBridge = input.edit ? PACKAGING_STICKER_EDIT_BRIDGE_JS : '';
   const head = `<base href="${baseHref}"><style>:root{color-scheme:light}html,body{background:transparent!important;background-image:none!important}</style>${buildConfigFontFacesCss(input.config, fontRoot)}<script>window.__hyperframes={getVariables:()=>(${json(vars)})};${input.palette ? `window.__palette=${json(input.palette)};` : ''}</script>`;
   const replay = input.config.layoutResolution?.status === 'resolved'
-    ? '<script src="auto-layout/replay.js"></script>'
+    ? `<script src="${resources.sharedAssetUrl('auto-layout/replay.js') ?? 'auto-layout/replay.js'}"></script>`
     : '';
-  const html = fs.readFileSync(path.join(dir, 'index.html'), 'utf8').replace('<head>', `<head>${head}`).replace('</body>', `<script>${bridge}</script><script>${stickerBridge}</script>${replay}</body>`);
+  const templateHtml = rewritePackagingPreviewResources(fs.readFileSync(path.join(dir, 'index.html'), 'utf8'), resources);
+  const html = templateHtml.replace('<head>', `<head>${head}`).replace('</body>', `<script>${bridge}</script><script>${stickerBridge}</script>${replay}</body>`);
   registerPackagingPreviewBundle(input.config, input.resourceUrl);
   return html;
 }

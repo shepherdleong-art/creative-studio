@@ -8,9 +8,13 @@ import { CLASSIC_BUILDERS, OVERLAY_BUILDERS, builderHashes } from '../lib/film-r
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'packaging-assets-'));
 const out = path.join(root, 'standalone');
 try {
-  for (const name of ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'auto-layout/runtime.js', 'auto-layout/replay.js', 'win-hide-spawn.cjs', 'templates/overlay-poster/index.html', 'stickers/catalog.json', 'stickers/runtime.js', 'stickers/show/recommend.png', 'fonts/a.ttf', 'fonts/user/private.ttf', 'node_modules/hyperframes/bin/hyperframes.mjs', 'runtime/chrome-headless-shell/chrome-headless-shell.exe', 'renders/work/private.json', '.font-scan-cache.json', '.env.local']) {
+  for (const name of ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'auto-layout/runtime.js', 'auto-layout/replay.js', 'win-hide-spawn.cjs', 'templates/overlay-poster/index.html', 'stickers/catalog.json', 'stickers/runtime.js', 'stickers/show/recommend.png', 'fonts/a.ttf', 'fonts/a.woff2', 'fonts/preview-woff2.json', 'fonts/user/private.ttf', 'node_modules/hyperframes/bin/hyperframes.mjs', 'runtime/chrome-headless-shell/chrome-headless-shell.exe', 'renders/work/private.json', '.font-scan-cache.json', '.env.local']) {
     const file = path.join(root, 'packaging', name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'fixture');
   }
+  fs.writeFileSync(path.join(root, 'packaging/fonts/preview-woff2.json'), JSON.stringify({
+    schemaVersion: 1,
+    fonts: [{ source: 'a.ttf', woff2: 'a.woff2' }],
+  }));
   const chromeLogs = ['runtime/chrome-headless-shell/debug.log', 'runtime/chrome-headless-shell/chrome_debug.log'];
   for (const name of chromeLogs) fs.writeFileSync(path.join(root, 'packaging', name), 'Chromium runtime log');
   for (const name of [...CLASSIC_BUILDERS, ...OVERLAY_BUILDERS]) {
@@ -26,6 +30,10 @@ try {
   assert.ok(fs.existsSync(path.join(out, 'packaging/stickers/catalog.json')));
   assert.ok(fs.existsSync(path.join(out, 'packaging/stickers/runtime.js')));
   assert.ok(fs.existsSync(path.join(out, 'packaging/stickers/show/recommend.png')));
+  assert.ok(fs.existsSync(path.join(out, 'packaging/fonts/a.woff2')), 'preview WOFF2 must ship');
+  assert.ok(fs.existsSync(path.join(out, 'packaging/fonts/preview-woff2.json')), 'WOFF2 audit manifest must ship');
+  fs.rmSync(path.join(root, 'packaging/fonts/a.woff2'));
+  assert.throws(() => syncPackagingAssets(root, path.join(root, 'standalone-missing-font')), /包装预览字体缺失/, 'sync must fail closed on a missing preview font');
   assert.ok(fs.existsSync(path.join(out, 'packaging/runtime/chrome-headless-shell/chrome-headless-shell.exe')));
   for (const forbidden of ['fonts/user', 'renders', '.font-scan-cache.json', '.env.local', ...chromeLogs]) assert.equal(fs.existsSync(path.join(out, 'packaging', forbidden)), false);
   const options = { sourceDir: path.join(root, 'absent-source'), packagingDir: path.join(out, 'packaging') };

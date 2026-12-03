@@ -549,6 +549,8 @@ export async function publishSelectedBatchOutputs(
     storageRoot?: string;
     now?: () => Date;
     requireRenderContract?: boolean;
+    /** 自动发布与显式导出都固定选中的渲染尝试，重试沿用旧任务的创建时间。 */
+    renderAttemptId?: string;
     /** 测试/编排 seam:文件复制完成、进入最终注册事务前执行。 */
     beforeRegister?: () => Promise<void> | void;
   } = {},
@@ -638,10 +640,10 @@ export async function publishSelectedBatchOutputs(
           AND t.targetId = p.currentVersionId AND t.status = 'succeeded'
         JOIN batch_task_attempts a ON a.taskId = t.id
           AND a.attemptNumber = t.attemptCount AND a.status = 'succeeded'
-        WHERE p.id = ? AND p.batchVersionId = ?
+        WHERE p.id = ? AND p.batchVersionId = ? AND (? IS NULL OR a.id = ?)
         ORDER BY t.createdAt DESC, t.id DESC
         LIMIT 1
-      `).get(projectId, batchId, planId, lineage.currentVersionId) as {
+      `).get(projectId, batchId, planId, lineage.currentVersionId, options.renderAttemptId ?? null, options.renderAttemptId ?? null) as {
         planId: string;
         seq: number;
         currentVersionId: string;
@@ -744,6 +746,12 @@ export async function publishSelectedBatchOutputs(
         `).get(planId, lineage.currentVersionId) as { currentVersionId: string | null } | undefined;
         if (!current || current.currentVersionId !== row.currentVersionId) {
           throw new BatchDomainError('conflict', '正式发布期间成片版本已变化,请重新检查');
+        }
+        if (options.renderAttemptId && !db.prepare(`
+          SELECT 1 FROM batch_task_attempts a JOIN batch_tasks t ON t.id = a.taskId
+          WHERE a.id = ? AND a.attemptNumber = t.attemptCount AND a.status = 'succeeded' AND t.status = 'succeeded'
+        `).get(options.renderAttemptId)) {
+          throw new BatchDomainError('conflict', '发布期间已重新渲染，请等待当前尝试完成后再导出');
         }
         // 复制文件期间用户仍可能编辑或撤销审核:替换当前指针前把安排状态
         // (修订号/封面时间点/审核结论)与渲染契约 CAS 全部重跑一遍;撤销审核

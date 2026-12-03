@@ -164,6 +164,7 @@ window.fetch = async (url) => {
         fileId: 'file-' + index, seriesId: 'series-' + index, version: 1,
         size: item.byteSize, sha256: item.sha256, etag: '"etag-' + index + '"',
         displayName: item.filename,
+        ...(parsed.searchParams.get('manual') === '1' ? { manual: true } : {}),
         relativeDirectory: item.relativeName.split('/').slice(0, -1).join('/'),
       }));
     }
@@ -173,9 +174,22 @@ window.fetch = async (url) => {
 };
 
 // 桌面桥桩（先不挂：第一条用例验「只用浏览器」走 ZIP）。
-function installDesktopBridge() {
+function installDesktopBridge(mode = 'folder') {
+  window.transferStatuses = [];
+  window.statusTimes = [];
   window.desktopBridge = {
-    createDownloads: async (manifests) => { window.downloads.push(...manifests); return manifests.map((_, index) => 'transfer-' + index); },
+    getClientStatus: async () => {
+      if (mode === 'local') throw new Error('当前不是轻客户端');
+      window.statusTimes.push(performance.now());
+      return { mode: 'remote', ...(mode === 'folder' ? { supportsDownloadFolder: true } : {}), transfers: window.transferStatuses };
+    },
+    createDownloads: async (manifests, options) => {
+      window.createOptions = options;
+      window.downloads.push(...manifests);
+      window.transferStatuses = manifests.map((_, index) => ({ id: 'transfer-' + index, kind: 'download', state: 'running' }));
+      return { transferIds: window.transferStatuses.map((item) => item.id), ...(options?.chooseFolder ? { targetFolderName: '我的成片' } : {}) };
+    },
+    resumeTransfer: async (id) => { window.transferStatuses.find((item) => item.id === id).state = 'ready'; },
   };
 }
 
@@ -220,6 +234,11 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/cover.png') {
     res.setHeader('Content-Type', 'image/png');
     res.end(PIXEL);
+    return;
+  }
+  if (url.pathname.endsWith('/downloads/zip')) {
+    res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="batch.zip"' });
+    res.end(Buffer.from('504b0506' + '00'.repeat(18), 'hex'));
     return;
   }
   if (url.pathname.endsWith('.mp4')) {
@@ -353,19 +372,9 @@ async function run(engine, label) {
     '清单摘要必须按服务器清单给出文件数与大小');
 
   // 只用浏览器（没有桌面桥）：点选项走服务端 ZIP 地址。
-  // 用 window.location.assign 会在真浏览器里导航；这里监听导航请求。
-  const navigations = [];
-  page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) navigations.push(frame.url()); });
-  const zipRequest = page.waitForRequest((request) => request.url().includes('/downloads/zip'), { timeout: 15_000 }).catch(() => null);
+  const zipDownload = page.waitForEvent('download');
   await page.getByTestId('batch-download-both').click();
-  const zipHit = await zipRequest;
-  if (zipHit) {
-    assert.match(zipHit.url(), /scope=both/);
-  } else {
-    // 服务端对桩路由会 500；导航仍应带着正确的 scope 地址发起。
-    const requested = await page.evaluate(() => window.requests.filter((entry) => entry.includes('/downloads')));
-    assert.ok(requested.length >= 1, '三个选项都必须先取清单');
-  }
+  assert.match((await zipDownload).url(), /\/downloads\/zip\?.*scope=both/);
   assert.match(await page.evaluate(() => document.body.innerText), /已开始下载|ZIP|还没有导出过的成片/,
     '只用浏览器时必须给出 ZIP 结果提示');
 
@@ -376,6 +385,24 @@ async function run(engine, label) {
   await page.getByTestId('batch-download-both').click();
   await page.waitForFunction(() => (window.downloads?.length ?? 0) > 0, { timeout: 15_000 });
   const delivered = await page.evaluate(() => window.downloads);
+  assert.equal(await page.evaluate(() => window.createOptions.chooseFolder), true);
+  assert.ok(delivered.every((item) => item.manual === true));
+  assert.ok(await page.evaluate(() => window.requests.some((url) => url.includes('delivery=1&manual=1'))));
+  await page.waitForFunction(() => window.statusTimes.length >= 4);
+  const times = await page.evaluate(() => window.statusTimes);
+  assert.ok(times[3] - times[2] >= 450, '进行中的状态更新不得绕过轮询间隔');
+  await page.evaluate(() => {
+    window.transferStatuses[0].state = 'ready';
+    window.transferStatuses[1].state = 'paused';
+    window.transferStatuses[2].state = 'cancelled';
+  });
+  const progress = page.getByTestId('batch-download-progress');
+  await progress.getByText(/1 个暂停，1 个已取消/).waitFor();
+  assert.match(await progress.innerText(), /我的成片\/ACC-CODE-20261101/);
+  assert.doesNotMatch(await progress.innerText(), /全部下载到/);
+  await page.evaluate(() => { window.transferStatuses[1].state = 'failed'; });
+  await progress.getByRole('button', { name: '重试失败项' }).click();
+  await progress.getByText(/已下载 2 \/ 3/).waitFor();
   assert.equal(delivered.length, 3, '轻客户端必须拿到整份清单（成片 + 封面）');
   assert.deepEqual(delivered.map((item) => item.displayName).sort(), [
     'ACC-CODE-01-封面.jpg', 'ACC-CODE-01.mp4', 'ACC-CODE-02.mp4',
@@ -385,18 +412,26 @@ async function run(engine, label) {
   }
 
   // 只要成片 / 只要封面：各自 scope 正确（成片两条、封面一条）。
-  await page.evaluate(() => { window.downloads.length = 0; });
+  await page.evaluate(() => { window.downloads.length = 0; window.installDesktopBridge('legacy'); });
   await page.getByTestId('batch-download-all').click();
   await page.getByTestId('batch-download-video').click();
   await page.waitForFunction(() => (window.downloads?.length ?? 0) > 0, { timeout: 15_000 });
   assert.deepEqual((await page.evaluate(() => window.downloads)).map((item) => item.displayName).sort(),
     ['ACC-CODE-01.mp4', 'ACC-CODE-02.mp4'], '「只要成片」只取视频');
+  const oldRequest = await page.evaluate(() => window.requests.filter((url) => url.includes('delivery=1')).at(-1));
+  assert.doesNotMatch(oldRequest, /manual=1/, '旧客户端交付下载仍需服务端登记回执');
 
   await page.getByTestId('batch-download-all').click();
   await page.getByTestId('batch-download-cover').click();
   await page.waitForFunction(() => (window.downloads?.length ?? 0) > 2, { timeout: 15_000 });
   assert.deepEqual((await page.evaluate(() => window.downloads)).map((item) => item.displayName).sort(),
     ['ACC-CODE-01-封面.jpg', 'ACC-CODE-01.mp4', 'ACC-CODE-02.mp4'], '「只要封面」只取封面');
+
+  await page.evaluate(() => window.installDesktopBridge('local'));
+  await page.getByTestId('batch-download-all').click();
+  const localZip = page.waitForEvent('download');
+  await page.getByTestId('batch-download-cover').click();
+  assert.match((await localZip).url(), /scope=cover/);
 
   // 失败成片没有可播放内容：不打开预览，而是明确提示回检查成片。
   await page.getByTestId('batch-export-card-open-plan-failed').click();

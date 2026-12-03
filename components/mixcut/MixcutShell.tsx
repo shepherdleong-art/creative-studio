@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Icon, type IconName } from '@/components/ui/Icon';
 import styles from './mixcut-shell.module.css';
 
@@ -232,13 +232,10 @@ export default function MixcutShell({
 
   const teamSingle = useSyncExternalStore(subscribeDeployment, readTeamDeployment, readNarrowOnServer)
     && dataAttributes?.['data-mixcut-shot-set-id'] !== undefined;
-  useEffect(() => {
-    if (!teamSingle || !previewActive) return;
+  useLayoutEffect(() => {
+    if (!teamSingle || !previewActive || !canLayout()) return;
     // 预览独占一屏：把项目与模式栏滚出视野，给完整画面和时间轴让出高度。
-    const raf = window.requestAnimationFrame(() => {
-      if (canLayout()) shellRef.current?.scrollIntoView({ block: 'start' });
-    });
-    return () => window.cancelAnimationFrame(raf);
+    shellRef.current?.scrollIntoView({ block: 'start' });
   }, [teamSingle, previewActive]);
   const topSteps = teamSingle || stepsInTopbar || (fitViewportOnStep !== undefined && activeStep === fitViewportOnStep);
   const stepNavigation = (

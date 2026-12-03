@@ -9,17 +9,16 @@ import { projectAssetMediaResponse } from './project-asset-media-response.ts';
 export interface FileResponseOptions {
   cacheControl?: string;
   etag?: string;
+  etagParts?: string[];
   downloadName?: string;
   onClose?: () => void;
   /** 已由 team-files 完成实体授权时传入，避免重复解析。 */
   grant?: ManagedFileGrant;
 }
 
-function strongEtag(file: string, grant: ManagedFileGrant | null): string {
-  const stat = grant ? null : fs.statSync(file);
-  const identity = grant
-    ? `${grant.fileId}\0${grant.version}\0${grant.sha256}`
-    : `${file}\0${stat!.size}\0${stat!.mtimeMs}`;
+function localStrongEtag(file: string): string {
+  const stat = fs.statSync(file);
+  const identity = `${file}\0${stat.size}\0${stat.mtimeMs}`;
   return `"${createHash('sha256').update(identity).digest('hex')}"`;
 }
 
@@ -35,9 +34,15 @@ export function fileResponse(
   if (options.downloadName) {
     headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(options.downloadName)}`;
   }
+  const clientCacheControl = grant
+    ? (options.downloadName || options.cacheControl?.toLowerCase().includes('no-store')
+      ? 'private, no-store'
+      : 'private, no-cache')
+    : options.cacheControl ?? 'private, max-age=3600';
   const response = projectAssetMediaResponse(request, file, contentType, headers, undefined, {
-    cacheControl: grant ? 'private, no-store' : options.cacheControl ?? 'private, max-age=3600',
-    etag: options.etag ?? strongEtag(file, grant),
+    cacheControl: clientCacheControl,
+    etag: options.etag ?? (grant ? undefined : localStrongEtag(file)),
+    etagParts: options.etagParts,
     onClose: options.onClose,
     grant: grant ?? undefined,
   });

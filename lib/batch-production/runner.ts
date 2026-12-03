@@ -557,6 +557,19 @@ async function executeOne(
       });
     }).immediate();
     discardUnacceptedResult = undefined;
+    if (execution.afterSucceeded) {
+      try {
+        await execution.afterSucceeded();
+      } catch (postError) {
+        log({
+          projectId: claim.task.projectId,
+          jobId: claim.task.id,
+          level: 'warn',
+          attempt: claim.attempt.attemptNumber,
+          message: `[批量生产] 后置自动发布未完成（已保留渲染结果，可重新点导出）：${postError instanceof Error ? postError.message : String(postError)}`,
+        });
+      }
+    }
     if (analysisLabel) {
       log({ projectId: claim.task.projectId, jobId: claim.task.id, level: 'info',
         attempt: claim.attempt.attemptNumber, message: `[批量生产] ${analysisLabel}完成：${lastProgress.skipped ? lastProgress.description : '结果已保存'}` });

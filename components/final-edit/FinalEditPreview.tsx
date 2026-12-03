@@ -11,6 +11,13 @@ import styles from './FinalEditEditor.module.css';
 import { useBrowserPreviewRecovery } from '@/components/media/use-browser-preview-recovery';
 import { ensureServerFontLoaded } from '@/components/system-fonts';
 
+function coverPreviewUrl(url: string | null): string | null {
+  if (!url || !url.includes('/cover-frame?')) return url;
+  const parsed = new URL(url, 'http://localhost');
+  parsed.searchParams.set('preview', '1');
+  return parsed.pathname + parsed.search + parsed.hash;
+}
+
 const FPS = 24;
 const INTRO_SEC = 20 / FPS;
 
@@ -38,7 +45,7 @@ function seekMedia(element: HTMLMediaElement | null, timeSec: number) {
   }
 }
 
-export function FinalEditPreview({ group, variant, assets, selectedAsset, playheadSec, seekRequestId, stopRequestId, active = true, textTarget, overlay, narrationGainDb: narrationGainDbOverride, bgmGainDb: bgmGainDbOverride, onPlaybackStart, onPlayheadChange, onPlayingChange, onTextPositionChange }: {
+export function FinalEditPreview({ group, variant, assets, selectedAsset, playheadSec, seekRequestId, stopRequestId, active = true, textTarget, overlay, overlayReady = true, trimPreviewActive = false, narrationGainDb: narrationGainDbOverride, bgmGainDb: bgmGainDbOverride, onPlaybackStart, onPlayheadChange, onPlayingChange, onTextPositionChange }: {
   group: FinalEditGroupView;
   variant: FinalEditVariantView;
   assets: FinalEditAssetView[];
@@ -52,6 +59,9 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   bgmGainDb?: number;
   /** 叠加层（如包装透明 iframe）：渲染在字幕画布之后、安全区/角标之前（后两者 z-index 更高保持在上层）；调用方保证 absolute inset:0。 */
   overlay?: ReactNode;
+  /** 包装 iframe 已完成 load；封面底图先就绪时也要等它再抬升视频预热。 */
+  overlayReady?: boolean;
+  trimPreviewActive?: boolean;
   onPlaybackStart?: () => void;
   onPlayheadChange: (timeSec: number) => void;
   /** 播放状态变化上报（开始/暂停/停止/播完自然结束均覆盖）。 */
@@ -62,6 +72,19 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   const fullscreenDialogRef = useRef<HTMLDialogElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [fullscreenError, setFullscreenError] = useState('');
+  const [coverImageReady, setCoverImageReady] = useState(false);
+  const preloadResetKey = `${group.id}:${variant.id}`;
+  const [preloadFallback, setPreloadFallback] = useState<{ key: string; ready: boolean }>({ key: '', ready: false });
+  const [mediaIntent, setMediaIntent] = useState({ active, seekRequestId, key: preloadResetKey, preload: true });
+  const previewChanged = mediaIntent.key !== preloadResetKey || mediaIntent.seekRequestId !== seekRequestId;
+  if (mediaIntent.active !== active || previewChanged) {
+    // Keep the same player quiet on return. A seek or a different draft while
+    // already visible can need media even if the user has not pressed Play.
+    setMediaIntent({
+      active, seekRequestId, key: preloadResetKey,
+      preload: active && (mediaIntent.preload || (mediaIntent.active && previewChanged)),
+    });
+  }
   useEffect(() => {
     const update = () => setFullscreen(document.fullscreenElement === previewRootRef.current || Boolean(fullscreenDialogRef.current?.open));
     document.addEventListener('fullscreenchange', update);
@@ -88,8 +111,10 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   const lastSeekRequestIdRef = useRef<string | number | undefined>(seekRequestId);
   const lastStopRequestIdRef = useRef<string | number | undefined>(stopRequestId);
   const playheadSecRef = useRef(playheadSec);
-  const [playing, setPlaying] = useState(false);
+  const [playbackRequested, setPlaying] = useState(false);
   const [showSafeArea, setShowSafeArea] = useState(false);
+  const mediaActive = active && mediaIntent.preload;
+  const playing = mediaActive && playbackRequested;
 
   useEffect(() => { playheadSecRef.current = playheadSec; }, [playheadSec]);
 
@@ -119,9 +144,9 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   );
   const slotAssets = slotClips.map((clip) => clip ? assets.find((asset) => asset.videoJobId === clip.videoJobId) || null : null) as [FinalEditAssetView | null, FinalEditAssetView | null];
   const activeSlot = slotPlan.activeSlot;
-  const recoveryA = useBrowserPreviewRecovery(videoARef, slotAssets[0]?.previewUrl, active);
-  const recoveryB = useBrowserPreviewRecovery(videoBRef, slotAssets[1]?.previewUrl, active);
-  const recovery = activeSlot === 0 ? recoveryA : activeSlot === 1 ? recoveryB : null;
+  const recoveryA = useBrowserPreviewRecovery(videoARef, slotAssets[0]?.previewUrl, mediaActive);
+  const recoveryB = useBrowserPreviewRecovery(videoBRef, slotAssets[1]?.previewUrl, mediaActive);
+  const recovery = mediaActive ? (activeSlot === 0 ? recoveryA : activeSlot === 1 ? recoveryB : null) : null;
   const slotAClipId = slotClips[0]?.id || '';
   const slotASourceInFrame = slotClips[0]?.sourceInFrame ?? -1;
   const slotBClipId = slotClips[1]?.id || '';
@@ -136,6 +161,10 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
   const previewSize = OUTPUT_PRESETS[variant.outputPreset];
   const narrationGainDb = narrationGainDbOverride ?? group.script.narrationConfig.gainDb;
   const bgmGainDb = bgmGainDbOverride ?? variant.bgm.gainDb;
+  const forceAutoPreload = playing || playheadSec >= INTRO_SEC || trimPreviewActive;
+  const metadataPreloadReady = (preloadFallback.key === preloadResetKey && preloadFallback.ready)
+    || (coverImageReady && overlayReady);
+  const videoPreload = !mediaActive ? 'none' : forceAutoPreload ? 'auto' : metadataPreloadReady ? 'metadata' : 'none';
 
   const setAudioLevels = useCallback((timeSec: number) => {
     const graph = audioGraphRef.current;
@@ -221,12 +250,19 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       ? [[styles.coverPrimary, group.coverTitle.primary.text], [styles.coverSecondary, group.coverTitle.secondary.text]] as const
       : cue ? [[styles.subtitle, cue.text]] as const : [];
     let cancelled = false;
+    const draw = () => {
+      if (!cancelled) drawEditorOverlay(canvas, group, variant.outputPreset, cue, showTitle);
+    };
+    // Paint with the available/system fallback immediately. Loading a multi-megabyte
+    // registered font must not hold the entire cover behind a blank canvas; repaint
+    // once the requested faces are ready.
+    draw();
     void Promise.all(fonts.map(async ([style, text]) => {
       await ensureServerFontLoaded(style.fontFamily);
       await document.fonts.load(textStyleFont(style), text);
     }))
       .catch(() => undefined)
-      .then(() => { if (!cancelled) drawEditorOverlay(canvas, group, variant.outputPreset, cue, showTitle); });
+      .then(draw);
     return () => { cancelled = true; };
   }, [activeCue, group, playheadSec, showSelectedMaterial, variant.outputPreset]);
 
@@ -238,19 +274,29 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
     const context = canvas.getContext('2d');
     if (!context) return;
     context.clearRect(0, 0, canvas.width, canvas.height);
-    if (!variant.cover.sourceUrl) return;
+    const sourceUrl = coverPreviewUrl(variant.cover.sourceUrl);
+    setCoverImageReady(false);
+    if (!sourceUrl) return;
     let cancelled = false;
     const image = new Image();
     image.onload = () => {
-      if (!cancelled) drawFramedImage(context, image, variant.cover.framing);
+      if (!cancelled) {
+        setCoverImageReady(true);
+        drawFramedImage(context, image, variant.cover.framing);
+      }
     };
-    image.src = variant.cover.sourceUrl;
+    image.src = sourceUrl;
     return () => { cancelled = true; };
   }, [previewSize.height, previewSize.width, variant.cover.framing, variant.cover.sourceUrl]);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPreloadFallback({ key: preloadResetKey, ready: true }), 400);
+    return () => window.clearTimeout(timer);
+  }, [preloadResetKey]);
+
   // 常驻 seeked 监听:seek 在途期间被跳过的最新目标,在 seeked 后补一次赋值,实现「最新目标获胜」。
   useEffect(() => {
-    if (!active) return;
+    if (!mediaActive) return;
     const videos = [videoARef.current, videoBRef.current] as const;
     const listeners = videos.map((video, slot) => {
       const onSeeked = () => {
@@ -268,10 +314,10 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       return () => video?.removeEventListener('seeked', onSeeked);
     });
     return () => listeners.forEach((cleanup) => cleanup());
-  }, [active]);
+  }, [mediaActive]);
 
   useEffect(() => {
-    if (!active) return;
+    if (!mediaActive) return;
     const videos = [videoARef.current, videoBRef.current] as const;
     const cleanups: Array<() => void> = [];
     videos.forEach((video, slot) => {
@@ -317,7 +363,7 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       videoBRef.current?.pause();
     }
     return () => cleanups.forEach((cleanup) => cleanup());
-  }, [active, activeAsset, activeClip, activeSlot, bodyFrame, frozenVideoTail, playing, showSelectedMaterial, slotAClipId, slotASourceInFrame, slotBClipId, slotBSourceInFrame, slotClips]);
+  }, [mediaActive, activeAsset, activeClip, activeSlot, bodyFrame, frozenVideoTail, playing, showSelectedMaterial, slotAClipId, slotASourceInFrame, slotBClipId, slotBSourceInFrame, slotClips]);
 
   // 帧上屏:优先 requestVideoFrameCallback——只在解码器提交新帧时画,且暂停态 seek 完成时也会触发,
   // 拖动进度条画面能持续跟随;回退到 rAF 循环 + seeked/loadeddata 补帧。多画一次无害,少画一次是黑屏。
@@ -514,12 +560,14 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
     setAudioLevels(startAt);
     onPlaybackStart?.();
     playingRef.current = true;
+    if (!mediaIntent.preload) setMediaIntent({ ...mediaIntent, preload: true });
     setPlaying(true);
     syncAudio(startAt);
   };
 
   const seek = (next: number) => {
     const clamped = Math.max(0, Math.min(totalSec, next));
+    if (!mediaIntent.preload) setMediaIntent({ ...mediaIntent, preload: true });
     stopPlayback();
     synchronizePausedAudio(clamped);
     emitPlayhead(clamped);
@@ -572,8 +620,8 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
         <div className={`${styles.previewStage} ${previewClass}`} data-output-preset={variant.outputPreset}>
           {showSelectedMaterial && selectedAsset && <img className={`${styles.previewMedia} ${variant.outputPreset === '16x9' ? styles.previewContain : ''}`} src={selectedAsset.thumbnailUrl} alt="当前素材预览" />}
           <canvas ref={coverImageCanvasRef} width={previewSize.width} height={previewSize.height} className={`${styles.previewMedia} ${showSelectedMaterial || playheadSec >= INTRO_SEC || !variant.cover.sourceUrl ? styles.previewInactive : ''}`} aria-label="封面预览" />
-          <video ref={videoARef} src={videoAAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload="auto" aria-hidden="true" />
-          <video ref={videoBRef} src={videoBAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload="auto" aria-hidden="true" />
+          <video ref={videoARef} src={videoAAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload={videoPreload} data-preload-stage={videoPreload} aria-hidden="true" />
+          <video ref={videoBRef} src={videoBAsset?.previewUrl} className={`${styles.previewMedia} ${styles.previewInactive}`} muted playsInline preload={videoPreload} data-preload-stage={videoPreload} aria-hidden="true" />
           <canvas ref={foregroundCanvasRef} width={previewSize.width} height={previewSize.height} className={`${styles.previewMedia} ${showSelectedMaterial || playheadSec < INTRO_SEC || !activeAsset ? styles.previewInactive : ''}`} />
           {!showSelectedMaterial && playheadSec >= INTRO_SEC && !activeAsset && <div className={styles.previewGap} style={{ background: 'black' }} aria-label="视频空位" />}
           <canvas ref={canvasRef} className={`${styles.previewCanvas} ${canDragText ? styles.draggableOverlay : ''}`} onPointerDown={beginTextDrag} />
@@ -598,8 +646,8 @@ export function FinalEditPreview({ group, variant, assets, selectedAsset, playhe
       {fullscreenError && <p role="alert">{fullscreenError}</p>}
       {recovery?.state === 'pending' && <p role="status">视频预览准备中…</p>}
       {recovery?.state === 'failed' && <p role="alert">视频预览加载失败 <button type="button" className={styles.actionButton} onClick={recovery.retry}>重试预览</button></p>}
-      <audio ref={narrationRef} preload="metadata" src={`/api/final-edit-groups/${group.id}/narration`} />
-      <audio ref={bgmRef} preload="metadata" loop src={variant.bgm.trackId ? `/api/final-edit-bgm/${variant.bgm.trackId}/file` : undefined} />
+      <audio ref={narrationRef} preload={videoPreload} src={`/api/final-edit-groups/${group.id}/narration`} />
+      <audio ref={bgmRef} preload={videoPreload} loop src={variant.bgm.trackId ? `/api/final-edit-bgm/${variant.bgm.trackId}/file` : undefined} />
     </main>
     </dialog>
   );

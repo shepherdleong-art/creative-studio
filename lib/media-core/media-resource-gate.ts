@@ -32,8 +32,8 @@ interface MediaResourceState {
 
 const STATE_KEY = Symbol.for('creative-studio.media-resource-gate');
 const CAPACITY = (() => {
-  const parsed = Number(process.env.CREATIVE_STUDIO_MEDIA_CONCURRENCY ?? '1');
-  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 32 ? parsed : 1;
+  const parsed = Number(process.env.CREATIVE_STUDIO_MEDIA_CONCURRENCY ?? '2');
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 32 ? parsed : 2;
 })();
 
 function state(): MediaResourceState {

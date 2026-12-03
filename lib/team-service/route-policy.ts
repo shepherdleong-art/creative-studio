@@ -48,6 +48,7 @@ export interface TeamRoutePolicy {
   method: TeamHttpMethod;
   category: TeamRouteCategory;
   csrf: boolean;
+  cachePolicy?: 'no-store' | 'private-revalidate' | 'session-immutable';
   resource?: string;
   action?: 'read' | 'write';
   allowMustChangePassword?: boolean;
@@ -186,6 +187,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/jobs/[id]': 'PATCH',
   '/api/packaging/system-fonts': 'GET',
   '/api/packaging/system-fonts/select': 'POST',
+  '/api/packaging/shared-assets/[hash]/[...path]': 'GET',
   '/api/packaging/stickers/[...path]': 'GET',
   '/api/packaging/templates/[...path]': 'GET',
   '/api/packaging/user-font': 'DELETE GET POST',
@@ -227,6 +229,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/projects/[id]/script-studio/tasks/[taskId]/cancel': 'POST',
   '/api/projects/[id]/script-studio/tasks/[taskId]/retry': 'POST',
   '/api/projects/[id]/script-studio/tasks/[taskId]': 'GET',
+  '/api/projects/[id]/script-studio/workspace': 'GET',
   '/api/projects/[id]/script-studio/viral-template-recommend': 'POST',
   '/api/projects/[id]/shot-sets': 'GET POST',
   '/api/projects/[id]/video-reference-assets': 'POST',
@@ -353,6 +356,7 @@ const PUBLIC = new Set([
 ]);
 const AUTHENTICATED = new Set([
   '/api/packaging/stickers/[...path] GET',
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
   '/api/packaging/templates/[...path] GET',
   '/api/team/auth/change-password POST', '/api/team/auth/logout POST',
   '/api/team/recycle-bin GET', '/api/team/recycle-bin/restore POST',
@@ -409,6 +413,24 @@ const SERVER_DISABLED = new Set([
   '/api/providers/tts/[id]/preview POST',
   '/api/final-edit-jobs/[id]/reveal POST', '/api/final-edit-jobs/[id]/publish-original POST',
   '/api/batch-production/batches/[id]/exports/reveal POST',
+]);
+
+const PRIVATE_REVALIDATE_ROUTES = new Set([
+  '/api/images/[...path] GET',
+  '/api/final-edit-groups/[id]/cover-frame GET',
+  '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
+  '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
+  '/api/batch-production/assets/[assetId]/thumbnail GET',
+  '/api/packaging/templates/[...path] GET',
+  '/api/packaging/stickers/[...path] GET',
+  '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-layout-resources/[...path] GET',
+]);
+
+const SESSION_IMMUTABLE_ROUTES = new Set<string>([
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
 ]);
 
 function categoryFor(route: string, method: TeamHttpMethod): TeamRouteCategory {
@@ -482,6 +504,8 @@ export const TEAM_ROUTE_POLICIES: TeamRoutePolicy[] = Object.entries(ROUTE_METHO
       csrf: key === '/api/team/operations/shutdown POST'
         ? false
         : !['GET', 'HEAD', 'OPTIONS'].includes(httpMethod),
+      ...(PRIVATE_REVALIDATE_ROUTES.has(key) ? { cachePolicy: 'private-revalidate' as const }
+        : SESSION_IMMUTABLE_ROUTES.has(key) ? { cachePolicy: 'session-immutable' as const } : {}),
       ...(category === 'resource' ? {
         resource: inferTeamResource(route, httpMethod),
         action: ['GET', 'HEAD', 'OPTIONS'].includes(httpMethod) ? 'read' as const : 'write' as const,

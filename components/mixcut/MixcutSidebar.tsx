@@ -50,6 +50,7 @@ export function MixcutSidebar({
   onSelectSession,
   onSelectShotSet,
   disabled,
+  sessionsDisabled,
 }: {
   shotSets: ShotSet[];
   activeShotSetId: string | null;
@@ -61,6 +62,7 @@ export function MixcutSidebar({
   onSelectSession: (groupId: string) => void;
   onSelectShotSet: (shotSetId: string) => void;
   disabled?: boolean;
+  sessionsDisabled?: boolean;
 }) {
   const active = shotSets.find((shotSet) => shotSet.id === activeShotSetId) ?? null;
 
@@ -114,7 +116,7 @@ export function MixcutSidebar({
                 type="button"
                 className={`${styles.session} ${session.id === activeSessionId ? styles.sessionActive : ''}`}
                 key={session.id}
-                disabled={disabled}
+                disabled={sessionsDisabled ?? disabled}
                 onClick={() => onSelectSession(session.id)}
                 aria-label={`切换到会话 ${session.title} ${session.versionLabel}`}
                 aria-current={session.id === activeSessionId ? 'true' : undefined}

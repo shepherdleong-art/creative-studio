@@ -148,6 +148,7 @@ async function prepareExportLayout(
 
 interface FullRenderTaskView {
   id: string;
+  attemptId: string | null;
   requestKey: string | null;
   status: BatchTaskStatus;
   progressJson: string | null;
@@ -164,7 +165,7 @@ function readFullRenderTaskForRequestKey(
   requestKey: string,
 ): FullRenderTaskView | null {
   const row = db.prepare(`
-    SELECT t.id, t.requestKey, t.status, t.progressJson,
+    SELECT t.id, a.id AS attemptId, t.requestKey, t.status, t.progressJson,
            a.errorCode AS attemptErrorCode, a.errorMessage AS attemptErrorMessage,
            (SELECT pa.progressJson FROM batch_task_attempts pa
              WHERE pa.taskId = t.id AND pa.attemptNumber = t.attemptCount) AS latestAttemptProgressJson
@@ -186,7 +187,7 @@ function readLatestLegacySucceededFullRenderTask(
   outputVersionId: string,
 ): FullRenderTaskView | null {
   const rows = db.prepare(`
-    SELECT t.id, t.requestKey, t.status, t.progressJson,
+    SELECT t.id, a.id AS attemptId, t.requestKey, t.status, t.progressJson,
            a.errorCode AS attemptErrorCode, a.errorMessage AS attemptErrorMessage,
            a.progressJson AS latestAttemptProgressJson
     FROM batch_tasks t
@@ -419,7 +420,7 @@ async function orchestrateOne(
     };
   }
 
-  const reserved = db.transaction((): BatchExportOrchestrateItem | null => {
+  const reserved = db.transaction((): BatchExportOrchestrateItem | { renderAttemptId: string } => {
     let latest: PlanLineageRow;
     try { latest = readPlanLineage(db, projectId, batchId, planId); }
     catch { return { planId, status: 'skipped', reason: '成片或批次已变化，请刷新后重试导出' }; }
@@ -514,9 +515,10 @@ async function orchestrateOne(
         taskId: createFullRenderTask(db, projectId, batchId, outputVersionId),
       };
     }
-    return null;
+    if (!task.attemptId) return { planId, status: 'skipped', reason: '当前成片版本缺少成功渲染的尝试记录' };
+    return { renderAttemptId: task.attemptId };
   })();
-  if (reserved) return reserved;
+  if ('status' in reserved) return reserved;
   const publish = await publishSelectedBatchOutputs(
     db,
     projectId,
@@ -526,6 +528,7 @@ async function orchestrateOne(
       storageRoot: context.storageRoot,
       now: context.now,
       requireRenderContract: true,
+      renderAttemptId: reserved.renderAttemptId,
       beforeRegister: context.beforeRegister,
     },
   );

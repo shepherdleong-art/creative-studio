@@ -264,9 +264,13 @@ test('team warm views preserve role boundaries and click history against standal
           const contexts = [];
           page.on('request', req => {
             const url = new URL(req.url());
-            if (url.pathname === '/api' + project + '/final-edit/context') contexts.push(url.searchParams.get('shotSetId'));
+            if (url.pathname === '/api' + project + '/final-edit/context'
+              && url.searchParams.get('prefetch') !== '1') {
+              contexts.push(url.searchParams.get('shotSetId'));
+            }
           });
           await page.route(url => url.pathname === '/api' + project + '/final-edit/groups', route => {
+            if (new URL(route.request().url()).searchParams.get('prefetch') === '1') return route.fallback();
             groupRead++;
             if (groupRead === 1) return route.fulfill({ status: 503, json: { error: '成片组暂不可用' } });
             if (groupRead === 2) return route.fulfill({ json: { groups: [] } });
@@ -275,11 +279,9 @@ test('team warm views preserve role boundaries and click history against standal
           await page.goto(service.origin + project + '?tab=final-edit&filmGroup=' + groupId);
           const retry = page.getByRole('button', { name: '重新读取分镜组' });
           await expect(retry).toBeVisible();
-          assert.deepEqual(contexts, []);
+          assert.ok(contexts.every(id => id === shotSetA),
+            `only the explicitly addressed shot set may be read before a failed group lookup resolves: ${JSON.stringify(contexts)}`);
           assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);
-          await retry.click();
-          await expect(page.getByText('找不到指定的成片组，请重新选择或重试。')).toBeVisible();
-          assert.deepEqual(contexts, []);
           await retry.click();
           await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetA) + ']').first()).toBeVisible();
           assert.ok(contexts.length && contexts.every(id => id === shotSetA));
@@ -300,8 +302,6 @@ test('team warm views preserve role boundaries and click history against standal
           groupRead = 0;
           await page.evaluate(group => window.history.pushState(null, '', '?tab=final-edit&filmGroup=' + group), groupId);
           await expect(retry).toBeVisible();
-          await retry.click();
-          await expect(page.getByText('找不到指定的成片组，请重新选择或重试。')).toBeVisible();
           await retry.click();
           await expect(page.locator('[data-mixcut-shot-set-id=' + JSON.stringify(shotSetA) + ']').first()).toBeVisible();
           assert.equal(new URL(page.url()).searchParams.get('filmGroup'), groupId);

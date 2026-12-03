@@ -1,6 +1,7 @@
 import { finalEditErrorResponse } from '@/lib/final-edit/http';
 import { mediaResponse } from '@/lib/final-edit/media-response';
 import { getFinalEditWorkspace } from '@/lib/final-edit/runtime';
+import { ResourceAccessError } from '@/lib/team-service/resource-scopes';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
@@ -13,6 +14,11 @@ async function __teamRouteGET(
     const media = getFinalEditWorkspace().resolveShotSetExternalAssetMedia(projectId, shotSetId, assetId, 'thumbnail');
     return mediaResponse(request, media.relativePath, media.mimeType);
   } catch (error) {
+    if (error instanceof ResourceAccessError) {
+      return Response.json({ error: 'not_found', message: '缩略图不存在或不可用。' }, {
+        status: 404, headers: { 'Cache-Control': 'no-store' },
+      });
+    }
     return finalEditErrorResponse(error);
   }
 }

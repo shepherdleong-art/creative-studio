@@ -17,13 +17,14 @@ interface CoverPresetView extends CoverPresetV2 {
   updatedAt?: string;
 }
 
-function isCoverSourceUsable(asset: FinalEditGroupView['assets'][number]): boolean {
-  return asset.durationUs > 0 && Boolean(asset.fingerprint);
+type Material = FinalEditGroupView['assets'][number];
+export function hasUsableMaterialFile(asset: Material | null | undefined): asset is Material {
+  return !!asset && Number.isFinite(asset.durationUs) && asset.durationUs > 0 && !!asset.fingerprint?.trim();
 }
 
 function cloneDraft(group: FinalEditGroupView, variant: FinalEditVariantView): CoverEditorDraft {
-  const selectedSource = group.assets.find((asset) => isCoverSourceUsable(asset) && ((asset.assetKey || asset.videoJobId) === variant.cover.sourceKey || asset.videoJobId === variant.cover.sourceKey));
-  const fallbackSource = group.assets.find((asset) => isCoverSourceUsable(asset));
+  const selectedSource = group.assets.find((asset) => hasUsableMaterialFile(asset) && ((asset.assetKey || asset.videoJobId) === variant.cover.sourceKey || asset.videoJobId === variant.cover.sourceKey));
+  const fallbackSource = group.assets.find(hasUsableMaterialFile);
   const sourceKey = selectedSource ? variant.cover.sourceKey! : fallbackSource?.assetKey || fallbackSource?.videoJobId || '';
   return {
     sourceKey,
@@ -54,7 +55,9 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
   const [presetName, setPresetName] = useState('');
   const [message, setMessage] = useState('抽屉内修改尚未应用');
   const [overflow, setOverflow] = useState({ primary: false, secondary: false });
-  const [loadedFrame, setLoadedFrame] = useState<{ url: string; image: HTMLImageElement } | null>(null);
+  const [loadedFrame, setLoadedFrame] = useState<{
+    url: string; image: HTMLImageElement | null; sourceFingerprint?: string;
+  } | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -65,10 +68,11 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
   const busyRef = useRef(busy);
   const onCloseRef = useRef(onClose);
   const output = OUTPUT_PRESETS[variant.outputPreset];
-  const coverAssets = group.assets.filter((asset) => isCoverSourceUsable(asset));
-  const source = coverAssets.find((asset) => (asset.assetKey || asset.videoJobId) === draft.sourceKey || asset.videoJobId === draft.sourceKey) || coverAssets[0] || null;
+  const coverAssets = group.assets.filter(hasUsableMaterialFile);
+  const source = coverAssets.find((asset) => (asset.assetKey || asset.videoJobId) === draft.sourceKey || asset.videoJobId === draft.sourceKey);
   const frameUrl = source ? `/api/final-edit-groups/${group.id}/cover-frame?sourceKey=${encodeURIComponent(draft.sourceKey)}&timeUs=${draft.frameTimeUs}&preset=${variant.outputPreset}` : '';
-  const frameReady = loadedFrame?.url === frameUrl;
+  const currentFrame = loadedFrame?.url === frameUrl ? loadedFrame : null;
+  const frameReady = !!currentFrame?.image;
 
   useEffect(() => {
     busyRef.current = busy;
@@ -130,27 +134,27 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void fetch(frameUrl, { signal: controller.signal })
-        .then((response) => {
+        .then(async (response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          return response.blob();
+          return { blob: await response.blob(), sourceFingerprint: response.headers.get('X-Source-Fingerprint') || undefined };
         })
-        .then((blob) => {
+        .then(({ blob, sourceFingerprint }) => {
           if (cancelled) return;
           objectUrl = URL.createObjectURL(blob);
           const image = new Image();
           image.onload = () => {
             if (!cancelled) {
-              setLoadedFrame({ url: frameUrl, image });
+              setLoadedFrame({ url: frameUrl, image, sourceFingerprint });
               setMessage('抽屉内修改尚未应用');
             }
             URL.revokeObjectURL(objectUrl);
             objectUrl = '';
           };
-          image.onerror = () => { if (!cancelled) setMessage('真实截帧读取失败，请调整时间或更换来源'); };
+          image.onerror = () => { if (!cancelled) setLoadedFrame({ url: frameUrl, image: null }); };
           image.src = objectUrl;
         })
-        .catch((error) => {
-          if (!cancelled && error instanceof Error && error.name !== 'AbortError') setMessage('真实截帧读取失败，请调整时间或更换来源');
+        .catch(() => {
+          if (!cancelled) setLoadedFrame({ url: frameUrl, image: null });
         });
     }, 100);
     return () => {
@@ -169,7 +173,8 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
     const context = canvas.getContext('2d');
     if (!context) return;
     context.clearRect(0, 0, canvas.width, canvas.height);
-    if (!loadedFrame || loadedFrame.url !== frameUrl) return;
+    const frameImage = currentFrame?.image;
+    if (!frameImage) return;
     let cancelled = false;
     void Promise.all([
       ensureServerFontLoaded(draft.primary.style.fontFamily),
@@ -178,14 +183,14 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
       document.fonts.load(textStyleFont(draft.secondary.style), draft.secondary.text),
     ]).catch(() => undefined).then(() => {
       if (cancelled) return;
-      drawFramedImage(context, loadedFrame.image, draft.framing);
+      drawFramedImage(context, frameImage, draft.framing);
       // §4 点选启用：关闭封面标题时画布不画主/副标题
       if (!draft.coverTitleEnabled) return;
       drawText(context, draft.primary.text, draft.primary.style);
       drawText(context, draft.secondary.text, draft.secondary.style);
     });
     return () => { cancelled = true; };
-  }, [draft, frameUrl, loadedFrame, output.height, output.width]);
+  }, [draft, currentFrame, output.height, output.width]);
 
   useEffect(() => {
     // §4 点选启用：关闭封面标题时跳过溢出检测（渲染侧经 effectiveOverflow 视为无溢出，不阻塞「应用封面」）
@@ -347,7 +352,18 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
             </>}
           </aside>
         </fieldset>
-        <footer className={styles.coverDrawerFooter}><span aria-live="polite">{frameReady ? message : '正在读取真实视频帧…'}</span><div><button type="button" className={styles.secondaryButton} disabled={busy} onClick={onClose}>取消</button><button type="button" className={styles.primaryButton} disabled={busy || !source || !frameReady || effectiveOverflow.primary || effectiveOverflow.secondary} onClick={() => void onApply(draft).then((accepted) => { if (accepted) onClose(); })}>{busy ? '正在应用…' : '应用封面'}</button></div></footer>
+        <footer className={styles.coverDrawerFooter}>
+          <span aria-live="polite">{!source ? '请选择文件与时长均可用的封面素材' : frameReady ? message : currentFrame ? '真实截帧读取失败，请调整时间或更换来源' : '正在读取真实视频帧…'}</span>
+          <div>
+            <button type="button" className={styles.secondaryButton} disabled={busy} onClick={onClose}>取消</button>
+            <button type="button" className={styles.primaryButton} disabled={busy || !frameReady || effectiveOverflow.primary || effectiveOverflow.secondary} onClick={async () => {
+              if (!currentFrame?.image) return;
+              const { sourceFingerprint } = currentFrame;
+              if (await onApply(sourceFingerprint ? { ...draft, sourceFingerprint } : draft)) onClose();
+              else setMessage('封面未保存，请重新取帧后再应用');
+            }}>{busy ? '正在应用…' : '应用封面'}</button>
+          </div>
+        </footer>
       </section>
     </div>,
     document.body,

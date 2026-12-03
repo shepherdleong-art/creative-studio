@@ -1,5 +1,6 @@
 // node scripts/packaging-layout-bundle.test.ts — 缓存身份、原地修改与受控冻结预览回归。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,6 +54,14 @@ try {
   assert.equal(fs.existsSync(path.join(root, 'storage/packaging/layout-engines')), false, '轻量引擎复用只读运行时，不再复制整套 Chromium/node_modules');
   assert.equal(packagingLayoutEngineExecutable(first.manifest), path.join(packaging, chrome));
   assert.equal(packagingLayoutDependenciesRoot(first.manifest), packaging);
+  assert.equal(first.manifest.files['fonts/shared.ttf'], createHash('sha256').update('original:fonts/shared.ttf').digest('hex'));
+  write(path.join(packaging, 'fonts/shared.woff2'), 'preview companion');
+  write(path.join(packaging, 'fonts/preview-woff2.json'), '{"schemaVersion":1,"fonts":[]}');
+  const withPreviewFonts = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1440 });
+  assert.equal(withPreviewFonts.manifest.geometryManifestHash, first.manifest.geometryManifestHash,
+    'preview-only WOFF2 companions must not alter frozen/export bundle identity');
+  assert.equal(withPreviewFonts.manifest.files['fonts/shared.woff2'], undefined);
+  assert.equal(withPreviewFonts.manifest.files['fonts/preview-woff2.json'], undefined);
 
   const tall = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1920 });
   assert.notEqual(first.manifest.geometryManifestHash, tall.manifest.geometryManifestHash, '同资源不同画幅不得复用清单');

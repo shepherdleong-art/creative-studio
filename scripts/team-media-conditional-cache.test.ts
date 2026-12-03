@@ -1,0 +1,533 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import module from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { NextRequest } from 'next/server.js';
+import sharp from 'sharp';
+
+const repoRoot = path.resolve(import.meta.dirname, '..');
+const extensions = ['.ts', '.tsx', '/index.ts', '/index.tsx'];
+interface ResolvedModule { url: string; format?: string | null; shortCircuit?: boolean }
+type NextResolve = (specifier: string, context?: unknown) => ResolvedModule;
+const { registerHooks } = module as unknown as {
+  registerHooks: (hooks: { resolve: (specifier: string, context: unknown, nextResolve: NextResolve) => ResolvedModule }) => void;
+};
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@/')) {
+      const base = path.join(repoRoot, specifier.slice(2));
+      const candidate = fs.existsSync(base) && fs.statSync(base).isFile()
+        ? base : extensions.map((extension) => `${base}${extension}`).find((file) => fs.existsSync(file));
+      if (candidate) return nextResolve(pathToFileURL(candidate).href, context);
+    }
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ERR_MODULE_NOT_FOUND') {
+        if (specifier.startsWith('.')) return nextResolve(`${specifier}.ts`, context);
+        if (!specifier.startsWith('/')) return nextResolve(`${specifier}.js`, context);
+      }
+      throw error;
+    }
+  },
+});
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-conditional-cache-'));
+const previousEnv = { ...process.env };
+Object.assign(process.env, {
+  CREATIVE_STUDIO_DATA_ROOT: root,
+  CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
+  CREATIVE_STUDIO_PORT: '3300',
+  CREATIVE_STUDIO_DEPLOYMENT_ID: 'deployment-conditional-cache',
+  CREATIVE_STUDIO_TRUSTED_ORIGIN: 'https://studio.example.test',
+});
+
+const { ensureServerDeploymentMarker } = await import('../lib/team-service/config.ts');
+const { getDb, closeDb } = await import('../lib/db.ts');
+const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
+const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
+const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
+const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
+const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
+const { sessionCookie } = await import('../lib/team-service/auth/request.ts');
+const {
+  createTeamAccessContext,
+  registerRootScope,
+  registerInheritedScope,
+} = await import('../lib/team-service/resource-scopes.ts');
+const { registerReadyTeamFile } = await import('../lib/team-service/files/index.ts');
+const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
+const { runFfmpeg } = await import('../lib/ffmpeg.ts');
+const { materializePreviewVideoFrame } = await import('../lib/final-edit/video-frame.ts');
+const { checkBatchProductionReadiness } = await import('../lib/batch-production/readiness.ts');
+const { createAsset } = await import('../lib/batch-production/assets.ts');
+const { computeFileSha256 } = await import('../lib/batch-production/media-catalog.ts');
+
+ensureServerDeploymentMarker({
+  mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3300,
+  deploymentId: 'deployment-conditional-cache', trustedOrigin: 'https://studio.example.test',
+});
+const db = getDb();
+const readiness = await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(root) });
+assert.equal(readiness.available, true);
+
+const kdf = new BoundedKdfScheduler({ maxConcurrent: 1, maxQueue: 8 });
+const passwordParams = { N: 1024, r: 8, p: 1 };
+const initialized = await initializeFirstAdministrator({
+  db, employeeId: '0000', displayName: '管理员', kdf, passwordParams,
+});
+const service = createTeamAuthService({ db, kdf, passwordParams });
+setTeamAuthServiceForTests(service);
+const adminLogin = await service.login({ employeeId: '0000', password: initialized.credential });
+await service.changeOwnPassword(adminLogin.principal, initialized.credential, 'conditional-cache-admin-password');
+const adminSession = await service.login({ employeeId: '0000', password: 'conditional-cache-admin-password' });
+const admin = adminSession.principal;
+const adminCookie = sessionCookie(adminSession.token).split(';', 1)[0];
+
+async function account(employeeId: string) {
+  const created = await service.createUser(admin, { employeeId, displayName: employeeId, role: 'employee' });
+  const login = await service.login({ employeeId, password: created.credential });
+  await service.changeOwnPassword(login.principal, created.credential, `${employeeId}-conditional-cache-password`);
+  const authenticated = await service.login({ employeeId, password: `${employeeId}-conditional-cache-password` });
+  return {
+    principal: authenticated.principal,
+    cookie: sessionCookie(authenticated.token).split(';', 1)[0],
+  };
+}
+
+const userA = await account('0001');
+const userB = await account('0002');
+const projectId = 'project-a';
+const projectRef = { resourceType: 'project', resourceId: projectId };
+const shotSetId = 'shot-set-a';
+db.prepare("INSERT INTO providers (id, name, baseUrl, apiKey, model) VALUES ('image-provider', 'test', '', '', 'test')").run();
+db.prepare("INSERT INTO video_providers (id, name, type, baseUrlEnv, apiKeyEnv, modelEnv, defaultModel) VALUES ('video-provider', 'test', 'jimeng', '', '', '', 'test')").run();
+db.prepare("INSERT INTO projects (id, name, providerId, model, prompt) VALUES (?, 'test', 'image-provider', 'test', '')").run(projectId);
+registerRootScope(db, { ...projectRef, ownerUserId: userA.principal.userId });
+db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES (?, ?, 'test')").run(shotSetId, projectId);
+registerInheritedScope(db, { resourceType: 'shot_set', resourceId: shotSetId, parent: projectRef });
+
+const storageRoot = path.join(root, 'storage');
+const inputDirectory = path.join(storageRoot, 'inputs');
+const videoDirectory = path.join(storageRoot, 'videos');
+fs.mkdirSync(inputDirectory, { recursive: true });
+fs.mkdirSync(videoDirectory, { recursive: true });
+const imagePath = path.join(inputDirectory, 'source.png');
+await sharp({ create: { width: 960, height: 720, channels: 3, background: '#d97843' } }).png().toFile(imagePath);
+const imageBytes = fs.readFileSync(imagePath);
+db.prepare("INSERT INTO image_assets (id, projectId, role, filename, path) VALUES ('source-image', ?, 'input', 'source.png', ?)")
+  .run(projectId, imagePath);
+registerInheritedScope(db, { resourceType: 'image', resourceId: 'source-image', parent: projectRef });
+const imageFile = registerReadyTeamFile(db, {
+  storageRoot, absolutePath: imagePath, mimeType: 'image/png', ownerUserId: userA.principal.userId,
+  references: [{ ...projectRef, role: 'input' }],
+});
+
+const revokedPath = path.join(inputDirectory, 'revoked.png');
+await sharp({ create: { width: 320, height: 240, channels: 3, background: '#4f7d55' } }).png().toFile(revokedPath);
+const revokedFile = registerReadyTeamFile(db, {
+  storageRoot, absolutePath: revokedPath, mimeType: 'image/png', ownerUserId: userA.principal.userId,
+  references: [{ ...projectRef, role: 'input' }],
+});
+
+const videoPath = path.join(videoDirectory, 'video-a.mp4');
+await runFfmpeg([
+  '-f', 'lavfi', '-i', 'testsrc2=duration=1.2:size=320x240:rate=24',
+  '-pix_fmt', 'yuv420p', '-y', videoPath,
+], { timeoutMs: 20_000 });
+const videoFingerprint = createHash('sha256').update(fs.readFileSync(videoPath)).digest('hex');
+db.prepare(`INSERT INTO video_jobs (
+  id, projectId, shotSetId, sourceImageId, providerId, model, prompt, status, localVideoPath
+) VALUES ('video-a', ?, ?, 'source-image', 'video-provider', 'test', '', 'succeeded', 'videos/video-a.mp4')`)
+  .run(projectId, shotSetId);
+registerInheritedScope(db, { resourceType: 'video_job', resourceId: 'video-a', parent: projectRef });
+registerReadyTeamFile(db, {
+  storageRoot, absolutePath: videoPath, mimeType: 'video/mp4', ownerUserId: userA.principal.userId,
+  references: [{ resourceType: 'video_job', resourceId: 'video-a', role: 'output' }],
+});
+
+const groupId = 'group-a';
+db.prepare(`INSERT INTO final_edit_groups (
+  id, projectId, scriptDraftId, shotSetId, scriptSnapshotJson, narrationHash,
+  narrationConfigJson, coverTitleJson, textStylesJson, status, phase, revision, createdAt, updatedAt
+) VALUES (?, ?, 'script-a', ?, '{}', 'narration-a', '{}', '{}', '{}', 'ready', 'ready', 0,
+  '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`)
+  .run(groupId, projectId, shotSetId);
+registerInheritedScope(db, {
+  resourceType: 'final_group', resourceId: groupId,
+  parent: { resourceType: 'shot_set', resourceId: shotSetId },
+});
+db.prepare(`INSERT INTO final_edit_asset_analysis (
+  videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion,
+  status, mediaJson, generatedJson, updatedAt
+) VALUES ('video-a', ?, ?, 'test', 'test', '2', 'succeeded', ?, ?, '2026-12-01T00:00:00.000Z')`)
+  .run(shotSetId, videoFingerprint,
+    JSON.stringify({ durationUs: 1_200_000, fps: 24, width: 320, height: 240 }),
+    JSON.stringify({ coverFrameTimesUs: [0, 500_000] }));
+
+const externalId = 'external-a';
+const externalThumbnailRelative = path.join(
+  'final-edits', 'previews', 'external-assets', projectId, shotSetId, 'external-a.jpg',
+);
+const externalThumbnailPath = path.join(storageRoot, externalThumbnailRelative);
+fs.mkdirSync(path.dirname(externalThumbnailPath), { recursive: true });
+await sharp({ create: { width: 320, height: 240, channels: 3, background: '#4a6485' } }).jpeg().toFile(externalThumbnailPath);
+db.prepare(`INSERT INTO final_edit_external_assets (
+  id, projectId, shotSetId, originalFilename, relativePath, thumbnailRelativePath,
+  mimeType, mediaKind, durationUs, width, height, fileFingerprint, status, createdAt
+) VALUES (?, ?, ?, 'external.mp4', ?, ?, 'video/mp4', 'video', 1200000, 320, 240, ?, 'ready',
+  '2026-12-01T00:00:00.000Z')`)
+  .run(externalId, projectId, shotSetId, videoPath, externalThumbnailRelative, videoFingerprint);
+registerInheritedScope(db, {
+  resourceType: 'final_external_asset', resourceId: externalId,
+  parent: { resourceType: 'shot_set', resourceId: shotSetId },
+});
+registerReadyTeamFile(db, {
+  storageRoot, absolutePath: externalThumbnailPath, mimeType: 'image/jpeg',
+  ownerUserId: userA.principal.userId,
+  references: [{ resourceType: 'final_external_asset', resourceId: externalId, role: 'derivative' }],
+});
+
+const batchReadiness = await checkBatchProductionReadiness({
+  db, ...schemaUpgradeRuntimePaths(root),
+});
+assert.equal(batchReadiness.available, true, JSON.stringify(batchReadiness));
+const batchVideoPath = path.join(videoDirectory, 'batch-source.mp4');
+await runFfmpeg([
+  '-f', 'lavfi', '-i', 'color=c=green:duration=0.5:size=160x120:rate=12',
+  '-pix_fmt', 'yuv420p', '-y', batchVideoPath,
+], { timeoutMs: 20_000 });
+const batchFingerprint = await computeFileSha256(batchVideoPath);
+const contextA = createTeamAccessContext({ db, principal: userA.principal });
+const duplicateVideoPath = path.join(videoDirectory, 'video-a-copy.mp4');
+fs.copyFileSync(videoPath, duplicateVideoPath);
+registerReadyTeamFile(db, {
+  storageRoot, absolutePath: duplicateVideoPath, mimeType: 'video/mp4', ownerUserId: userA.principal.userId,
+  references: [{ resourceType: 'video_job', resourceId: 'video-a', role: 'output' }],
+});
+const originalFrame = await runWithAccessContext(contextA, () => materializePreviewVideoFrame({
+  storageRoot,
+  sourcePath: videoPath,
+  sourceFingerprint: videoFingerprint,
+  frameBucket: 0,
+  maxEdge: 480,
+}));
+const duplicateFrame = await runWithAccessContext(contextA, () => materializePreviewVideoFrame({
+  storageRoot,
+  sourcePath: duplicateVideoPath,
+  sourceFingerprint: videoFingerprint,
+  frameBucket: 0,
+  maxEdge: 480,
+}));
+assert.notEqual(originalFrame.absolutePath, duplicateFrame.absolutePath,
+  'identical content under distinct managed file identities keeps separate preview cache identities');
+assert.equal(db.prepare("SELECT COUNT(*) FROM team_files WHERE relativePath LIKE '.preview-thumbnails/%'").pluck().get(), 0,
+  'ephemeral previews inherit source authorization without creating backup inventory rows');
+const batchAssetId = runWithAccessContext(contextA, () => createAsset(db, {
+  projectId,
+  sourceKind: 'managed',
+  locationJson: { kind: 'managed', relativePath: 'storage/videos/batch-source.mp4' },
+  contentFingerprint: `sha256:${batchFingerprint}`,
+  mediaKind: 'video',
+}));
+db.prepare(`INSERT INTO batch_asset_sources (id, assetId, sourceKind, locationJson, health, createdAt)
+  VALUES ('batch-source-row', ?, 'managed', ?, 'healthy', ?)`)
+  .run(batchAssetId, JSON.stringify({ kind: 'managed', relativePath: 'storage/videos/batch-source.mp4' }),
+    '2026-12-01T00:00:00.000Z');
+registerReadyTeamFile(db, {
+  storageRoot, absolutePath: batchVideoPath, mimeType: 'video/mp4', ownerUserId: userA.principal.userId,
+  references: [{ resourceType: 'batch_asset', resourceId: batchAssetId, role: 'input' }],
+});
+
+const { TEAM_ROUTE_POLICIES } = await import('../lib/team-service/route-policy.ts');
+const expectedRevalidate = new Set([
+  '/api/images/[...path] GET',
+  '/api/final-edit-groups/[id]/cover-frame GET',
+  '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
+  '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
+  '/api/batch-production/assets/[assetId]/thumbnail GET',
+  '/api/packaging/templates/[...path] GET',
+  '/api/packaging/stickers/[...path] GET',
+  '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-layout-resources/[...path] GET',
+]);
+const expectedImmutable = new Set([
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
+]);
+for (const policy of TEAM_ROUTE_POLICIES) {
+  const key = `${policy.route} ${policy.method}`;
+  assert.equal(
+    policy.cachePolicy,
+    expectedRevalidate.has(key) ? 'private-revalidate'
+      : expectedImmutable.has(key) ? 'session-immutable' : undefined,
+    `${key} cache policy`,
+  );
+}
+
+const imagesRoute = await import('../app/api/images/[...path]/route.ts');
+const coverFrameRoute = await import('../app/api/final-edit-groups/[id]/cover-frame/route.ts');
+const coverCandidateRoute = await import('../app/api/final-edit-groups/[id]/cover-candidates/[coverKey]/route.ts');
+const groupThumbnailRoute = await import('../app/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail/route.ts');
+const module4ThumbnailRoute = await import('../app/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail/route.ts');
+const externalThumbnailRoute = await import('../app/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail/route.ts');
+const batchThumbnailRoute = await import('../app/api/batch-production/assets/[assetId]/thumbnail/route.ts');
+const templatesRoute = await import('../app/api/packaging/templates/[...path]/route.ts');
+const stickersRoute = await import('../app/api/packaging/stickers/[...path]/route.ts');
+const projectsRoute = await import('../app/api/projects/route.ts');
+const { withTeamRoute } = await import('../lib/team-service/route-wrapper.ts');
+const { softDeleteResource } = await import('../lib/team-service/lifecycle/index.ts');
+
+const endpoint = `https://studio.example.test`;
+function get(apiPath: string, cookie?: string, headers: Record<string, string> = {}): Request {
+  return new Request(endpoint + apiPath, {
+    headers: {
+      ...(cookie ? { Cookie: cookie } : {}),
+      ...headers,
+    },
+  });
+}
+
+function assertPrivateRevalidate(response: Response, label: string): string {
+  assert.equal(response.headers.get('Cache-Control'), 'private, no-cache', `${label} cache-control`);
+  assert.match(response.headers.get('ETag') ?? '', /^"[a-f0-9]{64}"$/, `${label} strong etag`);
+  assert.ok(
+    (response.headers.get('Vary') ?? '').split(',').map((value) => value.trim().toLowerCase()).includes('cookie'),
+    `${label} vary cookie`,
+  );
+  return response.headers.get('ETag')!;
+}
+
+async function assertConditionalRoute(
+  label: string,
+  read: (cookie?: string, headers?: Record<string, string>) => Promise<Response>,
+  crossStatus = 404,
+) {
+  const first = await read(userA.cookie);
+  assert.equal(first.status, 200, `${label} first status: ${first.status === 200 ? '' : await first.clone().text()}`);
+  const etag = assertPrivateRevalidate(first, `${label} first`);
+  assert.ok((await first.arrayBuffer()).byteLength > 0, `${label} first body`);
+
+  const cached = await read(userA.cookie, { 'If-None-Match': etag });
+  assert.equal(cached.status, 304, `${label} conditional status`);
+  assert.equal(assertPrivateRevalidate(cached, `${label} conditional`), etag);
+  assert.equal((await cached.arrayBuffer()).byteLength, 0, `${label} 304 body`);
+
+  const crossed = await read(userB.cookie, { 'If-None-Match': etag });
+  assert.equal(crossed.status, crossStatus, `${label} cross-user status`);
+  assert.equal(crossed.headers.get('Cache-Control'), 'no-store', `${label} cross-user cache-control`);
+  assert.notEqual(crossed.status, 304);
+
+  const anonymous = await read(undefined, { 'If-None-Match': etag });
+  assert.equal(anonymous.status, 401, `${label} anonymous status`);
+  assert.equal(anonymous.headers.get('Cache-Control'), 'no-store', `${label} anonymous cache-control`);
+  return etag;
+}
+
+try {
+  const imageRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
+    get('/api/images/inputs/source.png', cookie, headers),
+    { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
+  );
+  const originalEtag = await assertConditionalRoute('image original', imageRead);
+  const ranged = await imageRead(userA.cookie, { Range: 'bytes=0-15' });
+  assert.equal(ranged.status, 206);
+  assertPrivateRevalidate(ranged, 'image range');
+  assert.deepEqual(Buffer.from(await ranged.arrayBuffer()), imageBytes.subarray(0, 16));
+
+  const thumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
+    get('/api/images/inputs/source.png?thumbnail=480', cookie, headers),
+    { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
+  );
+  const thumbnailEtag = await assertConditionalRoute('image 480 thumbnail', thumbnailRead);
+  assert.notEqual(thumbnailEtag, originalEtag, 'thumbnail size must participate in ETag');
+  const largeThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
+    get('/api/images/inputs/source.png?thumbnail=1280', cookie, headers),
+    { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
+  );
+  const largeThumbnailEtag = await assertConditionalRoute('image 1280 thumbnail', largeThumbnailRead);
+  assert.notEqual(largeThumbnailEtag, thumbnailEtag, '480 and 1280 previews must not share an ETag');
+
+  const coverFrameRead = (cookie?: string, headers: Record<string, string> = {}) => coverFrameRoute.GET(
+    get(`/api/final-edit-groups/${groupId}/cover-frame?sourceKey=module4%3Avideo-a&timeUs=0&preset=3x4`, cookie, headers),
+    { params: Promise.resolve({ id: groupId }) },
+  );
+  await assertConditionalRoute('cover frame', coverFrameRead);
+  const coverFramePreviewRead = (cookie?: string, headers: Record<string, string> = {}) => coverFrameRoute.GET(
+    get(`/api/final-edit-groups/${groupId}/cover-frame?sourceKey=module4%3Avideo-a&timeUs=0&preset=3x4&preview=1`, cookie, headers),
+    { params: Promise.resolve({ id: groupId }) },
+  );
+  await assertConditionalRoute('cover frame preview', coverFramePreviewRead);
+
+  const coverCandidateRead = (cookie?: string, headers: Record<string, string> = {}) => coverCandidateRoute.GET(
+    get(`/api/final-edit-groups/${groupId}/cover-candidates/${encodeURIComponent('video:video-a:0')}`, cookie, headers),
+    { params: Promise.resolve({ id: groupId, coverKey: 'video:video-a:0' }) },
+  );
+  await assertConditionalRoute('cover candidate', coverCandidateRead);
+
+  const groupThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => groupThumbnailRoute.GET(
+    get(`/api/final-edit-groups/${groupId}/assets/video-a/thumbnail`, cookie, headers),
+    { params: Promise.resolve({ id: groupId, videoJobId: 'video-a' }) },
+  );
+  await assertConditionalRoute('final-edit asset thumbnail', groupThumbnailRead);
+
+  const module4ThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => module4ThumbnailRoute.GET(
+    get(`/api/projects/${projectId}/final-edit/shot-sets/${shotSetId}/module4-assets/video-a/thumbnail`, cookie, headers),
+    { params: Promise.resolve({ id: projectId, shotSetId, videoJobId: 'video-a' }) },
+  );
+  await assertConditionalRoute('module4 thumbnail', module4ThumbnailRead);
+
+  const externalThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => externalThumbnailRoute.GET(
+    get(`/api/projects/${projectId}/final-edit/shot-sets/${shotSetId}/external-assets/${externalId}/thumbnail`, cookie, headers),
+    { params: Promise.resolve({ id: projectId, shotSetId, assetId: externalId }) },
+  );
+  await assertConditionalRoute('external thumbnail', externalThumbnailRead);
+
+  const batchThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => batchThumbnailRoute.GET(
+    new NextRequest(`${endpoint}/api/batch-production/assets/${batchAssetId}/thumbnail?projectId=${projectId}`, {
+      headers: { ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    }),
+    { params: Promise.resolve({ assetId: batchAssetId }) },
+  );
+  await assertConditionalRoute('batch asset thumbnail', batchThumbnailRead);
+
+  const templateRead = (cookie?: string, headers: Record<string, string> = {}) => templatesRoute.GET(
+    get('/api/packaging/templates/overlay-journal/gsap.min.js', cookie, headers),
+    { params: Promise.resolve({ path: ['overlay-journal', 'gsap.min.js'] }) },
+  );
+  const templateFirst = await templateRead(userA.cookie);
+  assert.equal(templateFirst.status, 200);
+  const templateEtag = assertPrivateRevalidate(templateFirst, 'packaging template');
+  const template304 = await templateRead(userA.cookie, { 'If-None-Match': templateEtag });
+  assert.equal(template304.status, 304);
+  assertPrivateRevalidate(template304, 'packaging template 304');
+  const templateForB = await templateRead(userB.cookie, { 'If-None-Match': templateEtag });
+  assert.equal(templateForB.status, 200, 'another employee must not receive the first employee ETag');
+  assert.notEqual(assertPrivateRevalidate(templateForB, 'packaging template other actor'), templateEtag);
+  assert.equal((await templateRead(undefined)).status, 401);
+  const privateFont = await templatesRoute.GET(
+    get('/api/packaging/templates/overlay-journal/fonts/user/private.ttf', userA.cookie),
+    { params: Promise.resolve({ path: ['overlay-journal', 'fonts', 'user', 'private.ttf'] }) },
+  );
+  assert.equal(privateFont.status, 404);
+  assert.equal(privateFont.headers.get('Cache-Control'), 'no-store');
+
+  const stickerRead = (cookie?: string, headers: Record<string, string> = {}) => stickersRoute.GET(
+    get('/api/packaging/stickers/catalog.json', cookie, headers),
+    { params: Promise.resolve({ path: ['catalog.json'] }) },
+  );
+  const stickerFirst = await stickerRead(userA.cookie);
+  assert.equal(stickerFirst.status, 200);
+  const stickerEtag = assertPrivateRevalidate(stickerFirst, 'packaging sticker');
+  const sticker304 = await stickerRead(userA.cookie, { 'If-None-Match': stickerEtag });
+  assert.equal(sticker304.status, 304);
+  assertPrivateRevalidate(sticker304, 'packaging sticker 304');
+
+  const projects = await projectsRoute.GET(get('/api/projects', userA.cookie));
+  assert.equal(projects.status, 200);
+  assert.equal(projects.headers.get('Cache-Control'), 'no-store');
+  assert.equal(projects.headers.get('ETag'), null);
+
+  const htmlProbe = withTeamRoute(
+    '/api/final-edit-groups/[id]/packaging-preview', 'GET',
+    async () => new Response('<html></html>', {
+      headers: { 'Content-Type': 'text/html', 'Cache-Control': 'private, max-age=3600', ETag: '"unsafe"' },
+    }),
+  );
+  const html = await htmlProbe(
+    get(`/api/final-edit-groups/${groupId}/packaging-preview?format=html`, userA.cookie),
+    { params: Promise.resolve({ id: groupId }) },
+  );
+  assert.equal(html.status, 200);
+  assert.equal(html.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(html.headers.get('ETag'), null);
+
+  const zipProbe = withTeamRoute(
+    '/api/projects/[id]/download', 'GET',
+    async () => new Response('zip', {
+      headers: { 'Content-Type': 'application/zip', 'Cache-Control': 'private, max-age=3600', ETag: '"zip"' },
+    }),
+  );
+  const zip = await zipProbe(
+    get(`/api/projects/${projectId}/download`, userA.cookie),
+    { params: Promise.resolve({ id: projectId }) },
+  );
+  assert.equal(zip.status, 200);
+  assert.equal(zip.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(zip.headers.get('ETag'), null);
+
+  const csvProbe = withTeamRoute(
+    '/api/team/usage/export', 'GET',
+    async () => new Response('a,b\n1,2', {
+      headers: { 'Content-Type': 'text/csv', 'Cache-Control': 'private, max-age=3600', ETag: '"csv"' },
+    }),
+  );
+  const csv = await csvProbe(get('/api/team/usage/export', adminCookie));
+  assert.equal(csv.status, 200);
+  assert.equal(csv.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(csv.headers.get('ETag'), null);
+
+  const failureProbe = withTeamRoute(
+    '/api/images/[...path]', 'GET',
+    async () => new Response('failed', {
+      status: 500,
+      headers: { 'Cache-Control': 'private, no-cache', ETag: '"failed"' },
+    }),
+  );
+  const failed = await failureProbe(get('/api/images/inputs/source.png', userA.cookie), {
+    params: Promise.resolve({ path: ['inputs', 'source.png'] }),
+  });
+  assert.equal(failed.status, 500);
+  assert.equal(failed.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(failed.headers.get('ETag'), null);
+
+  const revokedEtag = await assertConditionalRoute('revoked resource', (cookie, headers) => imagesRoute.GET(
+    get('/api/images/inputs/revoked.png', cookie, headers),
+    { params: Promise.resolve({ path: ['inputs', 'revoked.png'] }) },
+  ));
+  db.prepare('UPDATE team_file_references SET releasedAt = ? WHERE fileId = ?')
+    .run('2026-12-01T00:00:00.000Z', revokedFile.id);
+  const revoked = await imagesRoute.GET(
+    get('/api/images/inputs/revoked.png', userA.cookie, { 'If-None-Match': revokedEtag }),
+    { params: Promise.resolve({ path: ['inputs', 'revoked.png'] }) },
+  );
+  assert.equal(revoked.status, 404);
+  assert.equal(revoked.headers.get('Cache-Control'), 'no-store');
+  assert.notEqual(revoked.status, 304);
+
+  const changedBytes = await sharp({
+    create: { width: 960, height: 720, channels: 3, background: '#4879c2' },
+  }).png().toBuffer();
+  fs.writeFileSync(imagePath, changedBytes);
+  db.prepare(`UPDATE team_files
+    SET sha256 = ?, byteSize = ?, version = version + 1, verifiedIdentityJson = NULL
+    WHERE id = ?`)
+    .run(createHash('sha256').update(changedBytes).digest('hex'), changedBytes.length, imageFile.id);
+  const changed = await imageRead(userA.cookie, { 'If-None-Match': originalEtag });
+  assert.equal(changed.status, 200);
+  const changedEtag = assertPrivateRevalidate(changed, 'changed image');
+  assert.notEqual(changedEtag, originalEtag);
+  assert.deepEqual(Buffer.from(await changed.arrayBuffer()), changedBytes);
+  const changedThumbnail = await thumbnailRead(userA.cookie, { 'If-None-Match': thumbnailEtag });
+  assert.equal(changedThumbnail.status, 200);
+  assert.notEqual(assertPrivateRevalidate(changedThumbnail, 'changed thumbnail'), thumbnailEtag);
+
+  softDeleteResource(db, userA.principal, projectRef);
+  const deleted = await imageRead(userA.cookie, { 'If-None-Match': changedEtag });
+  assert.equal(deleted.status, 404);
+  assert.equal(deleted.headers.get('Cache-Control'), 'no-store');
+  assert.notEqual(deleted.status, 304);
+
+  console.log('PASS: team media conditional caching, scoped ETags and authorization-before-304');
+} finally {
+  const { stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
+  await stopPreviewThumbnailWarmup();
+  setTeamAuthServiceForTests(null);
+  closeDb();
+  process.env = previousEnv;
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+}

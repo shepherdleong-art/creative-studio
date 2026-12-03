@@ -6,7 +6,7 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
 async function __teamRouteGET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
-  try { return NextResponse.json(getFinalEditWorkspace().load((await params).id)); }
+  try { return NextResponse.json(await getFinalEditWorkspace().loadForPreview((await params).id)); }
   catch (error) { return finalEditErrorResponse(error); }
 }
 async function __teamRoutePATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {

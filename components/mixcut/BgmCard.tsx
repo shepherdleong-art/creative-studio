@@ -59,10 +59,7 @@ export function BgmCard({
 
   const pauseAudio = useCallback(() => {
     const audio = audioRef.current;
-    if (audio) {
-      audio.pause();
-      audio.currentTime = 0;
-    }
+    if (audio && !audio.paused) audio.pause();
   }, []);
 
   const stopAudition = useCallback(() => {
@@ -85,7 +82,12 @@ export function BgmCard({
   }, []);
 
   useEffect(() => {
+    const audio = audioRef.current;
     pauseAudio();
+    if (audio?.hasAttribute('src')) {
+      audio.removeAttribute('src');
+      audio.load();
+    }
   }, [scopeId, selectedTrackId, pauseAudio]);
 
   useEffect(() => {
@@ -164,14 +166,16 @@ export function BgmCard({
     const audio = audioRef.current;
     if (!audio || !selectedTrackId) return;
     onAuditionStart();
-    audio.pause();
-    audio.currentTime = 0;
+    const source = `/api/final-edit-bgm/${encodeURIComponent(selectedTrackId)}/file`;
+    if (audio.getAttribute('src') !== source) audio.src = source;
+    else if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) audio.currentTime = 0;
     audio.volume = 1;
     try {
       await audio.play();
-      if (mountedRef.current) setAuditioning(true);
-    } catch {
-      if (mountedRef.current) setAuditioning(false);
+      if (mountedRef.current && !audio.paused) setAuditioning(true);
+    } catch (error) {
+      if (!mountedRef.current || (error instanceof DOMException && error.name === 'AbortError')) return;
+      setAuditioning(false);
       showStatus(`无法试听"${selectedTrackName || '当前音乐'}"，请检查文件是否可播放`);
     }
   };
@@ -310,10 +314,7 @@ export function BgmCard({
 
       <audio
         ref={audioRef}
-        src={selectedTrackId
-          ? `/api/final-edit-bgm/${encodeURIComponent(selectedTrackId)}/file`
-          : undefined}
-        preload="metadata"
+        preload="none"
         onEnded={() => setAuditioning(false)}
         onPause={() => setAuditioning(false)}
       />

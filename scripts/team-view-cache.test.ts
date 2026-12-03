@@ -97,6 +97,36 @@ fresh.invalidateModels();
 assert.equal(fresh.peek('model-summary'), undefined);
 assert.equal(fresh.write(oldModelRead, []), false, 'previous model options cannot repaint after configuration changes');
 assert.equal(fresh.write(fresh.beginRead('models'), [{ id: 'new-model' }]), true);
+for (const kind of ['image', 'script', 'video', 'tts']) fresh.seed(`models:${kind}`, [{ id: `${kind}-model` }]);
+fresh.seed('video-prompt-templates', [{ id: 'template-a' }]);
+fresh.invalidateModels();
+for (const kind of ['image', 'script', 'video', 'tts']) {
+  assert.equal(fresh.peek(`models:${kind}`), undefined, `${kind} model cache is invalidated by provider/admin changes`);
+}
+assert.deepEqual(fresh.peek('video-prompt-templates'), [{ id: 'template-a' }], 'model changes do not discard template configuration');
+fresh.invalidateVideoPromptTemplates();
+assert.equal(fresh.peek('video-prompt-templates'), undefined, 'template writes invalidate the template cache');
+fresh.seed('models:script', [{ id: 'script-model' }]);
+fresh.seed('video-prompt-templates', [{ id: 'template-b' }]);
+fresh.bind('employee-c/session-3');
+assert.equal(fresh.peek('models:script'), undefined, 'account switch clears model configuration');
+assert.equal(fresh.peek('video-prompt-templates'), undefined, 'account switch clears template configuration');
+
+const configInstance = '00000000-0000-4000-8000-000000000001';
+const otherWindow = new TeamViewCache('employee-c/another-window');
+assert.equal(otherWindow.observeSessionConfigVersion(`${configInstance}/0/0`), true);
+otherWindow.seed('models:video', [{ id: 'video-old' }]);
+otherWindow.seed('video-prompt-templates', [{ id: 'template-old' }]);
+otherWindow.observeSessionConfigVersion(`${configInstance}/1/0`);
+assert.equal(otherWindow.peek('models:video'), undefined, 'a server-side model write invalidates another window');
+assert.ok(otherWindow.peek('video-prompt-templates'));
+otherWindow.seed('models:video', [{ id: 'video-new' }]);
+otherWindow.observeSessionConfigVersion(`${configInstance}/0/0`);
+assert.ok(otherWindow.peek('models:video'), 'a slower version response must not invalidate refreshed models');
+otherWindow.observeSessionConfigVersion(`${configInstance}/1/1`);
+assert.equal(otherWindow.peek('video-prompt-templates'), undefined, 'a server-side template write invalidates another window');
+otherWindow.observeSessionConfigVersion('00000000-0000-4000-8000-000000000002/0/0');
+assert.equal(otherWindow.peek('models:video'), undefined, 'a server restart requires a fresh configuration');
 
 const apiProject = { id: 'project', name: '产品', model: 'model', status: 'idle', createdAt: '2026-12-01',
   totalJobs: 0, completedJobs: 0, failedJobs: 0, totalUsageCostMicros: 0, prompt: 'raw prompt', other: 'private row column' };

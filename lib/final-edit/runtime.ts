@@ -14,6 +14,9 @@ import { warmPreparePreview } from './prepare-preview';
 import { detectBeatPoints } from './beat-detect';
 import { writeLog } from '../logger';
 import { createFinalEditJobController } from './worker';
+import { getExecutionModuleRuntime } from '../media-core/execution/module-runtime.ts';
+import { requireAccessContext } from '../media-core/access-context.ts';
+import { withdrawWaitingAnalysisRefresh } from '../media-core/analysis-concurrency.ts';
 import { resolveDefaultCjkFontFamily, setDefaultCjkFontFamily } from '../media-core/cover-domain.ts';
 import { listSystemFonts } from '../media-core/system-fonts.ts';
 
@@ -53,19 +56,24 @@ export function getFinalEditWorkspace(): FinalEditWorkspaceRuntime {
     db,
     storageRoot,
     probeVideo: async ({ filePath }) => probeVideoMedia(filePath),
-    analyzeVideo: async ({ filePath, videoJobId, shotSetId, providerId, signal, executionTaskId, inputRevision, businessAttempt }) => {
+    analyzeVideo: async ({ filePath, videoJobId, shotSetId, providerId, signal, refreshAttemptId }) => {
       const provider = getAvailableProviders().find((item) => item.id === providerId && item.configured && item.supportsVision);
       if (!provider) throw new Error('没有已启用并支持图片理解的视觉分析供应商');
       const cacheDir = path.join(storageRoot, 'final-edits', 'analysis', videoJobId, randomUUID());
+      const refreshActor = refreshAttemptId && getExecutionModuleRuntime() ? requireAccessContext().actor : undefined;
       try {
         return await analyzeVideoWithVision({
           filePath, videoJobId, providerId: provider.id,
           signal, waitForExecution: true,
           cacheDir,
           executionScope: { resourceType: 'shot_set', resourceId: shotSetId },
-          executionTaskId,
-          inputRevision,
-          businessAttempt,
+          ...(refreshAttemptId ? {
+            inputRevision: refreshAttemptId,
+            businessAttempt: { id: refreshAttemptId, number: 1 },
+            refreshAdmission: refreshActor ? {
+              withdrawIfWaiting: () => withdrawWaitingAnalysisRefresh(db, refreshActor.userId, videoJobId, refreshAttemptId),
+            } : undefined,
+          } : {}),
         });
       } finally {
         fs.rmSync(cacheDir, { recursive: true, force: true });

@@ -23,7 +23,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workbench-scene-shots-'));
 const probe = net.createServer();
@@ -101,6 +101,7 @@ const NAMES = { seed: 'seed.png', a: 'shot-1.png', b: 'shot-2.png', c: 'shot-3.p
 // ── 夹具状态 ──
 let project;
 let sceneJobs = [];
+const imageRequests = [];
 const uploads = [];
 const createdShotSets = [];
 const selectionPatches = [];
@@ -228,6 +229,30 @@ async function installRoutes(page) {
     })();
     const json = (value, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
     const png = () => route.fulfill({ status: 200, contentType: 'image/png', body: PNG });
+    const currentShotSets = () => [
+      { id: 'set-1', name: '验收分镜组', shotCount: groupGenerationState === 'running' ? 4 : 3, generatedCount: groupGenerationState === 'ungenerated' ? 0 : 1, approvedCount: shotReviewMarks.size, sceneReferenceId: groupGenerationState === 'ungenerated' ? undefined : existingSetSceneReferenceId, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
+      { id: 'set-2', name: '第二分镜组', shotCount: 1, generatedCount: 0, approvedCount: 0, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
+      ...createdShotSets.map((set) => ({
+        ...set, shotCount: set.shotImageIds.length, generatedCount: 0, approvedCount: 0, status: 'draft',
+        sceneReferenceId: appliedScenes.findLast((scene) => scene.setId === set.id)?.sceneReferenceId,
+      })),
+    ].filter((set) => !deletedShotSets.includes(set.id));
+    const shotSetDetailFor = (set) => {
+      if (!set) return null;
+      if (set.id === 'set-1') return { id: 'set-1', name: '验收分镜组', ...shotDetail() };
+      if (set.id === 'set-2') {
+        const asset = uploads.find((item) => item.filename === NAMES.c);
+        return { id: 'set-2', shots: [{ id: 'second-group-shot', indexNum: 1, sourceImageId: asset.id, sourceFilename: asset.filename, sourceImageUrl: asset.imageUrl }] };
+      }
+      return {
+        ...set,
+        status: 'draft',
+        shots: set.shotImageIds.map((id, index) => {
+          const asset = uploads.find((item) => item.id === id);
+          return { id: `${set.id}-shot-${index + 1}`, indexNum: index + 1, sourceImageId: id, sourceFilename: asset.filename, sourceImageUrl: asset.imageUrl };
+        }),
+      };
+    };
 
     if (pathname === `/api/projects/${PROJECT_ID}`) {
       if (method === 'PATCH') {
@@ -280,14 +305,16 @@ async function installRoutes(page) {
         createdShotSets.push(created);
         return json(created);
       }
-      return json([
-        { id: 'set-1', name: '验收分镜组', shotCount: groupGenerationState === 'running' ? 4 : 3, generatedCount: groupGenerationState === 'ungenerated' ? 0 : 1, approvedCount: shotReviewMarks.size, sceneReferenceId: groupGenerationState === 'ungenerated' ? undefined : existingSetSceneReferenceId, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
-        { id: 'set-2', name: '第二分镜组', shotCount: 1, generatedCount: 0, approvedCount: 0, status: 'draft', createdAt: '2026-11-01T00:00:00Z' },
-        ...createdShotSets.map((set) => ({
-          ...set, shotCount: set.shotImageIds.length, generatedCount: 0, approvedCount: 0, status: 'draft',
-          sceneReferenceId: appliedScenes.findLast((scene) => scene.setId === set.id)?.sceneReferenceId,
-        })),
-      ].filter((set) => !deletedShotSets.includes(set.id)));
+      const sets = currentShotSets();
+      if (new URL(request.url()).searchParams.get('include') === 'first-detail') {
+        const initialSet = sets.find((set) => set.kind !== 'free') ?? null;
+        return json({
+          sets,
+          initialSetId: initialSet?.id ?? null,
+          initialDetail: shotSetDetailFor(initialSet),
+        });
+      }
+      return json(sets);
     }
     if (pathname === '/api/shot-sets/set-1' && method === 'GET') {
       if (delayedShotSet) await delayedShotSet;
@@ -347,7 +374,11 @@ async function installRoutes(page) {
       ]);
     }
     if (pathname === '/api/team/auth/session') return json({ authenticated: true, role: 'employee', displayName: '验收员工' });
-    if (pathname.startsWith('/api/images/')) return route.fulfill({status:200,contentType:'image/png',body:pathname.includes('/uploads/') ? LANDSCAPE_PNG : PNG});
+    if (pathname.startsWith('/api/images/')) {
+      const url = new URL(request.url());
+      imageRequests.push(pathname + url.search);
+      return route.fulfill({status:200,contentType:'image/png',body:pathname.includes('/uploads/') ? LANDSCAPE_PNG : PNG});
+    }
     return json({});
   });
 }
@@ -404,7 +435,7 @@ try {
     await dialog.dismiss();
   });
   await installRoutes(page);
-  const checkComparison = async (original, result, label) => {
+  const checkComparison = async (original, result, label, zoomSrc) => {
     for (const [width, height] of [[1536,900],[1280,720],[1024,720]]) {
       await page.setViewportSize({width,height});
       const first=page.getByRole('button',{name:`放大预览：${original}`,exact:true});
@@ -414,6 +445,16 @@ try {
       const a=await first.boundingBox(),b=await second.boundingBox();
       assert.ok(Math.abs(a.height-b.height)<1&&a.height>=220&&a.height<=560,'横图与竖图使用同样且有上限的预览区域');
       assert.equal(await first.locator('img').evaluate(img=>getComputedStyle(img).objectFit),'contain','原图必须完整显示');
+      await expect(first.locator('img')).toHaveAttribute('src', /[?&]thumbnail=1280(?:&|$)/);
+      await expect(second.locator('img')).toHaveAttribute('src', /[?&]thumbnail=1280(?:&|$)/);
+      if (zoomSrc) {
+        await first.click();
+        const zoomDialog=page.getByRole('dialog',{name:original,exact:true});
+        await zoomDialog.waitFor();
+        await expect(zoomDialog.locator('img')).toHaveAttribute('src', zoomSrc);
+        await page.keyboard.press('Escape');
+        await zoomDialog.waitFor({state:'detached'});
+      }
       await second.click();
       const dialog=page.getByRole('dialog',{name:result,exact:true});
       await dialog.waitFor();
@@ -474,7 +515,11 @@ try {
   assert.equal(await page.getByTestId('workbench-scene').getAttribute('data-view'), 'compare', '默认必须是「对照」视图');
   await page.getByAltText('原始场景图', { exact: true }).first().waitFor({ timeout: 30_000 });
   await page.getByText('候选 1', { exact: true }).first().waitFor({ timeout: 30_000 });
-  await checkComparison('原始场景图','候选结果','scene');
+  await checkComparison('原始场景图','候选结果','scene','/api/images/uploads/seed.png');
+  assert.ok(imageRequests.some((url) => new URL(url, baseUrl).searchParams.get('thumbnail') === '480'),
+    '主预览必须先请求 480px 占位图');
+  assert.ok(imageRequests.some((url) => new URL(url, baseUrl).searchParams.get('thumbnail') === '1280'),
+    '主预览随后必须请求 1280px 清晰图');
   // 排队中的那张先占位显示「生成中」（左栏候选列表里有状态标签）
   assert.equal(await page.getByText('排队中', { exact: true }).count() > 0, true, '生成中的候选必须先占位');
 
@@ -611,7 +656,7 @@ try {
   );
   assert.equal(await page.getByTestId('shot-thumb-version').first().innerText(), 'V3', '缩略图必须显示 V3');
   assert.equal(await page.getByTestId('shot-thumb-version').first().getAttribute('data-total'), '3');
-  await checkComparison('原图','结果','storyboard');
+  await checkComparison('原图','结果','storyboard','/api/images/uploads/shot-1.png');
 
   // 多版标签用强调色淡底，单版标签用中性样式；未生成的分镜不显示 V0。
   const evidenceDir = path.resolve('outputs/2026-11-11-工作台版本标记与团队列表易用性/evidence/01/browser');

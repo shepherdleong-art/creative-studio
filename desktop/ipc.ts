@@ -1,6 +1,14 @@
 import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 
-import type { DesktopBridge, RemoteUploadTarget, ThemePreference, ClientDiagnosticInput, ClientDownloadManifest } from './bridge-types';
+import type {
+  DesktopBridge,
+  RemoteUploadTarget,
+  ThemePreference,
+  ClientDiagnosticInput,
+  ClientDownloadManifest,
+  CreateDownloadsOptions,
+  CreateDownloadsResult,
+} from './bridge-types';
 
 export const CHANNELS = {
   platform: 'desktop:platform',
@@ -51,7 +59,7 @@ export interface DesktopIpcHandlers {
   revealItem(relativePath: string): Promise<RevealItemResult>;
   setThemePreference(preference: ThemePreference): void;
   chooseUploadFiles(target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
-  createDownloads(manifests: ClientDownloadManifest[]): Promise<{ transferIds: string[] }>;
+  createDownloads(manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): void;
   resumeTransfer(transferId: string): void;
   cancelTransfer(transferId: string): Promise<void>;
@@ -142,7 +150,7 @@ export function registerIpcHandlers(options: RegisterIpcOptions): () => void {
   );
   ipcMain.handle(
     CHANNELS.createDownloads,
-    protectedHandler((manifests: ClientDownloadManifest[]) => options.handlers.createDownloads(manifests)),
+    protectedHandler((manifests: ClientDownloadManifest[], downloadOptions?: CreateDownloadsOptions) => options.handlers.createDownloads(manifests, downloadOptions)),
   );
   ipcMain.handle(
     CHANNELS.pauseTransfer,

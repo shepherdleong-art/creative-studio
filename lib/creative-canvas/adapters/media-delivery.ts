@@ -37,6 +37,7 @@ export interface CanvasDeliveryRequest {
   /** 已按模型限制生成的上传副本，禁止 COS 再次转码成模型不支持的格式。 */
   imageCompression?: false;
   imageBuffer?: Buffer<ArrayBuffer>;
+  imageFallback?: 'data-url';
 }
 
 export interface CanvasMediaDeliverer {

@@ -39,6 +39,21 @@ export function syncPackagingAssets(root, standaloneDir) {
     } });
   }
   syncFilmBuilderSources(root, target);
+  const previewFontManifestPath = path.join(source, 'fonts', 'preview-woff2.json');
+  if (fs.existsSync(previewFontManifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(previewFontManifestPath, 'utf8'));
+    if (manifest?.schemaVersion !== 1 || !Array.isArray(manifest.fonts)) {
+      throw new Error('包装预览字体清单无效');
+    }
+    for (const entry of manifest.fonts) {
+      if (typeof entry?.woff2 !== 'string' || !/^[A-Za-z0-9._-]+$/.test(entry.woff2)) {
+        throw new Error('包装预览字体清单包含非法文件名');
+      }
+      if (!fs.existsSync(path.join(target, 'fonts', entry.woff2))) {
+        throw new Error(`包装预览字体缺失：${entry.woff2}`);
+      }
+    }
+  }
   for (const forbidden of ['fonts/user', 'renders', '.font-scan-cache.json']) {
     if (fs.existsSync(path.join(target, forbidden))) throw new Error(`包装负载含用户数据：${forbidden}`);
   }

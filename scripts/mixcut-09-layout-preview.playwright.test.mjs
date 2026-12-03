@@ -242,7 +242,9 @@ async function preparePage(engine, viewport) {
     if (pathname === '/api/projects/e2e-project/final-edit/shot-sets/shot-set-e2e/external-assets') return json({ assets: [] });
     if (pathname === '/api/projects/e2e-project/final-edit/groups') return json({ groups: [savedGroup] });
     if (pathname === '/api/final-edit-groups/group-e2e' && request.method() === 'GET') return json(savedGroup);
-    if (pathname === '/api/final-edit-groups/group-e2e/cover-frame') return route.fulfill({ status: 200, contentType: 'image/gif', body: Buffer.from(transparentPixel.split(',')[1], 'base64') });
+    if (pathname === '/api/final-edit-groups/group-e2e/cover-frame') {
+      return route.fulfill({ status: 200, contentType: 'image/gif', body: Buffer.from(transparentPixel.split(',')[1], 'base64') });
+    }
     if (pathname === '/api/final-edit-groups/group-e2e/narration') return route.fulfill({ status: 204, body: '' });
     if (pathname === '/api/final-edit-groups/group-e2e/overlay-bundles/3x4' && request.method() === 'POST') return json({ id: 'overlay-e2e' }, 201);
     if (pathname === '/api/final-edit-groups/group-e2e/download') return route.fulfill({ status: 200, contentType: 'application/zip', body: Buffer.from('PK') });
@@ -388,8 +390,14 @@ try {
     try {
       await page.goto(`${server.baseUrl}/projects/e2e-project?tab=final-edit`, { waitUntil: 'domcontentloaded', timeout: 240_000 });
       await page.getByText('当前素材组').first().waitFor({ timeout: 180_000 });
+      const coverPreviewRequest = page.waitForRequest((request) => {
+        const url = new URL(request.url());
+        return url.pathname === '/api/final-edit-groups/group-e2e/cover-frame'
+          && url.searchParams.get('preview') === '1';
+      });
       await page.getByRole('navigation', { name: '智能混剪步骤' }).getByRole('button', { name: /预览调整/ }).click();
       await page.locator('[data-track="video"]').waitFor({ timeout: 60_000 });
+      await coverPreviewRequest;
 
       const previewHeight = () => page.evaluate(() => {
         const frame = document.querySelector('[data-output-preset]');
