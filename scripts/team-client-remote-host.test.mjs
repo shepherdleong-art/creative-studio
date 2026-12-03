@@ -81,14 +81,39 @@ const modules = {
 };
 process.env.CREATIVE_STUDIO_CLIENT_MODE = 'remote';
 process.env.CREATIVE_STUDIO_SERVER_ORIGIN = 'https://studio.example.test/path-that-must-be-rejected';
-const { readRemoteClientConfig, configureRemotePermissions } = load('desktop/client/remote-host.ts', {
-  electron: { app },
+const folderDialog = {};
+const { readRemoteClientConfig, configureRemotePermissions, RemoteClientController } = load('desktop/client/remote-host.ts', {
+  electron: { app, dialog: folderDialog },
   './remote-transfer': { RemoteTransferController: class {} },
   './update-check': { checkClientUpdate: async () => ({ upToDate: true }) },
   './client-diagnostic-reporter': { ClientDiagnosticReporter: class { setIdentity() {} report() {} } },
   './ui-diagnostics': { installClientUiDiagnostics: () => () => {} }, './client-diagnostics': {},
 }, { process: { ...process, env: { ...process.env, CREATIVE_STUDIO_CLIENT_MODE: 'local' } } });
 let requestPermission, checkPermission;
+const folderHost = new RemoteClientController({ origin: 'https://studio.example.test', stateRoot: 'fake-electron' }, remoteSession);
+let chooserUser = 'user-a';
+const pickedFolders = [];
+folderHost.capabilities = { compatible: true, maintenance: false };
+folderHost.transfers = {
+  currentUser: async () => chooserUser,
+  getLastDownloadDirectory: () => 'last-folder',
+  createDownloads: async (_items, options) => { pickedFolders.push(options.targetRoot); return ['transfer-a']; },
+};
+folderDialog.showOpenDialog = async (parent, options) => {
+  assert.equal(parent, fakeWindow);
+  assert.equal(options.defaultPath, 'last-folder');
+  return { canceled: true, filePaths: [] };
+};
+assert.equal((await folderHost.createDownloads(fakeWindow, [], { chooseFolder: true })).canceled, true);
+folderDialog.showOpenDialog = async () => {
+  chooserUser = 'user-b';
+  return { canceled: false, filePaths: [path.resolve('chosen')] };
+};
+await assert.rejects(folderHost.createDownloads(fakeWindow, [], { chooseFolder: true }), /账号已切换/);
+assert.deepEqual(pickedFolders, []);
+const selection = await folderHost.createDownloads(fakeWindow, [], { chooseFolder: true });
+assert.equal(selection.targetFolderName, 'chosen');
+assert.deepEqual(pickedFolders, [path.resolve('chosen')]);
 configureRemotePermissions({
   setPermissionRequestHandler: handler => { requestPermission = handler; },
   setPermissionCheckHandler: handler => { checkPermission = handler; },

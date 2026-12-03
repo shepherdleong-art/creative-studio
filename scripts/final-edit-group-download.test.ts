@@ -155,12 +155,20 @@ db.prepare(`
   packagingJobId: 'job-pkg-1',
 }), now, now);
 
-const pendingRes = await downloadRoute.GET(makeRequest('group-1'), { params: Promise.resolve({ id: 'group-1' }) });
-assert.equal(pendingRes.status, 404);
-assert.match(pendingRes.headers.get('content-type') || '', /charset=utf-8/i);
-const pendingBody = await pendingRes.json() as { error: string; message: string };
-assert.equal(pendingBody.error, 'no_rendered_variants');
-assert.match(pendingBody.message, /等待包装发布/);
+function downloadGroup() {
+  return downloadRoute.GET(makeRequest('group-1'), { params: Promise.resolve({ id: 'group-1' }) });
+}
+
+async function assertWaitingForPackaging(scenario: string) {
+  const response = await downloadGroup();
+  assert.equal(response.status, 404, scenario);
+  assert.match(response.headers.get('content-type') || '', /application\/json.*charset=utf-8/i);
+  const body = await response.json() as { error: string; message: string };
+  assert.equal(body.error, 'no_rendered_variants');
+  assert.match(body.message, /等待包装发布/);
+}
+
+await assertWaitingForPackaging('首次渲染正在等待包装');
 
 // Case 2: Packaging job succeeded and published packaged video + cover -> 200 application/zip containing packaged files
 const publishedVideoRel = 'projects/20261203-XQ22A/成片/20261203-XQ22A-01.mp4';
@@ -201,15 +209,19 @@ db.prepare(`UPDATE final_edit_jobs SET outputJson=? WHERE id='job-render-1'`).ru
 
 db.prepare(`
   INSERT INTO final_edit_jobs (id, projectId, groupId, variantId, kind, status, phase, progress, requestKey, inputSnapshotJson, outputJson, createdAt, finishedAt)
-  VALUES ('job-pkg-1', 'proj-1', 'group-1', 'var-1', 'packaging', 'succeeded', 'succeeded', 1, 'req-p1', '{}', ?, ?, ?)
-`).run(JSON.stringify({
+  VALUES ('job-pkg-1', 'proj-1', 'group-1', 'var-1', 'packaging', 'failed', 'failed', 0, 'req-p1', '{}', NULL, ?, ?)
+`).run(now, now);
+await assertWaitingForPackaging('包装失败且尚未选择发布原片');
+db.prepare("UPDATE final_edit_jobs SET status='queued', phase='queued', attempt=attempt+1, finishedAt=NULL WHERE id='job-pkg-1'").run();
+await assertWaitingForPackaging('同一包装任务正在重试');
+db.prepare("UPDATE final_edit_jobs SET status='succeeded', phase='succeeded', progress=1, outputJson=?, finishedAt=? WHERE id='job-pkg-1'").run(JSON.stringify({
   videoRelativePath: 'final-edits/group-1/job-pkg-1/final-packaged.mp4',
   publishedVideoRelativePath: publishedVideoRel,
   publishedCoverRelativePath: publishedCoverRel,
   sourceRenderJobId: 'job-render-1',
-}), now, now);
+}), now);
 
-const zipRes = await downloadRoute.GET(makeRequest('group-1'), { params: Promise.resolve({ id: 'group-1' }) });
+const zipRes = await downloadGroup();
 assert.equal(zipRes.status, 200);
 assert.equal(zipRes.headers.get('content-type'), 'application/zip');
 assert.match(zipRes.headers.get('content-disposition') || '', /^attachment; filename\*=UTF-8''/);
@@ -220,6 +232,63 @@ const mp4Name = names.find((name) => name.endsWith('.mp4'))!;
 const jpgName = names.find((name) => name.endsWith('.jpg'))!;
 assert.equal(await zip.file(mp4Name)!.async('string'), 'packaged-final-video-bytes');
 assert.equal(await zip.file(jpgName)!.async('string'), 'packaged-final-cover-bytes');
+
+// 旧记录缺少联动任务 ID，包装输出保存的源渲染 ID 仍可定位正式视频。
+db.prepare("UPDATE final_edit_jobs SET outputJson=json_remove(outputJson, '$.packagingJobId') WHERE id='job-render-1'").run();
+const oldLinked = await downloadGroup();
+assert.equal(oldLinked.status, 200);
+const oldZip = await JSZip.loadAsync(Buffer.from(await oldLinked.arrayBuffer()));
+assert.equal(await oldZip.file(mp4Name)!.async('string'), 'packaged-final-video-bytes');
+
+// 同一变体重新渲染：第一版仍然可读，第二版已渲染但尚未发布。
+const later = new Date(Date.parse(now) + 1000).toISOString();
+const deferred = {
+  videoRelativePath: 'final-edits/group-1/job-render-2/final.mp4',
+  coverRelativePath: 'final-edits/group-1/job-render-2/cover.jpg',
+  packagingDeferred: true,
+  packagingJobId: 'job-pkg-2',
+};
+db.prepare(`
+  INSERT INTO final_edit_jobs (id, projectId, groupId, variantId, kind, status, phase, progress, requestKey, inputSnapshotJson, outputJson, createdAt, finishedAt)
+  VALUES ('job-render-2', 'proj-1', 'group-1', 'var-1', 'render', 'succeeded', 'succeeded', 1, 'req-r2', '{}', ?, ?, ?)
+`).run(JSON.stringify(deferred), later, later);
+await assertWaitingForPackaging('重新渲染后不得交付前一版包装视频');
+
+// 同组另一变体已发布时仍要等待当前变体，顺序不能影响结果。
+db.prepare(`
+  INSERT INTO final_edit_variants (id, groupId, indexNum, outputPreset, timelineJson, bgmJson, coverJson, revision, createdAt, updatedAt)
+  VALUES ('var-2', 'group-1', 2, '3x4', '{}', '{}', '{}', 1, ?, ?)
+`).run(now, now);
+db.prepare("UPDATE final_edit_jobs SET variantId='var-2' WHERE id='job-render-2'").run();
+await assertWaitingForPackaging('不得漏掉等待包装的第二条成片');
+
+// 包装失败并选择发布原片：render 保留 deferred 标记，正式路径才是发布凭据。
+const originalVideo = 'projects/20261203-XQ22A/成片/02.mp4';
+const originalCover = 'projects/20261203-XQ22A/成片/02.jpg';
+for (const [kind, relativePath, mimeType, bytes] of [
+  ['final_video', originalVideo, 'video/mp4', 'published-original'],
+  ['final_cover', originalCover, 'image/jpeg', 'published-original-cover'],
+]) {
+  writeStorageFile(relativePath, bytes);
+  runWithAccessContext(access, () => registerSingleArtifact(db, {
+    id: `original-2-${kind}`, projectId: 'proj-1', kind, relativePath, mimeType,
+    displayName: path.basename(relativePath), sourceJobId: 'job-render-2', createdAt: later,
+  }));
+}
+const updateRender = db.prepare("UPDATE final_edit_jobs SET outputJson=? WHERE id='job-render-2'");
+async function assertBothVariants() {
+  const response = await downloadGroup();
+  assert.equal(response.status, 200);
+  const archive = await JSZip.loadAsync(Buffer.from(await response.arrayBuffer()));
+  const contents = await Promise.all(Object.values(archive.files).filter(file => !file.dir).map(file => file.async('string')));
+  assert.deepEqual(contents.sort(), ['packaged-final-cover-bytes', 'packaged-final-video-bytes', 'published-original', 'published-original-cover']);
+}
+updateRender.run(JSON.stringify({ ...deferred, publishedVideoRelativePath: originalVideo, publishedCoverRelativePath: originalCover }));
+await assertBothVariants();
+
+// 旧渲染记录只有 videoRelativePath / coverRelativePath，仍和已包装变体一起导出。
+updateRender.run(JSON.stringify({ videoRelativePath: originalVideo, coverRelativePath: originalCover }));
+await assertBothVariants();
 
 closeDb();
 fs.rmSync(root, { recursive: true, force: true });

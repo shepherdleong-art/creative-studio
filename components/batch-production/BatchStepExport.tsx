@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace';
 import type { OutputPresetId } from '@/lib/final-edit/types';
 import { FilmPreviewDialog, type FilmPreviewItem } from '@/components/media/FilmPreviewDialog';
@@ -113,11 +113,6 @@ export default function BatchStepExport(props: BatchStepExportProps) {
   const [downloadFeedback, setDownloadFeedback] = useState<{ kind: 'ok' | 'error'; message: string } | null>(null);
   const [manifest, setManifest] = useState<DownloadManifestResponse | null>(null);
   const [manifestError, setManifestError] = useState<string | null>(null);
-  const hasDesktopDownloads = useSyncExternalStore(
-    () => () => {},
-    () => Boolean((window as Window & { desktopBridge?: DesktopBridge }).desktopBridge?.createDownloads),
-    () => false,
-  );
   const [activeDownload, setActiveDownload] = useState<{
     transferIds: string[];
     total: number;
@@ -126,31 +121,31 @@ export default function BatchStepExport(props: BatchStepExportProps) {
     transfers: ClientTransferStatus[];
   } | null>(null);
 
+  const transferIds = activeDownload?.transferIds;
   useEffect(() => {
-    if (!activeDownload) return;
+    if (!transferIds || props.active === false) return;
     const bridge = (window as Window & { desktopBridge?: DesktopBridge }).desktopBridge;
     if (!bridge?.getClientStatus) return;
-    const activeIds = new Set(activeDownload.transferIds);
-    const hasPending = activeDownload.transfers.length === 0
-      || activeDownload.transfers.some((item) => item.state === 'queued' || item.state === 'running');
-    if (!hasPending) return;
+    const activeIds = new Set(transferIds);
     let cancelled = false;
+    let timer: number;
     const sync = async () => {
       try {
         const status = await bridge.getClientStatus();
         if (cancelled) return;
         const matched = status.transfers.filter((item) => item.kind === 'download' && activeIds.has(item.id));
-        if (matched.length === 0) return;
-        setActiveDownload((current) => (current ? { ...current, transfers: matched } : current));
+        setActiveDownload((current) => (current?.transferIds === transferIds ? { ...current, transfers: matched } : current));
+        if (matched.length === activeIds.size && matched.every((item) =>
+          item.state === 'ready' || item.state === 'failed' || item.state === 'cancelled')) return;
       } catch { /* 状态查询失败时不清空已显示的下载上下文 */ }
+      if (!cancelled) timer = window.setTimeout(sync, 600);
     };
     void sync();
-    const timer = window.setInterval(() => { void sync(); }, 600);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [activeDownload]);
+  }, [transferIds, props.active]);
 
   // 服务端硬门禁:productCode 参与导出文件名,为空则整批导出被拒。
   const productCodeMissing = !productCode.trim();
@@ -317,8 +312,16 @@ export default function BatchStepExport(props: BatchStepExportProps) {
     setDownloadBusy(scope);
     setDownloadFeedback(null);
     try {
+      // 个人版也注入同名桥；旧轻客户端只支持带设备回执的交付下载。
+      const status = await bridge.getClientStatus?.().catch(() => null);
+      if (status?.mode !== 'remote') {
+        setActiveDownload(null);
+        downloadZip(scope);
+        return;
+      }
+      const chooseFolder = status.supportsDownloadFolder === true;
       const response = await fetch(
-        `/api/batch-production/batches/${encodeURIComponent(selectedBatchId)}/downloads?projectId=${encodeURIComponent(projectId)}&scope=${scope}&delivery=1&manual=1`,
+        `/api/batch-production/batches/${encodeURIComponent(selectedBatchId)}/downloads?projectId=${encodeURIComponent(projectId)}&scope=${scope}&delivery=1${chooseFolder ? '&manual=1' : ''}`,
         { cache: 'no-store' },
       );
       const body = await response.json() as DownloadManifestResponse & { message?: string };
@@ -329,7 +332,7 @@ export default function BatchStepExport(props: BatchStepExportProps) {
         setDownloadOpen(false);
         return;
       }
-      const created = await bridge.createDownloads(manifests, { chooseFolder: true }) as
+      const created = await bridge.createDownloads(manifests, chooseFolder ? { chooseFolder: true } : undefined) as
         | { transferIds?: string[]; canceled?: boolean; targetFolderName?: string }
         | string[];
       if (!Array.isArray(created) && created?.canceled) {
@@ -342,7 +345,7 @@ export default function BatchStepExport(props: BatchStepExportProps) {
         : `「${body.exportDirName}」`;
       setActiveDownload(transferIds.length > 0 ? {
         transferIds,
-        total: manifests.length,
+        total: new Set(transferIds).size,
         exportDirName: body.exportDirName,
         targetFolderName,
         transfers: [],
@@ -375,14 +378,12 @@ export default function BatchStepExport(props: BatchStepExportProps) {
   const retryFailedDownloads = async (failedIds: string[]) => {
     const bridge = (window as Window & { desktopBridge?: DesktopBridge }).desktopBridge;
     if (!bridge?.resumeTransfer || failedIds.length === 0) return;
-    try {
-      for (const id of failedIds) {
-        await bridge.resumeTransfer(id);
-      }
-      setActiveDownload((current) => (current ? { ...current, transfers: [] } : current));
-    } catch (error) {
-      setDownloadFeedback({ kind: 'error', message: error instanceof Error ? error.message : '重试下载失败' });
-    }
+    setDownloadFeedback(null);
+    const results = await Promise.allSettled(failedIds.map((id) => bridge.resumeTransfer(id)));
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) setDownloadFeedback({ kind: 'error', message: failed.reason instanceof Error ? failed.reason.message : '重试下载失败' });
+    setActiveDownload((current) => current?.transferIds === transferIds && current
+      ? { ...current, transferIds: [...current.transferIds] } : current);
   };
 
   const hasDownloadable = (manifest?.items.length ?? 0) > 0;
@@ -463,9 +464,7 @@ export default function BatchStepExport(props: BatchStepExportProps) {
               </div>
             ) : (
               <p className="mt-2 text-xs text-ink-tertiary">
-                {hasDesktopDownloads
-                  ? '成片已保存在统一生产服务。点下方「一键下载全部」可直接选本机保存文件夹批量下载，或点每条成片的「下载当前正式版视频 / 封面」单独保存。'
-                  : '浏览器里打不开本地文件夹（「打开文件夹」仅桌面安装版可用）。用下方每条成片的「下载视频 / 下载封面」取文件，保存位置和文件名可自选。'}
+                点「一键下载全部」保存整批文件，也可在下方单独下载每条成片的视频或封面。
               </p>
             )}
           </div>
@@ -477,7 +476,7 @@ export default function BatchStepExport(props: BatchStepExportProps) {
             <div>
               <p className="text-sm font-medium text-ink">一键下载全部</p>
               <p className="mt-1 text-xs text-ink-secondary">
-                成片和封面、只要成片、只要封面三选一。桌面客户端可直接选择本机保存文件夹批量下载（不用解压）；只用浏览器时服务端打包成 ZIP。
+                可下载成片和封面，或只取其中一种。新版团队轻客户端可选择保存文件夹，浏览器和个人桌面版下载 ZIP。
               </p>
             </div>
             <button
@@ -491,7 +490,9 @@ export default function BatchStepExport(props: BatchStepExportProps) {
           {activeDownload && (() => {
             const readyItems = activeDownload.transfers.filter((item) => item.state === 'ready');
             const failedItems = activeDownload.transfers.filter((item) => item.state === 'failed');
-            const inFlight = activeDownload.transfers.length === 0
+            const pausedCount = activeDownload.transfers.filter((item) => item.state === 'paused').length;
+            const cancelledCount = activeDownload.transfers.filter((item) => item.state === 'cancelled').length;
+            const inFlight = activeDownload.transfers.length < activeDownload.total
               || activeDownload.transfers.some((item) => item.state === 'queued' || item.state === 'running');
             const total = activeDownload.total;
             const destination = activeDownload.targetFolderName
@@ -504,8 +505,8 @@ export default function BatchStepExport(props: BatchStepExportProps) {
                   <span className={failedItems.length > 0 && !inFlight ? 'text-fail' : readyItems.length >= total && !inFlight ? 'text-ok' : 'text-ink-secondary'}>
                     {inFlight
                       ? `正在下载到 ${destination}：已完成 ${readyItems.length} / ${total} 个文件…`
-                      : failedItems.length > 0
-                        ? `已下载 ${readyItems.length} / ${total} 个文件到 ${destination}，${failedItems.length} 个失败。`
+                      : readyItems.length < total
+                        ? `已下载 ${readyItems.length} / ${total} 个文件到 ${destination}${pausedCount ? `，${pausedCount} 个暂停` : ''}${cancelledCount ? `，${cancelledCount} 个已取消` : ''}${failedItems.length ? `，${failedItems.length} 个失败` : ''}。`
                         : `已全部下载到 ${destination}（共 ${readyItems.length} 个文件）。`}
                   </span>
                   <div className="flex flex-wrap gap-2">

@@ -27,13 +27,14 @@ const fileBytes = new Map([
 let downloadCalls = 0;
 let receiptCalls = 0;
 let failNext = false;
+let serveFile;
 const revealed = [];
 
 const session = {
   cookies: { async get() { return [{ name: '__Host-team_session', value: 'test-session' }]; } },
   async clearCache() {},
   async clearStorageData() {},
-  async fetch(url) {
+  async fetch(url, options) {
     const pathname = new URL(url).pathname;
     if (pathname === '/api/team/auth/session') {
       return Response.json({ authenticated: true, user: { id: 'user-1' } });
@@ -52,6 +53,7 @@ const session = {
       const id = decodeURIComponent(pathname.split('/').at(-1));
       const bytes = fileBytes.get(id);
       if (!bytes) return new Response('not found', { status: 404 });
+      if (serveFile) return serveFile(bytes, options.headers);
       return new Response(bytes, { status: 200 });
     }
     throw new Error(`unexpected request: ${pathname}`);
@@ -158,6 +160,85 @@ try {
 
   // 7. Relative targetRoot is rejected
   await assert.rejects(() => controller.createDownloads(manifests, { targetRoot: 'relative/path' }), /保存目录无效/);
+
+  const stateOf = (id) => controller.listTransfers().find((item) => item.id === id).state;
+  const sharedFolder = path.join(root, 'Shared');
+  fs.mkdirSync(sharedFolder);
+  const sameName = manifests.map((item) => ({ ...item, relativeDirectory: '', displayName: 'film.mp4' }));
+  const unrelatedPart = path.join(sharedFolder, 'film.mp4.part');
+  const userBytes = Buffer.alloc(120, 42);
+  fs.writeFileSync(unrelatedPart, userBytes);
+  const concurrentIds = await controller.createDownloads(sameName, { targetRoot: sharedFolder });
+  await controller.waitForIdle();
+  assert.deepEqual(concurrentIds.map(stateOf), ['ready', 'ready']);
+  const contents = ['film.mp4', 'film (1).mp4'].map((name) => fs.readFileSync(path.join(sharedFolder, name), 'utf8'));
+  assert.deepEqual(contents.sort(), [videoA.toString(), coverA.toString()].sort());
+  assert.deepEqual(fs.readFileSync(unrelatedPart), userBytes);
+
+  // 用户在选定目录修改了上次保存的文件；重下需保留改稿并取得正确字节。
+  fs.writeFileSync(savedCover, Buffer.alloc(coverA.length, 99));
+  await controller.createDownloads([manifests[1]], { targetRoot: userFolder });
+  await controller.waitForIdle();
+  assert.deepEqual(fs.readFileSync(savedCover), Buffer.alloc(coverA.length, 99));
+  assert.deepEqual(fs.readFileSync(savedCover.replace('.jpg', ' (1).jpg')), coverA);
+
+  const retryFolder = path.join(root, 'Retries');
+  fs.mkdirSync(retryFolder);
+  serveFile = (bytes) => new Response(Buffer.alloc(bytes.length, 0));
+  const [retryId] = await controller.createDownloads([sameName[0]], { targetRoot: retryFolder });
+  await controller.waitForIdle();
+  assert.equal(stateOf(retryId), 'failed');
+  const rangeRequests = [];
+  serveFile = (bytes, headers) => {
+    rangeRequests.push(headers.range);
+    return headers.range ? new Response(null, { status: 416 }) : new Response(bytes.subarray(0, 5));
+  };
+  controller.resumeTransfer(retryId);
+  await controller.waitForIdle();
+  assert.equal(stateOf(retryId), 'failed');
+  assert.deepEqual(rangeRequests, [undefined], '校验失败后应重新获取全文件');
+  serveFile = (bytes, headers) => {
+    rangeRequests.push(headers.range);
+    return new Response(bytes.subarray(5), { status: 206 });
+  };
+  controller.resumeTransfer(retryId);
+  await controller.waitForIdle();
+  assert.equal(stateOf(retryId), 'ready');
+  assert.deepEqual(rangeRequests, [undefined, 'bytes=5-']);
+  assert.deepEqual(fs.readFileSync(path.join(retryFolder, 'film.mp4')), videoA);
+
+  // 同一文件可以按清单保存到另一个子目录；重启后也不能穿过已有目录链接。
+  const outside = path.join(root, 'Other');
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(sharedFolder, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const [linkedId] = await controller.createDownloads([{ ...sameName[0], relativeDirectory: 'linked' }], { targetRoot: sharedFolder });
+  await controller.waitForIdle();
+  assert.equal(stateOf(linkedId), 'failed');
+  assert.deepEqual(fs.readdirSync(outside), []);
+
+  // 旧记录中指向用户目录的 .part 不具备所有权，取消、重新领取都不能修改它。
+  const ledgerPath = path.join(accountDir, 'transfers.json');
+  const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  const interrupted = ledger.transfers.find((item) => item.id === retryId);
+  interrupted.state = 'running';
+  interrupted.partPath = unrelatedPart;
+  const legacyFailed = ledger.transfers.find((item) => item.id === linkedId);
+  legacyFailed.partPath = unrelatedPart;
+  fs.writeFileSync(ledgerPath, JSON.stringify(ledger));
+  const staging = path.join(accountDir, 'download-staging', retryId + '.part');
+  fs.renameSync(path.join(retryFolder, 'film.mp4'), staging);
+  const callsBeforeRestart = downloadCalls;
+  const restarted = new RemoteTransferController({
+    origin: 'https://studio.example.test', deploymentId: 'dep-folder', stateRoot, session,
+    platform: 'windows', reveal() {},
+  });
+  await restarted.synchronizeIdentity();
+  await restarted.waitForIdle();
+  assert.equal(restarted.listTransfers().find((item) => item.id === retryId).state, 'ready');
+  assert.equal(callsBeforeRestart, downloadCalls, '完整暂存文件只需校验和发布');
+  assert.deepEqual(fs.readFileSync(path.join(retryFolder, 'film.mp4')), videoA);
+  await restarted.cancelTransfer(linkedId);
+  assert.deepEqual(fs.readFileSync(unrelatedPart), userBytes);
 
   console.log('team-client-folder-downloads.test.mjs passed');
 } finally {

@@ -63,6 +63,7 @@ export interface ClientStatus {
   reason?: string;
   updateAvailable: boolean;
   updaterVersion?: number;
+  supportsDownloadFolder?: boolean;
   transfers: ClientTransferStatus[];
 }
 

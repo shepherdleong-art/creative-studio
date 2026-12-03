@@ -23,7 +23,6 @@ interface RenderJobOutput {
 interface PackagingJobOutput {
   publishedVideoRelativePath?: string;
   publishedCoverRelativePath?: string;
-  sourceRenderJobId?: string;
 }
 
 function jsonError(payload: Record<string, unknown>, status: number): NextResponse {
@@ -44,70 +43,43 @@ async function __teamRouteGET(_request: Request, { params }: { params: Promise<{
     if (!group) return jsonError({ error: 'group_not_found', message: '成片组不存在' }, 404);
     const variants = db.prepare(`SELECT id, indexNum FROM final_edit_variants WHERE groupId=? ORDER BY indexNum`).all(id) as Array<{ id: string; indexNum: number }>;
     const entries: ZipImageEntry[] = [];
-    let hasPendingPackaging = false;
     // 成片组 ZIP 使用该组产物实际所在导出身份的基础名：切换到新身份后，
     // 旧成片组仍在旧身份目录里，不得用当前身份改名重命名（历史产物可读性）。
     let baseName = '';
     const identities = listExportIdentities(db, group.projectId);
     const storageRoot = path.join(dataRoot(), 'storage');
     for (const variant of variants) {
-      const renderRows = db.prepare(`
+      const renderRow = db.prepare(`
         SELECT id, outputJson FROM final_edit_jobs
-        WHERE variantId=? AND kind='render' AND status='succeeded' AND outputJson IS NOT NULL
-        ORDER BY finishedAt DESC, rowid DESC
-      `).all(variant.id) as Array<{ id: string; outputJson: string }>;
-      if (!renderRows.length) continue;
-
-      const packagingRows = db.prepare(`
+        WHERE variantId=? AND kind='render' AND status='succeeded' AND json_valid(outputJson)
+        ORDER BY finishedAt DESC, rowid DESC LIMIT 1
+      `).get(variant.id) as { id: string; outputJson: string } | undefined;
+      if (!renderRow) continue;
+      const output = JSON.parse(renderRow.outputJson) as RenderJobOutput;
+      // 联动包装按任务 ID 取件；旧记录没有该字段时，按包装结果的源渲染匹配。
+      const packagingRow = db.prepare(`
         SELECT id, outputJson FROM final_edit_jobs
-        WHERE variantId=? AND kind='packaging' AND status='succeeded' AND outputJson IS NOT NULL
-        ORDER BY finishedAt DESC, rowid DESC
-      `).all(variant.id) as Array<{ id: string; outputJson: string }>;
-      const parsedPackaging = packagingRows.flatMap((row) => {
-        try { return [{ id: row.id, output: JSON.parse(row.outputJson) as PackagingJobOutput }]; }
-        catch { return []; }
-      });
-
-      let resolvedVideoRelativePath: string | undefined;
-      let resolvedCoverRelativePath: string | undefined;
-      for (const renderRow of renderRows) {
-        let output: RenderJobOutput;
-        try { output = JSON.parse(renderRow.outputJson) as RenderJobOutput; }
-        catch { continue; }
-        const matchedPackaging = parsedPackaging.find((pkg) => (
-          (output.packagingJobId && pkg.id === output.packagingJobId)
-          || pkg.output.sourceRenderJobId === renderRow.id
-        ));
-        if (matchedPackaging?.output.publishedVideoRelativePath) {
-          ensurePackagedArtifactRegistered(db, {
-            projectId: group.projectId,
-            sourceJobId: matchedPackaging.id,
-            relativePath: matchedPackaging.output.publishedVideoRelativePath,
-          });
-          resolvedVideoRelativePath = matchedPackaging.output.publishedVideoRelativePath;
-          resolvedCoverRelativePath = matchedPackaging.output.publishedCoverRelativePath
-            || output.publishedCoverRelativePath
-            || output.coverRelativePath;
-          break;
-        }
-        if (output.publishedVideoRelativePath) {
-          resolvedVideoRelativePath = output.publishedVideoRelativePath;
-          resolvedCoverRelativePath = output.publishedCoverRelativePath || output.coverRelativePath;
-          break;
-        }
-        if (output.packagingDeferred) {
-          hasPendingPackaging = true;
-          continue;
-        }
-        if (output.videoRelativePath) {
-          resolvedVideoRelativePath = output.videoRelativePath;
-          resolvedCoverRelativePath = output.publishedCoverRelativePath || output.coverRelativePath;
-          break;
-        }
+        WHERE variantId=@variantId AND kind='packaging' AND status='succeeded' AND json_valid(outputJson)
+          AND (id=@packagingId OR (@packagingId IS NULL AND json_extract(outputJson, '$.sourceRenderJobId')=@renderId))
+        ORDER BY finishedAt DESC, rowid DESC LIMIT 1
+      `).get({ variantId: variant.id, packagingId: output.packagingJobId || null, renderId: renderRow.id }) as
+        { id: string; outputJson: string } | undefined;
+      const packaged = packagingRow ? JSON.parse(packagingRow.outputJson) as PackagingJobOutput : undefined;
+      const publishedVideo = packaged?.publishedVideoRelativePath || output.publishedVideoRelativePath;
+      if (output.packagingDeferred && !publishedVideo) {
+        return jsonError({
+          error: 'no_rendered_variants',
+          message: '当前成片仍在等待包装发布，请等包装完成或选择发布原片后再打包下载',
+        }, 404);
       }
-      if (!resolvedVideoRelativePath) continue;
-
-      const videoRelativePath = resolvedVideoRelativePath;
+      const videoRelativePath = publishedVideo || output.videoRelativePath;
+      if (!videoRelativePath) continue;
+      if (packagingRow && packaged?.publishedVideoRelativePath) {
+        ensurePackagedArtifactRegistered(db, {
+          projectId: group.projectId, sourceJobId: packagingRow.id, relativePath: packaged.publishedVideoRelativePath,
+        });
+      }
+      const resolvedCoverRelativePath = packaged?.publishedCoverRelativePath || output.publishedCoverRelativePath || output.coverRelativePath;
       if (!baseName) {
         // 按「先身份目录、后当前身份、再文件名回退」的顺序决定基础名，避免历史组漂移。
         const matched = identities
@@ -126,9 +98,7 @@ async function __teamRouteGET(_request: Request, { params }: { params: Promise<{
     if (!entries.length) {
       return jsonError({
         error: 'no_rendered_variants',
-        message: hasPendingPackaging
-          ? '当前成片仍在等待包装发布，请等包装完成或选择发布原片后再打包下载'
-          : '当前成片组没有成功导出的产物',
+        message: '当前成片组没有成功导出的产物',
       }, 404);
     }
     return new NextResponse(buildGenericZipStream(entries), {

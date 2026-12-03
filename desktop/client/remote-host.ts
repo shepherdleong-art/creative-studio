@@ -85,7 +85,6 @@ export class RemoteClientController {
   private identityTimer: ReturnType<typeof setInterval> | null = null;
   private readonly diagnostics: ClientDiagnosticReporter;
   private updateStarting = false;
-  private choosingDownloadDirectory = false;
   private readonly installUpdateHandler?: RemoteHostOptions['installUpdate'];
 
   constructor(private readonly options: RemoteHostOptions, private readonly session: Session) {
@@ -123,7 +122,6 @@ export class RemoteClientController {
     });
     this.identityTimer = setInterval(() => {
       void this.syncUpdateGate().catch(() => undefined);
-      if (this.choosingDownloadDirectory) return;
       void this.transfers?.synchronizeIdentity()
         .then(() => this.transfers?.syncDeliveries())
         .catch(() => undefined);
@@ -187,6 +185,7 @@ export class RemoteClientController {
       reason: this.capabilities!.reason,
       updateAvailable: Boolean(this.capabilities!.update?.manifestUrl),
       updaterVersion: 2,
+      supportsDownloadFolder: true,
       transfers: this.transfers?.listTransfers() ?? [],
     };
   }
@@ -220,21 +219,18 @@ export class RemoteClientController {
     const transfers = this.requireTransfers();
     let targetRoot: string | undefined;
     if (options?.chooseFolder) {
+      const user = await transfers.currentUser();
+      if (!user) throw new Error('请先登录后再下载');
       const defaultPath = transfers.getLastDownloadDirectory() || app.getPath('downloads');
-      this.choosingDownloadDirectory = true;
-      try {
-        const selection = await dialog.showOpenDialog(window, {
-          title: '选择成片保存文件夹',
-          defaultPath,
-          properties: ['openDirectory', 'createDirectory'],
-        });
-        if (selection.canceled || selection.filePaths.length === 0) {
-          return { transferIds: [], canceled: true };
-        }
-        targetRoot = selection.filePaths[0];
-      } finally {
-        this.choosingDownloadDirectory = false;
-      }
+      const selection = await dialog.showOpenDialog(window, {
+        title: '选择成片保存文件夹',
+        defaultPath,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (selection.canceled || selection.filePaths.length === 0) return { transferIds: [], canceled: true };
+      if (user !== await transfers.currentUser()) throw new Error('登录账号已切换，请重新下载');
+      this.requireTransfers();
+      targetRoot = selection.filePaths[0];
     }
     const transferIds = await transfers.createDownloads(
       manifests,
@@ -242,7 +238,7 @@ export class RemoteClientController {
     );
     return {
       transferIds,
-      ...(targetRoot ? { targetFolderName: path.basename(targetRoot) || targetRoot } : {}),
+      ...(targetRoot ? { targetFolderName: path.basename(targetRoot) || '所选目录' } : {}),
     };
   }
 

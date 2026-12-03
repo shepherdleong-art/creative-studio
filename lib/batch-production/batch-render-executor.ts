@@ -167,7 +167,7 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
         discard: () => discardBatchRenderResult(result),
         ...(options.autoPublish !== false && result.productionReady && task.batchId ? {
           afterSucceeded: async () => {
-            await publishSelectedBatchOutputs(
+            const published = await publishSelectedBatchOutputs(
               db,
               task.projectId,
               task.batchId,
@@ -175,8 +175,11 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
               {
                 storageRoot: options.storageRoot,
                 requireRenderContract: true,
+                renderAttemptId: claim.attempt.id,
               },
             );
+            const item = published.items[0];
+            if (item.status === 'skipped') throw new Error(item.reason);
           },
         } : {}),
       };

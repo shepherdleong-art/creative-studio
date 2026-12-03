@@ -37,7 +37,8 @@ const { computeFingerprintFromFile } = await import('../lib/batch-production/fin
 const { scheduleRenderAfterCoverChange } = await import('../lib/batch-production/phase-e.ts');
 const { editBatchOutput } = await import('../lib/batch-production/output-editing.ts');
 const { setBatchPlanReviews, readBatchPlanReview } = await import('../lib/batch-production/review.ts');
-const { startTaskAttempt, finishTaskAttempt } = await import('../lib/batch-production/tasks.ts');
+const { createBatchTask, startTaskAttempt, finishTaskAttempt } = await import('../lib/batch-production/tasks.ts');
+const { orchestrateBatchExport } = await import('../lib/batch-production/export-orchestrator.ts');
 const { retryTask } = await import('../lib/batch-production/scheduler.ts');
 const { runPendingOnce } = await import('../lib/batch-production/runner.ts');
 const { createBatchRenderExecutor } = await import('../lib/batch-production/batch-render-executor.ts');
@@ -217,6 +218,29 @@ try {
   assert.equal((db.prepare('SELECT currentVersionId FROM batch_output_plans WHERE id=?').get(planId) as { currentVersionId: string }).currentVersionId, outputVersionId);
   assert.equal((db.prepare("SELECT COUNT(*) AS n FROM batch_tasks WHERE targetKind='output_version'").get() as { n: number }).n, 0,
     'Editing must not enqueue full movie renders');
+
+  // 从员工导出入口排队，离开页面后只运行 worker。已失败的原任务重试
+  // 时仍用原 taskId；同一版本较晚创建的过期任务不能挡住本次自动发布。
+  db.prepare("UPDATE projects SET productCode='TEST' WHERE id=?").run(projectId);
+  db.prepare("UPDATE batch_output_versions SET arrangementJson=json_set(arrangementJson, '$.packaging.enabled', json('false')) WHERE id=?").run(outputVersionId);
+  runWithAccessContext(access, () => setBatchPlanReviews(db, projectId, batchId, { planIds: [planId], decision: 'approved' }));
+  const queued = await runWithAccessContext(access, () => orchestrateBatchExport(db, projectId, batchId, [planId], {
+    storageRoot, wakeScheduler: () => {},
+  }));
+  assert.equal(queued.items[0].status, 'render_queued', queued.items[0].reason);
+  const fullTaskId = queued.items[0].taskId!;
+  finishTaskAttempt(db, fullTaskId, startTaskAttempt(db, fullTaskId), { status: 'failed', errorCode: 'render_failed' });
+  const otherTask = runWithAccessContext(access, () => createBatchTask(db, projectId, {
+    batchId, workType: 'render', targetKind: 'output_version', targetId: outputVersionId,
+    requestKey: `render:${outputVersionId}:rnd_${'0'.repeat(32)}`,
+    now: () => new Date('2099-01-01'),
+  }));
+  finishTaskAttempt(db, otherTask, startTaskAttempt(db, otherTask), { status: 'succeeded', resultJson: {} });
+  runWithAccessContext(access, () => retryTask(db, projectId, fullTaskId));
+  const messages: string[] = [];
+  await runPendingOnce({ db, workerId: 'export-retry', executors: [executor], concurrency: 1, log: entry => messages.push(entry.message) });
+  assert.equal(workspaceCard().exportStatus, 'exported', messages.join('\n'));
+  assert.equal(db.prepare('SELECT COUNT(*) FROM batch_artifacts WHERE outputVersionId=?').pluck().get(outputVersionId), 2);
   console.log('PASS: team allocation, replace/trim, readable cover, approval, legacy retry, reallocation and owner isolation');
 } finally {
   setTaskAccessContextFactory(null);
