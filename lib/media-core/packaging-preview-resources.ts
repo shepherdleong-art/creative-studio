@@ -204,8 +204,12 @@ export function sharedPackagingStickerAssets<T extends { file: string; previewFi
   resources: PackagingPreviewResources,
 ): Record<string, T & { url?: string }> {
   return Object.fromEntries(Object.entries(assets).map(([id, asset]) => {
-    const url = (asset.previewFile ? resources.stickerPreviewUrl(asset.previewFile) : null)
-      ?? resources.sharedAssetUrl(`stickers/${asset.file}`);
+    // The installed thumbnail only represents this edit while the installed
+    // source PNG matches the frozen original. Otherwise use the scoped PNG.
+    const sharedOriginal = resources.sharedAssetUrl(`stickers/${asset.file}`);
+    const url = sharedOriginal && asset.previewFile
+      ? resources.stickerPreviewUrl(asset.previewFile) ?? sharedOriginal
+      : sharedOriginal;
     return [id, url ? { ...asset, url } : asset];
   }));
 }

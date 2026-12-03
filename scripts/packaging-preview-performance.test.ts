@@ -310,6 +310,20 @@ try {
   const previewStickerAsset = await sharedRead(stickerThumbHash, ['stickers', 'thumbs', 'comic', 'highlight.webp']);
   assert.equal(previewStickerAsset.status, 200);
   assert.deepEqual(Buffer.from(await previewStickerAsset.arrayBuffer()), stickerThumbBytes);
+  const liveSticker = path.join(packagingDir, 'stickers/comic/highlight.png');
+  const liveThumbnail = path.join(packagingDir, 'stickers/thumbs/comic/highlight.webp');
+  write(liveSticker, 'replacement sticker');
+  write(liveThumbnail, 'replacement thumbnail');
+  const historicalHtml = packagingPreviewHtml(previewInput);
+  assert.doesNotMatch(historicalHtml, /shared-assets\/[a-f0-9]{64}\/stickers\//);
+  const frozenSticker = await groupResourceRoute.GET(
+    new Request(`${groupUrl}/${bundle.manifest.geometryManifestHash}/stickers/comic/highlight.png`),
+    { params: Promise.resolve({ id: 'group-preview', path: [bundle.manifest.geometryManifestHash, 'stickers', 'comic', 'highlight.png'] }) },
+  );
+  assert.equal(frozenSticker.status, 200);
+  assert.deepEqual(Buffer.from(await frozenSticker.arrayBuffer()), stickerBytes);
+  write(liveSticker, stickerBytes);
+  write(liveThumbnail, stickerThumbBytes);
   assert.match(html, /fonts\/user\/user-point-test\.ttf/);
   assert.doesNotMatch(html, /api\/packaging\/shared-assets\/[a-f0-9]{64}\/fonts\/user\//);
   assert.doesNotMatch(html, /url\("fonts\/BuiltIn\.otf"\)/);
