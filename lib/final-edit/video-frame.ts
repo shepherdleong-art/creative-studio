@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { runFfmpeg } from '../ffmpeg.ts';
 import { resolveStoragePath, toStorageRelativePath } from './storage-path.ts';
@@ -299,7 +299,8 @@ export async function materializePreviewVideoFrame(input: {
         if (!fs.existsSync(absolutePath)) {
           if (!fs.existsSync(temporaryPath)) throw new Error('无法生成视频缩略图');
           const { default: sharp } = await import('sharp');
-          const bytes = await sharp(temporaryPath)
+          // Node can read long Windows paths that libvips cannot open by filename.
+          const bytes = await sharp(await readFile(temporaryPath))
             .rotate()
             .resize(input.maxEdge, input.maxEdge, { fit: 'inside', withoutEnlargement: true })
             .webp({ quality: 82 })

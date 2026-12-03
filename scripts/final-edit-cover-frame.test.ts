@@ -178,6 +178,31 @@ assert.deepEqual(
   '默认/导出封面必须保留完整原分辨率',
 );
 
+if (process.platform === 'win32') {
+  // Keep the source path short enough for ordinary reads while the generated
+  // preview's staging JPEG exceeds the Windows filename limit in libvips.
+  const deepStorageRoot = path.join(root, 'x'.repeat(Math.max(1, 120 - root.length)), 'storage');
+  fs.mkdirSync(deepStorageRoot, { recursive: true });
+  const deepSource = path.join(deepStorageRoot, 'large.mp4');
+  fs.copyFileSync(largeVideo, deepSource);
+  const setLargeVideoPath = db.prepare("UPDATE video_jobs SET localVideoPath=? WHERE id='video-large'");
+  setLargeVideoPath.run(deepSource);
+  try {
+    const cover = await materializeCoverFrame({
+      db, storageRoot: deepStorageRoot, groupId: 'group-a', sourceKey: 'module4:video-large',
+      timeUs: 410_000, preset: '3x4', preview: true,
+    });
+    assert.deepEqual(
+      await sharp(fs.readFileSync(cover.absolutePath)).metadata()
+        .then(({ width, height, format }) => ({ width, height, format })),
+      { width: 960, height: 600, format: 'webp' },
+      'Windows 深目录也必须返回可解码的封面预览',
+    );
+  } finally {
+    setLargeVideoPath.run(largeVideo);
+  }
+}
+
 const sameBucket = await materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'video-a', timeUs: 416_000, preset: '3x4' });
 assert.equal(sameBucket.relativePath, first.relativePath, '内部兼容 sourceKey 和同一 1/24 秒桶必须复用缓存');
 
