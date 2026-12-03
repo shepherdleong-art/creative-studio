@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import { open } from 'node:fs/promises';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { probeVideoMedia } from '../ffmpeg.ts';
-import { inspectFileContent } from '../media-core/file-identity.ts';
+import { authorizeManagedFileRead } from '../media-core/access-context.ts';
+import { readFileHandleSha256 } from '../media-core/file-identity.ts';
 import { videoJobNotRejectedSql } from '../media-core/video-job-rejection.ts';
 import { resolveStoragePath } from './storage-path.ts';
 import {
@@ -111,16 +113,8 @@ export async function resolveVerifiedPreviewVideoSource(input: {
   } catch {
     throw new PreviewVideoSourceError('unsafe_path', '视频素材路径不安全', 400);
   }
+  authorizeManagedFileRead(absolutePath);
   assertSafePreviewVideoPath(input.storageRoot, absolutePath);
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(absolutePath);
-  } catch {
-    throw new PreviewVideoSourceError('asset_missing', '视频文件已丢失，请返回第 4 步重新生成视频', 404);
-  }
-  if (!stat.isFile()) {
-    throw new PreviewVideoSourceError('asset_missing', '视频文件已丢失，请返回第 4 步重新生成视频', 404);
-  }
 
   let fingerprint: string;
   let durationUs: number;
@@ -152,7 +146,16 @@ export async function resolveVerifiedPreviewVideoSource(input: {
     fingerprint = row.fileFingerprint;
     durationUs = analyzedMedia?.durationUs ?? 0;
   } else {
-    fingerprint = inspectFileContent(absolutePath, stat.size, true).sha256!;
+    const handle = await open(absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)).catch(error => {
+      if (error.code === 'ENOENT') throw new PreviewVideoSourceError('asset_missing', '视频文件已丢失，请返回第 4 步重新生成视频', 404);
+      throw error;
+    });
+    try {
+      if (!(await handle.stat()).isFile()) throw new PreviewVideoSourceError('unsafe_path', '视频素材路径不是普通文件', 400);
+      fingerprint = await readFileHandleSha256(handle);
+    } finally {
+      await handle.close();
+    }
     durationUs = 0;
   }
   if (!durationUs) {

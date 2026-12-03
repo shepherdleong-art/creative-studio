@@ -257,8 +257,8 @@ export async function materializePreviewVideoFrame(input: {
   if (!Number.isSafeInteger(input.frameBucket) || input.frameBucket < 0) throw new Error('视频帧编号无效');
   const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
   const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
-  const sourceIdentity = statIdentity(fs.statSync(sourceAbsolutePath));
   const sourceGrant = authorizeManagedFileRead(sourceAbsolutePath);
+  const sourceIdentity = statIdentity(fs.statSync(sourceAbsolutePath));
   const sourceScope = sourceGrant
     ? crypto.createHash('sha256').update(sourceGrant.fileId).digest('hex').slice(0, 12)
     : 'unmanaged';

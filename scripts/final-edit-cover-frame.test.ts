@@ -3,11 +3,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { mock } from 'node:test';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { runFfmpeg } from '../lib/ffmpeg.ts';
 import { materializeCoverFrame, CoverFrameError } from '../lib/final-edit/cover-frame.ts';
 import { initFinalEditSchema } from '../lib/final-edit/schema.ts';
+import { createLocalAccessContext, runWithAccessContext } from '../lib/media-core/access-context.ts';
+import { resolveVerifiedPreviewVideoSource } from '../lib/final-edit/video-preview-source.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-cover-frame-'));
 const storageRoot = path.join(root, 'storage');
@@ -42,6 +45,19 @@ await runFfmpeg([
 ]);
 let moduleFingerprint = crypto.createHash('sha256').update(fs.readFileSync(moduleVideo)).digest('hex');
 db.prepare(`INSERT INTO video_jobs (id, projectId, shotSetId, status, localVideoPath) VALUES ('video-a', 'project-a', 'set-a', 'succeeded', ?)`).run(moduleVideo);
+const sourceInput = { db, storageRoot, projectId: 'project-a', shotSetId: 'set-a', videoJobId: 'video-a' };
+const openSync = fs.openSync;
+const syncOpen = mock.method(fs, 'openSync', (...args: Parameters<typeof openSync>) => {
+  assert.notEqual(args[0], moduleVideo, 'uncached thumbnail hashing must use asynchronous file I/O');
+  return openSync(...args);
+});
+try {
+  const unanalyzed = await resolveVerifiedPreviewVideoSource(sourceInput);
+  assert.equal(unanalyzed.fingerprint, moduleFingerprint);
+  assert.ok(unanalyzed.durationUs > 0);
+} finally {
+  syncOpen.mock.restore();
+}
 db.prepare(`
   INSERT INTO final_edit_asset_analysis (
     videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion,
@@ -82,6 +98,21 @@ db.prepare(`
     status, mediaJson, generatedJson, updatedAt
   ) VALUES ('external-asset-external-a', 'set-a', ?, 'test', 'test', '2', 'succeeded', ?, '{}', ?)
 `).run(externalFingerprint, JSON.stringify({ durationUs: 2_000_000, fps: 24, width: 640, height: 360 }), '2026-07-24T00:00:00.000Z');
+
+const denied = new Error('fixture file grant denied');
+const deniedContext = {
+  ...createLocalAccessContext(), kind: 'team' as const,
+  authorizeFileRead() { throw denied; },
+};
+await assert.rejects(runWithAccessContext(deniedContext, () => resolveVerifiedPreviewVideoSource(sourceInput)),
+  (error: unknown) => error === denied);
+for (const sourceKey of ['module4:video-a', 'external:external-a']) {
+  await assert.rejects(runWithAccessContext(deniedContext, () => materializeCoverFrame({
+    db, storageRoot, groupId: 'group-a', sourceKey, timeUs: 0, preset: '3x4', preview: true,
+  })), (error: unknown) => error === denied);
+}
+assert.equal(db.prepare('SELECT COUNT(*) FROM final_edit_asset_analysis WHERE sourceIdentityJson IS NOT NULL').pluck().get(),
+  0, 'a denied source must never refresh the stored witness');
 
 const first = await materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 410_000, preset: '3x4' });
 assert.ok(fs.existsSync(first.absolutePath));

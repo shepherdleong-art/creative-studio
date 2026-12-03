@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { createLocalAccessContext, runWithAccessContext } from '../lib/media-core/access-context.ts';
+import { readFileHandleSha256 } from '../lib/media-core/file-identity.ts';
 import { initFinalEditSchema } from '../lib/final-edit/schema.ts';
 import { resolveVerifiedPreviewVideoSource } from '../lib/final-edit/video-preview-source.ts';
 
@@ -24,6 +27,31 @@ db.prepare(`
 `).run(path.join(storageRoot, 'videos', 'source.mp4'));
 
 try {
+  const bytes = Buffer.alloc(2 * 1024 * 1024 + 17, 0x53);
+  bytes[bytes.length - 1] = 0x31;
+  const hashFile = path.join(root, 'hash-fixture');
+  fs.writeFileSync(hashFile, bytes);
+  const handle = await fs.promises.open(hashFile, 'r');
+  try {
+    await handle.read(Buffer.alloc(1));
+    assert.equal(await readFileHandleSha256(handle), createHash('sha256').update(bytes).digest('hex'),
+      'hash the whole file, including the partial final chunk, from offset zero');
+  } finally {
+    await handle.close();
+  }
+
+  const accessDenied = new Error('denied by fixture');
+  await assert.rejects(runWithAccessContext({
+    ...createLocalAccessContext(),
+    kind: 'team',
+    authorizeFileRead(file) {
+      assert.equal(file, path.join(storageRoot, 'videos', 'source.mp4'));
+      throw accessDenied;
+    },
+  }, () => resolveVerifiedPreviewVideoSource({
+    db, storageRoot, projectId: 'project-a', shotSetId: 'set-a', videoJobId: 'video-a',
+  })), (error: unknown) => error === accessDenied, 'file grant must precede even the existence check');
+
   await assert.rejects(
     resolveVerifiedPreviewVideoSource({
       db,

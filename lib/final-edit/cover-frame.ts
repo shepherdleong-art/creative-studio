@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
+import { authorizeManagedFileRead } from '../media-core/access-context.ts';
 import { resolveImportedExternalAssetVideoPath } from './material-import.ts';
 import { resolveStoragePath, toStorageRelativePath } from './storage-path.ts';
 import { OUTPUT_PRESETS, type OutputPresetId } from './types.ts';
@@ -80,6 +81,7 @@ function assertSafeRegularFile(storageRoot: string, sourcePath: string): string 
   } catch {
     throw new CoverFrameError('unsafe_path', '封面来源路径不安全', 400);
   }
+  authorizeManagedFileRead(absolutePath);
   if (!fs.existsSync(absolutePath)) throw new CoverFrameError('cover_source_not_found', '封面来源文件不存在', 404);
   const root = path.resolve(storageRoot);
   let cursor = root;

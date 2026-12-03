@@ -86,6 +86,11 @@ export async function readPreviewThumbnailCache(
     const access = new Date();
     if (options.preserveMtime) {
       await writeFile(file + '.access', access.toISOString(), { mode: 0o600 }).catch(() => undefined);
+      // Maintenance can unlink the frame while the access timestamp is being written.
+      if (!fs.existsSync(file)) {
+        await rm(file + '.access', { force: true });
+        return null;
+      }
     } else {
       await utimes(file, access, access).catch(() => undefined);
     }
@@ -390,18 +395,16 @@ export function removePreviewThumbnails(storageRoot: string, fingerprint: string
     fs.rmSync(file + '.access', { force: true });
   }
   const videoFrameDirectory = previewThumbnailCachePath(storageRoot, 'video-frames');
-  let names: string[] = [];
+  let names: string[];
   try {
     names = fs.readdirSync(videoFrameDirectory);
-  } catch {
-    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
   for (const name of names) {
     if (!name.startsWith(`${fingerprint.slice(0, 40)}-`)) continue;
     const file = path.join(videoFrameDirectory, name);
-    const inflight = state.inflight.get(file);
-    if (inflight) inflight.invalidated = true;
     fs.rmSync(file, { force: true });
-    fs.rmSync(file + '.access', { force: true });
   }
 }

@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import Database from 'better-sqlite3';
 import { setTimeout as delay } from 'node:timers/promises';
 import module from 'node:module';
+import { mock } from 'node:test';
 import { toPreviewThumbnailUrl } from '../lib/media-core/preview-thumbnail-url.ts';
 
 module.register('./typescript-extension-loader.mjs', import.meta.url);
@@ -247,11 +248,38 @@ try {
     console.log('PASS: nested generated-file publication returns during warmup; rollback never renders');
     const { softDeleteResource, requestPermanentCleanup, runPermanentCleanup } = await import('../lib/team-service/lifecycle/index.ts');
     const actor = { userId: 'employee', role: 'admin' as const };
+    const video = path.join(outputs, 'fixture.mp4');
+    fs.writeFileSync(video, 'managed video fixture');
+    const videoFile = registerReadyTeamFile(db, {
+      storageRoot, absolutePath: video, mimeType: 'video/mp4', ownerUserId: 'employee', references: [ref],
+    });
+    const framePrefix = videoFile.sha256.slice(0, 40) + '-fixture-v2-0-';
+    const videoFrames = ['480.webp', '960-cover-3x4.webp'].flatMap(name =>
+      ['', '.sha256', '.access'].map(suffix => path.join(frameDir, framePrefix + name + suffix)));
+    const unrelatedFrame = path.join(frameDir, 'd'.repeat(40) + '-fixture-v2-0-480.webp');
+    fs.mkdirSync(frameDir, { recursive: true });
+    for (const file of [...videoFrames, unrelatedFrame]) fs.writeFileSync(file, 'fixture');
     softDeleteResource(db, actor, ref);
     const job = requestPermanentCleanup(db, actor, ref);
+    const readdirSync = fs.readdirSync;
+    const lockedDirectory = mock.method(fs, 'readdirSync', (...args: Parameters<typeof readdirSync>) => {
+      if (args[0] === frameDir && !fs.existsSync(video)) {
+        throw Object.assign(new Error('fixture cache directory busy'), { code: 'EBUSY' });
+      }
+      return readdirSync(...args);
+    });
+    try {
+      assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'failed');
+      assert.equal(fs.existsSync(video), false, 'the source was already unlinked before the cache cleanup failed');
+    } finally {
+      lockedDirectory.mock.restore();
+    }
     assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'completed');
     assert.equal(fs.existsSync(generated), false);
     assert.equal(fs.existsSync(warmed), false, 'physical deletion must unlink associated previews');
+    assert.equal(fs.existsSync(video), false);
+    assert.deepEqual(videoFrames.filter(file => fs.existsSync(file)), [], 'cleanup removes both frame sizes and their sidecars');
+    assert.ok(fs.existsSync(unrelatedFrame), 'cleanup must preserve other fingerprints');
     assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'completed');
 
     const inflightRef = { resourceType: 'project', resourceId: 'inflight' };

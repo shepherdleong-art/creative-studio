@@ -780,7 +780,8 @@ export function runPermanentCleanup(
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
       // Finish cache removal before recording success, so retry also covers an interrupted unlink.
-      if (file.sha256 && file.mimeType?.startsWith('image/') && !fs.existsSync(absolutePath)) {
+      const hasPreviews = file.mimeType?.startsWith('image/') || file.mimeType?.startsWith('video/');
+      if (file.sha256 && hasPreviews && !fs.existsSync(absolutePath)) {
         removePreviewThumbnails(options.storageRoot, file.sha256);
       }
       db.prepare('UPDATE team_cleanup_files SET status = ?, error = NULL, updatedAt = ? WHERE jobId = ? AND fileId = ?')

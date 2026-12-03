@@ -195,6 +195,19 @@ export interface VerifiedFileFingerprint {
   digest: string | null;
 }
 
+/** Hash from offset zero without buffering the whole video or changing the caller's fd position. */
+export async function readFileHandleSha256(handle: FileHandle): Promise<string> {
+  const hash = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(256 * 1024);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+    if (!bytesRead) return hash.digest('hex');
+    hash.update(chunk.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+}
+
 /**
  * Verify a file fingerprint using the same open fd that was authorized.
  * A matching persisted identity only reads the bounded head/tail witness;
@@ -215,8 +228,7 @@ export async function verifyFileHandleFingerprint(input: {
       digest: null,
     };
   }
-  const bytes = await input.handle.readFile();
-  const digest = createHash('sha256').update(bytes).digest('hex');
+  const digest = await readFileHandleSha256(input.handle);
   if (digest !== input.expectedSha256) {
     return { verified: false, identityJson: null, digest };
   }
