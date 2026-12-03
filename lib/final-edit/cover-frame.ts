@@ -164,20 +164,24 @@ function resolveCoverFrameSourceRecord(input: {
 }): CoverFrameSource {
   const parsed = parseSourceKey(input.sourceKey);
   if (parsed.kind === 'module4') {
+    const hasDurationSec = (input.db.prepare(`PRAGMA table_info(video_jobs)`).all() as Array<{ name?: string }>).some((col) => col.name === 'durationSec');
     const row = input.db.prepare(`
-      SELECT vj.localVideoPath, a.fileFingerprint, a.mediaJson
+      SELECT vj.localVideoPath, ${hasDurationSec ? 'vj.durationSec' : 'NULL AS durationSec'}, a.fileFingerprint, a.mediaJson
       FROM final_edit_groups g
       JOIN video_jobs vj
         ON vj.id=? AND vj.projectId=g.projectId AND vj.shotSetId=g.shotSetId AND vj.status='succeeded'
-      JOIN final_edit_asset_analysis a
-        ON a.videoJobId=vj.id AND a.shotSetId=g.shotSetId AND a.status='succeeded'
+      LEFT JOIN final_edit_asset_analysis a
+        ON a.videoJobId=vj.id AND a.shotSetId=g.shotSetId
       WHERE g.id=? AND g.status IN ('ready','partial')
-    `).get(parsed.id, input.groupId) as { localVideoPath: string | null; fileFingerprint: string; mediaJson: string } | undefined;
+    `).get(parsed.id, input.groupId) as { localVideoPath: string | null; durationSec: number | null; fileFingerprint: string | null; mediaJson: string | null } | undefined;
     if (!row?.localVideoPath) throw new CoverFrameError('cover_source_not_found', '封面来源不存在或尚未就绪', 404);
-    const durationUs = parseDurationUs(row.mediaJson);
-    if (!durationUs) throw new CoverFrameError('cover_source_not_found', '封面来源时长无效', 404);
     const absolutePath = assertSafeRegularFile(input.storageRoot, row.localVideoPath);
-    return { canonicalSourceKey: parsed.canonical, absolutePath, fingerprint: row.fileFingerprint, durationUs };
+    const durationUs = row.fileFingerprint
+      ? parseDurationUs(row.mediaJson || '{}')
+      : Math.round(Number(row.durationSec || 0) * 1_000_000);
+    if (!durationUs) throw new CoverFrameError('cover_source_not_found', '封面来源时长无效', 404);
+    const fingerprint = row.fileFingerprint || fileSha256(absolutePath);
+    return { canonicalSourceKey: parsed.canonical, absolutePath, fingerprint, durationUs };
   }
 
   const analysisKey = `external-asset-${parsed.id}`;
@@ -188,8 +192,8 @@ function resolveCoverFrameSourceRecord(input: {
     JOIN final_edit_external_assets e
       ON e.id=? AND e.projectId=g.projectId AND e.shotSetId=g.shotSetId
       AND e.status='ready' AND e.mediaKind='video'
-    JOIN final_edit_asset_analysis a
-      ON a.videoJobId=? AND a.shotSetId=g.shotSetId AND a.status='succeeded'
+    LEFT JOIN final_edit_asset_analysis a
+      ON a.videoJobId=? AND a.shotSetId=g.shotSetId
     WHERE g.id=? AND g.status IN ('ready','partial')
   `).get(parsed.id, analysisKey, input.groupId) as {
     projectId: string;
@@ -197,12 +201,14 @@ function resolveCoverFrameSourceRecord(input: {
     relativePath: string;
     durationUs: number;
     fileFingerprint: string;
-    analysisFingerprint: string;
-    mediaJson: string;
+    analysisFingerprint: string | null;
+    mediaJson: string | null;
   } | undefined;
-  if (!row || row.fileFingerprint !== row.analysisFingerprint) throw new CoverFrameError('cover_source_not_found', '封面来源不存在、未就绪或分析已失效', 404);
-  const analyzedDurationUs = parseDurationUs(row.mediaJson);
-  const durationUs = Math.min(Math.max(0, Number(row.durationUs)), analyzedDurationUs);
+  if (!row || (row.analysisFingerprint && row.fileFingerprint !== row.analysisFingerprint)) throw new CoverFrameError('cover_source_not_found', '封面来源不存在、未就绪或分析已失效', 404);
+  const analyzedDurationUs = row.analysisFingerprint ? parseDurationUs(row.mediaJson || '{}') : 0;
+  const durationUs = row.analysisFingerprint
+    ? Math.min(Math.max(0, Number(row.durationUs)), analyzedDurationUs)
+    : Math.max(0, Number(row.durationUs));
   if (!durationUs) throw new CoverFrameError('cover_source_not_found', '封面来源时长无效', 404);
   let importedPath: string;
   try {

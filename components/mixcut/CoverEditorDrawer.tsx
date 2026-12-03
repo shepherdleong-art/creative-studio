@@ -17,9 +17,13 @@ interface CoverPresetView extends CoverPresetV2 {
   updatedAt?: string;
 }
 
+function isCoverSourceUsable(asset: FinalEditGroupView['assets'][number]): boolean {
+  return asset.durationUs > 0 && Boolean(asset.fingerprint);
+}
+
 function cloneDraft(group: FinalEditGroupView, variant: FinalEditVariantView): CoverEditorDraft {
-  const selectedSource = group.assets.find((asset) => asset.analysisStatus === 'succeeded' && ((asset.assetKey || asset.videoJobId) === variant.cover.sourceKey || asset.videoJobId === variant.cover.sourceKey));
-  const fallbackSource = group.assets.find((asset) => asset.analysisStatus === 'succeeded');
+  const selectedSource = group.assets.find((asset) => isCoverSourceUsable(asset) && ((asset.assetKey || asset.videoJobId) === variant.cover.sourceKey || asset.videoJobId === variant.cover.sourceKey));
+  const fallbackSource = group.assets.find((asset) => isCoverSourceUsable(asset));
   const sourceKey = selectedSource ? variant.cover.sourceKey! : fallbackSource?.assetKey || fallbackSource?.videoJobId || '';
   return {
     sourceKey,
@@ -61,7 +65,7 @@ export function CoverEditorDrawer({ active, group, variant, busy, onClose, onApp
   const busyRef = useRef(busy);
   const onCloseRef = useRef(onClose);
   const output = OUTPUT_PRESETS[variant.outputPreset];
-  const coverAssets = group.assets.filter((asset) => asset.analysisStatus === 'succeeded');
+  const coverAssets = group.assets.filter((asset) => isCoverSourceUsable(asset));
   const source = coverAssets.find((asset) => (asset.assetKey || asset.videoJobId) === draft.sourceKey || asset.videoJobId === draft.sourceKey) || coverAssets[0] || null;
   const frameUrl = source ? `/api/final-edit-groups/${group.id}/cover-frame?sourceKey=${encodeURIComponent(draft.sourceKey)}&timeUs=${draft.frameTimeUs}&preset=${variant.outputPreset}` : '';
   const frameReady = loadedFrame?.url === frameUrl;

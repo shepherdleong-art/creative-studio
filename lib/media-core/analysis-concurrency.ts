@@ -39,14 +39,39 @@ export async function mapAnalysisMaterials<T, R>(
   }
 }
 
+const NON_TRANSIENT_WAIT_REASONS = new Set([
+  'maintenance',
+  'actor_disabled',
+  'actor_paused',
+  'scope_forbidden',
+  'model_forbidden',
+  'pool_missing',
+  'pool_disabled',
+  'pricing_required',
+  'cost_unknown',
+  'monthly_budget',
+]);
+
+const DEFAULT_ADMISSION_WAIT_TIMEOUT_MS = 300_000;
+
 /** 单条准备保留执行位等候名额；重入同一个执行请求，不重试已失败/未知的供应商调用。 */
-export async function waitForAnalysisAdmission<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function waitForAnalysisAdmission<T>(
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+  options?: { maxWaitMs?: number },
+): Promise<T> {
+  const maxWaitMs = options?.maxWaitMs ?? DEFAULT_ADMISSION_WAIT_TIMEOUT_MS;
+  const deadline = Number.isFinite(maxWaitMs) && maxWaitMs >= 0 ? Date.now() + maxWaitMs : Number.POSITIVE_INFINITY;
   for (;;) {
     signal?.throwIfAborted();
     try { return await operation(); }
     catch (error) {
       if (!isExecutionDeferredError(error)) throw error;
-      await setTimeout(1_000, undefined, { signal });
+      const waitReason = (error as { waitReason?: unknown } | null)?.waitReason;
+      if (typeof waitReason === 'string' && NON_TRANSIENT_WAIT_REASONS.has(waitReason)) throw error;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw error;
+      await setTimeout(Math.min(1_000, remaining), undefined, { signal });
     }
   }
 }

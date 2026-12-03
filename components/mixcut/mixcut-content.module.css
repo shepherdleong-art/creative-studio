@@ -109,8 +109,11 @@
 .replaceActions .btn { min-width: 0; padding: 0 7px; font-size: 11px; white-space: nowrap; }
 .replaceList { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 2px; margin-top: 8px; overflow-y: auto; }
 .replaceItem { display: flex; min-width: 0; flex-shrink: 0; flex-direction: column; align-items: stretch; gap: 2px; }
+.replaceItemDragging { opacity: .55; }
 .replaceItemActions { display: flex; justify-content: flex-end; gap: 4px; padding: 0 2px 4px; }
 .replaceItem .rep { min-width: 0; flex: 1; }
+.repDraggable { cursor: grab; }
+.repDraggable:active { cursor: grabbing; }
 .replacePreviewButton { min-width: 42px; flex: 0 0 auto; padding: 0 8px !important; border: .5px solid var(--line); background: var(--bg); color: var(--blue); font-size: 11px !important; }
 .replacePreviewButton:hover:not(:disabled) { background: var(--blue-wash); }
 .rep { display: flex; flex-shrink: 0; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 10px; cursor: pointer; text-align: left; transition: background .15s, box-shadow .15s, transform .15s; }
@@ -362,6 +365,11 @@
 .clipHandleL { left: 0; }
 .clipHandleR { right: 0; }
 .clip[data-reorder-active='true'] { opacity: .72; outline: 2px dashed var(--blue); outline-offset: 1px; }
+.tlTrackVideoDropReady { background: color-mix(in srgb, var(--blue) 4%, transparent); }
+.clipDropTarget { outline: 2px dashed var(--blue); outline-offset: 1px; box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 22%, transparent); }
+.clipDropBadge { position: absolute; z-index: 4; top: 50%; left: 50%; padding: 2px 8px; border-radius: 99px; background: var(--blue); color: #fff; font-size: 10px; font-weight: 600; white-space: nowrap; transform: translate(-50%, -50%); pointer-events: none; box-shadow: var(--sh-sm); }
+.videoGapDropzone { position: absolute; z-index: 2; top: 5px; bottom: 5px; display: grid; place-items: center; overflow: hidden; border: 1.5px dashed color-mix(in srgb, var(--blue) 55%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--blue) 8%, transparent); color: var(--blue); font-size: 10px; font-weight: 600; white-space: nowrap; pointer-events: none; transition: background .12s, border-color .12s; }
+.videoGapDropzoneActive { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 18%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 40%, transparent); }
 .videoFreezeTail { position: absolute; top: 5px; bottom: 5px; display: grid; min-width: 36px; place-items: center; overflow: hidden; border: 1px dashed rgba(0, 113, 227, .4); border-radius: 8px; background: repeating-linear-gradient(135deg, rgba(0, 113, 227, .06) 0 7px, rgba(0, 113, 227, .12) 7px 14px); color: var(--blue); font-size: 10px; white-space: nowrap; pointer-events: none; }
 .subclip { position: absolute; top: 3px; display: flex; height: 22px; align-items: center; overflow: hidden; padding: 0 8px; border: .5px solid var(--line); border-radius: 6px; background: var(--color-card); box-shadow: var(--sh-sm); color: var(--ink); font-size: 11px; white-space: nowrap; cursor: grab; touch-action: none; }
 .subtitleWidthWarning { max-width: min(100%, 15em); height: 34px; padding: 0 8px; border: 1px solid var(--color-fail); border-radius: var(--radius-control); color: var(--color-fail); background: var(--color-fail-tint); font-size: var(--text-label); cursor: pointer; }

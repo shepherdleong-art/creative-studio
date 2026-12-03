@@ -166,7 +166,16 @@ export interface FinalEditWorkspaceDependencies {
   storageRoot: string;
   runJobsInline?: boolean;
   probeVideo(input: { filePath: string; videoJobId: string }): Promise<{ durationUs: number; width: number; height: number; fps: number }>;
-  analyzeVideo(input: { filePath: string; videoJobId: string; shotSetId: string; providerId: string; signal?: AbortSignal }): Promise<VideoAnalysisResult>;
+  analyzeVideo(input: {
+    filePath: string;
+    videoJobId: string;
+    shotSetId: string;
+    providerId: string;
+    signal?: AbortSignal;
+    executionTaskId?: string;
+    inputRevision?: string;
+    businessAttempt?: { id: string; number: number };
+  }): Promise<VideoAnalysisResult>;
   scoreSemanticMatrix?: SemanticScoreAdapter;
   semanticRetrySleep?(delayMs: number): Promise<void>;
   log?(input: { jobId: string; projectId: string; level: 'warn' | 'error'; message: string; attempt: number }): void;
@@ -326,7 +335,7 @@ export interface FinalEditWorkspace {
   start(input: StartFinalEditInput): Promise<JobRef>;
   ensureMixcutDraft(input: EnsureMixcutDraftInput): FinalEditGroupView;
   load(groupId: string): FinalEditGroupView;
-  reanalyzeAsset(groupId: string, videoJobId: string): Promise<FinalEditGroupView>;
+  reanalyzeAsset(groupId: string, videoJobId: string, options?: { signal?: AbortSignal }): Promise<FinalEditGroupView>;
   apply(command: FinalEditCommand): MutationResult;
   enqueueRender(input: EnqueueRenderInput): Promise<RenderJobRef>;
   resolveDuration(input: DurationResolutionInput): Promise<JobRef>;
@@ -370,6 +379,7 @@ interface AssetRow {
   displayName: string | null;
   localVideoPath: string;
   durationSec: number | null;
+  fileFingerprint?: string;
 }
 
 interface PreparedAsset extends AssetRow {
@@ -669,30 +679,93 @@ function normalizeBgm(value: unknown): FinalEditVariantView['bgm'] {
   };
 }
 
+const fileFingerprintCache = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; digest: string }>();
+
+function cachedFileSha256(filePath: string): string {
+  const stat = fs.statSync(filePath);
+  const cached = fileFingerprintCache.get(filePath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs) return cached.digest;
+  const hash = crypto.createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const descriptor = fs.openSync(filePath, 'r');
+  try {
+    let bytesRead = 0;
+    do {
+      bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
+      if (bytesRead) hash.update(buffer.subarray(0, bytesRead));
+    } while (bytesRead);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  const digest = hash.digest('hex');
+  if (fileFingerprintCache.size >= 64) fileFingerprintCache.delete(fileFingerprintCache.keys().next().value!);
+  fileFingerprintCache.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, digest });
+  return digest;
+}
+
 function editableVideoSource(db: Database.Database, storageRoot: string, groupId: string, videoJobId: string): { fileFingerprint: string; mediaJson: string } | null {
   if (videoJobId.startsWith('external-asset-')) {
     const externalId = videoJobId.slice('external-asset-'.length);
     const source = db.prepare(`
-      SELECT g.projectId, g.shotSetId, e.relativePath, e.status, a.fileFingerprint, a.mediaJson
+      SELECT g.projectId, g.shotSetId, e.relativePath, e.status,
+             e.fileFingerprint AS externalFingerprint, e.durationUs AS externalDurationUs,
+             a.fileFingerprint AS analysisFingerprint, a.mediaJson AS analysisMediaJson
       FROM final_edit_groups g
       JOIN final_edit_external_assets e ON e.projectId=g.projectId AND e.shotSetId=g.shotSetId AND e.id=?
-      JOIN final_edit_asset_analysis a ON a.videoJobId=? AND a.status='succeeded'
+      LEFT JOIN final_edit_asset_analysis a ON a.videoJobId=?
       WHERE g.id=?
-    `).get(externalId, videoJobId, groupId) as { projectId: string; shotSetId: string; relativePath: string; status: string; fileFingerprint: string; mediaJson: string } | undefined;
+    `).get(externalId, videoJobId, groupId) as {
+      projectId: string;
+      shotSetId: string;
+      relativePath: string;
+      status: string;
+      externalFingerprint: string | null;
+      externalDurationUs: number | null;
+      analysisFingerprint: string | null;
+      analysisMediaJson: string | null;
+    } | undefined;
     if (!source || source.status !== 'ready') return null;
     try {
       const absolutePath = resolveImportedExternalAssetVideoPath(storageRoot, { projectId: source.projectId, shotSetId: source.shotSetId }, source.relativePath);
       if (!fs.existsSync(absolutePath)) return null;
     } catch { return null; }
-    return { fileFingerprint: source.fileFingerprint, mediaJson: source.mediaJson };
+    if (source.analysisFingerprint) {
+      return { fileFingerprint: source.analysisFingerprint, mediaJson: source.analysisMediaJson || '{}' };
+    }
+    if (!source.externalFingerprint) return null;
+    const durationUs = Number(source.externalDurationUs || 0);
+    return {
+      fileFingerprint: source.externalFingerprint,
+      mediaJson: durationUs > 0 ? JSON.stringify({ durationUs }) : '{}',
+    };
   }
-  return db.prepare(`
-    SELECT a.fileFingerprint, a.mediaJson
+  const source = db.prepare(`
+    SELECT vj.localVideoPath, vj.durationSec,
+           a.fileFingerprint AS analysisFingerprint, a.mediaJson AS analysisMediaJson
     FROM video_jobs vj
-    JOIN final_edit_asset_analysis a ON a.videoJobId=vj.id AND a.status='succeeded'
+    LEFT JOIN final_edit_asset_analysis a ON a.videoJobId=vj.id
     JOIN final_edit_groups g ON g.id=?
-    WHERE vj.id=? AND vj.projectId=g.projectId AND vj.shotSetId=g.shotSetId AND vj.status='succeeded'
-  `).get(groupId, videoJobId) as { fileFingerprint: string; mediaJson: string } | undefined || null;
+    WHERE vj.id=? AND vj.projectId=g.projectId AND vj.shotSetId=g.shotSetId AND vj.status='succeeded' AND vj.localVideoPath IS NOT NULL
+  `).get(groupId, videoJobId) as {
+    localVideoPath: string;
+    durationSec: number | null;
+    analysisFingerprint: string | null;
+    analysisMediaJson: string | null;
+  } | undefined;
+  if (!source?.localVideoPath) return null;
+  let absolutePath: string;
+  try {
+    absolutePath = resolveStoragePath(storageRoot, source.localVideoPath, { allowAbsolute: true });
+    if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) return null;
+  } catch { return null; }
+  if (source.analysisFingerprint) {
+    return { fileFingerprint: source.analysisFingerprint, mediaJson: source.analysisMediaJson || '{}' };
+  }
+  const durationUs = Math.round(Number(source.durationSec || 0) * 1_000_000);
+  return {
+    fileFingerprint: cachedFileSha256(absolutePath),
+    mediaJson: durationUs > 0 ? JSON.stringify({ durationUs }) : '{}',
+  };
 }
 
 /** 片段素材的用户可见名（外部素材用原文件名，module4 视频用展示名，均回落 id）。 */
@@ -722,14 +795,14 @@ function clipSourceFailure(
   const name = clipDisplayName(db, groupId, clip.videoJobId);
   const baseDetails = { clipId: clip.id, videoJobId: clip.videoJobId, sourceOutFrame: clip.sourceOutFrame, sourceFrames };
   if (!analysis) {
-    return { code: 'source_unavailable', message: `片段「${name}」的源素材不可用（未成功分析、视频任务未完成或源文件缺失），请重新分析或替换素材`, details: { ...baseDetails, reason: 'source_unavailable' } };
+    return { code: 'source_unavailable', message: `片段「${name}」的源素材不可用（视频任务未完成或源文件缺失），请替换素材`, details: { ...baseDetails, reason: 'source_unavailable' } };
   }
   const durationUs = Number(parseJson<{ durationUs?: number }>(analysis.mediaJson || '{}', {}).durationUs || 0);
   if (!durationUs || !Number.isFinite(durationUs)) {
-    return { code: 'source_duration_missing', message: `片段「${name}」缺少媒体时长信息，请对该素材点「重新分析」`, details: { ...baseDetails, reason: 'source_duration_missing' } };
+    return { code: 'source_duration_missing', message: `片段「${name}」缺少媒体时长信息，请替换素材`, details: { ...baseDetails, reason: 'source_duration_missing' } };
   }
   if (analysis.fileFingerprint !== clip.sourceFingerprint) {
-    return { code: 'source_fingerprint_mismatch', message: `片段「${name}」的源素材已变化（指纹与当前文件不一致），请重新分析或替换素材`, details: { ...baseDetails, reason: 'source_fingerprint_mismatch' } };
+    return { code: 'source_fingerprint_mismatch', message: `片段「${name}」的源素材已变化（指纹与当前文件不一致），请替换素材`, details: { ...baseDetails, reason: 'source_fingerprint_mismatch' } };
   }
   return { code: 'source_out_of_range', message: `片段「${name}」的源区间超出素材真实时长（需要到第 ${clip.sourceOutFrame} 帧，素材只有 ${sourceFrames} 帧）`, details: { ...baseDetails, reason: 'source_out_of_range' } };
 }
@@ -1054,11 +1127,11 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     const module4Assets = assetsForScript(db, storageRoot, String(group.projectId), String(group.shotSetId));
     const externalAssets = [...selectedKeySet].filter((key) => key.startsWith('external:')).flatMap((assetKey) => {
       const id = assetKey.slice('external:'.length);
-      const row = db.prepare(`SELECT id, shotSetId, originalFilename, relativePath, durationUs FROM final_edit_external_assets WHERE id=? AND projectId=? AND shotSetId=?`).get(id, String(group.projectId), String(group.shotSetId)) as { id: string; shotSetId: string; originalFilename: string; relativePath: string; durationUs: number } | undefined;
+      const row = db.prepare(`SELECT id, shotSetId, originalFilename, relativePath, durationUs, fileFingerprint FROM final_edit_external_assets WHERE id=? AND projectId=? AND shotSetId=?`).get(id, String(group.projectId), String(group.shotSetId)) as { id: string; shotSetId: string; originalFilename: string; relativePath: string; durationUs: number; fileFingerprint: string | null } | undefined;
       if (!row) return [];
       try {
         const absolutePath = resolveImportedExternalAssetVideoPath(storageRoot, { projectId: String(group.projectId), shotSetId: String(group.shotSetId) }, row.relativePath);
-        return [{ assetKey, source: 'external' as const, videoJobId: `external-asset-${id}`, shotSetId: row.shotSetId, shotId: null, filename: row.originalFilename, displayName: row.originalFilename, localVideoPath: absolutePath, durationSec: row.durationUs / 1_000_000 }];
+        return [{ assetKey, source: 'external' as const, videoJobId: `external-asset-${id}`, shotSetId: row.shotSetId, shotId: null, filename: row.originalFilename, displayName: row.originalFilename, localVideoPath: absolutePath, durationSec: row.durationUs / 1_000_000, fileFingerprint: row.fileFingerprint || undefined }];
       } catch { return []; }
     });
     const sortedAssets = [...module4Assets, ...externalAssets]
@@ -1070,11 +1143,20 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const analysisRows = db.prepare(`SELECT * FROM final_edit_asset_analysis WHERE videoJobId IN (${placeholders})`).all(...assetVideoJobIds) as Array<Record<string, unknown>>;
       for (const row of analysisRows) analysisByJobId.set(String(row.videoJobId), row);
     }
-    const usageCountByFingerprint = new Map<string, number>();
-    const assetFingerprints = [...new Set(sortedAssets.map((asset) => {
+    const fingerprintByJobId = new Map<string, string>();
+    for (const asset of sortedAssets) {
       const analysis = analysisByJobId.get(asset.videoJobId);
-      return analysis ? String(analysis.fileFingerprint) : '';
-    }))];
+      let fingerprint = analysis?.fileFingerprint ? String(analysis.fileFingerprint) : (asset.fileFingerprint || '');
+      if (!fingerprint && asset.localVideoPath) {
+        try {
+          const resolved = resolveStoragePath(storageRoot, asset.localVideoPath, { allowAbsolute: true });
+          if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) fingerprint = cachedFileSha256(resolved);
+        } catch { /* ignore unreadable pending file */ }
+      }
+      fingerprintByJobId.set(asset.videoJobId, fingerprint);
+    }
+    const usageCountByFingerprint = new Map<string, number>();
+    const assetFingerprints = [...new Set([...fingerprintByJobId.values()].filter(Boolean))];
     if (assetFingerprints.length > 0) {
       const placeholders = assetFingerprints.map(() => '?').join(',');
       const usageRows = db.prepare(`SELECT assetKey, COUNT(*) AS count FROM final_edit_usage WHERE assetKind = 'video' AND assetKey IN (${placeholders}) GROUP BY assetKey`).all(...assetFingerprints) as Array<{ assetKey: string; count: number }>;
@@ -1085,7 +1167,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const generated = analysis ? parseJson<VideoAnalysisResult>(String(analysis.generatedJson), {} as VideoAnalysisResult) : null;
       const manual = analysis ? parseJson<Partial<VideoAnalysisResult>>(String(analysis.manualOverrideJson), {}) : {};
       const effective = generated ? { ...generated, ...manual } : null;
-      const fingerprint = analysis ? String(analysis.fileFingerprint) : '';
+      const fingerprint = fingerprintByJobId.get(asset.videoJobId) || '';
       const externalId = asset.source === 'external' ? asset.assetKey!.slice('external:'.length) : null;
       const relative = asset.source === 'external' ? '' : path.relative(storageRoot, asset.localVideoPath).split(path.sep).map(encodeURIComponent).join('/');
       return {
@@ -1258,6 +1340,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         const result = await analyzeFinalEditAsset(deps, {
           filePath: row.localVideoPath, videoJobId: row.videoJobId, shotSetId: row.shotSetId,
           providerId: input.analysisProviderId || '', mode: 'prepare', signal: analysisSignal,
+          executionTaskId: `final-edit-prepare:${jobId}:${row.videoJobId}`,
+          inputRevision: jobId,
+          businessAttempt: { id: `${jobId}:${row.videoJobId}`, number: 1 },
         });
         assertNotAborted(analysisSignal);
         const { fingerprint, media, analysis } = result;
@@ -2775,7 +2860,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     };
   };
 
-  const reanalyzeAsset = async (groupId: string, videoJobId: string) => {
+  const reanalyzeAsset = async (groupId: string, videoJobId: string, options?: { signal?: AbortSignal }) => {
     const group = load(groupId);
     const asset = group.assets.find(item => item.videoJobId === videoJobId);
     if (!asset) throw new FinalEditError('material_not_ready', '素材不属于当前成片', 404);
@@ -2784,9 +2869,13 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     if (deps.validateAnalysisProvider && !deps.validateAnalysisProvider(providerId)) {
       throw new FinalEditError('vision_provider_unavailable', '原素材分析模型不可用，请在智能创作中检查配置', 409);
     }
+    const refreshId = uuidv4();
     await analyzeFinalEditAsset(deps, {
       filePath: row.localVideoPath, videoJobId: row.videoJobId, shotSetId: row.shotSetId,
-      providerId, mode: 'refresh',
+      providerId, mode: 'refresh', signal: options?.signal,
+      executionTaskId: `video-analysis:${row.videoJobId}`,
+      inputRevision: `refresh-${refreshId}`,
+      businessAttempt: { id: `refresh-${refreshId}`, number: 1 },
     });
     return load(groupId);
   };

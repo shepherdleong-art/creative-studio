@@ -53,4 +53,18 @@ const admission = waitForAnalysisAdmission(async () => {
 }, waiting.signal);
 waiting.abort();
 await assert.rejects(admission, { name: 'AbortError' });
+
+attempts = 0;
+await assert.rejects(waitForAnalysisAdmission(async () => {
+  attempts++;
+  throw Object.assign(new Error('cost unknown'), { code: 'llm_execution_deferred', waitReason: 'cost_unknown' });
+}), /cost unknown/);
+assert.equal(attempts, 1, 'non-transient waitReason must fail immediately without looping forever');
+
+attempts = 0;
+await assert.rejects(waitForAnalysisAdmission(async () => {
+  attempts++;
+  throw Object.assign(new Error('pool full'), { code: 'llm_execution_deferred', waitReason: 'pool_capacity' });
+}, undefined, { maxWaitMs: 0 }), /pool full/);
+assert.equal(attempts, 1, 'bounded maxWaitMs must stop retrying when deadline is exceeded');
 console.log('analysis concurrency: 4 slots, stable order, failure drain, cancellation and admission passed');

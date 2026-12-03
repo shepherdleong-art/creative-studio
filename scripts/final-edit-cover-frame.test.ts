@@ -131,6 +131,11 @@ await assert.rejects(
 );
 db.prepare(`UPDATE final_edit_asset_analysis SET fileFingerprint=? WHERE videoJobId='video-a'`).run(moduleFingerprint);
 
+db.prepare(`UPDATE final_edit_asset_analysis SET status='failed' WHERE videoJobId='video-a'`).run();
+const failedAnalysisFrame = await materializeCoverFrame({ db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs: 410_000, preset: '3x4' });
+assert.ok(fs.existsSync(failedAnalysisFrame.absolutePath), 'AI 分析失败但文件与时长完好的素材仍必须能提取封面帧');
+db.prepare(`UPDATE final_edit_asset_analysis SET status='succeeded' WHERE videoJobId='video-a'`).run();
+
 const outside = path.join(root, 'outside.mp4');
 fs.copyFileSync(moduleVideo, outside);
 db.prepare(`UPDATE video_jobs SET localVideoPath=? WHERE id='video-a'`).run(outside);

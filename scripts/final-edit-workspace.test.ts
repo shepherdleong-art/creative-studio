@@ -1329,6 +1329,54 @@ assert.equal(await waitForFinalEditJobsIdle(100), 0, 'prepare 收尾后必须从
   const redone = workspace.apply({ scope: 'group', groupId: group.id, expectedRevision: restored.revision, type: 'restore_subtitle_revision', revision: deleted.revision }).view;
   assert.deepEqual((redone as typeof recovered).subtitleCues, (deleted as typeof recovered).subtitleCues, '字幕删除可重做');
   assert.throws(() => workspace.apply({ scope: 'group', groupId: group.id, expectedRevision: recovered.revision, type: 'restore_subtitle_revision', revision: deleted.revision }), (error: unknown) => error instanceof FinalEditError && error.code === 'revision_conflict');
+
+  // AI 分析失败（但媒体探测和指纹有效）或尚未 AI 分析的素材，进入预览页后应可直接替换和插入时间轴，无需重新分析。
+  const failedAssetId = recovered.assets[0].videoJobId;
+  db.prepare(`UPDATE final_edit_asset_analysis SET status='failed' WHERE videoJobId=?`).run(failedAssetId);
+  const withFailedAsset = workspace.load(group.id);
+  const failedAssetView = withFailedAsset.assets.find((asset) => asset.videoJobId === failedAssetId)!;
+  assert.equal(failedAssetView.analysisStatus, 'failed');
+  assert.ok(failedAssetView.fingerprint && failedAssetView.durationUs > 0, '分析失败的素材仍应保留有效指纹和时长');
+  const manualVariant = withFailedAsset.variants[0];
+  const manualClip = manualVariant.timeline.clips[0];
+  const manualLength = Math.min(manualClip.sourceOutFrame - manualClip.sourceInFrame, Math.floor(failedAssetView.durationUs * 24 / 1_000_000));
+  const replacedWithFailed = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: manualVariant.revision,
+    type: 'replace_clip', clipId: manualClip.id,
+    videoJobId: failedAssetView.videoJobId, sourceFingerprint: failedAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: manualLength,
+  }).view as FinalEditVariantView;
+  assert.equal(replacedWithFailed.timeline.clips.find((clip) => clip.id === manualClip.id)?.videoJobId, failedAssetView.videoJobId, '分析失败素材可直接替换时间轴片段');
+  const clearedForInsert = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: replacedWithFailed.revision,
+    type: 'delete_clip', clipId: manualClip.id,
+  }).view as FinalEditVariantView;
+  const insertedWithFailed = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: clearedForInsert.revision,
+    type: 'insert_clip', videoJobId: failedAssetView.videoJobId, sourceFingerprint: failedAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: manualLength,
+    timelineInFrame: manualClip.timelineInFrame, timelineOutFrame: manualClip.timelineInFrame + manualLength,
+  }).view as FinalEditVariantView;
+  assert.ok(insertedWithFailed.timeline.clips.some((clip) => clip.videoJobId === failedAssetView.videoJobId && clip.timelineInFrame === manualClip.timelineInFrame), '分析失败素材可直接插入时间轴空缺');
+
+  // 尚未跑过 AI 分析（无 final_edit_asset_analysis 行）的新增模块 4 素材也应直接可用。
+  const pendingVideoPath = path.join(storageRoot, 'videos', 'pending-v3.mp4');
+  fs.writeFileSync(pendingVideoPath, 'pending video bytes v3');
+  db.prepare(`INSERT INTO video_jobs (id, projectId, shotSetId, shotId, status, filename, localVideoPath, durationSec) VALUES ('v-pending', 'p1', 'set-a', 'shot-1', 'succeeded', 'pending-v3.mp4', ?, 6)`).run(pendingVideoPath);
+  const withPendingAsset = workspace.load(group.id);
+  const pendingAssetView = withPendingAsset.assets.find((asset) => asset.videoJobId === 'v-pending')!;
+  assert.equal(pendingAssetView.analysisStatus, 'pending');
+  assert.ok(pendingAssetView.fingerprint && pendingAssetView.durationUs === 6_000_000, '待分析素材应自动提供文件指纹和时长');
+  const insertedClipAfterFailed = insertedWithFailed.timeline.clips.find((clip) => clip.timelineInFrame === manualClip.timelineInFrame)!;
+  const replacedWithPending = workspace.apply({
+    scope: 'variant', variantId: manualVariant.id, expectedRevision: insertedWithFailed.revision,
+    type: 'replace_clip', clipId: insertedClipAfterFailed.id,
+    videoJobId: pendingAssetView.videoJobId, sourceFingerprint: pendingAssetView.fingerprint,
+    sourceInFrame: 0, sourceOutFrame: Math.min(insertedClipAfterFailed.sourceOutFrame - insertedClipAfterFailed.sourceInFrame, 24),
+  }).view as FinalEditVariantView;
+  assert.equal(replacedWithPending.timeline.clips.find((clip) => clip.id === insertedClipAfterFailed.id)?.videoJobId, 'v-pending', '待分析素材可直接替换时间轴片段');
+  db.prepare(`DELETE FROM video_jobs WHERE id='v-pending'`).run();
+  db.prepare(`UPDATE final_edit_asset_analysis SET status='succeeded' WHERE videoJobId=?`).run(failedAssetId);
 }
 
 // A film import can contain only fullScript; selection is a creation snapshot,

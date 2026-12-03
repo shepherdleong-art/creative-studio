@@ -130,6 +130,7 @@ function createFormalGroup() {
       durationUs: 20_000_000,
     }],
     coverCandidates: [{ coverKey: 'cover-e2e', sourceUrl: transparentPixel, kind: 'storyboard_image' }],
+    packaging: { enabled: false, template: 'overlay-poster', varsOverrides: {}, pointCues: [], stickers: [] },
     jobs: [{ id: 'job-e2e', variantId: null, kind: 'prepare', status: 'succeeded', phase: 'ready', progress: 1, estimatedCost: null, costCurrency: 'CNY', errorCode: null, errorMessage: null, startedAt: '2026-07-24T00:00:00.000Z', finishedAt: '2026-07-24T00:00:10.000Z', createdAt: '2026-07-24T00:00:00.000Z' }],
   };
 }
@@ -155,6 +156,8 @@ window.fetch = async (url, options = {}) => {
  if(options.method === 'PATCH' && url.includes('/final-edit-variants/')) {
   let v = structuredClone(window.group.variants[0]); const rev = v.revision+1;
   if(body.type==='delete_clip') v.timeline.clips=v.timeline.clips.filter(c=>c.id!==body.clipId);
+  if(body.type==='replace_clip') v.timeline.clips=v.timeline.clips.map(c=>c.id===body.clipId?{...c,videoJobId:body.videoJobId,sourceFingerprint:body.sourceFingerprint,sourceInFrame:body.sourceInFrame,sourceOutFrame:body.sourceOutFrame}:c);
+  if(body.type==='insert_clip') v.timeline.clips=[...v.timeline.clips,{id:'clip-inserted-'+rev,videoJobId:body.videoJobId,sourceFingerprint:body.sourceFingerprint,sourceInFrame:body.sourceInFrame,sourceOutFrame:body.sourceOutFrame,timelineInFrame:body.timelineInFrame,timelineOutFrame:body.timelineOutFrame,boundSegmentId:null,framing:{scale:1,offsetX:0,offsetY:0}}];
   if(body.type==='restore_revision') v=structuredClone(window.revisions[body.revision]);
   v.revision=rev; window.group.variants[0]=v; window.revisions[rev]=structuredClone(v);
   return new Response(JSON.stringify({view:v}));
@@ -179,14 +182,43 @@ try {
  await page.goto(`http://127.0.0.1:${server.address().port}`);
  await page.getByTitle('选择素材「b.mp4」', {exact:true}).click();
  await page.locator('[data-clip-id="clip-a"]').click();
- assert.equal(await page.getByRole('button',{name:'替换当前片段',exact:true}).isDisabled(),true);
- await page.evaluate(()=>window.failAnalysis=true);
- await page.getByRole('button',{name:'重新分析素材 b.mp4',exact:true}).click();
- await page.getByText(/素材分析失败，可再次重试/).waitFor();
- await page.evaluate(()=>window.failAnalysis=false);
- await page.getByRole('button',{name:'重新分析素材 b.mp4',exact:true}).click();
- await page.getByText('素材分析完成，可以添加或替换片段').waitFor();
- assert.equal(await page.getByRole('button',{name:'替换当前片段',exact:true}).isEnabled(),true);
+ assert.equal(await page.getByRole('button',{name:'重新分析素材 b.mp4',exact:true}).count(), 0, '预览页不应再显示重新分析按钮');
+ assert.equal(await page.getByRole('button',{name:'替换当前片段',exact:true}).isEnabled(), true, '分析失败但文件完好的素材应可直接替换当前片段');
+ // 直接拖动分析失败的素材 b.mp4 到时间轴片段 clip-a 上替换
+ const dragMaterialTo = async (materialKey, targetX, targetY) => {
+  await page.evaluate(({ materialKey, targetX, targetY }) => {
+   const source = document.querySelector(`[data-material-key="${materialKey}"]`);
+   const track = document.querySelector('[data-track="video"]');
+   const dt = new DataTransfer();
+   source.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+   track.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, clientX: targetX, clientY: targetY, dataTransfer: dt }));
+   track.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, clientX: targetX, clientY: targetY, dataTransfer: dt }));
+   source.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  }, { materialKey, targetX, targetY });
+ };
+ const clipABox = await page.locator('[data-clip-id="clip-a"]').boundingBox();
+ assert.ok(clipABox);
+ await dragMaterialTo('module4:video-b', clipABox.x + clipABox.width / 2, clipABox.y + clipABox.height / 2);
+ await page.waitForFunction(() => window.group.variants[0].timeline.clips.find(c => c.id === 'clip-a')?.videoJobId === 'video-b');
+ await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
+ // 删除 clip-a 腾出空缺后，直接拖动素材 b.mp4 到空缺处插入
+ await page.locator('[data-clip-id="clip-a"]').click();
+ await page.keyboard.press('Delete');
+ await page.waitForFunction(() => !window.group.variants[0].timeline.clips.some(c => c.id === 'clip-a'));
+ await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
+ await dragMaterialTo('module4:video-b', clipABox.x + clipABox.width / 2, clipABox.y + clipABox.height / 2);
+ await page.waitForFunction(() => window.group.variants[0].timeline.clips.some(c => c.timelineInFrame === 0 && c.videoJobId === 'video-b'));
+ // 撤销恢复初始 clip-a，保持后续快捷键用例起点一致
+ await page.getByTitle('撤销 (⌘/Ctrl+Z)').click();
+ await page.waitForFunction(() => !window.group.variants[0].timeline.clips.some(c => c.timelineInFrame === 0));
+ await page.locator('[data-clip-id="clip-a"]').waitFor({ state: 'detached' });
+ await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
+ await page.getByTitle('撤销 (⌘/Ctrl+Z)').click();
+ await page.locator('[data-clip-id="clip-a"]').waitFor();
+ await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
+ await page.getByTitle('撤销 (⌘/Ctrl+Z)').click();
+ await page.waitForFunction(() => window.group.variants[0].timeline.clips.find(c => c.id === 'clip-a')?.videoJobId === 'video-a');
+ await expect(page.locator('[aria-label="智能混剪时间轴"]')).toHaveAttribute('aria-busy', 'false');
  await page.getByLabel('时间轴缩放').fill('240');
  await page.getByLabel('播放位置').fill('6');
  await page.locator('[data-testid="mixcut-timeline-scroll"]').evaluate(el=>{el.scrollLeft=800});
@@ -221,7 +253,7 @@ try {
  await page.keyboard.press('+');
  assert.equal(await page.getByLabel('时间轴缩放').inputValue(),'80');
  await page.keyboard.press('n');
- assert.equal(await page.getByTitle('视频磁吸 (N)，Alt 临时关闭').getAttribute('aria-pressed'),'false');
+ assert.equal(await page.getByTitle('时间轴与贴纸磁吸 (N)，视频拖动可按 Alt 临时关闭').getAttribute('aria-pressed'),'false');
  await page.locator('[data-clip-id="clip-a"]').click();
  const slider=page.getByLabel('播放位置');const before=Number(await slider.inputValue());
  await page.keyboard.press('Shift+ArrowRight');
@@ -231,13 +263,13 @@ try {
  await page.keyboard.press('Control+b');
  assert.ok((await page.evaluate(()=>window.requests)).some(r=>r.type==='split_clip'));
  // Text input and dialogs must retain their own keyboard handling.
- const count=await page.evaluate(()=>window.requests.length);
+ const count=await page.evaluate(()=>window.requests.filter(r=>r.type).length);
  await page.evaluate(()=>{const input=document.createElement('input');input.id='typing';document.body.append(input);input.focus()});
  await page.keyboard.press('Backspace');await page.keyboard.press('Control+b');
- assert.equal(await page.evaluate(()=>window.requests.length),count);
- await page.getByRole('button',{name:'快捷键',exact:true}).click();
+ assert.equal(await page.evaluate(()=>window.requests.filter(r=>r.type).length),count);
+ await page.getByRole('button',{name:'快捷键说明',exact:true}).click();
  await page.keyboard.press('Delete');
- assert.equal(await page.evaluate(()=>window.requests.length),count);
+ assert.equal(await page.evaluate(()=>window.requests.filter(r=>r.type).length),count);
  await page.keyboard.press('Escape');
  assert.equal(await page.getByRole('dialog',{name:'时间轴快捷键'}).count(),0);
  assert.deepEqual(errors,[]);

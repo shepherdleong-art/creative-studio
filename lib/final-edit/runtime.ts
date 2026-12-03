@@ -53,7 +53,7 @@ export function getFinalEditWorkspace(): FinalEditWorkspaceRuntime {
     db,
     storageRoot,
     probeVideo: async ({ filePath }) => probeVideoMedia(filePath),
-    analyzeVideo: async ({ filePath, videoJobId, shotSetId, providerId, signal }) => {
+    analyzeVideo: async ({ filePath, videoJobId, shotSetId, providerId, signal, executionTaskId, inputRevision, businessAttempt }) => {
       const provider = getAvailableProviders().find((item) => item.id === providerId && item.configured && item.supportsVision);
       if (!provider) throw new Error('没有已启用并支持图片理解的视觉分析供应商');
       const cacheDir = path.join(storageRoot, 'final-edits', 'analysis', videoJobId, randomUUID());
@@ -63,6 +63,9 @@ export function getFinalEditWorkspace(): FinalEditWorkspaceRuntime {
           signal, waitForExecution: true,
           cacheDir,
           executionScope: { resourceType: 'shot_set', resourceId: shotSetId },
+          executionTaskId,
+          inputRevision,
+          businessAttempt,
         });
       } finally {
         fs.rmSync(cacheDir, { recursive: true, force: true });
