@@ -262,10 +262,11 @@ export class TeamStepPrefetchController {
       `/api/projects/${encodeURIComponent(this.projectId)}/shot-sets?include=first-detail`,
       signal,
     );
-    if (!result || !this.cache.write(result.read, result.value)) return false;
+    if (!result) return false;
     const sets = Array.isArray(result.value.sets)
       ? result.value.sets.filter((set) => set.kind !== 'free')
       : [];
+    if (!this.cache.write(result.read, { ...result.value, sets })) return false;
     this.cache.seed('step:storyboard-sets', sets, this.projectId);
     if (result.value.initialSetId && result.value.initialDetail) {
       this.cache.seed('step:storyboard-shots', {

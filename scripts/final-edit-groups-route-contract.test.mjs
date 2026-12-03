@@ -20,11 +20,6 @@ assert.match(
   /fullIds\.map\(\(id\) => load\(id\)\)/,
   '仅目标组使用 workspace.load() 完整投影，历史组只返回摘要',
 );
-assert.match(
-  workspace,
-  /row\.status === 'editing' \|\| row\.status === 'ready' \|\| row\.status === 'partial'/,
-  '目标分镜组必须保留最近可预览状态',
-);
 assert.match(workspace, /target\.find\(isFinalEditPreparePending\)/, '目标分镜组还必须提供可接续的准备任务');
 
 const jobRoute = fs.readFileSync('app/api/final-edit-jobs/[id]/route.ts', 'utf8');

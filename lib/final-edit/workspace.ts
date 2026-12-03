@@ -1308,10 +1308,11 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     let fullIds = ids;
     if (options.shotSetId) {
       const target = rows.filter((row) => row.shotSetId === options.shotSetId);
+      const editing = target.find((row) => row.status === 'editing');
       const latestPreviewable = target.find((row) =>
-        row.status === 'editing' || row.status === 'ready' || row.status === 'partial');
+        (row.status === 'ready' || row.status === 'partial') && variantCounts.has(row.id));
       const pendingPrepare = target.find(isFinalEditPreparePending);
-      fullIds = target.filter((row) => row === pendingPrepare || row === latestPreviewable).map((row) => row.id);
+      fullIds = target.filter((row) => row === pendingPrepare || row === editing || row === latestPreviewable).map((row) => row.id);
       return {
         groups: fullIds.map((id) => load(id)),
         summaries,

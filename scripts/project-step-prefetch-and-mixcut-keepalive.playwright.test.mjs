@@ -632,6 +632,17 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             assert.ok(videoSnapshot.cards > 0,
               `cached video aggregate must render before revalidation releases: ${JSON.stringify(videoSnapshot)}`);
             await expect(page.locator('.video-motion-card')).toHaveCount(1);
+            const selector = page.getByRole('combobox', { name: '选择分镜组' });
+            await selector.selectOption(mixcut.shotSetB);
+            const card = page.getByTestId('video-result-card');
+            await expect(card).toHaveCount(1);
+            await expect(card).toHaveAttribute('data-job-id', mixcut.videoB);
+            const bootstrapFinished = page.waitForResponse((result) => warmupKind(result.url()) === 'video');
+            await videoRevalidation.release();
+            await (await bootstrapFinished).finished();
+            await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            await expect(selector).toHaveValue(mixcut.shotSetB);
+            await expect(card).toHaveAttribute('data-job-id', mixcut.videoB);
           } finally {
             await videoRevalidation.release();
           }
@@ -912,6 +923,85 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             await expect(preview.locator('video').first()).toHaveAttribute('preload', 'auto');
           } finally {
             await cover.release();
+          }
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('a warm free-only project shows storyboard onboarding without reading the free set', async () => {
+        const projectId = fixtures.b.id;
+        const free = await api.json(employeeSession, apiPath(projectId, '/free-shot-set'), 'POST');
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const reads = [];
+          page.on('request', (request) => {
+            if (new URL(request.url()).pathname === `/api/shot-sets/${free.id}`) reads.push(request.url());
+          });
+          const warm = page.waitForResponse((result) => warmupKind(result.url()) === 'storyboard');
+          const nextRead = page.waitForRequest((request) => warmupKind(request.url()) === 'script');
+          await page.goto(`${service.origin}${projectPath(projectId)}?tab=scene`);
+          const payload = await (await warm).json();
+          assert.deepEqual(payload.sets.map((set) => set.id), [free.id]);
+          // Wait for the next queued step so the storyboard projection has been published.
+          await nextRead;
+          const held = await holdResponse(page, (request) => warmupKind(request.url()) === 'storyboard', '分镜空状态校对');
+          try {
+            await page.getByRole('tab', { name: '分镜', exact: true }).click();
+            await held.arrived;
+            await expect(page.getByTestId('workbench-storyboard')).toHaveAttribute('data-empty', 'true');
+            await expect(page.getByTestId('workbench-storyboard').getByText('2. 分镜组')).toBeVisible();
+            assert.deepEqual(reads, []);
+          } finally {
+            await held.release();
+          }
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('a material exclusion made on the cached first paint survives reconciliation and autosave', async () => {
+        // Start with a writable manual draft alongside the fixture's ready film.
+        // Its last material is already excluded and must stay that way.
+        const selected = mixcut.videosA.slice(0, -1).map((id) => `module4:${id}`);
+        const draft = await api.json(employeeSession, apiPath(a.id, '/final-edit/draft'), 'POST', {
+          shotSetId: mixcut.shotSetA, selectedMaterialKeys: selected, editedNarrationText: '测试素材选择',
+          providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1,
+        }, 201);
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const summary = page.waitForResponse((result) => warmupKind(result.url()) === 'mixcut-summary');
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          await (await summary).finished();
+          const held = await holdResponse(page, (request) => {
+            const url = new URL(request.url());
+            return url.pathname === apiPath(a.id, '/final-edit/groups') && !url.searchParams.has('prefetch');
+          }, '混剪初始组');
+          try {
+            await page.getByRole('tab', { name: /混剪/ }).click();
+            await held.arrived;
+            const card = page.locator('[role="button"][aria-pressed]').filter({ hasText: '真实组A-素材1.mp4' });
+            await expect(card).toHaveAttribute('aria-pressed', 'true');
+            await card.press('Enter');
+            await expect(card).toHaveAttribute('aria-pressed', 'false');
+            const draftPath = `/api/final-edit-groups/${encodeURIComponent(draft.id)}`;
+            const save = page.waitForResponse((result) => result.request().method() === 'PATCH'
+              && new URL(result.url()).pathname === draftPath, { timeout });
+            await held.release();
+            const saved = await save;
+            assert.ok(saved.ok(), await saved.text());
+            const { view } = await saved.json();
+            assert.deepEqual(view.script.selectedMaterialKeys, selected.slice(1));
+            assert.equal(view.script.editedNarrationText, '测试素材选择');
+            await page.reload();
+            const nav = page.getByRole('navigation', { name: '智能混剪步骤' });
+            await expect(nav.getByRole('button', { name: /预览调整/ })).toBeEnabled({ timeout });
+            await nav.getByRole('button', { name: /导入素材/ }).click();
+            await expect(card).toHaveAttribute('aria-pressed', 'false');
+          } finally {
+            await held.release();
           }
         } finally {
           await context.close();

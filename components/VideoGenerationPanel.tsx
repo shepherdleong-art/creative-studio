@@ -199,6 +199,7 @@ export default function VideoGenerationPanel({
   const loadedModelsVersion = useRef('');
   const loadedAvailableSets = useRef(false);
   const initialReadPending = useRef(true);
+  const userSelectedSet = useRef(false);
   const initialRequest = useRef<AbortController | null>(null);
   const skipInitialSetEffect = useRef<string | null>(null);
   const initialHelpers = useRef<{
@@ -397,7 +398,7 @@ export default function VideoGenerationPanel({
     if (!preferredSetId) {
       try { preferredSetId = window.localStorage.getItem(storageKey) ?? ''; } catch { /* Storage may be disabled. */ }
     }
-    initialReadPending.current = true;
+    initialReadPending.current = !userSelectedSet.current;
     try {
       const query = preferredSetId ? `&preferredSetId=${encodeURIComponent(preferredSetId)}` : '';
       const res = await fetch(`/api/projects/${projectId}/shot-sets?include=video-initial${query}`, { signal });
@@ -415,9 +416,13 @@ export default function VideoGenerationPanel({
       const loadedShots = Array.isArray(data.initialShots) ? data.initialShots : [];
       const loadedJobs = Array.isArray(data.initialVideoJobs) ? data.initialVideoJobs : [];
       loadedAvailableSets.current = true;
-      skipInitialSetEffect.current = selectedId || null;
+      // The selector is already live on a warm visit. A late bootstrap may
+      // refresh its options, but the user's selection owns the shots and jobs.
+      if (userSelectedSet.current && !sets.some((set) => set.id === selectedSetIdRef.current)) return;
       setAvailableSets(sets);
       publish(sets.map(({ id, name, shotCount, kind }) => ({ id, name, shotCount, kind })));
+      if (userSelectedSet.current) return;
+      skipInitialSetEffect.current = selectedId || null;
       if (!shotSetId) {
         setSelectedSetId(selectedId);
         selectedSetIdRef.current = selectedId;
@@ -505,6 +510,9 @@ export default function VideoGenerationPanel({
 
   const handleSelectSet = (setId: string) => {
     if (creatingRef.current) return;
+    userSelectedSet.current = true;
+    initialReadPending.current = false;
+    skipInitialSetEffect.current = null;
     shotRead.current?.abort();
     jobsRead.current = null;
     loadedSetId.current = null;

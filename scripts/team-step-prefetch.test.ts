@@ -26,7 +26,7 @@ function responseFor(url: URL): Response {
     if (url.searchParams.get('include') === 'video-initial') {
       return Response.json({ sets: [], initialSetId: null, initialShots: [], initialVideoJobs: [] });
     }
-    return Response.json({ sets: [], initialSetId: null, initialDetail: null });
+    return Response.json({ sets: [{ id: 'free-only', kind: 'free' }], initialSetId: null, initialDetail: null });
   }
   if (url.pathname.endsWith('/script-studio/workspace')) {
     return Response.json({ scripts: [], library: null, tasks: [] });
@@ -118,7 +118,10 @@ assert.equal(script.init.method, 'GET');
 assert.deepEqual(requests.slice(0, 2).map((request) => request.init.method), ['GET', 'GET']);
 assert.equal(await hover, true);
 
-assert.ok(cache.peek('step:storyboard-initial', projectId));
+assert.deepEqual(cache.peek('step:storyboard-initial', projectId), {
+  sets: [], initialSetId: null, initialDetail: null,
+}, 'a free-only project must render an empty storyboard even before revalidation');
+assert.deepEqual(cache.peek('step:storyboard-sets', projectId), []);
 assert.ok(cache.peek('step:script-workspace', projectId));
 assert.ok(cache.peek('step:video-initial', projectId));
 assert.ok(cache.peek('step:mixcut-default', projectId));

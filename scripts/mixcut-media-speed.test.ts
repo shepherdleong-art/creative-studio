@@ -7,10 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { open } from 'node:fs/promises';
+import { mock } from 'node:test';
 import sharp from 'sharp';
 import { runFfmpeg } from '../lib/ffmpeg.ts';
 import {
   fileIdentityJson,
+  FILE_IDENTITY_WITNESS_BYTES,
   inspectFileContent,
 } from '../lib/media-core/file-identity.ts';
 
@@ -272,7 +274,8 @@ try {
     groups: Array<{ id: string; variants?: unknown[] }>;
     summaries: Array<{ id: string; variantCount: number; prepareCreatedAt: string; script: { title: string } }>;
   };
-  assert.ok(targetGroups.groups.length <= 2, 'only current target groups should be fully loaded');
+  assert.deepEqual(targetGroups.groups.map((group) => group.id), ['group-editing', 'group-latest'],
+    'a newer editing draft must coexist with the last playable group, with older history kept as summaries');
   assert.ok(targetGroups.groups.every((group) => Array.isArray(group.variants)));
   assert.equal(targetGroups.summaries.length, 12);
   assert.equal(new Set(targetGroups.summaries.map((group) => group.id)).size, 12);
@@ -287,6 +290,18 @@ try {
   const summaryBody = await summaryResponse.json() as { groups: unknown[]; summaries: unknown[] };
   assert.deepEqual(summaryBody.groups, [], 'summary=1 must not full-load any group');
   assert.equal(summaryBody.summaries.length, 12);
+
+  insertGroup({ id: 'empty-partial', shotSetId: 'set-a', status: 'partial',
+    updatedAt: '2026-12-01T05:00:00.000Z', title: '无时间线', variantCount: 0 });
+  insertGroup({ id: 'group-pending', shotSetId: 'set-a', status: 'queued',
+    updatedAt: '2026-12-01T06:00:00.000Z', title: '排队中', variantCount: 0 });
+  const reopened = await groupsRoute.GET(
+    new Request('http://localhost/api/projects/project-a/final-edit/groups?shotSetId=set-a&prefetch=1'),
+    { params: Promise.resolve({ id: 'project-a' }) },
+  );
+  assert.deepEqual((await reopened.json()).groups.map((group: { id: string }) => group.id),
+    ['group-pending', 'group-editing', 'group-latest'],
+    'resume, autosave and preview each need their latest usable group');
 
   const previewCover = await coverFrameRoute.GET(
     new Request('http://localhost/api/final-edit-groups/group-latest/cover-frame?sourceKey=module4%3Avideo-a&timeUs=500000&preset=3x4&preview=1'),
@@ -425,14 +440,10 @@ try {
     'packaging preview must reuse the prepared lightweight cover instead of extracting a second full-resolution frame');
 
   const handle = await open(videoFile);
-  const handlePrototype = Object.getPrototypeOf(handle) as { readFile(this: typeof handle): Promise<Buffer> };
+  const handlePrototype = Object.getPrototypeOf(handle) as typeof handle;
   await handle.close();
-  const originalHandleReadFile = handlePrototype.readFile;
-  let fullSourceReads = 0;
-  handlePrototype.readFile = function readFileWithCounter(this: typeof handle) {
-    fullSourceReads += 1;
-    return originalHandleReadFile.call(this);
-  };
+  const wholeFileReads = mock.method(handlePrototype, 'readFile');
+  const chunkReads = mock.method(handlePrototype, 'read');
   try {
     const warmThumbnail = await groupThumbnailRoute.GET(
       new Request(`http://localhost/api/final-edit-groups/${preparedJob.groupId}/assets/video-a/thumbnail`),
@@ -444,10 +455,17 @@ try {
       { params: Promise.resolve({ id: preparedJob.groupId }) },
     );
     assert.equal(warmCover.status, 200, await warmCover.clone().text());
-    assert.equal(fullSourceReads, 0, 'persisted witness must avoid full-file reads on warm requests');
+    assert.equal(wholeFileReads.mock.callCount(), 0, 'persisted witness must avoid full-file reads on warm requests');
+    assert.ok(chunkReads.mock.calls.length > 0);
+    for (const call of chunkReads.mock.calls) {
+      const args: readonly unknown[] = call.arguments;
+      assert.ok(typeof args[2] === 'number' && args[2] <= FILE_IDENTITY_WITNESS_BYTES,
+        'warm requests must only read the bounded witness');
+    }
     assert.equal(ffmpegSpawns, spawnedAfterPrewarm, 'prepared thumbnails and cover preview must be disk hits');
   } finally {
-    handlePrototype.readFile = originalHandleReadFile;
+    chunkReads.mock.restore();
+    wholeFileReads.mock.restore();
   }
 
   const cachedThumbnail = fs.readdirSync(videoFrameDir).find((name) => name.endsWith('-480.webp'));
