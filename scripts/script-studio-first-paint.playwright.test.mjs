@@ -29,6 +29,7 @@ function bundle(filename) {
   return entry.id;
 }
 const panel = bundle(path.join(root, 'components/script-studio/ScriptStudioPanel.tsx'));
+const narration = bundle(path.join(root, 'components/script-studio/ScriptNarration.tsx'));
 const context = bundle(path.join(root, 'components/team/TeamViewContext.tsx'));
 const cache = bundle(path.join(root, 'lib/team-view-cache.ts'));
 const react = bundle(require.resolve('react'));
@@ -46,24 +47,155 @@ function load(id) {
   return module.exports;
 }
 const React = load(${react}), view = { cache: new (load(${cache}).TeamViewCache)('employee') };
-view.cache.seed('step:script-workspace', window.workspace, 'project');
+if (window.workspace) view.cache.seed('step:script-workspace', window.workspace, 'project');
 view.cache.seed('models:script', []);
 const root = load(${dom}).createRoot(document.body.appendChild(document.createElement('main')));
 window.showPanel = active => root.render(React.createElement(load(${context}).TeamViewContext.Provider, { value: view },
   React.createElement('div', { hidden: !active }, React.createElement(load(${panel}).default, { projectId: 'project', active }))));
-window.showPanel(true);
+if (window.layoutOnly) {
+  window.testCache = view.cache;
+  const session = { scope: 'employee', expiresAt: new Date(Date.now() + 60000).toISOString() };
+  const targetProject = () => window.selectedProject;
+  window.showLayout = projectId => root.render(React.createElement(load(${narration}).CachedScriptNarrationLayout,
+    { cache: view.cache, session, projectId, targetProject }));
+  window.selectedProject = 'project';
+  window.showLayout('project');
+  window.panelLoaded = () => Boolean(loaded[${panel}]);
+} else window.showPanel(true);
 `;
 
 const fullScript = '这是已经保存的真实配音稿。';
 const workspace = {
-  scripts: [{ id: 'first', currentRevision: { revisionNumber: 1, contentJson: JSON.stringify({
+  scripts: [{ id: 'first', projectId: 'project', currentRevisionId: 'revision', currentRevision: { id: 'revision', revisionNumber: 1, contentJson: JSON.stringify({
     title: '第一条方案', fullScript, segments: [], targetDurationSec: 15,
   }) } }],
-  tasks: [{ id: 'task', status: 'succeeded', mode: 'reuse', inputSnapshot: {}, stages: [] }],
+  tasks: [{ id: 'task', projectId: 'project', status: 'succeeded', mode: 'reuse', inputSnapshot: {}, stages: [] }],
   library: { id: 'library', revisionNumber: 1, sellingPoints: [{ id: 'point', title: '耐磨', usable: 1, evidenceGate: 'passed' }] },
 };
 const browser = await chromium.launch({ headless: true });
 try {
+  const layoutPage = await browser.newPage();
+  const requests = [];
+  const errors = [];
+  layoutPage.on('pageerror', error => errors.push(error.message));
+  await layoutPage.route('**/*', route => {
+    if (route.request().url() === 'http://fixture.test/') {
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><main>当前步骤</main>' });
+    }
+    requests.push(route.request().url());
+    return route.abort();
+  });
+  await layoutPage.goto('http://fixture.test/');
+  await layoutPage.evaluate(() => {
+    window.layoutOnly = true;
+    const jobs = new Map();
+    let next = 0;
+    window.requestIdleCallback = callback => { jobs.set(++next, callback); return next; };
+    window.cancelIdleCallback = id => { jobs.delete(id); };
+    window.pendingIdle = () => jobs.size;
+    window.releaseIdle = () => { for (const run of jobs.values()) run(); jobs.clear(); };
+    window.lateIdle = () => Array.from(jobs.values()).at(-1);
+  });
+  await layoutPage.addScriptTag({ content: script });
+  const pre = layoutPage.locator('[inert][aria-hidden="true"] pre');
+  await expect(pre).toHaveText('');
+  assert.equal(await layoutPage.evaluate(() => window.pendingIdle()), 0);
+  const checks = await layoutPage.evaluate(data => {
+    const results = {};
+    const cache = window.testCache;
+    const key = 'step:script-workspace';
+    const node = document.querySelector('[inert] pre');
+    const measured = window.measured = [];
+    const bounds = node.getBoundingClientRect.bind(node);
+    node.getBoundingClientRect = () => {
+      const box = bounds();
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      measured.push([node.textContent, range.getBoundingClientRect().width > 0]);
+      return box;
+    };
+    const publish = workspace => cache.write(cache.beginRead(key, 'project'), workspace);
+    const valid = structuredClone(data);
+    valid.scripts.push({ ...valid.scripts[0], currentRevision: { id: 'revision', contentJson: '{"fullScript":"第二条"}' } });
+    for (const [name, change] of Object.entries({
+      running: w => { w.tasks[0].status = 'running'; },
+      partial: w => { w.tasks[0].status = 'partial'; },
+      extraction: w => { w.tasks[0].inputSnapshot.extractOnly = true; },
+      wrongTask: w => { w.tasks[0].projectId = 'other'; },
+      wrongScript: w => { w.scripts[0].projectId = 'other'; },
+      wrongRevision: w => { w.scripts[0].currentRevisionId = 'old'; },
+      malformed: w => { w.scripts[0].currentRevision.contentJson = '{'; },
+      oversized: w => { w.scripts[0].currentRevision.contentJson = JSON.stringify({ fullScript: '文'.repeat(4097) }); },
+      oversizedJson: w => { w.scripts[0].currentRevision.contentJson = JSON.stringify({ fullScript: '短文', meta: 'x'.repeat(65536) }); },
+    })) {
+      const w = structuredClone(valid);
+      change(w);
+      publish(w);
+      window.releaseIdle();
+      results[name] = measured.length;
+    }
+    publish(valid);
+    results.beforeIdle = measured.length;
+    window.releaseIdle();
+    results.ready = measured.slice();
+    results.afterIdle = node.textContent;
+    results.zeroHeight = node.parentElement.getBoundingClientRect().height === 0;
+    results.visibleText = document.body.innerText.trim();
+    results.editor = window.panelLoaded();
+    results.controls = document.querySelectorAll('input, textarea, button, select, img, video, audio, iframe, canvas').length;
+    publish(structuredClone(valid));
+    const afterRevoke = window.lateIdle();
+    cache.invalidateBusiness('project');
+    afterRevoke();
+    results.invalidated = measured.length;
+    const style = document.createElement('style');
+    style.textContent = '@font-face{font-family:Cold;src:url(/unused.woff2)} pre{font-family:Cold}';
+    document.head.append(style);
+    publish(valid);
+    window.releaseIdle();
+    results.missingFont = measured.length;
+    style.remove();
+    publish(structuredClone(valid));
+    const afterNavigation = window.lateIdle();
+    cache.navigate();
+    afterNavigation();
+    window.releaseIdle();
+    results.navigated = measured.length;
+    return results;
+  }, workspace);
+  assert.deepEqual(checks, {
+    running: 0, partial: 0, extraction: 0, wrongTask: 0, wrongScript: 0, wrongRevision: 0, malformed: 0,
+    oversized: 0, oversizedJson: 0, beforeIdle: 0, ready: [[fullScript, true]], afterIdle: '', zeroHeight: true,
+    visibleText: '当前步骤', editor: false, controls: 0, invalidated: 1, missingFont: 1, navigated: 1,
+  });
+  await layoutPage.evaluate(data => {
+    window.selectedProject = 'second';
+    data.tasks[0].projectId = data.scripts[0].projectId = 'second';
+    window.testCache.seed('step:script-workspace', data, 'second');
+    window.showLayout('second');
+  }, workspace);
+  await expect.poll(() => layoutPage.evaluate(() => window.pendingIdle())).toBe(1);
+  await layoutPage.evaluate(() => { window.stale = window.lateIdle(); });
+  await expect(pre).toBeHidden();
+  assert.ok(!(await layoutPage.locator('body').ariaSnapshot()).includes(fullScript));
+  await layoutPage.evaluate(() => { window.testCache.removeProject('second'); window.stale(); });
+  await expect(pre).toHaveText('');
+  await layoutPage.evaluate(data => {
+    const cache = window.testCache;
+    cache.restoreProject('second');
+    data.tasks[0].projectId = data.scripts[0].projectId = 'second';
+    const key = 'step:script-workspace';
+    cache.write(cache.beginRead(key, 'second'), data);
+    const outstanding = window.lateIdle();
+    cache.bind('other-employee');
+    cache.seed(key, data, 'second');
+    outstanding();
+  }, workspace);
+  await expect(pre).toHaveText('');
+  assert.equal(await layoutPage.evaluate(() => window.measured.length), 1);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(requests, []);
+  await layoutPage.close();
   for (const width of [1280, 768]) {
     const page = await browser.newPage({ viewport: { width, height: 800 } });
     const errors = [];
@@ -98,6 +230,15 @@ try {
       };
     }, workspace);
     await page.addScriptTag({ content: script });
+    const steps = page.getByRole('group', { name: '脚本生成步骤' });
+    for (const name of ['1 上传详情页', '2 挑选模板与生成']) {
+      const completed = steps.getByRole('button', { name, exact: true });
+      await expect(completed.locator('svg[aria-hidden="true"]')).toHaveCount(1);
+      await expect(completed).not.toContainText('✓');
+    }
+    const current = steps.getByRole('button', { name: '3 脚本方案', exact: true });
+    await expect(current).toHaveAttribute('aria-current', 'step');
+    await expect(current.locator('[aria-hidden="true"]')).toHaveText('3');
     const library = page.getByTestId('selling-point-library');
     const editor = page.getByRole('textbox', { name: '完整配音稿（可手改）' });
     await expect(page.locator('article pre')).toHaveText(fullScript);
@@ -138,7 +279,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('script-studio-first-paint: desktop and narrow layouts passed');
+  console.log('script-studio-first-paint: isolated cached text layout, desktop and narrow editors passed');
 } finally {
   await browser.close();
 }

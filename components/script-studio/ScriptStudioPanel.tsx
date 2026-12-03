@@ -18,6 +18,7 @@ import {
 } from '@/lib/script-studio/generation-contract';
 import TemplateRewritePicker from './TemplateRewritePicker';
 import ScriptTemplateSwitchDialog from './ScriptTemplateSwitchDialog';
+import { ScriptNarration } from './ScriptNarration';
 import SellingPointEvidence from './SellingPointEvidence';
 import { diffMarkWords } from '@/lib/script-studio/diff-mark';
 import {
@@ -1448,7 +1449,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                   step === item ? 'bg-accent/10 text-accent' : item < step ? 'bg-ok-tint text-ok' : 'bg-surface-subtle text-ink-secondary'
                 }`}
               >
-                <span aria-hidden="true" className="tnum">{item < step ? '✓' : item}</span>
+                <span aria-hidden="true" className="tnum">{item < step ? <Icon name="check" size={12} /> : item}</span>
                 <span>{stepLabels[item]}</span>
               </button>
             ))}
@@ -2025,7 +2026,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                             <span className="text-[0.7rem] font-semibold">完整配音稿</span>
                             <button type="button" onClick={() => toggleCollapsed(script.id)} className="text-[0.65rem] text-ink-tertiary hover:text-ink">收起</button>
                           </div>}
-                          <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap p-3.5 text-sm leading-7">{content.fullScript || '（无脚本内容）'}</pre>
+                          <ScriptNarration text={content.fullScript || '（无脚本内容）'} />
                         </div>
                         <EditBox
                           script={script}

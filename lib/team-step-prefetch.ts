@@ -49,7 +49,7 @@ interface MixcutContext {
   currentShotSetId?: string | null;
 }
 
-function defaultScheduleIdle(run: () => void): () => void {
+export function scheduleTeamStepIdle(run: () => void): () => void {
   if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
     const handle = window.requestIdleCallback(run, { timeout: TEAM_STEP_PREFETCH_START_DELAY_MS * 2 + 10 });
     return () => window.cancelIdleCallback(handle);
@@ -93,7 +93,7 @@ export class TeamStepPrefetchController {
     preferredShotSetId = '',
     preferredVideoSetId = '',
     projectId,
-    scheduleIdle = defaultScheduleIdle,
+    scheduleIdle = scheduleTeamStepIdle,
     visited = [],
     preloadStep,
   }: PrefetchOptions) {

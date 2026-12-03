@@ -19,6 +19,7 @@ import type { WorkbenchProgress } from '@/lib/project-progress-query';
 import { TeamStepPrefetchController, type TeamStepPrefetchStep } from '@/lib/team-step-prefetch';
 
 import { definePreloadedStep } from './preloaded-step';
+import { CachedScriptNarrationLayout } from '@/components/script-studio/ScriptNarration';
 import { StepEmptyBanner } from '@/components/workbench/StepEmpty';
 import type { ShotSetSceneGeneration } from '@/components/workbench/ShotSetStep';
 import { parseWorkbenchTab, WorkbenchStepNav, type WorkbenchTabId } from '@/components/workbench/WorkbenchStepNav';
@@ -847,6 +848,9 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
       </div>
 
       <div className="relative flex min-h-0 w-full min-w-0 flex-1 flex-col">
+        {cache && session && view && projectReady && !visited.has('script') && (
+          <CachedScriptNarrationLayout cache={cache} projectId={id} session={session} targetProject={view.targetProject} />
+        )}
         {visited.has('scene') && <StepContainer active={panelKey === 'scene'} deferWhileHidden>
           <SceneStep
             active={panelKey === 'scene'}
