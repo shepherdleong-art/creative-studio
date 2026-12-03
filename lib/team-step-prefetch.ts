@@ -193,12 +193,12 @@ export class TeamStepPrefetchController {
       this.inFlight.set(step, task);
       this.running += 1;
       if (task.priority === 'idle') this.runningIdle += 1;
-      void Promise.all([
-        this.loadStep(step, task.controller.signal).catch(() => false),
-        this.preloadStepModule(step),
-      ])
-        .then(([loaded, preloaded]) => task.resolve(loaded && preloaded
-          && !this.stopped && !task.controller.signal.aborted))
+      const stepModule = this.preloadStepModule(step);
+      void this.loadStep(step, task.controller.signal).catch(() => false)
+        .then((loaded) => {
+          void stepModule.then((preloaded) => task.resolve(loaded && preloaded
+            && !this.stopped && !task.controller.signal.aborted));
+        })
         .finally(() => {
           if (this.inFlight.get(step) === task) this.inFlight.delete(step);
           this.running = Math.max(0, this.running - 1);

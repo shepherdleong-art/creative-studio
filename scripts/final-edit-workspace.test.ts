@@ -443,6 +443,12 @@ assert.deepEqual(
   '停机中止 prepare 必须落为可恢复 queued，而非 failed',
 );
 assert.equal(workspace.load(shutdownPrepareJob.groupId).status, 'queued', '停机中止 prepare 的成片组也必须可恢复');
+const reopenGroups = workspace.listGroups('p1', { shotSetId: 'set-a' });
+assert.equal(reopenGroups.groups.length, 2, '重进只完整读取一个准备组和一个可预览组');
+assert.equal(reopenGroups.groups.find((group) => group.id === shutdownPrepareJob.groupId)
+  ?.jobs.find((job) => job.id === shutdownPrepareJob.id)?.status, 'queued');
+assert.ok(reopenGroups.groups.some((group) => group.id === slightlyLongGroup.id), '准备中仍可访问上次预览');
+assert.deepEqual(workspace.listGroups('p1', { shotSetId: 'set-a', summaryOnly: true }).groups, []);
 await workspace.resumePrepareJob(shutdownPrepareJob.id);
 assert.equal((db.prepare(`SELECT status FROM final_edit_jobs WHERE id=?`).get(shutdownPrepareJob.id) as { status: string }).status, 'succeeded');
 
@@ -1076,7 +1082,7 @@ const coverApplied = workspace.apply({
   type: 'apply_cover_editor', variantId: coverVariant.id, expectedVariantRevision: coverVariant.revision,
   draft: {
     sourceKey: coverSource.videoJobId,
-    frameTimeUs: 400_000,
+    frameTimeUs: 83_333,
     framing: { scale: 1.4, offsetX: 0.2, offsetY: -0.3 },
     coverTitleEnabled: true,
     primary: { text: '主标题\n单行', style: { ...beforeCoverApply.textStyles['3x4'].coverPrimary, italic: true, x: 0.42, stroke: { enabled: true, color: '#ff0000', widthPx: 6 } } },
@@ -1089,7 +1095,7 @@ assert.equal(appliedCoverVariant.revision, coverVariant.revision + 1, '应用封
 assert.equal(coverApplied.coverTitle.primary.text, '主标题单行', '标题换行必须在服务端清除');
 assert.equal(coverApplied.textStyles['3x4'].coverPrimary.italic, true);
 assert.equal(appliedCoverVariant.cover.sourceKey, `module4:${coverSource.videoJobId}`);
-assert.equal(appliedCoverVariant.cover.frameTimeUs, 375_000, '封面时间必须落到 24fps 的确定性帧桶');
+assert.equal(appliedCoverVariant.cover.frameTimeUs, 83_333, '取整后的第 2 帧时间保存时不能退回第 1 帧');
 assert.deepEqual(appliedCoverVariant.cover.framing, { scale: 1.4, offsetX: 0.2, offsetY: -0.3 });
 assert.deepEqual(
   appliedCoverVariant.issues.filter((issue) => !['cover_missing', 'duplicate_cover', 'high_overlap'].includes(issue.code)).map((issue) => issue.code),

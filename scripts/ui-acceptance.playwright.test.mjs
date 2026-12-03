@@ -185,6 +185,8 @@ function serverEnvironment() {
     CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
     CREATIVE_STUDIO_PORT: String(port),
     CREATIVE_STUDIO_DEPLOYMENT_ID: 'ui-acceptance-local',
+    CREATIVE_STUDIO_MAINTENANCE_DEPLOYMENT_ROOT: path.join(dataRoot, 'maintenance'),
+    CREATIVE_STUDIO_MAINTENANCE_BACKUP_ROOT: path.join(dataRoot, 'maintenance', 'backups'),
     CREATIVE_STUDIO_TRUSTED_ORIGIN: baseUrl,
     // 回环 HTTP 部署：认证 cookie 改用本地名称并省略 Secure。
     // WebKit 会直接拒收 http:// 上带 Secure 的 __Host- cookie（Chromium 只是告警）；
@@ -556,6 +558,9 @@ async function prepareFixtures() {
   fs.mkdirSync(rootParent, { recursive: true });
   dataRoot = fs.mkdtempSync(path.join(rootParent, 'lins-ui-acceptance-'));
   assert.ok(path.resolve(dataRoot).includes('lins-ui-acceptance-'), '临时数据根必须是 mkdtemp 出来的隔离目录');
+  const maintenanceConfig = path.join(dataRoot, 'maintenance', 'config');
+  fs.mkdirSync(maintenanceConfig, { recursive: true });
+  fs.writeFileSync(path.join(maintenanceConfig, 'maintenance-deployment.json'), JSON.stringify({ dataRoot, oldRoots: [] }), { flag: 'wx' });
 
   // 端口与 origin 必须先定：首管理员初始化脚本也读同一份 server 环境。
   port = await availablePort();

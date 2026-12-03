@@ -22,6 +22,7 @@ import type { ScannedBgmTrack } from '../media-core/bgm-catalog.ts';
 import { parseCoverKey, resolveCoverCandidateFile } from './cover-candidates.ts';
 import {
   materializePreviewVideoFrame,
+  videoFrameBucket,
   materializeVideoFrame,
   videoPreviewFrameBucket,
 } from './video-frame.ts';
@@ -97,6 +98,7 @@ import {
   FINAL_EDIT_INTRO_DURATION_US,
   FINAL_EDIT_INTRO_FRAMES,
   FINAL_EDIT_MIN_CLIP_FRAMES,
+  isFinalEditPreparePending,
   OUTPUT_PRESETS,
   sourceFrameLimit,
   type CapacityEstimate,
@@ -1306,11 +1308,10 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     let fullIds = ids;
     if (options.shotSetId) {
       const target = rows.filter((row) => row.shotSetId === options.shotSetId);
-      const selected = new Set<string>();
       const latestPreviewable = target.find((row) =>
         row.status === 'editing' || row.status === 'ready' || row.status === 'partial');
-      if (latestPreviewable) selected.add(latestPreviewable.id);
-      fullIds = [...selected];
+      const pendingPrepare = target.find(isFinalEditPreparePending);
+      fullIds = target.filter((row) => row === pendingPrepare || row === latestPreviewable).map((row) => row.id);
       return {
         groups: fullIds.map((id) => load(id)),
         summaries,
@@ -1836,7 +1837,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
               storageRoot,
               sourcePath: asset.localVideoPath,
               sourceFingerprint: asset.fingerprint,
-              frameUs: videoPreviewFrameBucket(asset.durationUs).frameTimeUs,
+              frameBucket: videoPreviewFrameBucket(asset.durationUs).bucket,
               maxEdge: 480,
               signal,
             }),
@@ -2508,10 +2509,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const videoJobId = canonicalSourceKey.startsWith('external:')
         ? `external-asset-${canonicalSourceKey.slice('external:'.length)}`
         : canonicalSourceKey.slice('module4:'.length);
-      const durationUs = resolvedSource.durationUs;
-      const frameDurationUs = Math.ceil(1_000_000 / FINAL_EDIT_FPS);
-      const requestedFrameTimeUs = Math.max(0, Math.min(Math.max(0, durationUs - frameDurationUs), Math.round(Number(command.draft.frameTimeUs) || 0)));
-      const frameTimeUs = Math.round(Math.floor(requestedFrameTimeUs * FINAL_EDIT_FPS / 1_000_000) * 1_000_000 / FINAL_EDIT_FPS);
+      const { frameTimeUs } = videoFrameBucket(
+        Math.round(Number(command.draft.frameTimeUs) || 0), resolvedSource.durationUs,
+      );
       const outputPreset = String(variantRow.outputPreset) as OutputPresetId;
       if (!(outputPreset in OUTPUT_PRESETS)) throw new FinalEditError('invalid_output_preset', '不支持的输出比例');
       const coverTitle = parseJson<FinalEditGroupView['coverTitle']>(String(row.coverTitleJson), { enabled: false, primary: { id: 'primary', text: '', textSource: 'script' }, secondary: { id: 'secondary', text: '', textSource: 'script' } });

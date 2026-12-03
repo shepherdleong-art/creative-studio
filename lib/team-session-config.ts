@@ -1,5 +1,13 @@
 import type { TeamModelKind, TeamViewCache } from './team-view-cache.ts';
 
+export const TEAM_SESSION_CONFIG_HEADER = 'x-creative-studio-config-version';
+export type TeamSessionConfigKind = 'models' | 'templates';
+
+export function teamSessionConfigMutation(route: string): TeamSessionConfigKind | undefined {
+  if (/^\/api\/video-prompt-templates(?:\/|$)/.test(route)) return 'templates';
+  if (/^\/api\/(?:providers(?:\/|$)|team\/(?:channel-health|pools|production-control)(?:\/|$))/.test(route)) return 'models';
+}
+
 export function teamModelsProjection(kind: TeamModelKind) {
   return `models:${kind}` as const;
 }

@@ -212,18 +212,20 @@ const originalFrame = await runWithAccessContext(contextA, () => materializePrev
   storageRoot,
   sourcePath: videoPath,
   sourceFingerprint: videoFingerprint,
-  frameUs: 0,
+  frameBucket: 0,
   maxEdge: 480,
 }));
 const duplicateFrame = await runWithAccessContext(contextA, () => materializePreviewVideoFrame({
   storageRoot,
   sourcePath: duplicateVideoPath,
   sourceFingerprint: videoFingerprint,
-  frameUs: 0,
+  frameBucket: 0,
   maxEdge: 480,
 }));
 assert.notEqual(originalFrame.absolutePath, duplicateFrame.absolutePath,
-  'identical content under distinct managed file identities must not reuse one immutable derivative registration');
+  'identical content under distinct managed file identities keeps separate preview cache identities');
+assert.equal(db.prepare("SELECT COUNT(*) FROM team_files WHERE relativePath LIKE '.preview-thumbnails/%'").pluck().get(), 0,
+  'ephemeral previews inherit source authorization without creating backup inventory rows');
 const batchAssetId = runWithAccessContext(contextA, () => createAsset(db, {
   projectId,
   sourceKind: 'managed',

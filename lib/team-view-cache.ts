@@ -40,6 +40,7 @@ export class TeamViewCache {
   private routeNonce?: string;
   private modelRevision = 0;
   private templateRevision = 0;
+  private serverConfigVersion?: { instance: string; models: number; templates: number };
   private navigation = 0;
   private readonly projects = new Map<string, ProjectView>();
   private readonly values = new Map<string, unknown>();
@@ -92,6 +93,7 @@ export class TeamViewCache {
     this.removedReferences.clear();
     this.modelRevision++;
     this.templateRevision++;
+    this.serverConfigVersion = undefined;
     this.sharedReads.clear();
     this.changed();
   }
@@ -197,6 +199,28 @@ export class TeamViewCache {
     this.values.delete('video-prompt-templates');
     this.cancelReads((read) => read.projection === 'video-prompt-templates');
     this.invalidate();
+  }
+
+  observeSessionConfigVersion(value: string): boolean {
+    if (!this.isBound()) return false;
+    const match = /^([a-f0-9-]{36})\/(\d+)\/(\d+)$/.exec(value);
+    if (!match) return false;
+    const [, instance, modelCount, templateCount] = match;
+    const models = Number(modelCount);
+    const templates = Number(templateCount);
+    if (!Number.isSafeInteger(models) || !Number.isSafeInteger(templates)) return false;
+    const previous = this.serverConfigVersion;
+    const restarted = Boolean(previous && previous.instance !== instance);
+    const modelChanged = restarted || models > (previous?.models ?? 0);
+    const templateChanged = restarted || templates > (previous?.templates ?? 0);
+    this.serverConfigVersion = {
+      instance,
+      models: restarted ? models : Math.max(models, previous?.models ?? 0),
+      templates: restarted ? templates : Math.max(templates, previous?.templates ?? 0),
+    };
+    if (modelChanged) this.invalidateModels();
+    if (templateChanged) this.invalidateVideoPromptTemplates();
+    return true;
   }
 
   private invalidate() {

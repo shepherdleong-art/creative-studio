@@ -327,6 +327,8 @@ test('phase-two browser security matrix', { timeout: 420_000 }, async (t) => {
           const sharedPaths = [
             ['packaging/fonts/FZY4JW.TTF', '/fonts/FZY4JW.TTF'],
             ['packaging/templates/overlay-poster/gsap.min.js', '/templates/overlay-poster/gsap.min.js'],
+            ['packaging/templates/overlay-poster/assets/base.png', '/templates/overlay-poster/assets/base.png'],
+            ['packaging/templates/overlay-poster/assets/frame.png', '/templates/overlay-poster/assets/frame.png'],
           ].map(([file, suffix]) => {
             const bytes = fs.readFileSync(path.resolve(file));
             return `/api/packaging/shared-assets/${createHash('sha256').update(bytes).digest('hex')}${suffix}`;

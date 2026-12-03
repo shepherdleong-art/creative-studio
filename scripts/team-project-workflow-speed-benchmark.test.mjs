@@ -25,6 +25,14 @@ test('CLI defaults freeze both network conditions and require at least 20 sample
   );
   assert.deepEqual(benchmark.routeDelayValues('0,200'), [0, 200]);
   assert.throws(() => benchmark.routeDelayValues('0,abc'), /延迟/);
+  const cacheOptions = benchmark.benchmarkOptions([
+    '--mode', 'after', '--out', 'packaging.json', '--scenario', 'packaging-ready', '--packaging-cache',
+  ]);
+  assert.equal(cacheOptions.scenario, 'packaging-ready');
+  assert.equal(cacheOptions.packagingCache, true);
+  assert.throws(() => benchmark.benchmarkOptions([
+    '--mode', 'after', '--out', 'packaging.json', '--packaging-cache',
+  ]), /需要 --scenario packaging-ready/);
 });
 
 test('report summaries use nearest-rank statistics and preserve request, byte, cache and process evidence', () => {
@@ -66,6 +74,17 @@ test('invalid, blank, broken and HTTP-error samples cannot be counted as measure
   assert.equal(benchmark.isCountableSample({ ...valid, responseErrors: 1 }), false);
   assert.equal(benchmark.isCountableSample({ ...valid, brokenMedia: 1 }), false);
   assert.equal(benchmark.isCountableSample({ ...valid, durationMs: null }), false);
+});
+
+test('a return sample counts canceled requests against the zero-request requirement', () => {
+  const ready = { status: 'measured', durationMs: 50, requestCount: 0, blankFrames: 0, spinnerFrames: 0 };
+  assert.equal(benchmark.mixcutReturnFailure(ready), null);
+  assert.match(benchmark.mixcutReturnFailure({
+    ...ready, requestCount: 1, responseErrors: 0,
+    requests: [{ failed: true, bodyBytes: 0, failureReason: 'net::ERR_ABORTED' }],
+  }), /1 个请求/);
+  assert.match(benchmark.mixcutReturnFailure({ ...ready, spinnerFrames: 1 }), /转圈/);
+  assert.match(benchmark.mixcutReturnFailure({ ...ready, durationMs: 50.1 }), /50 ms/);
 });
 
 test('200 ms route delay applies to documents, RSC and API reads without delaying prefetch or static assets', () => {

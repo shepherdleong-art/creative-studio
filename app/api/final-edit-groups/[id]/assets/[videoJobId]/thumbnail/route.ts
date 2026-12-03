@@ -2,7 +2,7 @@ import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { dataRoot } from '@/lib/data-root';
-import { mediaResponse } from '@/lib/final-edit/media-response';
+import { previewVideoFrameResponse } from '@/lib/final-edit/media-response';
 import { materializePreviewVideoFrame } from '@/lib/final-edit/video-frame';
 import {
   PreviewVideoSourceError,
@@ -26,10 +26,10 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
       storageRoot,
       sourcePath: source.absolutePath,
       sourceFingerprint: source.fingerprint,
-      frameUs: source.frameTimeUs,
+      frameBucket: source.frameBucket,
       maxEdge: 480,
     });
-    return mediaResponse(request, frame.relativePath, frame.mimeType);
+    return previewVideoFrameResponse(request, frame);
   } catch (error) {
     if (error instanceof ResourceAccessError) {
       return NextResponse.json({ error: 'not_found', message: '视频缩略图不存在或不可用。' }, {

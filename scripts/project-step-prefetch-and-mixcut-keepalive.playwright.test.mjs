@@ -1,6 +1,8 @@
 // Real standalone + real Mixcut fixture.
 // Run: node scripts/project-step-prefetch-and-mixcut-keepalive.playwright.test.mjs
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium, expect } from '@playwright/test';
@@ -97,14 +99,19 @@ async function instrumentPage(page, { accelerateMixcutRefresh = false, holdIdle 
 function holdResponse(page, match, label) {
   const arrived = Promise.withResolvers();
   const gate = Promise.withResolvers();
+  const inFlight = new Set();
   let released = false;
-  const handler = async (route) => {
+  const handler = (route) => {
     if (!match(route.request())) return route.fallback();
-    const response = await route.fetch({ maxRedirects: 0 });
-    const body = await response.body();
-    arrived.resolve(response);
-    await gate.promise;
-    await route.fulfill({ response, body }).catch(() => undefined);
+    const request = (async () => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      const body = await response.body();
+      arrived.resolve(response);
+      await gate.promise;
+      await route.fulfill({ response, body }).catch(() => undefined);
+    })();
+    inFlight.add(request);
+    return request.finally(() => inFlight.delete(request));
   };
   return page.route('**/*', handler).then(() => ({
     arrived: Promise.race([
@@ -118,6 +125,7 @@ function holdResponse(page, match, label) {
       released = true;
       gate.resolve();
       await page.unroute('**/*', handler);
+      await Promise.allSettled(inFlight);
     },
   }));
 }
@@ -207,7 +215,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
         }
       });
 
-      await t.test('default warmup starts within 300 ms, fills two slots, and completes before the 1.5 s click window', async () => {
+      await t.test('default warmup starts within 300 ms and completes before the 1.5 s click window', async () => {
         const context = await contextFor(browser, service.origin, employeeSession);
         try {
           const page = await context.newPage();
@@ -241,6 +249,46 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
               `warmup ${kind} finished too late: ${entry.finishedAt - sceneReadyAt}ms`);
           }
           assert.deepEqual([...new Set(warmup.methods)], ['GET']);
+        } finally {
+          await context.close();
+        }
+      });
+
+      await t.test('cold storyboard, script and video each use one aggregate business read', async () => {
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          await instrumentPage(page, { holdIdle: true });
+          const setsPath = apiPath(a.id, '/shot-sets');
+          const scriptPath = apiPath(a.id, '/script-studio');
+          const reads = [];
+          page.on('request', (request) => {
+            const url = new URL(request.url());
+            if (request.method() === 'GET' && (url.pathname === setsPath || url.pathname.startsWith('/api/shot-sets/')
+              || ['/workspace', '/scripts', '/tasks', '/library'].some((resource) => url.pathname === `${scriptPath}${resource}`))) {
+              reads.push(url.pathname + url.search);
+            }
+          });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=scene`);
+          await expect(page.getByTestId('workbench-scene')).toBeVisible({ timeout });
+          for (const [tab, expectedRead, ready] of [
+            ['分镜', `${setsPath}?include=first-detail`, page.locator('[data-testid="workbench-storyboard"] figure figcaption').first()],
+            ['脚本', `${scriptPath}/workspace`, page.getByRole('heading', { name: '详情页智能脚本生成', exact: true })],
+            ['视频', `${setsPath}?include=video-initial`, page.getByTestId('video-result-card').first()],
+          ]) {
+            const loaded = page.waitForResponse((response) => {
+              const url = new URL(response.url());
+              return url.pathname + url.search === expectedRead && response.ok();
+            }, { timeout });
+            // Use the same click handler without hover or focus warming the target.
+            await page.getByRole('tab', { name: tab, exact: true }).evaluate((button) => button.click());
+            await (await loaded).finished();
+            await expect(ready).toBeVisible({ timeout });
+            await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+          }
+          assert.deepEqual(reads, [
+            `${setsPath}?include=first-detail`, `${scriptPath}/workspace`, `${setsPath}?include=video-initial`,
+          ]);
         } finally {
           await context.close();
         }
@@ -477,15 +525,15 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             return request.method() === 'GET' && url.pathname === groupPath;
           }, '混剪成片组详情');
           try {
-            const contextRequest = page.waitForRequest((request) => {
-              const url = new URL(request.url());
-              return request.method() === 'GET'
-                && url.pathname === apiPath(a.id, '/final-edit/context');
-            }, { timeout: 2_000 });
+            const companionReads = Promise.all([
+              '/final-edit/context',
+              '/final-edit/groups',
+              `/final-edit/shot-sets/${encodeURIComponent(mixcut.shotSetA)}/external-assets`,
+            ].map((path) => page.waitForRequest((request) => request.method() === 'GET'
+              && new URL(request.url()).pathname === apiPath(a.id, path), { timeout: 5_000 })));
             await page.goto(`${service.origin}${projectPath(a.id)}?tab=final-edit&filmShotSet=${encodeURIComponent(mixcut.shotSetA)}&filmGroup=${encodeURIComponent(mixcut.groupId)}`);
             assert.equal((await heldDetail.arrived).status(), 200);
-            assert.equal((await contextRequest).method(), 'GET',
-              'context prefetch must start before group-detail loading completes');
+            assert.equal((await companionReads).length, 3, 'the selected shot-set reads must start before group detail returns');
           } finally {
             await heldDetail.release();
           }
@@ -494,7 +542,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
         }
       });
 
-      await t.test('idle and hover warmups are read-only, two-slot, and cache-first', async () => {
+      await t.test('idle and hover warmups are read-only, bounded, and cache-first', async () => {
         const idleContext = await contextFor(browser, service.origin, employeeSession);
         try {
           const page = await idleContext.newPage();
@@ -518,7 +566,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           assert.deepEqual(warmup.entries.map((entry) => entry.kind).slice(0, 5), [
             'storyboard', 'script', 'video', 'mixcut-context', 'mixcut-summary',
           ]);
-          assert.equal(warmup.maxActive, 2, 'idle warmup must fill two bounded request slots');
+          assert.equal(warmup.maxActive, 1, 'idle warmup must use one bounded request slot');
           assert.ok(warmup.methods.every((method) => method === 'GET'), 'warmup must never send a write');
           assert.ok(warmup.entries.every((entry) => !entry.url.includes('use-mixcut')));
 
@@ -531,14 +579,15 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           try {
             const storyboardTab = page.getByRole('tab', { name: '分镜', exact: true });
             await page.evaluate(() => {
-              window.__storyboardShellReadyMs = null;
+              window.__storyboardReadyMs = null;
               window.addEventListener('click', (event) => {
                 const tab = event.target instanceof Element ? event.target.closest('[role="tab"]') : null;
                 if (!tab?.textContent?.includes('分镜')) return;
                 const clickedAt = event.timeStamp;
                 const observer = new MutationObserver(() => {
-                  if (!document.querySelector('[data-cached-shell="storyboard"]')) return;
-                  window.__storyboardShellReadyMs = performance.now() - clickedAt;
+                  const storyboard = document.querySelector('[data-testid="workbench-storyboard"] figure figcaption');
+                  if (!storyboard?.getClientRects().length) return;
+                  window.__storyboardReadyMs = performance.now() - clickedAt;
                   observer.disconnect();
                 });
                 observer.observe(document.documentElement, { childList: true, subtree: true });
@@ -546,11 +595,11 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             });
             await storyboardTab.click();
             assert.equal((await held.arrived).status(), 200);
-            const cachedShellMs = await page.waitForFunction(
-              () => Number.isFinite(window.__storyboardShellReadyMs),
+            const cachedStoryboardMs = await page.waitForFunction(
+              () => Number.isFinite(window.__storyboardReadyMs),
             ).then((handle) => handle.jsonValue());
-            assert.ok(cachedShellMs <= 40,
-              `cached storyboard shell must paint within 40ms, actual ${cachedShellMs}ms`);
+            assert.ok(cachedStoryboardMs <= 40,
+              `cached storyboard content must paint within 40ms, actual ${cachedStoryboardMs}ms`);
             await sleep(300);
             const cachedStoryboard = await page.evaluate(() => ({
               images: [...document.querySelectorAll('main img')].map((image) => image.getAttribute('alt')),
@@ -582,6 +631,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
             }));
             assert.ok(videoSnapshot.cards > 0,
               `cached video aggregate must render before revalidation releases: ${JSON.stringify(videoSnapshot)}`);
+            await expect(page.locator('.video-motion-card')).toHaveCount(1);
           } finally {
             await videoRevalidation.release();
           }
@@ -602,7 +652,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
                 const clickedAt = event.timeStamp;
                 const observer = new MutationObserver(() => {
                   const heading = document.getElementById('mixcut-material-heading');
-                  if (!heading?.closest('[aria-busy="true"]')) return;
+                  if (!heading?.getClientRects().length || !document.getElementById('mixcut-import-help')) return;
                   window.__finalEditCachedReadyMs = performance.now() - clickedAt;
                   observer.disconnect();
                 });
@@ -619,7 +669,7 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
               () => Number.isFinite(window.__finalEditCachedReadyMs),
             ).then((handle) => handle.jsonValue());
             assert.ok(cachedInteractiveMs <= 50,
-              `cached final-edit shell must paint within 50ms, actual ${cachedInteractiveMs}ms`);
+              `cached final-edit material step must paint within 50ms, actual ${cachedInteractiveMs}ms`);
             const cachedSession = page.getByRole('button', { name: /切换到会话 真实组 A 脚本/ });
             await expect(cachedSession).toBeVisible({ timeout: 2_000 });
             assert.equal(detailRequests.length, 0,
@@ -754,6 +804,117 @@ test('project step prefetch and Mixcut keepalive', { timeout: 240_000 }, async (
           assert.deepEqual(errors, []);
         } finally {
           await sessionContext.close();
+        }
+      });
+
+      await t.test('returning to the same paused preview never starts passive audio requests', async () => {
+        const audio = await readFile(path.join(service.root, 'storage', 'fixtures', 'mixcut-real', 'narration.wav'));
+        const form = new FormData();
+        form.append('files', new Blob([audio], { type: 'audio/wav' }), 'keepalive-bgm.wav');
+        const imported = await api.raw(employeeSession, '/api/final-edit-bgm', { method: 'POST', body: form });
+        assert.equal(imported.status, 201);
+        const { firstSuccessfulTrackId: trackId } = await imported.json();
+        const group = await api.json(employeeSession, groupPath);
+        const variant = group.variants.find(({ id }) => id === mixcut.variantId);
+        assert.ok(variant && trackId);
+        await api.json(employeeSession, `/api/final-edit-variants/${variant.id}`, 'PATCH', {
+          expectedRevision: variant.revision, type: 'set_bgm', trackId,
+        });
+
+        const context = await contextFor(browser, service.origin, employeeSession);
+        try {
+          const page = await context.newPage();
+          const bgmPath = `/api/final-edit-bgm/${trackId}/file`;
+          const audioReads = [];
+          await page.addInitScript(() => {
+            window.__previewAudioStarts = [];
+            document.addEventListener('loadstart', (event) => {
+              const audio = event.target;
+              if (!(audio instanceof HTMLAudioElement) || !audio.currentSrc) return;
+              window.__previewAudioStarts.push({ playback: audio.loop, preload: audio.preload, time: performance.now() });
+            }, true);
+          });
+          page.on('request', (request) => {
+            const { pathname } = new URL(request.url());
+            if (pathname === bgmPath || pathname === `${groupPath}/narration`) audioReads.push(pathname);
+          });
+          await page.goto(`${service.origin}${projectPath(a.id)}?tab=final-edit&filmShotSet=${encodeURIComponent(mixcut.shotSetA)}`);
+          const nav = page.getByRole('navigation', { name: '智能混剪步骤' });
+          const previewTab = nav.getByRole('button', { name: /预览调整/ });
+          await expect(previewTab).toBeEnabled({ timeout });
+          // Hold both readiness paths until the preview has already been hidden.
+          await page.evaluate(() => {
+            const nativeSetTimeout = window.setTimeout;
+            window.setTimeout = (callback, delay, ...args) => {
+              if (delay !== 400) return nativeSetTimeout(callback, delay, ...args);
+              window.setTimeout = nativeSetTimeout;
+              const timer = nativeSetTimeout(callback, 10_000, ...args);
+              window.__finishPreviewPreloadDelay = () => { window.clearTimeout(timer); callback(...args); };
+              return timer;
+            };
+          });
+          const cover = await holdResponse(page, (request) => new URL(request.url()).pathname === `${groupPath}/cover-frame`, '封面预热');
+          try {
+            await previewTab.click();
+            const preview = page.locator('[data-mixcut-preview-keepalive]');
+            const bgm = preview.locator('audio[loop]');
+            await expect(bgm).toHaveAttribute('preload', 'none');
+            assert.equal((await cover.arrived).status(), 200);
+            await page.waitForFunction(() => typeof window.__finishPreviewPreloadDelay === 'function');
+            // An old build's music-card audition element also preloads on first mount.
+            const musicCard = preview.getByTestId('mixcut-bgm-card');
+            const audition = musicCard.locator('audio');
+            if (await audition.getAttribute('preload') === 'metadata') {
+              await expect.poll(() => audition.evaluate((element) => element.readyState), { timeout }).toBeGreaterThan(0);
+            }
+            const readsOnFirstOpen = [...audioReads];
+            await nav.getByRole('button', { name: /导入素材/ }).click();
+            await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'false');
+            await cover.release();
+            await page.evaluate(() => window.__finishPreviewPreloadDelay());
+            await sleep(300);
+            const readsWhileHidden = audioReads.slice(readsOnFirstOpen.length);
+            const returns = [];
+            for (const step of ['导入素材', '导出渲染']) {
+              if (step === '导出渲染') {
+                await nav.getByRole('button', { name: /导出渲染/ }).click();
+                await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'false');
+              }
+              const readsBeforeReturn = audioReads.length;
+              await previewTab.click();
+              await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'true');
+              await sleep(400);
+              returns.push({ step, requests: audioReads.slice(readsBeforeReturn), preload: await bgm.getAttribute('preload') });
+            }
+            const starts = await page.evaluate(() => window.__previewAudioStarts);
+            assert.ok(returns.every(({ requests }) => requests.length === 0), `returning started audio: ${JSON.stringify({ returns, readsWhileHidden, starts })}`);
+            assert.deepEqual(readsWhileHidden, [], 'hiding a paused preview must not start audio');
+            assert.deepEqual(readsOnFirstOpen, [], 'the audition card must wait for the user to start audio');
+
+            const response = page.waitForResponse((item) => new URL(item.url()).pathname === bgmPath && item.ok(), { timeout });
+            await preview.getByRole('button', { name: '播放成片' }).click();
+            await response;
+            await expect.poll(() => bgm.evaluate((element) => element.currentTime), { timeout }).toBeGreaterThan(0);
+            await musicCard.getByRole('button', { name: '试听', exact: true }).click();
+            await expect.poll(() => audition.evaluate((element) => element.currentTime), { timeout }).toBeGreaterThan(0);
+            await expect.poll(() => bgm.evaluate((element) => element.paused), { timeout }).toBe(true);
+
+            await nav.getByRole('button', { name: /导出渲染/ }).click();
+            await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'false');
+            await expect.poll(() => audition.evaluate((element) => element.paused), { timeout }).toBe(true);
+            const readsAfterAudition = audioReads.length;
+            await previewTab.click();
+            await expect(preview).toHaveAttribute('data-mixcut-preview-active', 'true');
+            await sleep(400);
+            assert.equal(audioReads.length, readsAfterAudition, 'returning must not resume any interrupted audio');
+
+            await preview.getByRole('slider', { name: '播放位置' }).press('End');
+            await expect(preview.locator('video').first()).toHaveAttribute('preload', 'auto');
+          } finally {
+            await cover.release();
+          }
+        } finally {
+          await context.close();
         }
       });
 

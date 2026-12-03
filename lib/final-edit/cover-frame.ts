@@ -9,10 +9,9 @@ import {
   materializePreviewVideoFrame,
   materializeVideoFrame,
   verifyVideoSourceFingerprint,
+  videoFrameBucket,
   VideoSourceChangedError,
 } from './video-frame.ts';
-
-const COVER_FRAME_FPS = 24;
 
 export interface CoverFrameSource {
   canonicalSourceKey: string;
@@ -26,6 +25,7 @@ export interface CoverFrameSource {
 export interface MaterializedCoverFrame {
   absolutePath: string;
   relativePath: string;
+  sourceAbsolutePath: string;
   sourceKey: string;
   frameTimeUs: number;
   durationUs: number;
@@ -248,18 +248,6 @@ async function resolveCoverFrameSourceAsync(input: Parameters<typeof resolveCove
   return source;
 }
 
-function frameBucket(inputTimeUs: number, durationUs: number): { bucket: number; frameTimeUs: number } {
-  const lastSafeBucket = Math.max(0, Math.ceil(durationUs * COVER_FRAME_FPS / 1_000_000) - 1);
-  const requested = inputTimeUs === Number.POSITIVE_INFINITY
-    ? durationUs
-    : Number.isFinite(inputTimeUs)
-      ? inputTimeUs
-      : 0;
-  const requestedBucket = Math.floor(Math.max(0, requested) * COVER_FRAME_FPS / 1_000_000);
-  const bucket = Math.min(lastSafeBucket, requestedBucket);
-  return { bucket, frameTimeUs: Math.round(bucket * 1_000_000 / COVER_FRAME_FPS) };
-}
-
 export async function materializeCoverFrame(input: {
   db: Database.Database;
   storageRoot: string;
@@ -273,13 +261,13 @@ export async function materializeCoverFrame(input: {
 }): Promise<MaterializedCoverFrame> {
   if (!(input.preset in OUTPUT_PRESETS)) throw new CoverFrameError('invalid_output_preset', '不支持的输出比例');
   const source = await resolveCoverFrameSourceAsync(input);
-  const { bucket, frameTimeUs } = frameBucket(Number(input.timeUs), source.durationUs);
+  const { bucket, frameTimeUs } = videoFrameBucket(Number(input.timeUs), source.durationUs);
   const frame = input.preview
     ? await materializePreviewVideoFrame({
         storageRoot: input.storageRoot,
         sourcePath: source.absolutePath,
         sourceFingerprint: source.fingerprint,
-        frameUs: frameTimeUs,
+        frameBucket: bucket,
         maxEdge: 960,
         cacheTag: `cover-${input.preset}`,
         signal: input.signal,
@@ -298,6 +286,7 @@ export async function materializeCoverFrame(input: {
       };
   return {
     ...frame,
+    sourceAbsolutePath: source.absolutePath,
     sourceKey: source.canonicalSourceKey,
     frameTimeUs,
     durationUs: source.durationUs,

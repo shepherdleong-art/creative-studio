@@ -50,6 +50,11 @@ const state: ThumbnailState = globals[stateKey] ??= {
   queued: new Map(), warming: new Map(), stopping: false,
 };
 const writing = state.writing ??= new Set<string>();
+
+export function trackPreviewThumbnailStaging(file: string): () => void {
+  writing.add(file);
+  return () => { writing.delete(file); };
+}
 const localPreviews = new Map<string, Promise<Buffer>>();
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -191,7 +196,7 @@ export async function writePreviewThumbnailCache(input: {
 }): Promise<void> {
   const { file, bytes } = input;
   const temporary = file + '.' + randomUUID() + '.tmp';
-  writing.add(temporary);
+  const untrack = trackPreviewThumbnailStaging(temporary);
   try {
     await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
@@ -207,7 +212,7 @@ export async function writePreviewThumbnailCache(input: {
     try {
       await Promise.all([rm(temporary, { force: true }), rm(temporary + '.sha256', { force: true })]);
     } finally {
-      writing.delete(temporary);
+      untrack();
     }
   }
 }

@@ -46,14 +46,31 @@ export function useTeamViewCache() {
   return cache;
 }
 
+const emptyStamp = () => '';
+
+function readViewStamp(cache: TeamViewCache | undefined) {
+  return cache ? `${cache.generation()}:${cache.navigationVersion()}:${cache.mutationVersion()}` : '';
+}
+
+/** Subscribe to invalidation without repainting editors when another step warms up. */
+export function useTeamViewConfigCache() {
+  const cache = useTeamView()?.cache;
+  useSyncExternalStore(cache?.subscribe ?? emptySubscription, () => cache
+    ? `${readViewStamp(cache)}:${cache.modelVersion()}:${cache.templateVersion()}`
+    : '', emptyStamp);
+  return cache;
+}
+
 // Populate only small, already-authorized view projections.
 export function useTeamStepPreview<T>(projectId: string | undefined, key: string) {
-  const cache = useTeamViewCache();
+  const cache = useTeamView()?.cache;
   const projection = 'step:' + key;
+  useSyncExternalStore(cache?.subscribe ?? emptySubscription, () => readViewStamp(cache), emptyStamp);
   const session = cache?.generation();
   const revision = cache?.mutationVersion();
   const navigation = cache?.navigationVersion();
-  const initial = projectId ? cache?.peek<T>(projection, projectId) : undefined;
+  const initial = useSyncExternalStore(cache?.subscribe ?? emptySubscription,
+    () => projectId ? cache?.peek<T>(projection, projectId) : undefined, () => undefined);
   const publish = useCallback((value: T) => {
     if (!projectId || !cache?.isBound() || cache.generation() !== session
       || cache.mutationVersion() !== revision || cache.navigationVersion() !== navigation || cache.isRemoved(projectId)) return false;

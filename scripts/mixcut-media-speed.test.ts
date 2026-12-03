@@ -487,7 +487,7 @@ try {
     storageRoot,
     sourcePath: sourceRelative,
     sourceFingerprint: videoFingerprint,
-    frameUs: 0,
+    frameBucket: 0,
     maxEdge: 480,
   });
   await runWithAccessContext(teamImageContext, () => imageThumbnailResponse(
@@ -501,7 +501,7 @@ try {
     storageRoot,
     sourcePath: sourceRelative,
     sourceFingerprint: videoFingerprint,
-    frameUs: 1_000_000,
+    frameBucket: 24,
     maxEdge: 480,
   });
   const pruneDeadline = performance.now() + 5_000;

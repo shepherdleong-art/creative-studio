@@ -5,7 +5,7 @@ import { createTeamBackup, verifyTeamBackup } from './backup.ts';
 import { restoreTeamBackup } from './restore.ts';
 import { cutoverTeamRestore, readTeamRestoreActivity, type TeamRestoreActivity } from './restore-cutover.ts';
 import { ensureServerDeploymentMarker } from '../config.ts';
-import { assertNoSymlinkPath, assertSafeRelativePath, sha256File, writeJsonAtomic } from './paths.ts';
+import { assertNoSymlinkPath, assertSafeRelativePath, isCachedPreviewFile, sha256File, writeJsonAtomic } from './paths.ts';
 import type { MaintenanceJob } from './jobs.ts';
 
 export interface RestoreDeployment {
@@ -33,11 +33,14 @@ async function verifyRestoredBusiness(root: string, manifestFiles: Array<{ fileI
         if (!currentVersion || !restoredVersion || restoredVersion > currentVersion) throw new Error('还原数据库 schema 与当前版本不兼容');
       }
     }
-    const files = db.prepare("SELECT id, relativePath, byteSize, sha256 FROM team_files WHERE state IN ('ready', 'purge_pending')")
-      .all() as Array<{ id: string; relativePath: string; byteSize: number; sha256: string }>;
+    const manifestById = new Map(manifestFiles.map((file) => [file.fileId, file]));
+    const registered = db.prepare("SELECT id, relativePath, byteSize, sha256, derivedFromFileId FROM team_files WHERE state IN ('ready', 'purge_pending')")
+      .all() as Array<{ id: string; relativePath: string; byteSize: number; sha256: string; derivedFromFileId: string | null }>;
+    // Earlier backups could include cache files. Verify any file the manifest actually includes.
+    const files = registered.filter((file) => manifestById.has(file.id) || !isCachedPreviewFile(file));
     if (files.length !== manifestFiles.length) throw new Error('还原文件登记与备份清单不一致');
     for (const file of files) {
-      const expected = manifestFiles.find((entry) => entry.fileId === file.id);
+      const expected = manifestById.get(file.id);
       if (!expected || expected.relativePath !== file.relativePath || expected.sha256 !== file.sha256) throw new Error('还原文件引用身份不符');
       const filePath = path.join(root, 'storage', ...assertSafeRelativePath(file.relativePath).split('/'));
       assertNoSymlinkPath(filePath);

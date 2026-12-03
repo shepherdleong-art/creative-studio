@@ -1,16 +1,15 @@
 'use client';
 
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { useState } from 'react';
 import BatchPreparationPanel from '@/components/batch-production/BatchPreparationPanel';
 import { Segmented } from '@/components/ui/Appearance';
 import type { ProjectInfoValue } from '@/components/ProjectInfoDialog';
 import { useTeamStepPreview } from '@/components/team/TeamViewContext';
+import { definePreloadedStep } from '@/components/workbench/preloaded-step';
 import type { MixcutTarget } from './MixcutPanel';
 import styles from './mixcut-shell.module.css';
 
 export type { MixcutTarget } from './MixcutPanel';
-
-const MixcutPanel = lazy(() => import('./MixcutPanel'));
 
 interface CachedMixcutShellPreview {
   currentShotSetId?: string;
@@ -34,7 +33,7 @@ function CachedMixcutShell({ projectId, target }: { projectId: string; target?: 
       aria-busy="true"
     >
       <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-tertiary">STEP 01</p>
-      <h1 id="mixcut-material-heading" className="text-xl font-semibold text-ink">确认本次混剪要用的素材</h1>
+      <h1 className="text-xl font-semibold text-ink">正在读取混剪素材</h1>
       <p className="text-sm text-ink-secondary">
         {shotSetName}{materialCount ? ` · ${materialCount} 个完成视频` : ''}
       </p>
@@ -42,27 +41,26 @@ function CachedMixcutShell({ projectId, target }: { projectId: string; target?: 
   );
 }
 
+const { Component: MixcutPanel, preload: preloadMixcutPanel } = definePreloadedStep(
+  () => import('./MixcutPanel'),
+  ({ projectId, target }) => <CachedMixcutShell projectId={projectId} target={target} />,
+);
+export { preloadMixcutPanel };
+
 interface MixcutWorkspaceProps {
   projectId: string;
   projectName: string;
   projectInfo: ProjectInfoValue;
   onProjectInfoChange: (project: ProjectInfoValue) => void;
   active?: boolean;
-  enabled?: boolean;
   target?: MixcutTarget;
   onTargetChange?: (target: MixcutTarget) => void;
 }
 
-export default function MixcutWorkspace({ active = true, enabled = true, ...props }: MixcutWorkspaceProps) {
+export default function MixcutWorkspace({ active = true, ...props }: MixcutWorkspaceProps) {
   const [mode, setMode] = useState<'single' | 'batch'>('single');
-  const [panelReady, setPanelReady] = useState(false);
   const requestedTarget = JSON.stringify([props.target?.shotSetId, props.target?.groupId, props.target?.clipId]);
   const [lastTarget, setLastTarget] = useState(requestedTarget);
-  useEffect(() => {
-    if (!enabled) return;
-    const frame = requestAnimationFrame(() => setPanelReady(true));
-    return () => cancelAnimationFrame(frame);
-  }, [enabled]);
   if (active && lastTarget !== requestedTarget) {
     setLastTarget(requestedTarget);
     if (props.target?.shotSetId || props.target?.groupId) setMode('single');
@@ -95,11 +93,7 @@ export default function MixcutWorkspace({ active = true, enabled = true, ...prop
           Tailwind 的 hidden 工具类会被未分层全局样式压过,导致批量模式下
           单条内容仍参与排版、把统一审片同屏工作台顶出视口(实测页面溢出 171px)。 */}
       <div style={{ display: mode === 'single' ? undefined : 'none' }} aria-hidden={mode !== 'single'}>
-        {enabled && panelReady
-          ? <Suspense fallback={<CachedMixcutShell projectId={props.projectId} target={props.target} />}>
-              <MixcutPanel {...props} active={active && mode === 'single'} />
-            </Suspense>
-          : <CachedMixcutShell projectId={props.projectId} target={props.target} />}
+        <MixcutPanel {...props} active={active && mode === 'single'} />
       </div>
       {mode === 'batch' && <BatchPreparationPanel projectId={props.projectId} active={active} />}
     </div>

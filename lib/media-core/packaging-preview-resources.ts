@@ -9,6 +9,7 @@ import { dataRoot } from '../data-root.ts';
 import {
   packagingSharedAssetUrl,
   packagingSharedFileSha256,
+  packagingTemplateArtworkSha256,
   resolvePackagingPreviewWoff2,
 } from './packaging-shared-assets.ts';
 import {
@@ -48,7 +49,11 @@ export interface PackagingPreviewResources {
   stickerPreviewUrl: (relative: string) => string | null;
   previewWoff2: (fontRelative: string) => { relative: string; sha256: string } | null;
   readAsset: (relative: string) => Buffer | null;
+  posterHandDataUrl?: () => string | null;
 }
+
+const POSTER_HAND = 'templates/overlay-poster/assets/hand.png';
+const POSTER_HAND_SHA256 = '709213896ac6ca0d7a1302a463e3c4ba3c7dd98cd2513f81cc0b2bdf611db6d1';
 
 /** 正式 v2 预览仅使用当前成片授权的冻结包；草稿与旧配置沿用原资源。 */
 export function packagingPreviewResources(config: FinalEditPackagingConfig, resourceUrl?: string): PackagingPreviewResources {
@@ -67,7 +72,8 @@ export function packagingPreviewResources(config: FinalEditPackagingConfig, reso
     const livePackagingDir = resolvePackagingDir();
     const sharedAssetUrl = (relative: string): string | null => {
       const hash = manifest.files[relative];
-      if (!hash) return null;
+      const shippedArtworkHash = packagingTemplateArtworkSha256(relative);
+      if (!hash || (shippedArtworkHash && hash !== shippedArtworkHash)) return null;
       const absolute = path.resolve(livePackagingDir, ...relative.split('/'));
       if (!absolute.startsWith(`${path.resolve(livePackagingDir)}${path.sep}`)
         || !fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()
@@ -93,7 +99,15 @@ export function packagingPreviewResources(config: FinalEditPackagingConfig, reso
         const hash = manifest.files[fontRelative];
         return hash ? resolvePackagingPreviewWoff2(livePackagingDir, fontRelative, hash) : null;
       },
-      readAsset };
+      readAsset,
+      posterHandDataUrl: () => {
+        // Send the shipped copy with the authorized HTML to save a round trip.
+        // Different historical artwork keeps its frozen group resource URL.
+        if (manifest.files[POSTER_HAND] !== POSTER_HAND_SHA256) return null;
+        const hand = verifiedBytes(bundleDir, manifest.files, POSTER_HAND);
+        return `data:image/png;base64,${hand.toString('base64')}`;
+      },
+    };
   }
   const packagingDir = resolvePackagingDir();
   return { packagingDir, templateDir: resolvePackagingTemplateDir(packagingDir, config.template),
@@ -138,6 +152,8 @@ const MIME: Record<string, string> = { '.js': 'text/javascript; charset=utf-8', 
   '.ttf': 'font/ttf', '.ttc': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2' };
 
 const PREVIEW_FONT_URL = /(url\(\s*["'])(fonts\/[^"')]+)(["']\s*\))(\s*format\(\s*["']([^"']+)["']\s*\))?/g;
+const TEMPLATE_ARTWORK_URL = /(["'])(assets\/[\w-]+\.png)\1/g;
+const POSTER_HAND_SOURCE = /src=(["'])assets\/hand\.png\1/;
 const STICKER_RUNTIME_SOURCE = "image.src = 'stickers/' + String(asset.file).split('/').map(encodeURIComponent).join('/');";
 const STICKER_RUNTIME_PREVIEW = "image.src = typeof asset.url === 'string' && asset.url ? asset.url : 'stickers/' + String(asset.file).split('/').map(encodeURIComponent).join('/');";
 
@@ -155,9 +171,18 @@ export function rewritePackagingPreviewResources(html: string, resources: Packag
     }
     return `${open}${shared}${close}${originalFormat}`;
   });
-  const templateGsap = resources.sharedAssetUrl(
-    `templates/${path.basename(resources.templateDir)}/gsap.min.js`,
-  );
+  const templateRelative = `templates/${path.basename(resources.templateDir)}`;
+  next = next.replace(TEMPLATE_ARTWORK_URL, (match, quote: string, relative: string) => {
+    const asset = `${templateRelative}/${relative}`;
+    if (!packagingTemplateArtworkSha256(asset)) return match;
+    const shared = resources.sharedAssetUrl(asset);
+    return shared ? `${quote}${shared}${quote}` : match;
+  });
+  if (templateRelative === 'templates/overlay-poster' && POSTER_HAND_SOURCE.test(next)) {
+    const hand = resources.posterHandDataUrl?.();
+    if (hand) next = next.replace(POSTER_HAND_SOURCE, `src="${hand}"`);
+  }
+  const templateGsap = resources.sharedAssetUrl(`${templateRelative}/gsap.min.js`);
   if (templateGsap) {
     next = next
       .replace('<script src="gsap.min.js"></script>', `<script src="${templateGsap}"></script>`)

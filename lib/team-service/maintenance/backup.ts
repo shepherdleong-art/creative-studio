@@ -22,6 +22,7 @@ import {
   assertSafeRelativePath,
   dataRootIdentity,
   directoryBytes,
+  isCachedPreviewFile,
   readJsonFile,
   removeDirectorySafely,
   safeMaintenanceId,
@@ -158,17 +159,17 @@ function validateDatabase(filePath: string): void {
 
 function readManifestFiles(backupDb: Database.Database): TeamBackupFileEntry[] {
   const files = backupDb.prepare(`
-    SELECT id, seriesId, version, state, relativePath, byteSize, sha256
+    SELECT id, seriesId, version, state, relativePath, byteSize, sha256, derivedFromFileId
     FROM team_files WHERE state IN ('ready', 'purge_pending') ORDER BY relativePath, id
   `).all() as Array<{
     id: string; seriesId: string; version: number; state: 'ready' | 'purge_pending';
-    relativePath: string; byteSize: number; sha256: string;
+    relativePath: string; byteSize: number; sha256: string; derivedFromFileId: string | null;
   }>;
   const references = backupDb.prepare(`
     SELECT resourceType, resourceId, role, pinKind FROM team_file_references
     WHERE fileId = ? AND releasedAt IS NULL ORDER BY resourceType, resourceId, role, pinKind
   `);
-  return files.map((file) => ({
+  return files.filter((file) => !isCachedPreviewFile(file)).map((file) => ({
     fileId: file.id,
     seriesId: file.seriesId,
     version: file.version,

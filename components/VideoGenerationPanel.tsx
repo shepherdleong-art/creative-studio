@@ -6,7 +6,8 @@ import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback, typ
 import { createPortal } from 'react-dom';
 import HoverZoomImage from '@/components/HoverZoomImage';
 import VideoGenerationPreview from '@/components/VideoGenerationPreview';
-import { useTeamStepPreview, useTeamViewCache } from '@/components/team/TeamViewContext';
+import { useTeamStepPreview, useTeamViewConfigCache } from '@/components/team/TeamViewContext';
+import { afterStepPaint } from '@/components/workbench/after-step-paint';
 import VideoGenerationResults from '@/components/VideoGenerationResults';
 import { EmptyState } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -39,6 +40,12 @@ import {
 import type { VideoReferenceCapability } from '@/lib/video-reference-contract';
 import { savedSettingsFromJob } from '@/components/video-job-settings';
 import { readTeamModels, readVideoPromptTemplates } from '@/lib/team-session-config';
+
+const defaultDuration = 5;
+
+function newMotionRow(): VideoMotionRow {
+  return { ...createVideoMotionRow(crypto.randomUUID(), defaultDuration), generationMode: undefined };
+}
 
 function releaseDraftTailFrameAssets(
   rowGroups: Iterable<VideoMotionRow[]>,
@@ -145,10 +152,12 @@ export default function VideoGenerationPanel({
   projectId, active = true, shotSetId, shots, hideTechnicalDetails = false, onNotify, onGoStep, onGoMixcut,
 }: Props) {
   const storageKey = `creative-studio:video-shot-set:${projectId}`;
-  const cache = useTeamViewCache();
+  const cache = useTeamViewConfigCache();
   const sessionConfigVersion = `${cache?.modelVersion()}:${cache?.templateVersion()}`;
   const [initialBootstrap, publishInitial] = useTeamStepPreview<VideoInitialBootstrap>(projectId, 'video-initial');
   const [initialSets, publishSets] = useTeamStepPreview<VideoSet[]>(projectId, 'video-sets');
+  const hasCachedInitialSet = useRef(Boolean(initialBootstrap?.initialSetId
+    && (!shotSetId || initialBootstrap.initialSetId === shotSetId)));
   const publishSetsRef = useRef(publishSets);
   const [providers, setProviders] = useState<VideoGenerationProvider[]>([]);
   const [templates, setTemplates] = useState<MotionTemplate[]>([]);
@@ -171,8 +180,10 @@ export default function VideoGenerationPanel({
   // Per-shot form state (one active shot at a time)
   const [selectedShot, setSelectedShot] = useState<string | null>(() => initialShotList?.[0]?.id ?? null);
   const selectedShotRef = useRef<string | null>(selectedShot);
-  const [motionRows, setMotionRows] = useState<VideoMotionRow[]>([]);
-  const motionRowsRef = useRef<VideoMotionRow[]>([]);
+  const [motionRows, setMotionRows] = useState<VideoMotionRow[]>(() => (
+    selectedShot ? [newMotionRow()] : []
+  ));
+  const motionRowsRef = useRef(motionRows);
   const perShotMotionCache = useRef<Map<string, typeof motionRows>>(new Map());
   const [draftRevision, setDraftRevision] = useState(0);
   const [creating, setCreating] = useState(false);
@@ -215,7 +226,6 @@ export default function VideoGenerationPanel({
     setVideoPreviewPlaySignal((v) => v + 1);
   };
 
-  const defaultDuration = 5;
   const configuredProviders = providers.filter((provider) => provider.configured !== false);
   const visibleProviders = hideTechnicalDetails ? configuredProviders : providers;
   const noProviderLabel = providers.length > 0
@@ -257,8 +267,7 @@ export default function VideoGenerationPanel({
   };
 
   const makeEmptyRow = (): VideoMotionRow => {
-    const row = createVideoMotionRow(crypto.randomUUID(), defaultDuration);
-    row.generationMode = undefined;
+    const row = newMotionRow();
     row.providerId = getRowProviderId(row);
     row.durationSec = getRowDuration(row);
     return row;
@@ -337,7 +346,7 @@ export default function VideoGenerationPanel({
   useEffect(() => {
     const signal = activationRef.current?.signal;
     if (!active || !signal || loadedModelsVersion.current === sessionConfigVersion) return;
-    (async () => {
+    const loadConfig = async () => {
       try {
         const [providersData, templatesData] = await Promise.all([
           readTeamModels<VideoGenerationProvider>(cache, 'video', signal),
@@ -348,7 +357,10 @@ export default function VideoGenerationPanel({
         setProviders(providersData);
         setTemplates(templatesData);
       } catch { /* ignore */ }
-    })();
+    };
+    const refresh = () => { void loadConfig(); };
+    if (hasCachedInitialSet.current) return afterStepPaint(refresh);
+    refresh();
   }, [active, cache, sessionConfigVersion]);
 
   // 08 号票（V06）：视频并发由服务器统一管理（`lib/team-service/production-defaults.ts`），
@@ -435,7 +447,10 @@ export default function VideoGenerationPanel({
   }, [active, projectId, publishInitial, shotSetId, storageKey]);
 
   useEffect(() => {
-    if (active && !loadedAvailableSets.current) void loadInitial();
+    if (!active || loadedAvailableSets.current) return;
+    const refresh = () => { void loadInitial(); };
+    if (hasCachedInitialSet.current) return afterStepPaint(refresh);
+    refresh();
   }, [active, loadInitial]);
 
   // Load shots when set is selected (with race guard)

@@ -16,6 +16,25 @@ const MIME: Record<string, string> = {
 const FONT_EXTENSIONS = new Set(['.ttf', '.otf', '.woff2']);
 const STICKER_EXTENSIONS = new Set(['.png', '.webp']);
 
+// Fixed to the shipped template artwork. An installed or frozen replacement
+// at one of these paths does not become shared under its own hash.
+const TEMPLATE_ARTWORK_SHA256 = new Map([
+  ['templates/overlay-poster/assets/base.png', 'ab40c8f0255b18027e0c1c531f6d8768c66f6fb01d97593cc9ba16a98ffc36b1'],
+  ['templates/overlay-poster/assets/base-gray.png', '5d5bc2501a82abf63e9c8a08af14e41ddbd4dfc663dc570ab330c008802707cf'],
+  ['templates/overlay-poster/assets/frame.png', '710198710385c1d6c32cd8ff2b6e73585c2fdb4111c858539e39fba73cdafd18'],
+  ['templates/overlay-poster/assets/frame-gray.png', 'e2cbc45a1f2669975cc34c82a5bd3f5e30f9b5f903a9bca1cbcf913b0d546566'],
+  ['templates/overlay-journal/assets/bg-mask.png', '37bfe370c859722306389a2de004fbd91507f2cc52b98192dc300eeea304b463'],
+  ['templates/overlay-journal/assets/cover-frame.png', 'a91bccb4fd98525d046910156e82fc3619740c0cae9bc9e92ba78cf23c33f1a2'],
+  ['templates/overlay-journal/assets/note-s.png', 'd0d0107f4df477e152b2538ef7c2d20be6fcafbe00ff4a259c4be8b5b1b0b546'],
+  ['templates/overlay-journal/assets/note-m.png', 'ceb24620d4c4cea26d75e7a25c5a094f2bfe6eb03d5e4871dcf2766faafc3adb'],
+  ['templates/overlay-journal/assets/note-l.png', '26ab96fa8ec81c46fec65a32f1d2253ec2ceb25346288a8ef571ff00589f945b'],
+  ['templates/overlay-variety/assets/bg.png', 'bad2a472437f009985135721d502a0cec6a3939abe53a0b3a6ddbeb6024f66b4'],
+]);
+
+export function packagingTemplateArtworkSha256(relative: string): string | undefined {
+  return TEMPLATE_ARTWORK_SHA256.get(relative);
+}
+
 export interface PackagingPreviewWoff2Entry {
   source: string;
   woff2: string;
@@ -71,7 +90,7 @@ function classifySharedRelative(segments: readonly string[]): string | null {
     if (segments.length < 3 || !STICKER_EXTENSIONS.has(extension)) return null;
     return relative;
   }
-  if (relative === 'auto-layout/replay.js') return relative;
+  if (relative === 'auto-layout/replay.js' || TEMPLATE_ARTWORK_SHA256.has(relative)) return relative;
   if (segments.length === 3
     && segments[0] === 'templates'
     && (PACKAGING_TEMPLATE_IDS as readonly string[]).includes(segments[1])
@@ -108,11 +127,14 @@ export function readPackagingSharedAsset(segments: readonly string[]): Packaging
   const stat = fs.statSync(absolute, { throwIfNoEntry: false });
   if (!stat?.isFile()) return null;
   const bytes = fs.readFileSync(absolute);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const shippedArtworkHash = packagingTemplateArtworkSha256(relative);
+  if (shippedArtworkHash && sha256 !== shippedArtworkHash) return null;
   return {
     relative,
     absolute,
     bytes,
-    sha256: createHash('sha256').update(bytes).digest('hex'),
+    sha256,
     contentType: MIME[path.extname(relative).toLowerCase()],
   };
 }

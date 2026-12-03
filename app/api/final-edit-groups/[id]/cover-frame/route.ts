@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { dataRoot } from '@/lib/data-root';
 import { CoverFrameError, materializeCoverFrame } from '@/lib/final-edit/cover-frame';
-import { mediaResponse } from '@/lib/final-edit/media-response';
+import { mediaResponse, previewVideoFrameResponse } from '@/lib/final-edit/media-response';
 import type { OutputPresetId } from '@/lib/final-edit/types';
 import { ResourceAccessError } from '@/lib/team-service/resource-scopes';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
@@ -27,7 +27,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
       preset,
       preview,
     });
-    return mediaResponse(request, frame.relativePath, frame.mimeType);
+    return preview ? previewVideoFrameResponse(request, frame) : mediaResponse(request, frame.relativePath, frame.mimeType);
   } catch (error) {
     if (error instanceof ResourceAccessError) {
       return NextResponse.json({ error: 'not_found', message: '封面帧不存在或不可用。' }, {

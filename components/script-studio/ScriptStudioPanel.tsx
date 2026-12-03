@@ -2,8 +2,9 @@
 
 import { uploadImages } from '@/lib/image-upload-client';
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useTeamStepPreview, useTeamViewCache } from '@/components/team/TeamViewContext';
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useTeamStepPreview, useTeamViewConfigCache } from '@/components/team/TeamViewContext';
+import { afterStepPaint } from '@/components/workbench/after-step-paint';
 import { Icon } from '@/components/ui/Icon';
 import { ToolbarButton } from '@/components/ui/Appearance';
 import type {
@@ -458,7 +459,7 @@ function activityLines(stages: StageView[]): Array<{ time: string; text: string 
 }
 
 export default function ScriptStudioPanel({ projectId, active = true, hideTechnicalDetails = false, onGoStep }: Props) {
-  const cache = useTeamViewCache();
+  const cache = useTeamViewConfigCache();
   const sessionModelVersion = cache?.modelVersion();
   const [initialTask, publishTask] = useTeamStepPreview<ScriptStudioTaskSnapshot | null>(projectId, 'script-task');
   const [initialWorkspace, publishWorkspace] = useTeamStepPreview<ScriptWorkspaceProjection>(projectId, 'script-workspace');
@@ -470,6 +471,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     ? ['succeeded', 'partial'].includes(restoredTaskStatus ?? '') && restoredTask?.inputSnapshot?.extractOnly !== true ? 3
       : !['queued', 'running'].includes(restoredTaskStatus ?? '') ? 1 : 2
     : 1);
+  const [showResultDetails, setShowResultDetails] = useState(() => step !== 3 || !initialWorkspace);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [sourceMode, setSourceMode] = useState<'upload' | 'directory'>('upload');
   const [directoryPath, setDirectoryPath] = useState('');
@@ -515,6 +517,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
   const [libraryOpen, setLibraryOpen] = useState(false);
   /** 08 号票（V11）：卖点库**默认收起**，点「展开卖点」才逐个排除。 */
   const [libraryExpanded, setLibraryExpanded] = useState(false);
+  const [libraryDetailsMounted, setLibraryDetailsMounted] = useState(false);
   const [organizingLibrary, setOrganizingLibrary] = useState(false);
   const organizeInFlight = useRef(false);
   const [libraryRevision, setLibraryRevision] = useState<LibraryRevisionViewLite | null>(
@@ -527,8 +530,14 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
   const loadedTaskProgress = useRef<{ taskId: string; succeededCount: number } | null>(null);
   const loadedProviderVersion = useRef('');
   const workspaceLoaded = useRef(Boolean(initialWorkspace));
+  const publishedWorkspace = useRef(initialWorkspace);
 
   useLayoutEffect(() => { publishTaskRef.current = publishTask; }, [publishTask]);
+
+  useEffect(() => {
+    if (!active || step !== 3 || showResultDetails) return;
+    return afterStepPaint(() => startTransition(() => setShowResultDetails(true)));
+  }, [active, showResultDetails, step]);
 
   const updateTask = useCallback((next: ScriptStudioTaskSnapshot | null) => {
     setTask(next);
@@ -708,11 +717,13 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     const response = await fetch(`/api/projects/${projectId}/script-studio/workspace`, { signal });
     const data = await response.json().catch(() => null) as ScriptWorkspaceProjection | null;
     if (signal.aborted || !response.ok || !data) return;
-    setScripts(Array.isArray(data.scripts) ? data.scripts : []);
-    setLibraryReady(Boolean(data.library));
-    setLibraryRevisionId(data.library?.id || '');
-    setLibraryRevision(data.library || null);
-    applyTaskList(Array.isArray(data.tasks) ? data.tasks : []);
+    startTransition(() => {
+      setScripts(Array.isArray(data.scripts) ? data.scripts : []);
+      setLibraryReady(Boolean(data.library));
+      setLibraryRevisionId(data.library?.id || '');
+      setLibraryRevision(data.library || null);
+      applyTaskList(Array.isArray(data.tasks) ? data.tasks : []);
+    });
     workspaceLoaded.current = true;
   }, [applyTaskList, projectId]);
 
@@ -726,13 +737,12 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     setStep(2);
   }, [loadLibrary, loadScripts]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!workspaceLoaded.current) return;
-    publishWorkspace({
-      scripts,
-      library: libraryRevision,
-      tasks: recentTasks,
-    });
+    const previous = publishedWorkspace.current;
+    if (previous?.scripts === scripts && previous.library === libraryRevision && previous.tasks === recentTasks) return;
+    const projection = { scripts, library: libraryRevision, tasks: recentTasks };
+    if (publishWorkspace(projection)) publishedWorkspace.current = projection;
   }, [libraryRevision, publishWorkspace, recentTasks, scripts]);
 
   useEffect(() => {
@@ -740,18 +750,24 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     const version = cache ? String(sessionModelVersion) : 'local';
     if (loadedProviderVersion.current === version) return;
     const controller = new AbortController();
-    void loadProviders(controller.signal);
-    return () => controller.abort();
+    const refresh = () => { void loadProviders(controller.signal); };
+    const cancelPaintTask = workspaceLoaded.current ? afterStepPaint(refresh) : undefined;
+    if (!cancelPaintTask) refresh();
+    return () => { cancelPaintTask?.(); controller.abort(); };
   }, [active, cache, loadProviders, sessionModelVersion]);
 
   useEffect(() => {
     if (!active || loadedProjectRef.current === projectId) return;
     const controller = new AbortController();
     const { signal } = controller;
-    void loadWorkspace(signal).then(() => {
-      if (!signal.aborted) loadedProjectRef.current = projectId;
-    }).catch(() => undefined);
-    return () => controller.abort();
+    const refresh = () => {
+      void loadWorkspace(signal).then(() => {
+        if (!signal.aborted) loadedProjectRef.current = projectId;
+      }).catch(() => undefined);
+    };
+    const cancelPaintTask = workspaceLoaded.current ? afterStepPaint(refresh) : undefined;
+    if (!cancelPaintTask) refresh();
+    return () => { cancelPaintTask?.(); controller.abort(); };
   }, [active, loadWorkspace, projectId]);
 
   // 过程页总已用时长的秒级走表；任务终态后停止。
@@ -1314,8 +1330,13 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
   const taskEnd = taskRunning ? null : (lastFinished || task?.updatedAt || null);
   const totalElapsed = task ? elapsedSeconds(taskStart, taskEnd, nowMs) : 0;
 
+  // Reserve the collapsed library's two lines so the result cards keep their position on the first paint.
+  const deferLibraryLayout = step === 3 && !showResultDetails;
   const libraryPanel = libraryRevision && (
-              <section className="rounded-[18px] border border-hairline p-4" data-testid="selling-point-library">
+              <section
+                className={`rounded-[18px] border border-hairline p-4${deferLibraryLayout ? ' lg:[content-visibility:hidden] lg:[contain-intrinsic-block-size:44px]' : ''}`}
+                data-testid="selling-point-library"
+              >
                 <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <h3 className="flex items-center gap-2 text-base font-semibold">
@@ -1333,12 +1354,16 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                     className="btn-secondary btn-sm shrink-0"
                     aria-expanded={libraryExpanded}
                     aria-controls={`selling-point-library-${projectId}`}
-                    onClick={() => setLibraryExpanded((current) => !current)}
+                    onClick={() => {
+                      setLibraryDetailsMounted(true);
+                      setLibraryExpanded((current) => !current);
+                    }}
                   >
                     {libraryExpanded ? '收起卖点' : '展开卖点'}
                   </button>
                 </div>
                 <div id={`selling-point-library-${projectId}`} hidden={!libraryExpanded}>
+                {libraryDetailsMounted && <>
                   <p className="mt-3 text-xs text-ink-secondary">卖点库默认全选：没被排除的可用卖点都会进脚本。展开后可查看支撑事实，也能逐个排除或重新保留。</p>
                   <div className="my-3 flex flex-wrap items-center gap-2">
                     <span className="rounded-full bg-ok-tint px-2.5 py-1 text-[0.68rem] font-semibold text-ok">✓ 已保存 · 可无限复用</span>
@@ -1386,6 +1411,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                     />
                   </div>
                 )}
+                </>}
                 </div>
               </section>
             );
@@ -1804,7 +1830,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
         )}
 
         {step === 3 && (
-          <div className="space-y-5">
+          <div className="space-y-5" style={{ contain: 'layout inline-size' }}>
             {taskRunning && task && (
               <div className="flex items-center justify-between gap-3 rounded-[18px] border border-hairline bg-surface-subtle p-4" role="status">
                 <div>
@@ -1847,7 +1873,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                   {task?.status === 'partial' && ` 本次有 ${task.failedCount} 条未通过，可使用补跑。`}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center justify-end gap-2">
+              {showResultDetails && <div className="flex flex-wrap items-center justify-end gap-2">
                 {libraryRevisionId && <span className="text-xs text-ok">✓ 再生成只复用卖点库，不重新识图</span>}
                 <label className="flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-ink-secondary">
                   模式
@@ -1882,7 +1908,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                 {scripts.length > 0 && onGoStep && (
                   <ToolbarButton variant="primary" onClick={() => onGoStep('video')}>下一步：去生成视频 →</ToolbarButton>
                 )}
-              </div>
+              </div>}
             </div>
 
             <div className="space-y-4">
@@ -1891,7 +1917,9 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                 // 与原型一致：默认只展开第一个方案，其余收起，点击切换。
                 const toggled = collapsedIds.includes(script.id);
                 const collapsed = index === 0 ? toggled : !toggled;
-                const usedPoints = content?.sellingPointUsage?.filter((point) => point.status === 'used') || [];
+                const usedPoints = showResultDetails && !collapsed
+                  ? content?.sellingPointUsage?.filter((point) => point.status === 'used') || []
+                  : [];
                 return (
                   <article key={script.id} className="rounded-[18px] border border-hairline bg-surface">
                     <div className="flex items-start justify-between gap-4 p-4">
@@ -1906,11 +1934,11 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                             <span className="rounded-full bg-surface-subtle px-2 py-0.5 text-[0.65rem] font-semibold text-ink-secondary">V{revision?.revisionNumber || 1}</span>
                             {task?.parentTaskId && script.generationTaskId === task.id && <span className="rounded-full bg-ok-tint px-2 py-0.5 text-[0.65rem] font-semibold text-ok">补跑</span>}
                           </div>
-                          <div className="mt-1 text-xs leading-5 text-ink-secondary">
+                          {showResultDetails && <div className="mt-1 text-xs leading-5 text-ink-secondary">
                             模板选择理由：{content?.templateRationale || revision?.templateRationale || '按切入点自动匹配'}
-                          </div>
-                          {content?.knowledgeContext && <KnowledgeBadge knowledgeContext={content.knowledgeContext} />}
-                          {content?.painSolving && <details className="mt-2 text-xs text-ink-secondary">
+                          </div>}
+                          {showResultDetails && content?.knowledgeContext && <KnowledgeBadge knowledgeContext={content.knowledgeContext} />}
+                          {showResultDetails && content?.painSolving && <details className="mt-2 text-xs text-ink-secondary">
                             <summary className="cursor-pointer">查看内容策划依据 · {{ direct: '直接解决', diagnosis: '原因诊断', dilemma: '两难解决' }[content.painSolving.path]}</summary>
                             <div className="mt-2 space-y-1 rounded-lg bg-surface-subtle p-3">
                               <p>人群与场景：{content.painSolving.audience} · {content.painSolving.scenario}</p>
@@ -1921,19 +1949,21 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                               <p>时长为口播估算，成片以实际配音为准。</p>
                             </div>
                           </details>}
-                          {content?.recommendation && <RecommendationBlock recommendation={content.recommendation} />}
-                          {content?.templateRewrite && <TemplateRewriteBlock content={content} />}
+                          {showResultDetails && content?.recommendation && <RecommendationBlock recommendation={content.recommendation} />}
+                          {showResultDetails && content?.templateRewrite && <TemplateRewriteBlock content={content} />}
                         </div>
                       </div>
                       <div className="flex flex-none flex-wrap justify-end gap-1.5">
                         <button type="button" onClick={() => toggleCollapsed(script.id)} className="btn-secondary btn-sm">{collapsed ? '完整脚本' : '收起脚本'}</button>
                         <button type="button" onClick={() => void copyScript(content?.fullScript || '')} className="btn-secondary btn-sm">复制</button>
-                        {!content?.painSolving && <button type="button" onClick={() => void switchRecommendation(script, content)} disabled={taskRunning || submitting} className="btn-secondary btn-sm" title={content?.templateRewrite ? '选择新的爆文模板，为这条脚本生成新版本' : '排除当前框架/钩子组合后重新推荐'}>{content?.productionMode === 'template_rewrite' || content?.templateRewrite ? '更换爆文模板' : '换一个框架/钩子'}</button>}
-                        <button type="button" onClick={() => void regenerateOne(script.id)} disabled={taskRunning} className="btn-secondary btn-sm">再生成一版</button>
-                        <button type="button" onClick={() => void loadHistory(script.id)} className="btn-secondary btn-sm">版本历史</button>
+                        {showResultDetails && <>
+                          {!content?.painSolving && <button type="button" onClick={() => void switchRecommendation(script, content)} disabled={taskRunning || submitting} className="btn-secondary btn-sm" title={content?.templateRewrite ? '选择新的爆文模板，为这条脚本生成新版本' : '排除当前框架/钩子组合后重新推荐'}>{content?.productionMode === 'template_rewrite' || content?.templateRewrite ? '更换爆文模板' : '换一个框架/钩子'}</button>}
+                          <button type="button" onClick={() => void regenerateOne(script.id)} disabled={taskRunning} className="btn-secondary btn-sm">再生成一版</button>
+                          <button type="button" onClick={() => void loadHistory(script.id)} className="btn-secondary btn-sm">版本历史</button>
+                        </>}
                       </div>
                     </div>
-                    {!collapsed && content && (
+                    {showResultDetails && !collapsed && content && (
                       <div className="border-t border-hairline p-4">
                         <div className="grid gap-2.5 sm:grid-cols-2">
                           <div className="rounded-[14px] border border-hairline bg-surface-subtle p-3">

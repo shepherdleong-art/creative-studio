@@ -57,7 +57,7 @@ try {
   assert.equal(metadata.width, 480);
   assert.equal(metadata.height, 720);
   const { runWithAccessContext, createLocalAccessContext } = await import('../lib/media-core/access-context.ts');
-  const { imageThumbnailResponse, stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
+  const { imageThumbnailResponse, stopPreviewThumbnailWarmup, trackPreviewThumbnailStaging } = await import('../lib/media-core/image-thumbnail.ts');
   const readTeam = (original: string, fingerprint: string) => {
     const context = {
       ...createLocalAccessContext(),
@@ -80,7 +80,13 @@ try {
   };
   fs.mkdirSync(path.dirname(cached), { recursive: true });
   const interrupted = thumbnail('a'.repeat(64)) + '.00000000-0000-4000-8000-000000000000.tmp';
-  const leftovers = [interrupted, interrupted + '.sha256', thumbnail('b'.repeat(64)) + '.sha256'];
+  const frameDir = path.join(cacheDirectory, 'video-frames');
+  fs.mkdirSync(frameDir, { recursive: true });
+  const extracting = path.join(frameDir, `${'c'.repeat(40)}-unmanaged-v2-2-480.webp.00000000-0000-4000-8000-000000000000.tmp.jpg`);
+  const orphanFrame = extracting.replace('-v2-2-', '-v2-3-');
+  const untrackFrame = trackPreviewThumbnailStaging(extracting);
+  fs.writeFileSync(extracting, 'active frame extraction');
+  const leftovers = [interrupted, interrupted + '.sha256', thumbnail('b'.repeat(64)) + '.sha256', orphanFrame];
   for (const file of leftovers) fs.writeFileSync(file, 'orphan');
   const scanStarted = Promise.withResolvers<void>();
   const resumeScan = Promise.withResolvers<void>();
@@ -109,6 +115,9 @@ try {
   const cleanupDeadline = performance.now() + 3000;
   while (leftovers.some(file => fs.existsSync(file)) && performance.now() < cleanupDeadline) await delay(10);
   assert.deepEqual(leftovers.filter(file => fs.existsSync(file)), []);
+  assert.equal(fs.existsSync(extracting), true, 'a cache scan must not unlink a frame being extracted');
+  untrackFrame();
+  fs.unlinkSync(extracting);
   assert.equal(first.headers.get('Cache-Control'), 'private, no-cache');
   assert.match(first.headers.get('ETag') ?? '', /^"[a-f0-9]{64}"$/);
   assert.match(first.headers.get('Vary') ?? '', /Cookie/i);

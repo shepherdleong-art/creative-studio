@@ -34,7 +34,7 @@ try {
     storageRoot,
     sourcePath: videoPath,
     sourceFingerprint: 'a'.repeat(64),
-    frameUs: 1_000_000,
+    frameBucket: 24,
     maxEdge: 480,
     signal: controller.signal,
   });

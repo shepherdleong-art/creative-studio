@@ -202,31 +202,32 @@ try {
   const backupPin = createBackupPin(db, admin, { releaseId: 'test-release', configVersion: 'test-config', fileIds: [videoFile.id] });
   const thumbnailUrl = 'https://studio.example.test/api/projects/project-a/final-edit/shot-sets/set-a/module4-assets/video-a/thumbnail';
   const thumbnailParams = () => ({ params: Promise.resolve({ id: 'project-a', shotSetId: 'set-a', videoJobId: 'video-a' }) });
-  for (const iteration of ['first frame', 'cached frame']) {
-    const thumbnail = await thumbnailRoute.GET(get(thumbnailUrl, userA.cookie), thumbnailParams());
-    assert.equal(thumbnail.status, 200, `${iteration}: ${thumbnail.status === 200 ? '' : await thumbnail.text()}`);
-    assert.equal(thumbnail.headers.get('Content-Type'), 'image/webp');
-    assert.ok((await thumbnail.arrayBuffer()).byteLength > 100);
-  }
-  const thumbnailFile = db.prepare('SELECT id, relativePath FROM team_files WHERE derivedFromFileId = ?').get(videoFile.id) as { id: string; relativePath: string };
-  const thumbnailBytes = fs.readFileSync(path.join(storageRoot, thumbnailFile.relativePath));
-  // Older derivative records may need a fresh identity witness even when the bytes still match.
-  db.prepare('UPDATE team_files SET verifiedIdentityJson = NULL WHERE id = ?').run(thumbnailFile.id);
+  const thumbnail = await thumbnailRoute.GET(get(thumbnailUrl, userA.cookie), thumbnailParams());
+  assert.equal(thumbnail.status, 200, thumbnail.status === 200 ? '' : await thumbnail.text());
+  assert.equal(thumbnail.headers.get('Content-Type'), 'image/webp');
+  const thumbnailBytes = Buffer.from(await thumbnail.arrayBuffer());
+  assert.ok(thumbnailBytes.byteLength > 100);
+  const etag = thumbnail.headers.get('ETag');
+  assert.ok(etag);
+  const countDerivatives = () => db.prepare('SELECT COUNT(*) FROM team_files WHERE derivedFromFileId = ?').pluck().get(videoFile.id);
+  assert.equal(countDerivatives(), 0, 'evictable thumbnails must stay out of the file registry');
   const barrier = acquireLifecycleBarrier(db, admin, 'backup');
   try {
     const cached = await thumbnailRoute.GET(get(thumbnailUrl, userA.cookie), thumbnailParams());
     assert.equal(cached.status, 200, `cached frame during backup: ${cached.status === 200 ? '' : await cached.text()}`);
     assert.equal(cached.headers.get('Content-Type'), 'image/webp');
     assert.deepEqual(Buffer.from(await cached.arrayBuffer()), thumbnailBytes);
-    assert.equal(db.prepare('SELECT verifiedIdentityJson FROM team_files WHERE id = ?').pluck().get(thumbnailFile.id), null);
-    assert.equal((await thumbnailRoute.GET(get(thumbnailUrl, userB.cookie), thumbnailParams())).status, 404);
+    const knownFrame = await thumbnailRoute.GET(get(thumbnailUrl, userA.cookie, { 'If-None-Match': etag }), thumbnailParams());
+    assert.equal(knownFrame.status, 304);
+    assert.equal((await knownFrame.arrayBuffer()).byteLength, 0);
+    assert.equal((await thumbnailRoute.GET(get(thumbnailUrl, userB.cookie, { 'If-None-Match': etag }), thumbnailParams())).status, 404);
 
     const newDerivative = path.join(storageRoot, 'videos', 'unpublished-thumbnail.jpg');
     fs.writeFileSync(newDerivative, thumbnailBytes);
     assert.throws(() => registerReadyTeamFile(db, {
       storageRoot, absolutePath: newDerivative, mimeType: 'image/jpeg', ownerUserId: userA.principal.userId, derivedFromFileId: videoFile.id,
     }), /维护屏障/);
-    assert.equal(db.prepare('SELECT COUNT(*) FROM team_files WHERE derivedFromFileId = ?').pluck().get(videoFile.id), 1);
+    assert.equal(countDerivatives(), 0);
   } finally {
     releaseLifecycleBarrier(db, admin, barrier.id);
   }

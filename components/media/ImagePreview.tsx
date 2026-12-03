@@ -6,6 +6,8 @@ import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import styles from './image-preview.module.css';
 
+const HIGH_RES_PREVIEW_SETTLE_MS = 120;
+
 /**
  * Comparison surface with an optional cached placeholder. The high-resolution
  * display copy is decoded off-DOM before swapping; the zoom dialog always uses
@@ -25,24 +27,43 @@ export default function ImagePreview({
   active?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [settledPreviewSrc, setSettledPreviewSrc] = useState<string | null>(null);
   const [loadedHighResolutionSrc, setLoadedHighResolutionSrc] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const close = () => { setOpen(false); trigger.current?.focus(); };
   const displaySrc = !previewSrc || previewSrc === src || loadedHighResolutionSrc === src ? src : previewSrc;
   useEffect(() => {
-    if (!previewSrc || previewSrc === src) return;
+    if (!active || !previewSrc || previewSrc === src || loadedHighResolutionSrc === src || settledPreviewSrc !== previewSrc) return;
     let cancelled = false;
+    let started = false;
+    let idle: number | undefined;
     const image = new Image();
     image.decoding = 'async';
+    image.fetchPriority = 'low';
     image.onload = () => {
       if (!cancelled) setLoadedHighResolutionSrc(src);
     };
-    image.src = src;
+    const start = () => {
+      started = true;
+      image.src = src;
+    };
+    // Skip the upgrade for previews the user quickly navigates past.
+    const timer = window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === 'function') {
+        idle = window.requestIdleCallback(start, { timeout: 200 });
+      } else {
+        start();
+      }
+    }, HIGH_RES_PREVIEW_SETTLE_MS);
     return () => {
       cancelled = true;
       image.onload = null;
+      window.clearTimeout(timer);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      if (started && !image.complete) image.removeAttribute('src');
     };
-  }, [previewSrc, src]);
+  }, [active, loadedHighResolutionSrc, previewSrc, settledPreviewSrc, src]);
+  const settlePreview = () => { if (displaySrc === previewSrc) setSettledPreviewSrc(displaySrc); };
   return <>
     <button ref={trigger} type="button" className={styles.trigger} aria-label={`放大预览：${alt}`} onClick={() => setOpen(true)}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -50,6 +71,8 @@ export default function ImagePreview({
         src={displaySrc}
         alt={alt}
         draggable={false}
+        onLoad={settlePreview}
+        onError={settlePreview}
         data-preview-tier={displaySrc === src ? 'full' : 'preview'}
       />
       <span className={styles.hint}><Icon name="search" size={14} />点击放大</span>

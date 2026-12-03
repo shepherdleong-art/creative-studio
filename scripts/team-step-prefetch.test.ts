@@ -19,6 +19,7 @@ const requests: PendingRequest[] = [];
 let activeRequests = 0;
 let maxActiveRequests = 0;
 const preloadedSteps: string[] = [];
+const storyboardModule = Promise.withResolvers<void>();
 
 function responseFor(url: URL): Response {
   if (url.pathname.endsWith('/shot-sets')) {
@@ -49,7 +50,10 @@ const controller = new TeamStepPrefetchController({
   projectId,
   cache,
   scheduleIdle: (run) => { idleTasks.push(run); },
-  preloadStep: async (step) => { preloadedSteps.push(step); },
+  preloadStep: async (step) => {
+    preloadedSteps.push(step);
+    if (step === 'storyboard') await storyboardModule.promise;
+  },
   fetch: async (input, init) => {
     const url = String(input);
     const pending = Promise.withResolvers<Response>();
@@ -97,6 +101,8 @@ assert.equal(requests.length, 2, 'hover work waits for a free prefetch slot');
 await releaseRequest(0);
 const video = await waitForRequest(3);
 assert.match(video.url, /include=video-initial/);
+// A completed JSON request releases the HTTP slot while its editor is still loading.
+storyboardModule.resolve();
 await releaseRequest(1);
 const context = await waitForRequest(4);
 assert.match(context.url, /\/final-edit\/context\?prefetch=1$/);

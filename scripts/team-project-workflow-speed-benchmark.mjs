@@ -8,6 +8,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { register } from 'node:module';
 import net from 'node:net';
+import { createServer, request as requestUpstream } from 'node:http';
+import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -106,17 +108,28 @@ export function benchmarkOptions(args) {
       out: { type: 'string' },
       'delay-ms': { type: 'string' },
       samples: { type: 'string' },
+      scenario: { type: 'string' },
+      'packaging-cache': { type: 'boolean' },
+      'build-commit': { type: 'string' },
     },
   });
   if (!modes.has(values.mode)) throw new Error('显式指定 --mode=before 或 --mode=after');
   if (!values.out) throw new Error('指定 --out <独立报告路径>');
   const samples = values.samples === undefined ? minimumSamples : Number(values.samples);
   if (!Number.isSafeInteger(samples) || samples < minimumSamples) throw new Error(`--samples 至少 20`);
+  if (values.scenario && !scenarioDefinitions.some(({ id }) => id === values.scenario)) throw new Error('未知的测速场景');
+  if (values['packaging-cache'] && values.scenario !== 'packaging-ready') {
+    throw new Error('--packaging-cache 需要 --scenario packaging-ready');
+  }
+  if (values['build-commit'] && !/^[a-f0-9]{40}$/.test(values['build-commit'])) throw new Error('--build-commit 需要完整提交 SHA');
   return {
     mode: values.mode,
     out: path.resolve(values.out),
     samples,
     delayMs: routeDelayValues(values['delay-ms']),
+    ...(values.scenario ? { scenario: values.scenario } : {}),
+    ...(values['packaging-cache'] ? { packagingCache: true } : {}),
+    ...(values['build-commit'] ? { buildCommit: values['build-commit'] } : {}),
   };
 }
 
@@ -145,6 +158,16 @@ export function isCountableSample(sample) {
     && !(Number(sample.responseErrors) > 0)
     && !(Array.isArray(sample.missingMarkers) && sample.missingMarkers.length > 0)
     && !sample.error);
+}
+
+const substepReturnLimitMs = 50;
+
+export function mixcutReturnFailure(step) {
+  if (!isCountableSample(step)) return step?.reason ?? '切回预览采样无效';
+  if (step.requestCount !== 0) return `切回预览发起 ${step.requestCount} 个请求`;
+  if (step.blankFrames || step.spinnerFrames) return '切回预览出现白屏或转圈';
+  if (step.durationMs > substepReturnLimitMs) return `切回预览超过 ${substepReturnLimitMs} ms`;
+  return null;
 }
 
 export function shouldDelayRoute({ delayMs, url, kind, prefetch = false }) {
@@ -594,7 +617,13 @@ async function armClick(page) {
 async function waitForTarget(page, config) {
   return page.evaluate(async (settings) => {
     const timeoutMs = Number(settings.timeoutMs || 20_000);
-    const startEpoch = Number.isFinite(settings.startEpoch) ? settings.startEpoch : Number(window.__workflowBenchClickEpoch);
+    if (settings.waitForClick) {
+      const deadline = performance.now() + timeoutMs;
+      while (!Number.isFinite(window.__workflowBenchClickEpoch) && performance.now() < deadline) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+    }
+    const startEpoch = Number.isFinite(settings.startEpoch) ? settings.startEpoch : window.__workflowBenchClickEpoch;
     if (!Number.isFinite(startEpoch)) {
       return { status: 'invalid', durationMs: null, mediaReadyMs: null, reason: '未捕获真实点击起点' };
     }
@@ -619,12 +648,23 @@ async function waitForTarget(page, config) {
     });
     const visibleImages = () => [...document.querySelectorAll('main img')]
       .filter((image) => visible(image) && (image.currentSrc || image.getAttribute('src')));
+    // The return test observes already painted media. Verify the same image
+    // node and source without requesting a second decode for the observer.
+    const decodedImages = settings.reuseDecodedMedia
+      ? (window.__workflowDecodedPreviewImages ??= new WeakMap())
+      : null;
+    const verificationCanvas = settings.reuseDecodedMedia ? new OffscreenCanvas(64, 64) : null;
     const canvasBlank = (canvas) => {
       try {
         if (!canvas?.width || !canvas?.height) return true;
-        const context = canvas.getContext('2d', { willReadFrequently: true });
+        const sample = verificationCanvas ?? canvas;
+        const context = sample.getContext('2d', { willReadFrequently: true });
         if (!context) return true;
-        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        if (verificationCanvas) {
+          context.clearRect(0, 0, sample.width, sample.height);
+          context.drawImage(canvas, 0, 0, sample.width, sample.height);
+        }
+        const pixels = context.getImageData(0, 0, sample.width, sample.height).data;
         let minimum = 255;
         let maximum = 0;
         let alpha = 0;
@@ -682,7 +722,12 @@ async function waitForTarget(page, config) {
         brokenMedia = images.filter((image) => image.complete && image.naturalWidth === 0).length;
         if (!brokenMedia && images.every((image) => image.complete)) {
           for (const image of images) {
-            try { await image.decode(); }
+            const src = image.currentSrc;
+            if (decodedImages?.get(image) === src) continue;
+            try {
+              await image.decode();
+              decodedImages?.set(image, src);
+            }
             catch { brokenMedia += 1; }
           }
         } else {
@@ -746,7 +791,7 @@ async function waitForTarget(page, config) {
   }, config);
 }
 
-async function newBenchmarkWindow(browser, origin, storageState, delayMs = 0) {
+async function newBenchmarkWindow(browser, origin, storageState, delayMs = 0, preserveHttpCache = false) {
   const context = await browser.newContext({
     viewport: { width: 1536, height: 864 },
     deviceScaleFactor: 1,
@@ -757,7 +802,7 @@ async function newBenchmarkWindow(browser, origin, storageState, delayMs = 0) {
   });
   await installBrowserProbe(context);
   const delays = [];
-  await context.route('**/*', async (route) => {
+  if (!preserveHttpCache) await context.route('**/*', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.origin !== origin) {
@@ -787,7 +832,7 @@ async function newBenchmarkWindow(browser, origin, storageState, delayMs = 0) {
     }
     delays.push(delayed);
   });
-  await context.routeWebSocket('**/*', (route) => route.close());
+  if (!preserveHttpCache) await context.routeWebSocket('**/*', (route) => route.close());
   const page = await context.newPage();
   const entries = await installNetworkLog(context, page);
   const errors = [];
@@ -832,8 +877,12 @@ async function measureClick(page, click, config, window, processLogPath) {
   window.errors.length = 0;
   try {
     await armClick(page);
-    await click.click({ timeout: 20_000 });
-    const sample = await waitForTarget(page, { timeoutMs: 25_000, waitMedia: true, ...config });
+    // Observe paint while the native click is in flight. Waiting for the
+    // Playwright call to return misses frames the browser has already shown.
+    const [sample] = await Promise.all([
+      waitForTarget(page, { timeoutMs: 25_000, waitMedia: true, ...config, waitForClick: true }),
+      click.click({ timeout: 20_000 }),
+    ]);
     const endEpoch = Number.isFinite(sample.endEpoch) ? sample.endEpoch : await pageEpoch(page);
     const network = Number.isFinite(sample.startEpoch)
       ? requestEvidence(window.entries, sample.startEpoch, endEpoch)
@@ -922,7 +971,7 @@ function stepTargets(fixture) {
     {
       id: 'storyboard', label: '分镜', waitMedia: true,
       markers: [
-        { selector: '[data-testid="workbench-storyboard"][data-empty="false"]' },
+        { selector: '[data-testid="workbench-storyboard"][data-empty="false"] figure figcaption', text: '原图', match: 'contains' },
         { selector: '[data-testid="workbench-storyboard"] button, [data-testid="workbench-storyboard"] span', text: set.name, match: 'contains' },
       ],
     },
@@ -943,6 +992,7 @@ function stepTargets(fixture) {
       id: 'final-edit', label: '混剪', waitMedia: true,
       markers: [
         { selector: `[data-mixcut-shot-set-id="${set.id}"] #mixcut-material-heading` },
+        { selector: `[data-mixcut-shot-set-id="${set.id}"] #mixcut-import-help` },
       ],
     },
   ];
@@ -1047,15 +1097,86 @@ async function measurePackagingWindow(window, url, expected, processLogPath) {
   };
 }
 
-async function measurePackagingReady({ browser, origin, storageState, fixture, prepared, delayMs, processLogPath }) {
-  const window = await newBenchmarkWindow(browser, origin, storageState, delayMs);
+async function createPackagingDelayProxy(origin, delayMs) {
+  const upstream = new URL(origin);
+  const sharedAssets = [];
+  const server = createServer((incoming, outgoing) => {
+    if (!incoming.url?.startsWith('/')) {
+      outgoing.writeHead(400).end();
+      return;
+    }
+    const target = new URL(incoming.url, upstream);
+    if (target.origin !== upstream.origin) {
+      outgoing.writeHead(400).end();
+      return;
+    }
+    const isPreviewWrite = incoming.method === 'POST' &&
+      (target.pathname === '/api/font-favorites' || /^\/api\/final-edit-groups\/[^/]+\/packaging-layout$/.test(target.pathname));
+    if (!isPreviewWrite && !['GET', 'HEAD'].includes(incoming.method)) {
+      outgoing.writeHead(405).end();
+      return;
+    }
+    const headers = { ...incoming.headers, host: upstream.host };
+    if (isPreviewWrite && headers.origin === `http://127.0.0.1:${server.address().port}`) headers.origin = upstream.origin;
+    const destination = headers['sec-fetch-dest'];
+    const kind = requestKind(target.href, ['document', 'iframe'].includes(destination) ? 'Document' : destination, headers);
+    const prefetch = Boolean(headers['next-router-prefetch']) || headers.purpose === 'prefetch';
+    const lag = shouldDelayRoute({ delayMs, url: target.href, kind, prefetch }) ? delayMs : 0;
+    const request = requestUpstream(target, { method: incoming.method, headers }, (response) => {
+      if (target.pathname.startsWith('/api/packaging/shared-assets/')) {
+        const entry = { status: response.statusCode, bytes: 0 };
+        sharedAssets.push(entry);
+        response.on('data', (chunk) => { entry.bytes += chunk.length; });
+      }
+      const forward = () => {
+        if (outgoing.destroyed) { response.destroy(); return; }
+        outgoing.writeHead(response.statusCode, response.headers);
+        response.on('error', () => outgoing.destroy());
+        response.pipe(outgoing);
+      };
+      if (lag) {
+        response.pause();
+        const timer = setTimeout(forward, lag);
+        outgoing.once('close', () => clearTimeout(timer));
+      } else forward();
+    });
+    outgoing.once('close', () => request.destroy());
+    request.on('error', () => {
+      if (!outgoing.headersSent) outgoing.writeHead(502);
+      outgoing.end();
+    });
+    incoming.pipe(request);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    sharedAssets,
+    close() {
+      return new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+    },
+  };
+}
+
+async function measurePackagingReady({ browser, origin, storageState, fixture, prepared, delayMs, processLogPath, preserveHttpCache }) {
+  const proxy = preserveHttpCache ? await createPackagingDelayProxy(origin, delayMs) : null;
+  const browserOrigin = proxy?.origin ?? origin;
+  let window;
   try {
-    const firstA = await measurePackagingWindow(window, `${origin}${finalEditUrl(fixture, prepared, 'a')}`,
-      { title: prepared.a.coverPrimary, point: prepared.a.pointCue }, processLogPath);
-    const firstB = await measurePackagingWindow(window, `${origin}${finalEditUrl(fixture, prepared, 'b')}`,
-      { title: prepared.b.coverPrimary, point: prepared.b.pointCue }, processLogPath);
-    const secondA = await measurePackagingWindow(window, `${origin}${finalEditUrl(fixture, prepared, 'a')}`,
-      { title: prepared.a.coverPrimary, point: prepared.a.pointCue }, processLogPath);
+    window = await newBenchmarkWindow(browser, browserOrigin, storageState, delayMs, preserveHttpCache);
+    async function measureProject(key) {
+      const start = proxy?.sharedAssets.length ?? 0;
+      const sample = await measurePackagingWindow(window, `${browserOrigin}${finalEditUrl(fixture, prepared, key)}`,
+        { title: prepared[key].coverPrimary, point: prepared[key].pointCue }, processLogPath);
+      if (!proxy) return sample;
+      const assets = proxy.sharedAssets.slice(start);
+      return { ...sample, sharedAssetNetworkRequests: assets.length, sharedAssetNetworkBytes: sumValues(assets, 'bytes') };
+    }
+    const firstA = await measureProject('a');
+    const firstB = await measureProject('b');
+    const secondA = await measureProject('a');
     const steps = [
       { id: 'first-a', label: '首次 Project A f1', ...firstA },
       { id: 'first-b', label: '跨项目 Project B f2', ...firstB },
@@ -1070,7 +1191,8 @@ async function measurePackagingReady({ browser, origin, storageState, fixture, p
   } catch (error) {
     return invalidSample('包装就绪采样失败', error);
   } finally {
-    await window.context.close();
+    await window?.context.close();
+    await proxy?.close();
   }
 }
 
@@ -1089,7 +1211,7 @@ async function measureMixcutSubstepReturn({ browser, origin, storageState, fixtu
     const initialResponse = await window.page.goto(`${origin}${finalEditUrl(fixture, prepared)}`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     if (!initialResponse?.ok()) throw new Error('剪辑页初始响应失败');
     const initial = await waitForTarget(window.page, {
-      startEpoch: initialStart, timeoutMs: 35_000, waitMedia: true, requireCover: true, requireTrack: true,
+      startEpoch: initialStart, timeoutMs: 35_000, waitMedia: true, requireCover: true, requireTrack: true, reuseDecodedMedia: true,
       markers: [{ selector: 'main[aria-label="成片预览"]' }],
       packaging: { title: prepared.a.coverPrimary, point: prepared.a.pointCue },
     });
@@ -1103,11 +1225,15 @@ async function measureMixcutSubstepReturn({ browser, origin, storageState, fixtu
       await waitIntermediate(window.page);
       const click = window.page.getByRole('button', { name: /预览调整/ }).first();
       const measured = await measureClick(window.page, click, {
-        waitMedia: true, requireCover: true, requireTrack: true,
+        waitMedia: true, requireCover: true, requireTrack: true, reuseDecodedMedia: true,
         markers: [{ selector: 'main[aria-label="成片预览"]' }],
         packaging: { title: prepared.a.coverPrimary, point: prepared.a.pointCue },
       }, window, processLogPath);
-      returned.push({ id, label: id === 'import-return' ? '导入素材后切回预览' : '导出渲染后切回预览', ...measured });
+      const failure = mixcutReturnFailure(measured);
+      returned.push({
+        id, label: id === 'import-return' ? '导入素材后切回预览' : '导出渲染后切回预览', ...measured,
+        ...(failure && { status: 'invalid', reason: failure }),
+      });
     }
     const steps = returned;
     const valid = steps.every(isCountableSample);
@@ -1314,6 +1440,7 @@ async function runLocalBenchmark(options, report, secrets) {
   const commonDir = gitOutput(['rev-parse', '--git-common-dir']);
   if (!commonDir) throw new Error('无法解析仓库根，不能建立短路径隔离数据根');
   process.env.CREATIVE_STUDIO_BENCHMARK_TEMP_ROOT = path.dirname(path.resolve(commonDir));
+  const packagingRoot = path.resolve(process.env.CREATIVE_STUDIO_BENCHMARK_PACKAGING_ROOT ?? 'packaging');
   let processLogPath = '';
   let currentDelayMs = 0;
   let service;
@@ -1322,7 +1449,7 @@ async function runLocalBenchmark(options, report, secrets) {
   await withIsolatedTeamService(async (localService) => {
     service = localService;
     process.env.CREATIVE_STUDIO_DATA_ROOT = service.root;
-    process.env.CREATIVE_STUDIO_PACKAGING_DIR = path.resolve('packaging');
+    process.env.CREATIVE_STUDIO_PACKAGING_DIR = packagingRoot;
     process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = 'server';
     process.env.CREATIVE_STUDIO_TEAM_LOCAL_HTTP = '1';
     process.env.CREATIVE_STUDIO_TRUSTED_ORIGIN = service.origin;
@@ -1364,7 +1491,11 @@ async function runLocalBenchmark(options, report, secrets) {
     fs.writeFileSync(processLogPath, '');
     await service.restart();
     assertIsolatedService(service);
-    const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking', '--disable-features=Translate'] });
+    const browser = await chromium.launch({
+      headless: true,
+      args: ['--disable-background-networking', '--disable-features=Translate',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+    });
     try {
       const employeeStorage = await login(browser, service.origin, fixture.employeeA);
       report.browser = {
@@ -1375,6 +1506,7 @@ async function runLocalBenchmark(options, report, secrets) {
         deviceScaleFactor: 1,
         colorScheme: 'light',
       };
+      report.buildId = service.buildId;
       const runners = {
         'first-step-switch': () => measureStepSequence({
           browser, origin: service.origin, storageState: employeeStorage, fixture, prepared,
@@ -1390,7 +1522,7 @@ async function runLocalBenchmark(options, report, secrets) {
         }),
         'packaging-ready': () => measurePackagingReady({
           browser, origin: service.origin, storageState: employeeStorage, fixture, prepared,
-          delayMs: currentDelayMs, processLogPath,
+          delayMs: currentDelayMs, processLogPath, preserveHttpCache: options.packagingCache,
         }),
         'mixcut-substep-return': () => measureMixcutSubstepReturn({
           browser, origin: service.origin, storageState: employeeStorage, fixture, prepared,
@@ -1403,9 +1535,7 @@ async function runLocalBenchmark(options, report, secrets) {
       };
       for (const delayMs of options.delayMs) {
         currentDelayMs = delayMs;
-        const selectedDefinitions = process.env.BENCH_SMOKE_SCENARIO
-          ? scenarioDefinitions.filter((definition) => definition.id === process.env.BENCH_SMOKE_SCENARIO)
-          : scenarioDefinitions;
+        const selectedDefinitions = selectedScenarios(options.scenario ?? process.env.BENCH_SMOKE_SCENARIO);
         for (const definition of selectedDefinitions) {
           const delayKey = String(delayMs);
           const target = (report.scenarios[definition.id] ??= { delays: {} });
@@ -1421,11 +1551,22 @@ async function runLocalBenchmark(options, report, secrets) {
             const label = definition.id + ' ' + delayKey + 'ms ' + (index + 1) + '/' + options.samples
               + ' ' + (isCountableSample(sample) ? 'measured' : 'invalid');
             console.log(label + (sample.reason ? ' ' + sample.reason : ''));
+            if (!isCountableSample(sample) && sample.steps?.length) {
+              for (const step of sample.steps.filter((entry) => !isCountableSample(entry))) {
+                const failedRequests = step.requests?.filter((request) => request.status >= 400)
+                  .map(({ method, path, status }) => `${method} ${path} ${status}`) ?? [];
+                console.log(`  ${step.id}: ${step.reason ?? '无有效样本'}${failedRequests.length ? ` (${failedRequests.join(', ')})` : ''}`);
+              }
+            }
           }
           series.summary = summarizeSamples(series.samples);
           series.breakdown = summarizeBreakdowns(series.samples, 'steps', breakdownIdsFor(definition.id));
           series.complete = series.summary.complete
             && Object.values(series.breakdown).every((entry) => entry.complete);
+          const breakdown = Object.entries(series.breakdown).map(([id, summary]) => (
+            `${id} p50=${summary.p50Ms?.toFixed(1) ?? '—'} ms, 业务 p50=${summary.p50BusinessMs?.toFixed(1) ?? '—'} ms`
+          ));
+          console.log(`${definition.id} ${delayKey}ms ${series.summary.count}/${options.samples} 有效样本${breakdown.length ? ` (${breakdown.join(' / ')})` : ''}`);
         }
       }
     } finally {
@@ -1437,7 +1578,7 @@ async function runLocalBenchmark(options, report, secrets) {
       const probePath = path.join(root, 'benchmark-process-probe.cjs');
       fs.writeFileSync(probePath, processProbeSource(processLogPath), 'utf8');
       env.NODE_OPTIONS = appendNodeOption(env.NODE_OPTIONS, probePath);
-      env.CREATIVE_STUDIO_PACKAGING_DIR = path.resolve('packaging');
+      env.CREATIVE_STUDIO_PACKAGING_DIR = packagingRoot;
       env.CREATIVE_STUDIO_PACKAGING_NODE = process.execPath;
     },
   });
@@ -1451,8 +1592,12 @@ async function runLocalBenchmark(options, report, secrets) {
   report.cleanup = { isolatedServiceStopped: true, temporaryDataRootRemoved: true };
 }
 
+function selectedScenarios(scenario) {
+  return scenario ? scenarioDefinitions.filter((definition) => definition.id === scenario) : scenarioDefinitions;
+}
+
 function reportIsComplete(report, options) {
-  return scenarioDefinitions.every((definition) => {
+  return selectedScenarios(options.scenario).every((definition) => {
     const series = report.scenarios[definition.id];
     return options.delayMs.every((delay) => {
       const entry = series?.delays?.[String(delay)];
@@ -1466,7 +1611,7 @@ function reportIsComplete(report, options) {
 }
 
 function finalizeReport(report, options) {
-  for (const definition of scenarioDefinitions) {
+  for (const definition of selectedScenarios(options.scenario)) {
     const target = report.scenarios[definition.id] ?? { delays: {} };
     for (const delay of options.delayMs) {
       const entry = target.delays[String(delay)] ?? { samples: [] };
@@ -1787,7 +1932,7 @@ async function seedWorkflowFixtures(service, secrets = []) {
 
 async function prepareFinalEditGroups(service, fixture) {
   process.env.CREATIVE_STUDIO_DATA_ROOT = service.root;
-  process.env.CREATIVE_STUDIO_PACKAGING_DIR = path.resolve('packaging');
+  process.env.CREATIVE_STUDIO_PACKAGING_DIR = path.resolve(process.env.CREATIVE_STUDIO_BENCHMARK_PACKAGING_ROOT ?? 'packaging');
   installTypeScriptSupport();
   const { getDb, closeDb } = await import('../lib/db.ts');
   const { createFinalEditWorkspace } = await import('../lib/final-edit/workspace.ts');
@@ -2058,10 +2203,13 @@ async function main() {
     source: {
       commit: gitOutput(['rev-parse', 'HEAD']),
       dirty: Boolean(gitOutput(['status', '--porcelain'])),
+      ...(options.buildCommit ? { buildCommit: options.buildCommit } : {}),
     },
     options: {
       samples: options.samples,
       delayMs: options.delayMs,
+      ...(options.scenario ? { scenario: options.scenario } : {}),
+      ...(options.packagingCache ? { delayTransport: 'loopback-http', browserHttpCache: true } : {}),
     },
     ...(process.env.BENCH_SMOKE ? { smoke: { requested: process.env.BENCH_SMOKE } } : {}),
     criteria: {
@@ -2072,7 +2220,7 @@ async function main() {
       coverTrackTransferDropRatio: 0.7,
       coverTrackP50DropRatio: 0.6,
       packagingP50DropRatio: 0.75,
-      substepReturnP95Ms: 50,
+      substepReturnMaxMs: substepReturnLimitMs,
     },
     scenarioDefinitions,
     platform: {

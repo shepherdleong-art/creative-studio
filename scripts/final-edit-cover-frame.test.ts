@@ -100,6 +100,11 @@ assert.deepEqual(
   '预览封面必须是不放大源画面的轻量 WebP',
 );
 assert.notEqual(preview.relativePath, first.relativePath, '预览封面不得覆盖导出用原分辨率帧');
+const adjacentFrames = await Promise.all([41_667, 83_333].map((timeUs) => materializeCoverFrame({
+  db, storageRoot, groupId: 'group-a', sourceKey: 'module4:video-a', timeUs, preset: '3x4', preview: true,
+})));
+assert.deepEqual(adjacentFrames.map((frame) => frame.frameTimeUs), [41_667, 83_333]);
+assert.notEqual(adjacentFrames[0].relativePath, adjacentFrames[1].relativePath, '相邻帧必须使用不同的预览缓存');
 const largePreview = await materializeCoverFrame({
   db,
   storageRoot,

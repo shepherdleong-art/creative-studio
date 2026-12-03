@@ -23,8 +23,9 @@ assert.match(
 assert.match(
   workspace,
   /row\.status === 'editing' \|\| row\.status === 'ready' \|\| row\.status === 'partial'/,
-  '目标分镜组只完整加载可预览状态，失败或排队中的组必须保留为摘要',
+  '目标分镜组必须保留最近可预览状态',
 );
+assert.match(workspace, /target\.find\(isFinalEditPreparePending\)/, '目标分镜组还必须提供可接续的准备任务');
 
 const jobRoute = fs.readFileSync('app/api/final-edit-jobs/[id]/route.ts', 'utf8');
 assert.match(jobRoute, /renderRevision/, '单 job API 必须返回 renderRevision 双 revision 标量');
@@ -37,5 +38,7 @@ assert.match(mixcutPanel, /final-edit-groups\/\$\{encodeURIComponent\(requested\
   '点历史会话时必须按 groupId 懒加载完整组详情');
 assert.match(mixcutPanel, /mergeGroupList\(fullGroups, groupsResult\.summaries\)/,
   '完整目标组必须覆盖同 id 摘要，其余历史组保留摘要');
+assert.match(mixcutPanel, /selectedGroup \?\? currentGroups\.find\(isFinalEditPreparePending\)/,
+  '用户没有明确打开历史组时，应接续正在准备的组');
 
 console.log('final-edit groups route contract tests passed');

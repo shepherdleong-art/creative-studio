@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react';
+import { useDeferredValue, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react';
 import Image from 'next/image';
 import { Icon } from '@/components/ui/Icon';
 import styles from './mixcut-content.module.css';
@@ -64,6 +64,8 @@ export function MaterialStep({
   const [dragActive, setDragActive] = useState(false);
   const [importStatus, setImportStatus] = useState('');
   const [previewMaterial, setPreviewMaterial] = useState<MaterialCardView | null>(null);
+  // Show playable cards alongside the import controls before rendering the rest of the pool.
+  const visibleMaterialCount = useDeferredValue(materials.length, Math.min(materials.length, 2));
   const included = new Set(selectedMaterialKeys);
   const readyCount = materials.filter((material) => material.status === 'ready').length;
   const excludedCount = materials.filter((material) => material.status === 'ready' && !included.has(material.key)).length;
@@ -182,7 +184,7 @@ export function MaterialStep({
 
         {materials.length > 0 ? (
           <div className={styles.pool}>
-            {materials.map((material) => {
+            {materials.slice(0, visibleMaterialCount).map((material) => {
               const selectable = material.status === 'ready';
               const excluded = selectable && !included.has(material.key);
               const sourceLabel = material.source === 'module4' ? '第 4 步视频' : '外部导入';

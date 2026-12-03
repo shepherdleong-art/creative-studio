@@ -2,7 +2,7 @@
 
 import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Segmented, Tag } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
@@ -11,6 +11,7 @@ import ImagePickerGrid, { type ImagePickerItem } from '@/components/ImagePickerG
 import HoverZoomImage from '@/components/HoverZoomImage';
 import ImagePreview from '@/components/media/ImagePreview';
 import { useTeamStepPreview } from '@/components/team/TeamViewContext';
+import { afterStepPaint } from './after-step-paint';
 import { MAX_SHOTS_PER_SET } from '@/lib/shot-set-domain';
 import { parseRedoReferenceIds } from '@/lib/shot-redo-state';
 import { UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY } from '@/lib/media-core/unified-media/catalog';
@@ -250,6 +251,7 @@ export default function ShotSetStep({
   const shotRequests = useRef(new Map<string, { controller: AbortController; promise: Promise<void> }>());
   const setsRequest = useRef<{ controller: AbortController; promise: Promise<void> } | null>(null);
   const firstDetailSetId = useRef(initialDetail && initialSetId ? initialSetId : null);
+  const hasCachedFirstDetail = useRef(Boolean(initialDetail && initialSetId));
   const activeRef = useRef(active);
   const [shotIndex, setShotIndex] = useState(0);
   const [view, setView] = useState<SceneViewMode>('compare');
@@ -375,12 +377,9 @@ export default function ShotSetStep({
 
   useEffect(() => {
     if (!active) return;
-    let cancelled = false;
-    (async () => {
-      await loadInitial();
-      if (!cancelled) setLoading(false);
-    })();
-    return () => { cancelled = true; };
+    const refresh = () => { void loadInitial(); };
+    if (hasCachedFirstDetail.current) return afterStepPaint(refresh);
+    refresh();
   }, [active, loadInitial]);
 
   // 当前分镜组是**派生**的：用户点过哪个就记哪个，它被删掉时自动回到第一组。
@@ -459,6 +458,7 @@ export default function ShotSetStep({
   const shots = currentDetail?.shots || [];
   const activeSet = sets.find((set) => set.id === activeSetId) ?? null;
   const currentShot = shots[clampIndex(shotIndex, shots.length)] as Shot | undefined;
+  const showSettings = useDeferredValue(Boolean(activeSet), false);
   const currentIndex = shots.length > 0 ? clampIndex(shotIndex, shots.length) : 0;
   const markableShots = shots.filter((shot) => {
     const url = resolveShotVersion(shot).imageUrl || shot.generatedImageUrl;
@@ -470,6 +470,7 @@ export default function ShotSetStep({
   const selectedReferenceIds = [...new Set(redoReferenceIds ?? parseRedoReferenceIds(currentShot?.referenceImageIds))]
     .filter((id) => id !== currentShot?.sourceImageId);
   const referenceCandidates = (() => {
+    if (!referencePickerOpen && (!showSettings || selectedReferenceIds.length === 0)) return [];
     const candidates = new Map<string, { id: string; label: string; imageUrl?: string }>();
     const add = (id: string, label: string, imageUrl?: string) => {
       if (id === currentShot?.sourceImageId || candidates.has(id)) return;
@@ -1178,7 +1179,7 @@ export default function ShotSetStep({
         </>}
         right={<>
           <SettingsHeading>这一组</SettingsHeading>
-          {activeSet ? (
+          {activeSet && showSettings && (
             <div className={s.settingsBody}>
               <div className={s.groupList}>
                 <div className={s.groupRow}>
@@ -1212,9 +1213,10 @@ export default function ShotSetStep({
                 <button type="button" className="cap cap-primary" onClick={() => onGoStep('script')}>下一步：去写脚本 →</button>
               ) : null}
             </div>
-          ) : <p className={s.note}>先建一个分镜组。</p>}
+          )}
+          {!activeSet && <p className={s.note}>先建一个分镜组。</p>}
 
-          {currentShot ? (
+          {currentShot && showSettings ? (
             <>
               <SettingsHeading>{`分镜 ${currentShot.indexNum}`}</SettingsHeading>
               <div className={s.settingsBody}>
@@ -1324,21 +1326,21 @@ export default function ShotSetStep({
         />
       ) : null}
 
-      <Dialog
-        open={active && Boolean(deleteTarget)}
+      {deleteTarget && <Dialog
+        open={active}
         title="删除这个分镜组？"
         description="分镜、结果版本和它们对应的任务关联会一起删掉，删除后不能恢复。"
         onClose={() => { if (!deleting) setDeleteTarget(null); }}
         footer={<>
-          <span className={s.dialogFootNote}>{deleteTarget?.name}</span>
+          <span className={s.dialogFootNote}>{deleteTarget.name}</span>
           <button type="button" className="cap" disabled={deleting} onClick={() => setDeleteTarget(null)}>取消</button>
           <button type="button" className="cap cap-primary" disabled={deleting} onClick={() => void confirmDelete()}>
             {deleting ? '删除中…' : '删除分镜组'}
           </button>
         </>}
       >
-        <p className={s.note}>这一组有 {deleteTarget?.shotCount ?? 0} 张分镜，其中 {deleteTarget?.approvedCount ?? 0} 张已标可用。</p>
-      </Dialog>
+        <p className={s.note}>这一组有 {deleteTarget.shotCount} 张分镜，其中 {deleteTarget.approvedCount} 张已标可用。</p>
+      </Dialog>}
     </div>
   );
 }

@@ -235,6 +235,17 @@ export const FIXTURE_HOOKS = {
     return ctx;
   },
 
+  async cleanupCandidate(ctx) {
+    const project = await ctx.api.createProject(ctx.employeeSession, {
+      providerId: ctx.provider.id, productCode: 'UI-CLEANUP',
+    });
+    await ctx.api.uploadProjectImage(ctx.employeeSession, project.id, {
+      bytes: makeSolidPng(), name: '清理确认验收.png',
+    });
+    await ctx.api.json(ctx.employeeSession, `/api/projects/${project.id}`, 'DELETE');
+    return ctx;
+  },
+
   /** 展开多脚本后的纵向布局；只导入文案，不启动生产或试听。 */
   async batchScripts(ctx) {
     const projectId = ctx.project.id;

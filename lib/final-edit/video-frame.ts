@@ -9,8 +9,10 @@ import { verifyFileHandleFingerprint } from '../media-core/file-identity.ts';
 import {
   previewThumbnailCachePath,
   readPreviewThumbnailCache,
+  trackPreviewThumbnailStaging,
   writePreviewThumbnailCache,
 } from '../media-core/image-thumbnail.ts';
+import { FINAL_EDIT_FPS } from '../media-core/render-contract.ts';
 
 // 单帧缩略图提取（-frames:v 1 + -threads 1）属于短耗时轻量操作，使用进程级共享的有界并发槽，
 // 既避免跨 Next.js 路由 chunk 失控拉起过多 ffmpeg 进程，也不被后台重型成片渲染（默认并发 1）阻塞。
@@ -212,13 +214,21 @@ export async function verifyVideoSourceFingerprint(input: {
   }
 }
 
-/** 480px list thumbnails and 960px preview covers share one frame-bucket policy. */
+function frameBucketTimeUs(bucket: number): number {
+  return Math.round(bucket * 1_000_000 / FINAL_EDIT_FPS);
+}
+
+export function videoFrameBucket(timeUs: number, durationUs: number): { bucket: number; frameTimeUs: number } {
+  const lastSafeBucket = Math.max(0, Math.ceil(durationUs * FINAL_EDIT_FPS / 1_000_000) - 1);
+  const requested = timeUs === Infinity ? durationUs : Number.isFinite(timeUs) ? Math.max(0, timeUs) : 0;
+  // A stored integer timestamp can be up to half a microsecond below its frame boundary.
+  const bucket = Math.min(lastSafeBucket, Math.floor((requested + 0.5) * FINAL_EDIT_FPS / 1_000_000));
+  return { bucket, frameTimeUs: frameBucketTimeUs(bucket) };
+}
+
 export function videoPreviewFrameBucket(durationUs: number): { bucket: number; frameTimeUs: number } {
   const duration = Math.max(0, Number.isFinite(durationUs) ? durationUs : 0);
-  const lastSafeBucket = Math.max(0, Math.ceil(duration * 24 / 1_000_000) - 1);
-  const targetUs = Math.min(1_000_000, Math.floor(duration * 0.1));
-  const bucket = Math.min(lastSafeBucket, Math.max(0, Math.floor(targetUs * 24 / 1_000_000)));
-  return { bucket, frameTimeUs: Math.round(bucket * 1_000_000 / 24) };
+  return videoFrameBucket(Math.min(1_000_000, Math.floor(duration * 0.1)), duration);
 }
 
 function assertPreviewSource(sourcePath: string, expected: string): void {
@@ -226,17 +236,25 @@ function assertPreviewSource(sourcePath: string, expected: string): void {
   if (!current?.isFile() || statIdentity(current) !== expected) throw new Error('视频素材文件已经变化');
 }
 
+export interface MaterializedPreviewVideoFrame {
+  absolutePath: string;
+  relativePath: string;
+  sourceAbsolutePath: string;
+  mimeType: 'image/webp';
+}
+
 export async function materializePreviewVideoFrame(input: {
   storageRoot: string;
   sourcePath: string;
   sourceFingerprint: string;
-  frameUs: number;
+  frameBucket: number;
   maxEdge: 480 | 960;
   cacheTag?: string;
   signal?: AbortSignal;
-}): Promise<{ absolutePath: string; relativePath: string; mimeType: 'image/webp' }> {
+}): Promise<MaterializedPreviewVideoFrame> {
   throwIfAborted(input.signal);
   if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
+  if (!Number.isSafeInteger(input.frameBucket) || input.frameBucket < 0) throw new Error('视频帧编号无效');
   const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
   const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
   const sourceIdentity = statIdentity(fs.statSync(sourceAbsolutePath));
@@ -244,26 +262,16 @@ export async function materializePreviewVideoFrame(input: {
   const sourceScope = sourceGrant
     ? crypto.createHash('sha256').update(sourceGrant.fileId).digest('hex').slice(0, 12)
     : 'unmanaged';
-  const frameBucket = Math.max(0, Math.floor(input.frameUs * 24 / 1_000_000));
   const tag = input.cacheTag && /^[a-z0-9-]{1,64}$/i.test(input.cacheTag) ? `-${input.cacheTag}` : '';
-  const cacheFileName = `${input.sourceFingerprint.slice(0, 40)}-${sourceScope}-${frameBucket}-${input.maxEdge}${tag}.webp`;
+  const cacheFileName = `${input.sourceFingerprint.slice(0, 40)}-${sourceScope}-v2-${input.frameBucket}-${input.maxEdge}${tag}.webp`;
   const relativePath = path.join('.preview-thumbnails', 'video-frames', cacheFileName);
   const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-frames', cacheFileName));
-  const register = () => {
-    if (sourceGrant) {
-      registerManagedFile({
-        absolutePath,
-        mimeType: 'image/webp',
-        derivedFromFileId: sourceGrant.fileId,
-      });
-    }
-  };
+  const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
   const cached = await readPreviewThumbnailCache(absolutePath, { preserveMtime: true });
   if (cached) {
     assertPreviewSource(sourceAbsolutePath, sourceIdentity);
     throwIfAborted(input.signal);
-    register();
-    return { absolutePath, relativePath, mimeType: 'image/webp' };
+    return result;
   }
 
   let frameJob = inFlightPreviewFrames.get(absolutePath);
@@ -274,11 +282,12 @@ export async function materializePreviewVideoFrame(input: {
       fs.rmSync(absolutePath, { force: true });
       fs.rmSync(absolutePath + '.sha256', { force: true });
       const temporaryPath = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
+      const untrack = trackPreviewThumbnailStaging(temporaryPath);
       try {
         await withFrameExtractSlot(async () => {
           if (fs.existsSync(absolutePath)) return;
           await runFfmpeg([
-            '-ss', (Math.max(0, input.frameUs) / 1_000_000).toFixed(6),
+            '-ss', (frameBucketTimeUs(input.frameBucket) / 1_000_000).toFixed(6),
             '-i', sourceAbsolutePath,
             '-frames:v', '1',
             '-q:v', '2',
@@ -316,7 +325,11 @@ export async function materializePreviewVideoFrame(input: {
           });
         }
       } finally {
-        if (fs.existsSync(temporaryPath)) fs.unlinkSync(temporaryPath);
+        try {
+          fs.rmSync(temporaryPath, { force: true });
+        } finally {
+          untrack();
+        }
       }
     })();
     inFlightPreviewFrames.set(absolutePath, frameJob);
@@ -327,6 +340,5 @@ export async function materializePreviewVideoFrame(input: {
   await (createdJob ? frameJob : waitForSharedJob(frameJob, input.signal));
   throwIfAborted(input.signal);
   assertPreviewSource(sourceAbsolutePath, sourceIdentity);
-  register();
-  return { absolutePath, relativePath, mimeType: 'image/webp' };
+  return result;
 }

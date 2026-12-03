@@ -841,25 +841,16 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.getByRole('button', { name: '扫描无用文件', exact: true }).waitFor({ timeout: 60_000 });
     },
   }),
-  // 集成分支曾整体删掉这一屏（隔离数据根扫不到可清理项，弹窗打不开）。
-  // 04 号票保留它并把「打不开」降级为 gaps：基础态照样量四项，
-  // 弹窗这一档如实记「本次量不到」，既不冒充通过，也不让整轮结果作废。
   base('admin-operations-cleanup-dialog', '版本与备份 · 清理确认弹窗', 'ui-14', {
     audience: 'admin',
+    skipUnless: 'cleanupCandidate',
     href: () => '/team/admin/operations',
     ready: async (page) => { await SCREENS.find(screen => screen.id === 'admin-operations').ready(page); },
     actions: [async (page) => {
       await page.getByRole('button', { name: '扫描无用文件', exact: true }).click();
       const confirm = page.getByRole('button', { name: '确认清理预览中的项目', exact: true });
-      try {
-        await confirm.waitFor({ timeout: 30_000 });
-      } catch {
-        throw new Error('隔离数据根里没有可清理项，清理确认弹窗不会出现（前置条件不满足，不算尺寸不合格）');
-      }
-      if (await confirm.isEnabled()) {
-        await confirm.click();
-        await page.getByRole('dialog').first().waitFor({ timeout: 30_000 });
-      }
+      await confirm.click({ timeout: 30_000 });
+      await page.getByRole('dialog', { name: '确认永久清理？' }).waitFor({ timeout: 30_000 });
     }],
   }),
   base('admin-settings', '供应商配置', 'ui-14', {
@@ -867,8 +858,9 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
     href: () => '/settings',
     // 供应商配置页有筛选/图表要点，等「添加供应商」这条本页操作出现再量。
     ready: async (page) => {
-      await page.getByRole('heading', { name: '供应商配置', exact: true }).waitFor({ timeout: 60_000 });
-      await page.getByRole('button', { name: '添加供应商', exact: true }).first().waitFor({ timeout: 60_000 });
+      const toolbar = page.getByTestId('page-toolbar');
+      await toolbar.getByRole('heading', { name: '供应商配置', exact: true }).waitFor({ timeout: 60_000 });
+      await toolbar.getByRole('button', { name: '添加供应商', exact: true }).waitFor({ timeout: 60_000 });
     },
   }),
   // 05 号票：团队用量（管理员）。明细页签 + 上下分页控件 + 长列表；详情弹窗单独量一次。

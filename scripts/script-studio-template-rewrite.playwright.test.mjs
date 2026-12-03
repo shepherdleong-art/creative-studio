@@ -18,7 +18,7 @@ await new Promise((resolve) => socket.listen(0, '127.0.0.1', resolve));
 const port = socket.address().port;
 await new Promise((resolve) => socket.close(resolve));
 const baseUrl = `http://127.0.0.1:${port}`;
-const server = spawn(process.execPath, [path.resolve('.next/standalone/server.js')], {
+const server = spawn(process.execPath, [path.resolve(process.env.SCRIPT_STUDIO_STANDALONE ?? '.next/standalone', 'server.js')], {
   env: { ...process.env, PORT: String(port), HOSTNAME: '127.0.0.1', NODE_ENV: 'production',
     CREATIVE_STUDIO_DATA_ROOT: root, CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0' },
   stdio: 'ignore',

@@ -196,6 +196,10 @@ export interface FinalEditGroupSummary {
 
 export type FinalEditGroupListItem = FinalEditGroupView | FinalEditGroupSummary;
 
+export function isFinalEditPreparePending({ status, phase }: { status: string; phase: string }): boolean {
+  return status === 'queued' || status === 'running' || (status === 'needs_input' && phase === 'duration_review');
+}
+
 export interface CapacityEstimate {
   assetCount: number;
   videoJobIds: string[];

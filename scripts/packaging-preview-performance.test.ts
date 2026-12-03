@@ -59,12 +59,17 @@ const stickerBytes = Buffer.from('png sticker bytes');
 const stickerThumbBytes = Buffer.from('webp sticker thumb bytes');
 const gsapBytes = Buffer.from('gsap built-in bytes');
 const replayBytes = Buffer.from('auto-layout replay bytes');
+const baseArtwork = 'templates/overlay-poster/assets/base.png';
+const handArtwork = 'templates/overlay-poster/assets/hand.png';
+const baseArtworkBytes = fs.readFileSync(path.join(repoRoot, 'packaging', baseArtwork));
+const handArtworkBytes = fs.readFileSync(path.join(repoRoot, 'packaging', handArtwork));
 const indexHtml = `<!doctype html><html><head>
 <script src="gsap.min.js"></script>
 <style>
 @font-face{font-family:"BuiltIn";src:url("fonts/BuiltIn.otf") format("opentype");font-weight:400 900;}
 @font-face{font-family:"Small";src:url("fonts/Small.otf") format("opentype");font-weight:400 900;}
-</style></head><body><div id="root"></div><script src="stickers/runtime.js"></script></body></html>`;
+.cover{mask-image:url("assets/base.png");}
+</style></head><body><div id="root"><img src='assets/base.png'><img src="assets/hand.png"></div><script src="stickers/runtime.js"></script></body></html>`;
 
 write(path.join(packagingDir, 'fonts/BuiltIn.otf'), builtInFont);
 write(path.join(packagingDir, 'fonts/BuiltIn.woff2'), builtInWoff2);
@@ -99,6 +104,8 @@ write(path.join(packagingDir, 'auto-layout/runtime.js'), '/* layout runtime */')
 write(path.join(packagingDir, 'auto-layout/replay.js'), replayBytes);
 write(path.join(packagingDir, 'templates/overlay-poster/index.html'), indexHtml);
 write(path.join(packagingDir, 'templates/overlay-poster/gsap.min.js'), gsapBytes);
+write(path.join(packagingDir, baseArtwork), baseArtworkBytes);
+write(path.join(packagingDir, handArtwork), handArtworkBytes);
 write(path.join(packagingDir, 'package-video.mjs'), '/* package-video */');
 write(path.join(packagingDir, 'layout-service.mjs'), '/* layout-service */');
 write(path.join(packagingDir, 'win-hide-spawn.cjs'), '');
@@ -113,6 +120,8 @@ const stickerHash = sha256(stickerBytes);
 const stickerThumbHash = sha256(stickerThumbBytes);
 const gsapHash = sha256(gsapBytes);
 const replayHash = sha256(replayBytes);
+const baseArtworkHash = sha256(baseArtworkBytes);
+const baseArtworkPath = baseArtwork.split('/');
 
 function sharedRequest(hash: string, segments: string[], headers: Record<string, string> = {}) {
   const encoded = segments.map((segment) => encodeURIComponent(segment)).join('/');
@@ -135,6 +144,7 @@ const {
 } = await import('../lib/media-core/packaging-preview.ts');
 const {
   packagingPreviewResources,
+  rewritePackagingPreviewResources,
 } = await import('../lib/media-core/packaging-preview-resources.ts');
 const {
   packagingLayoutNeedsRevalidation,
@@ -187,6 +197,7 @@ try {
     [gsapHash, ['templates', 'overlay-poster', 'gsap.min.js'], 'text/javascript; charset=utf-8'],
     [replayHash, ['auto-layout', 'replay.js'], 'text/javascript; charset=utf-8'],
     [woff2Hash, ['fonts', 'BuiltIn.woff2'], 'font/woff2'],
+    [baseArtworkHash, baseArtworkPath, 'image/png'],
   ] as const) {
     const response = await sharedRead(hash, [...segments]);
     assert.equal(response.status, 200, `shared ${segments.join('/')}`);
@@ -195,7 +206,7 @@ try {
     assert.equal(response.headers.get('ETag'), `"${hash}"`);
   }
 
-  // Only built-in fonts, stickers, replay.js and template gsap.min.js may be read.
+  // The allowlist includes only the pinned template backgrounds and frames.
   for (const [hash, segments] of [
     ['0'.repeat(64), ['fonts', 'BuiltIn.otf']],
     [fontHash, ['fonts', 'user', 'private.ttf']],
@@ -203,6 +214,7 @@ try {
     [stickerHash, ['stickers', 'catalog.json']],
     [gsapHash, ['templates', 'overlay-poster', 'index.html']],
     [gsapHash, ['templates', 'overlay-poster', 'gsap.min.js', 'extra']],
+    [sha256(handArtworkBytes), handArtwork.split('/')],
   ] as const) {
     const rejected = await sharedRead(hash, [...segments]);
     assert.equal(rejected.status, 404, `must reject ${segments.join('/')}`);
@@ -279,14 +291,15 @@ try {
   // The preview uses the verified manifest hashes, but never leaks user fonts into the shared route.
   const previewResources = packagingPreviewResources(savedConfig, groupUrl);
   assert.equal(previewResources.previewWoff2('fonts/BuiltIn.otf')?.sha256, woff2Hash);
-  const html = packagingPreviewHtml({
+  const previewInput = {
     config: savedConfig,
     vars: { title: '标题', subtitle: '副标题', point1: '卖点', point2: '', point3: '', accent1: '', accent2: '', accent3: '' },
     totalSec: 6,
     coverSec: 20 / 24,
     resourceUrl: groupUrl,
     edit: true,
-  });
+  };
+  const html = packagingPreviewHtml(previewInput);
   assert.match(html, new RegExp(`/api/packaging/shared-assets/${woff2Hash}/fonts/BuiltIn\\.woff2`));
   assert.match(html, new RegExp(`/api/packaging/shared-assets/${fontHash}/fonts/BuiltIn\\.otf`));
   assert.match(html, new RegExp(`/api/packaging/shared-assets/${gsapHash}/templates/overlay-poster/gsap\\.min\\.js`));
@@ -300,6 +313,61 @@ try {
   assert.match(html, /fonts\/user\/user-point-test\.ttf/);
   assert.doesNotMatch(html, /api\/packaging\/shared-assets\/[a-f0-9]{64}\/fonts\/user\//);
   assert.doesNotMatch(html, /url\("fonts\/BuiltIn\.otf"\)/);
+  const sharedBase = `/api/packaging/shared-assets/${baseArtworkHash}/${baseArtwork}`;
+  assert.ok(html.includes(`url("${sharedBase}")`));
+  assert.ok(html.includes(`src='${sharedBase}'`));
+  const handSource = `src="data:image/png;base64,${handArtworkBytes.toString('base64')}"`;
+  assert.ok(html.includes(handSource));
+  assert.ok(rewritePackagingPreviewResources(indexHtml, previewResources).includes(handSource),
+    'the single-edit GET preview also uses this resource rewrite');
+  assert.equal(bundle.manifest.files[baseArtwork], baseArtworkHash);
+  assert.deepEqual(previewResources.readAsset(baseArtwork), baseArtworkBytes);
+  assert.deepEqual(previewResources.readAsset('templates/overlay-poster/index.html'), Buffer.from(indexHtml));
+
+  const journalNotes = ['note-s.png', 'note-m.png', 'note-l.png'];
+  for (const [template, art] of [
+    ['overlay-poster', ['base-gray.png', 'frame.png', 'frame-gray.png']],
+    ['overlay-journal', ['bg-mask.png', 'cover-frame.png', ...journalNotes]],
+    ['overlay-variety', ['bg.png']],
+  ] as const) {
+    const relative = `templates/${template}`;
+    const paths = new Map<string, string>();
+    for (const file of art) {
+      const asset = `${relative}/assets/${file}`;
+      const bytes = fs.readFileSync(path.join(repoRoot, 'packaging', asset));
+      write(path.join(packagingDir, asset), bytes);
+      const hash = sha256(bytes);
+      const response = await sharedRead(hash, asset.split('/'));
+      assert.equal(response.status, 200, asset);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+      paths.set(asset, `/api/packaging/shared-assets/${hash}/${asset}`);
+    }
+    const shippedHtml = fs.readFileSync(path.join(repoRoot, 'packaging', relative, 'index.html'), 'utf8');
+    const rewritten = rewritePackagingPreviewResources(shippedHtml, {
+      ...previewResources,
+      templateDir: path.join(packagingDir, relative),
+      sharedAssetUrl: (asset) => paths.get(asset) ?? null,
+    });
+    for (const url of paths.values()) assert.ok(rewritten.includes(url), url);
+  }
+
+  const replacement = Buffer.from('local replacement for a built-in bottom layer');
+  write(path.join(packagingDir, baseArtwork), replacement);
+  write(path.join(packagingDir, handArtwork), replacement);
+  assert.equal((await sharedRead(baseArtworkHash, baseArtworkPath)).status, 404);
+  assert.equal((await sharedRead(sha256(replacement), baseArtworkPath)).status, 404);
+  assert.ok(rewritePackagingPreviewResources(indexHtml, previewResources).includes('url("assets/base.png")'));
+  const modifiedBundle = await materializePackagingLayoutBundle({ config: baseConfig, outputWidth: 1080, outputHeight: 1440 });
+  const modifiedResources = packagingPreviewResources({ ...savedConfig,
+    layoutResolution: { ...resolution, geometryManifestHash: modifiedBundle.manifest.geometryManifestHash },
+  }, groupUrl);
+  assert.equal(modifiedResources.sharedAssetUrl(baseArtwork), null, 'matching a frozen replacement is insufficient');
+  assert.deepEqual(modifiedResources.readAsset(baseArtwork), replacement);
+  assert.ok(packagingPreviewHtml({ ...previewInput, config: { ...savedConfig,
+    layoutResolution: { ...resolution, geometryManifestHash: modifiedBundle.manifest.geometryManifestHash },
+  } }).includes('src="assets/hand.png"'), 'a different frozen hand remains a group resource');
+  write(path.join(packagingDir, baseArtwork), baseArtworkBytes);
+  write(path.join(packagingDir, handArtwork), handArtworkBytes);
 
   // Resolved current preset/content must not POST revalidate again; stale or mismatched stays pending.
   assert.equal(packagingLayoutNeedsRevalidation({
@@ -389,6 +457,13 @@ try {
   const invalidTeamHash = await sharedRead('f'.repeat(64), ['fonts', 'BuiltIn.otf'], { Cookie: cookie });
   assert.equal(invalidTeamHash.status, 404);
   assert.equal(invalidTeamHash.headers.get('Cache-Control'), 'no-store');
+  const anonymousArtwork = await sharedRead(baseArtworkHash, baseArtworkPath, { 'If-None-Match': `"${baseArtworkHash}"` });
+  assert.equal(anonymousArtwork.status, 401);
+  assert.equal(anonymousArtwork.headers.get('Cache-Control'), 'no-store');
+  const teamArtwork = await sharedRead(baseArtworkHash, baseArtworkPath, { Cookie: cookie });
+  assert.equal(teamArtwork.status, 200);
+  assert.equal(teamArtwork.headers.get('Cache-Control'), 'private, max-age=31536000, immutable');
+  assert.match(teamArtwork.headers.get('Vary') ?? '', /Cookie/i);
 
   registerRootScope(db, {
     resourceType: 'project',

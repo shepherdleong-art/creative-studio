@@ -20,6 +20,8 @@ import { assertCompatibleClientWrite } from './client-capabilities.ts';
 import { runWithExecutionRequestVersions } from '../media-core/execution/context.ts';
 import { recordTeamError } from './diagnostics.ts';
 import { waitForTeamReadTurn } from './read-turn.ts';
+import { TEAM_SESSION_CONFIG_HEADER, teamSessionConfigMutation } from '../team-session-config.ts';
+import { bumpTeamSessionConfigVersion } from './session-config-version.ts';
 
 const DIAGNOSTIC_TIMEOUT_MS = 250;
 
@@ -482,6 +484,10 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
     }
     if (response instanceof Response) {
       applyTeamResponseCachePolicy(response, policy, request);
+      if (context && response.ok && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+        const configKind = teamSessionConfigMutation(route);
+        if (configKind) response.headers.set(TEAM_SESSION_CONFIG_HEADER, bumpTeamSessionConfigVersion(configKind));
+      }
       if (context && response.status >= 500 && !route.startsWith('/api/team/errors/')) {
         let code = 'route_response_failed';
         try {

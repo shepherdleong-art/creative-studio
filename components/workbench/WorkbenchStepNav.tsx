@@ -36,20 +36,17 @@ export function WorkbenchStepNav({
   active,
   onChange,
   onPrefetchStep,
-  onPrepareStep,
   progress,
 }: {
   active: WorkbenchTabId;
   onChange: (id: WorkbenchTabId) => void;
   onPrefetchStep?: (id: WorkbenchTabId) => void;
-  onPrepareStep?: (id: WorkbenchTabId) => void;
   progress?: Partial<WorkbenchProgress>;
 }) {
   return (
     <Segmented<WorkbenchTabId>
       value={active}
       onChange={onChange}
-      onOptionPress={onPrepareStep}
       onOptionIntent={onPrefetchStep}
       label="项目工作台分区"
       options={WORKBENCH_STEPS.map((step) => {
