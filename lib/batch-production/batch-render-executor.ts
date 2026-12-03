@@ -3,6 +3,7 @@ import type { BatchTaskExecutor } from './executors.ts';
 import { registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
 import { withMediaResource } from '../media-core/media-resource-gate.ts';
 import { initializeBatchOutputStickers } from './packaging.ts';
+import { publishSelectedBatchOutputs } from './phase-e.ts';
 import {
   discardBatchCoverRenderResult,
   discardBatchRenderResult,
@@ -18,6 +19,8 @@ export interface BatchRenderExecutorOptions {
   storageRoot?: string;
   dataRootPath?: string;
   renderRoot?: string;
+  /** 整片渲染完成后是否自动发布为正式产物（默认开启；测试可显式关闭）。 */
+  autoPublish?: boolean;
   /** Optional local narration seam. It must return an already prepared path + full fingerprint. */
   resolveNarration?: (input: {
     db: Database.Database;
@@ -162,6 +165,20 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
           coverAbsolutePath: undefined,
         },
         discard: () => discardBatchRenderResult(result),
+        ...(options.autoPublish !== false && result.productionReady && task.batchId ? {
+          afterSucceeded: async () => {
+            await publishSelectedBatchOutputs(
+              db,
+              task.projectId,
+              task.batchId,
+              [lineage.planId],
+              {
+                storageRoot: options.storageRoot,
+                requireRenderContract: true,
+              },
+            );
+          },
+        } : {}),
       };
     },
   };

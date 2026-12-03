@@ -342,7 +342,7 @@ export default function BatchStepExport(props: BatchStepExportProps) {
         )}
         {renderingCount > 0 && (
           <p className="w-full text-xs text-accent" role="status">
-            {renderingCount} 条成片正在渲染完整视频，渲染完成后会自动继续发布；如果期间关闭或刷新了页面，重新进入后需要再点一次「导出」完成发布。
+            {renderingCount} 条成片正在渲染完整视频，每条渲染完成后会自动发布为正式成片，离开或刷新页面也不影响。
           </p>
         )}
         {renderFailedCount > 0 && (
