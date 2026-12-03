@@ -1,6 +1,9 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { probeDurationSec, probeVideoMedia } from '../ffmpeg.ts';
+import { dataRoot } from '../data-root.ts';
+import { probeDurationSec, probeVideoMedia, runFfmpeg } from '../ffmpeg.ts';
 import {
   getCosVideoCompressOptions,
   isCosMediaConfigured,
@@ -43,23 +46,49 @@ export const VIDEO_REFERENCE_DELIVERY_LIMITS: Record<VideoReferenceMediaKind, {
 };
 
 /** Prepare a delivery-only copy of an out-of-range frozen source image. */
-export async function prepareSeedanceSourceReference(file: string, bytes: number): Promise<Buffer<ArrayBuffer> | undefined> {
-  const image = sharp(file);
-  const { autoOrient: { width, height } } = await image.metadata();
+export async function prepareSeedanceSourceReference(file: string, bytes: number, signal?: AbortSignal): Promise<Buffer<ArrayBuffer> | undefined> {
+  signal?.throwIfAborted();
   const byteLimit = VIDEO_REFERENCE_DELIVERY_LIMITS.image.maxBytes;
-  if (validSeedanceReferenceDimensions(width, height) && bytes < byteLimit) return;
-
   const maxSide = bytes >= byteLimit ? 4096 : SEEDANCE_REFERENCE_MAX_SIDE;
-  const scale = Math.min(maxSide / Math.max(width, height), Math.max(1, SEEDANCE_REFERENCE_MIN_SIDE / Math.min(width, height)));
-  const scaledWidth = Math.round(width * scale);
-  const scaledHeight = Math.round(height * scale);
-  const buffer = await image.autoOrient().flatten({ background: '#fff' }).resize({
-    width: Math.max(SEEDANCE_REFERENCE_MIN_SIDE, scaledWidth, Math.ceil(scaledHeight * SEEDANCE_REFERENCE_MIN_RATIO)),
-    height: Math.max(SEEDANCE_REFERENCE_MIN_SIDE, scaledHeight, Math.ceil(scaledWidth * SEEDANCE_REFERENCE_MIN_RATIO)),
-    fit: 'contain',
-    background: '#fff',
-  }).jpeg({ quality: 90, mozjpeg: true }).toBuffer();
-  return buffer as Buffer<ArrayBuffer>;
+  async function encodeIfNeeded(source: string, { width, height }: { width: number; height: number }) {
+    if (validSeedanceReferenceDimensions(width, height) && bytes < byteLimit) return;
+    const scale = Math.min(maxSide / Math.max(width, height), Math.max(1, SEEDANCE_REFERENCE_MIN_SIDE / Math.min(width, height)));
+    const scaledWidth = Math.round(width * scale);
+    const scaledHeight = Math.round(height * scale);
+    const targetWidth = Math.max(SEEDANCE_REFERENCE_MIN_SIDE, scaledWidth, Math.ceil(scaledHeight * SEEDANCE_REFERENCE_MIN_RATIO));
+    const targetHeight = Math.max(SEEDANCE_REFERENCE_MIN_SIDE, scaledHeight, Math.ceil(scaledWidth * SEEDANCE_REFERENCE_MIN_RATIO));
+    const buffer = await sharp(source).autoOrient().flatten({ background: '#fff' })
+      .resize(targetWidth, targetHeight, { fit: 'contain', background: '#fff' })
+      .jpeg({ quality: 90, mozjpeg: true }).toBuffer();
+    signal?.throwIfAborted();
+    if (buffer.length < byteLimit) return buffer as Buffer<ArrayBuffer>;
+    return encodeImageWithinByteBudget(buffer, 'image/jpeg', Math.max(targetWidth, targetHeight), byteLimit - 1, signal);
+  }
+  const metadata = await sharp(file).metadata().catch(() => null);
+  if (metadata) {
+    try {
+      return await encodeIfNeeded(file, metadata.autoOrient);
+    } catch (error) {
+      signal?.throwIfAborted();
+      // A sharp build can read HEIF headers without having the matching decoder.
+      if (metadata.format !== 'heif') throw error;
+    }
+  }
+  // Use the same decoder fallback as canvas import for formats such as BMP.
+  const directory = path.join(dataRoot(), 'storage', 'tmp', 'seedance-reference');
+  await fs.promises.mkdir(directory, { recursive: true });
+  const decoded = path.join(directory, randomUUID() + '.png');
+  try {
+    // Bound the intermediate while retaining an oversized edge for the original-file check.
+    const probeSide = SEEDANCE_REFERENCE_MAX_SIDE + 1;
+    await runFfmpeg(['-y', '-protocol_whitelist', 'file', '-format_whitelist', 'image2,bmp_pipe,mov,heif',
+      '-i', file, '-map', '0:v:0', '-frames:v', '1',
+      '-vf', `scale='min(iw,${probeSide})':'min(ih,${probeSide})':force_original_aspect_ratio=decrease`,
+      '-threads', '1', decoded], { signal, timeoutMs: 30_000 });
+    return await encodeIfNeeded(decoded, (await sharp(decoded).metadata()).autoOrient);
+  } finally {
+    await fs.promises.rm(decoded, { force: true });
+  }
 }
 
 export interface VideoReferenceDeliveryPrecheckOptions {
@@ -107,7 +136,8 @@ export async function precheckSeedanceReferenceMedia(input: VideoReferenceMediaI
   }
   if (model === SEEDANCE_25) {
     if (input.kind === 'image') {
-      const metadata = await sharp(input.imageBuffer ?? input.absolutePath).metadata().catch(() => probeVideoMedia(input.absolutePath!));
+      const metadata = input.imageBuffer ? await sharp(input.imageBuffer).metadata()
+        : await sharp(input.absolutePath).metadata().catch(() => probeVideoMedia(input.absolutePath!));
       dimensions(metadata.width ?? 0, metadata.height ?? 0);
       if ((input.byteSize ?? Infinity) >= VIDEO_REFERENCE_DELIVERY_LIMITS.image.maxBytes) problems.push('图片须小于 30 MB');
     } else if (input.kind === 'video') {
@@ -228,7 +258,8 @@ export async function deliverVideoReferenceMedia(
       'cos_required_for_media',
     );
   }
-  if (request.imageFallback === 'data-url') {
+  // A public file URL identifies the frozen original, never an in-memory upload copy.
+  if (request.imageBuffer || request.imageFallback === 'data-url') {
     const buffer = request.imageBuffer ?? fs.readFileSync(request.absolutePath);
     return `data:${request.mimeType};base64,${buffer.toString('base64')}`;
   }
