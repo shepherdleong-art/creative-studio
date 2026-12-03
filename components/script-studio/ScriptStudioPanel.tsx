@@ -1301,12 +1301,17 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
 
   // 与服务端 fail closed 一致：证据未通过核验的卖点不计入「有效卖点」。
   const usablePoints = useMemo(() => (
-    libraryRevision?.sellingPoints.filter((point) => point.usable === 1 && point.disabledByUser !== 1 && point.evidenceGate !== 'failed') || []
-  ), [libraryRevision]);
+    libraryDetailsMounted && libraryRevision
+      ? libraryRevision.sellingPoints.filter((point) => point.usable === 1 && point.disabledByUser !== 1 && point.evidenceGate !== 'failed')
+      : []
+  ), [libraryDetailsMounted, libraryRevision]);
+  // 桌面缓存结果首帧只给收起的卖点库留出原高度；窄屏的展开按钮首帧就可用。
+  const reserveLibrarySpace = libraryRevision && step === 3 && !showResultDetails && !libraryDetailsMounted
+    && typeof window !== 'undefined' && window.matchMedia('(min-width: 64rem)').matches;
   /** 08 号票：卖点库默认收起、默认全选；副标题如实写「默认全选」或「排除 N 个」。 */
   const sellingPointSummary = useMemo(
-    () => summarizeSellingPoints(libraryRevision?.sellingPoints ?? []),
-    [libraryRevision],
+    () => libraryRevision && !reserveLibrarySpace ? summarizeSellingPoints(libraryRevision.sellingPoints) : null,
+    [libraryRevision, reserveLibrarySpace],
   );
 
   const historyScript = useMemo(() => (
@@ -1330,11 +1335,11 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
   const taskEnd = taskRunning ? null : (lastFinished || task?.updatedAt || null);
   const totalElapsed = task ? elapsedSeconds(taskStart, taskEnd, nowMs) : 0;
 
-  // Reserve the collapsed library's two lines so the result cards keep their position on the first paint.
-  const deferLibraryLayout = step === 3 && !showResultDetails;
-  const libraryPanel = libraryRevision && (
+  const libraryPanel = reserveLibrarySpace ? (
+    <div aria-hidden="true" className="box-content h-[44px] rounded-[18px] border border-hairline p-4" />
+  ) : libraryRevision && sellingPointSummary && (
               <section
-                className={`rounded-[18px] border border-hairline p-4${deferLibraryLayout ? ' lg:[content-visibility:hidden] lg:[contain-intrinsic-block-size:44px]' : ''}`}
+                className="rounded-[18px] border border-hairline p-4"
                 data-testid="selling-point-library"
               >
                 <div className="flex items-center justify-between gap-3">
@@ -1963,8 +1968,9 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                         </>}
                       </div>
                     </div>
-                    {showResultDetails && !collapsed && content && (
+                    {!collapsed && content && (
                       <div className="border-t border-hairline p-4">
+                        {showResultDetails && <>
                         <div className="grid gap-2.5 sm:grid-cols-2">
                           <div className="rounded-[14px] border border-hairline bg-surface-subtle p-3">
                             <div className="text-[0.65rem] font-semibold text-ink-tertiary">封面主标题</div>
@@ -2013,16 +2019,18 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                           </div>
                         )}
                         {content.direction && <p className="mt-3 text-xs leading-5 text-ink-secondary">{content.direction}</p>}
+                        </>}
                         <div className="mt-3 rounded-[14px] bg-surface-subtle">
-                          <div className="flex items-center justify-between border-b border-hairline px-3.5 py-2.5">
+                          {showResultDetails && <div className="flex items-center justify-between border-b border-hairline px-3.5 py-2.5">
                             <span className="text-[0.7rem] font-semibold">完整配音稿</span>
                             <button type="button" onClick={() => toggleCollapsed(script.id)} className="text-[0.65rem] text-ink-tertiary hover:text-ink">收起</button>
-                          </div>
+                          </div>}
                           <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap p-3.5 text-sm leading-7">{content.fullScript || '（无脚本内容）'}</pre>
                         </div>
                         <EditBox
                           script={script}
                           content={content}
+                          showMetrics={showResultDetails}
                           projectId={projectId}
                           onSaved={() => { void loadScripts(); }}
                         />
@@ -2340,11 +2348,13 @@ function LibraryEditor({
 function EditBox({
   script,
   content,
+  showMetrics,
   projectId,
   onSaved,
 }: {
   script: ScriptView;
   content: ScriptStudioScriptContent;
+  showMetrics: boolean;
   projectId: string;
   onSaved: () => void;
 }) {
@@ -2355,12 +2365,12 @@ function EditBox({
   // 08 号票（V11）：边打字边按现有每秒字数与片头时长算字数/预计时长，并提示偏长或在预算内。
   // 规则来自 `lib/script-studio/panel-rules.ts`（与生成侧 `durationStatus` 同一口径）。
   const targetDurationSec = content.targetDurationSec || 15;
-  const metrics = scriptLiveMetrics(text, targetDurationSec);
   const save = async () => {
     setSaving(true);
     setSaveError('');
     try {
       // 手改一律形成新的项目脚本版本（origin=manual_edit），旧版本留在版本历史里可切回。
+      const metrics = scriptLiveMetrics(text, targetDurationSec);
       const nextContent: ScriptStudioScriptContent = {
         ...content,
         fullScript: text,
@@ -2396,22 +2406,7 @@ function EditBox({
       setSaving(false);
     }
   };
-  const metricsBar = (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.68rem] text-ink-secondary" data-testid="script-live-metrics">
-      <span>目标 {targetDurationSec} 秒</span>
-      <span>
-        预计口播 <span className="tabular-nums">{metrics.estimatedNarrationSec.toFixed(1)}</span> 秒
-        <span
-          className={`ml-1 font-semibold ${metrics.status === 'qualified' ? 'text-ok' : 'text-warn'}`}
-          data-testid="script-budget-status"
-        >
-          {metrics.label}
-        </span>
-      </span>
-      <span><span className="tabular-nums" data-testid="script-character-count">{metrics.characterCount}</span> 字</span>
-      <span className="text-ink-tertiary">预算 {metrics.minContentCharacters}–{metrics.maxContentCharacters} 字（每秒 4.2 字，片头 {metrics.introDurationSec} 秒不算口播）</span>
-    </div>
-  );
+  const metricsBar = (editing || showMetrics) && <ScriptLiveMetrics text={text} targetDurationSec={targetDurationSec} />;
   if (!editing) {
     return (
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -2435,6 +2430,26 @@ function EditBox({
         <button type="button" onClick={() => setEditing(false)} className="btn-secondary btn-sm">取消</button>
         <button type="button" onClick={() => void save()} disabled={saving} className="btn-primary btn-sm">{saving ? '保存中…' : '保存为新版本'}</button>
       </div>
+    </div>
+  );
+}
+
+function ScriptLiveMetrics({ text, targetDurationSec }: { text: string; targetDurationSec: number }) {
+  const metrics = scriptLiveMetrics(text, targetDurationSec);
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.68rem] text-ink-secondary" data-testid="script-live-metrics">
+      <span>目标 {targetDurationSec} 秒</span>
+      <span>
+        预计口播 <span className="tabular-nums">{metrics.estimatedNarrationSec.toFixed(1)}</span> 秒
+        <span
+          className={`ml-1 font-semibold ${metrics.status === 'qualified' ? 'text-ok' : 'text-warn'}`}
+          data-testid="script-budget-status"
+        >
+          {metrics.label}
+        </span>
+      </span>
+      <span><span className="tabular-nums" data-testid="script-character-count">{metrics.characterCount}</span> 字</span>
+      <span className="text-ink-tertiary">预算 {metrics.minContentCharacters}–{metrics.maxContentCharacters} 字（每秒 4.2 字，片头 {metrics.introDurationSec} 秒不算口播）</span>
     </div>
   );
 }
