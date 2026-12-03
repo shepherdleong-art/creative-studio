@@ -1,9 +1,9 @@
 'use client';
-import { useEffect, useState, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
+import { Activity, useEffect, useEffectEvent, useState, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
 import { useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
-import MixcutWorkspace from '@/components/mixcut/MixcutWorkspace';
+import MixcutWorkspace, { preloadMixcutPanel } from '@/components/mixcut/MixcutWorkspace';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import ImagePickerGrid, { ImagePickerItem } from '@/components/ImagePickerGrid';
@@ -13,10 +13,13 @@ import { ProjectInfoDialog, type ProjectInfoValue } from '@/components/ProjectIn
 import { ToolbarButton } from '@/components/ui/Appearance';
 import { ToastViewport, useToast } from '@/components/ui/Toast';
 import PageToolbar from '@/components/team/PageToolbar';
-import { useTeamView, useTeamViewCache, type TeamViewIdentity } from '@/components/team/TeamViewContext';
+import { useTeamView, useTeamViewConfigCache, type TeamViewIdentity } from '@/components/team/TeamViewContext';
 import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import type { WorkbenchProgress } from '@/lib/project-progress-query';
+import { TeamStepPrefetchController, type TeamStepPrefetchStep } from '@/lib/team-step-prefetch';
 
+import { definePreloadedStep } from './preloaded-step';
+import { CachedScriptNarrationLayout } from '@/components/script-studio/ScriptNarration';
 import { StepEmptyBanner } from '@/components/workbench/StepEmpty';
 import type { ShotSetSceneGeneration } from '@/components/workbench/ShotSetStep';
 import { parseWorkbenchTab, WorkbenchStepNav, type WorkbenchTabId } from '@/components/workbench/WorkbenchStepNav';
@@ -30,14 +33,31 @@ import {
 
 // Keep the frequently opened mixcut workspace in the initial route payload;
 // other step editors load when selected.
-const ScriptStudioPanel = dynamic(() => import('@/components/script-studio/ScriptStudioPanel'));
-const VideoGenerationPanel = dynamic(() => import('@/components/VideoGenerationPanel'));
+const scriptStep = definePreloadedStep(() => import('@/components/script-studio/ScriptStudioPanel'));
+const videoStep = definePreloadedStep(() => import('@/components/VideoGenerationPanel'));
 const SceneStep = dynamic(() => import('@/components/workbench/SceneStep'));
-const ShotSetStep = dynamic(() => import('@/components/workbench/ShotSetStep'));
+const storyboardStep = definePreloadedStep(
+  () => import('@/components/workbench/ShotSetStep'),
+  () => <p className="p-6 text-sm text-ink-secondary" role="status">正在打开分镜</p>,
+);
+const { Component: ShotSetStep } = storyboardStep;
+const { Component: ScriptStudioPanel } = scriptStep;
+const { Component: VideoGenerationPanel } = videoStep;
 const ReassembledReworkPanel = dynamic(() => import('@/components/mixcut/ReassembledReworkPanel').then(module => module.ReassembledReworkPanel));
 
 const EMPTY_SCENE_REFERENCES: SceneReferenceRecord[] = [];
 type QueueStatus = 'idle' | 'running' | 'paused';
+
+function prefetchStepForTab(tab: WorkbenchTabId): TeamStepPrefetchStep | null {
+  return tab === 'scene' ? null : tab;
+}
+
+async function preloadStepModule(step: TeamStepPrefetchStep): Promise<unknown> {
+  if (step === 'storyboard') return storyboardStep.preload();
+  if (step === 'script') return scriptStep.preload();
+  if (step === 'video') return videoStep.preload();
+  return preloadMixcutPanel();
+}
 
 interface Project {
   id: string;
@@ -79,13 +99,23 @@ async function readWorkbenchBundle(projectId: string, signal?: AbortSignal): Pro
   return response.json() as Promise<ProjectWorkbenchBundle>;
 }
 
-function StepContainer({ active, children }: { active: boolean; children: React.ReactNode }) {
+function StepContainer({ active, deferWhileHidden = false, children }: {
+  active: boolean;
+  deferWhileHidden?: boolean;
+  children: React.ReactNode;
+}) {
   return <div
     className="flex min-h-0 w-full min-w-0 flex-1 flex-col gap-3"
-    hidden={!active}
+    aria-hidden={!active}
     data-workbench-inactive={active ? undefined : ''}
-    style={active ? undefined : { display: 'none' }}
-  >{children}</div>;
+    style={active ? deferWhileHidden ? { contain: 'inline-size' } : undefined : {
+      position: 'absolute',
+      inset: 0,
+      visibility: 'hidden',
+      contentVisibility: 'hidden',
+      pointerEvents: 'none',
+    }}
+  >{deferWhileHidden ? <Activity mode={active ? 'visible' : 'hidden'}>{children}</Activity> : children}</div>;
 }
 
 function projectSnapshot(bundle: ProjectWorkbenchBundle): ProjectWorkbenchBundle {
@@ -133,15 +163,18 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   navigationHref?: string;
 }) {
   const nextParams = useSearchParams();
-  const paramsFromRoute = navigationHref ? navigationHref.split('?')[1] ?? '' : nextParams.toString();
+  const presenterOwnsLocation = navigationHref !== undefined;
+  const paramsFromRoute = navigationHref === undefined ? nextParams.toString() : navigationHref.split('?')[1] ?? '';
   const [location, setLocation] = useState({ route: paramsFromRoute, search: paramsFromRoute });
   const view = useTeamView();
-  const teamCache = useTeamViewCache();
+  const teamCache = useTeamViewConfigCache();
   const cache = session ? teamCache : undefined;
   const modelVersion = cache?.modelVersion();
   const businessVersion = cache?.mutationVersion();
-  const searchParams = new URLSearchParams(location.route === paramsFromRoute ? location.search : paramsFromRoute);
+  const search = !presenterOwnsLocation && location.route === paramsFromRoute ? location.search : paramsFromRoute;
+  const searchParams = useMemo(() => new URLSearchParams(search), [search]);
   const activeTab = parseWorkbenchTab(searchParams.get('tab'));
+  const latestTab = useEffectEvent(() => activeTab);
   const filmGroup = searchParams.get('filmGroup');
   const filmClip = searchParams.get('filmClip');
   const filmShotSet = searchParams.get('filmShotSet');
@@ -151,7 +184,9 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const panelKey = rework?.key ?? activeTab;
   const [visited, setVisited] = useState(() => new Set([panelKey]));
   const [reworks, setReworks] = useState(() => rework ? [rework] : []);
-  if (location.route !== paramsFromRoute) setLocation({ route: paramsFromRoute, search: paramsFromRoute });
+  if (!presenterOwnsLocation && location.route !== paramsFromRoute) {
+    setLocation({ route: paramsFromRoute, search: paramsFromRoute });
+  }
   if (!visited.has(panelKey)) {
     setVisited(new Set([...visited, panelKey]));
     if (rework) setReworks([...reworks, rework]);
@@ -161,7 +196,9 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const scrollOwner = useRef(panelKey);
   useLayoutEffect(() => {
     if (scrollOwner.current !== panelKey) {
-      window.scrollTo(0, positions.current.get(panelKey) ?? 0);
+      const savedTop = positions.current.get(panelKey) ?? 0;
+      const previousTop = positions.current.get(scrollOwner.current) ?? 0;
+      if (previousTop !== savedTop) window.scrollTo(0, savedTop);
       scrollOwner.current = panelKey;
     }
     const remember = () => positions.current.set(panelKey, window.scrollY);
@@ -170,7 +207,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   }, [panelKey]);
 
   const [projectData, setProject] = useState<Project | null>(initialBundle ?? null);
-  const [providers, setProviders] = useState<WorkbenchProvider[]>(() => cache?.peek('models') ?? []);
+  const [providers, setProviders] = useState<WorkbenchProvider[]>(() => cache?.peek('models:image') ?? []);
   const [loading, setLoading] = useState(!initialBundle);
   const role = session?.role;
   const team = Boolean(session);
@@ -199,6 +236,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   );
   const progressRequest = useRef<AbortController | null>(null);
   const projectRequest = useRef<AbortController | null>(null);
+  const stepPrefetch = useRef<TeamStepPrefetchController | null>(null);
   const initialWorkbench = useRef<{ read?: ReturnType<NonNullable<typeof cache>['beginRead']>; pending: Promise<ProjectWorkbenchBundle> } | null>(null);
   const currentBundle = useRef(initialBundle);
   const bundleVerified = useRef(false);
@@ -207,6 +245,45 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const running = queueStatus === 'running';
   const showImageQueue = activeTab === 'scene' || activeTab === 'storyboard';
   const allowBackgroundProgress = !team || queueStatus === 'idle';
+  const projectReady = Boolean(project && project.id === id);
+
+  useEffect(() => {
+    if (!team || !cache || !projectReady || loading) return;
+    let preferredVideoSetId = '';
+    try {
+      preferredVideoSetId = window.localStorage.getItem(`creative-studio:video-shot-set:${id}`) ?? '';
+    } catch {
+      // Storage is optional; the read-only warmup does not depend on it.
+    }
+    const controller = new TeamStepPrefetchController({
+      cache,
+      preferredShotSetId: filmShotSet ?? '',
+      preferredVideoSetId,
+      preloadStep: preloadStepModule,
+      projectId: id,
+    });
+    const current = latestTab();
+    const step = prefetchStepForTab(current);
+    if (step) controller.markVisited(step);
+    stepPrefetch.current?.stop();
+    stepPrefetch.current = controller;
+    if (current !== 'final-edit') controller.start();
+    return () => {
+      if (stepPrefetch.current === controller) stepPrefetch.current = null;
+      controller.stop();
+    };
+  }, [cache, filmShotSet, id, loading, projectReady, team]);
+
+  useEffect(() => {
+    const step = prefetchStepForTab(activeTab);
+    if (step) stepPrefetch.current?.markVisited(step);
+    if (activeTab !== 'final-edit') stepPrefetch.current?.start();
+  }, [activeTab]);
+
+  const prefetchStep = useCallback((tab: WorkbenchTabId) => {
+    const step = prefetchStepForTab(tab);
+    if (step) void stepPrefetch.current?.prefetch(step, 'hover');
+  }, []);
 
   const handleProjectInfoSaved = useCallback((nextProject: ProjectInfoValue) => {
     projectRequest.current?.abort();
@@ -655,7 +732,10 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     }
     const search = nextParams.toString();
     if (search === searchParams.toString()) return;
-    setLocation({ route: paramsFromRoute, search });
+    if (!visited.has(next) && !(filmGroup && filmClip && (next === 'storyboard' || next === 'video'))) {
+      setVisited(new Set([...visited, next]));
+    }
+    if (!presenterOwnsLocation) setLocation({ route: paramsFromRoute, search });
     const href = `/projects/${encodeURIComponent(id)}?${search}`;
     if (updateProjectLocation) updateProjectLocation(href);
     else window.history.pushState(null, '', href);
@@ -675,7 +755,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     }
     const search = nextParams.toString();
     if (search === searchParams.toString()) return;
-    setLocation({ route: paramsFromRoute, search });
+    if (!presenterOwnsLocation) setLocation({ route: paramsFromRoute, search });
     const href = `/projects/${encodeURIComponent(id)}?${search}`;
     if (updateProjectLocation) updateProjectLocation(href, true);
     else window.history.replaceState(null, '', href);
@@ -744,6 +824,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         <WorkbenchStepNav
           active={activeTab}
           onChange={goTab}
+          onPrefetchStep={prefetchStep}
           progress={{ ...(progress?.projectId === id ? progress.counts : undefined), sceneRefs: sceneRefs.length }}
         />
         {showImageQueue && (running ? (
@@ -766,8 +847,11 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         ) : null)}
       </div>
 
-      <div className="flex min-h-0 w-full min-w-0 flex-1 flex-col">
-        {visited.has('scene') && <StepContainer active={panelKey === 'scene'}>
+      <div className="relative flex min-h-0 w-full min-w-0 flex-1 flex-col">
+        {cache && session && view && projectReady && !visited.has('script') && (
+          <CachedScriptNarrationLayout cache={cache} projectId={id} session={session} targetProject={view.targetProject} />
+        )}
+        {visited.has('scene') && <StepContainer active={panelKey === 'scene'} deferWhileHidden>
           <SceneStep
             active={panelKey === 'scene'}
             team={team}
@@ -802,26 +886,26 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
           </StepContainer>
         ))}
 
-        {visited.has('storyboard') && <StepContainer active={panelKey === 'storyboard'}>
-          <ShotSetStep active={panelKey === 'storyboard'}
-            team={team}
-            projectId={project.id}
-            providerOptions={providers}
-            shotSourceImages={shotSourceImages}
-            images={project.images}
-            sceneReferences={sceneRefs}
-            jobs={shotJobs}
-            onUploaded={loadProject}
-            defaultShotPrompt={project.shotPrompt || ''}
-            defaultProviderId={project.providerId}
-            onApplyScene={(shotSetId) => void openApplySceneModal(shotSetId)}
-            onGenerate={applySceneToShotSet}
-            onRefreshProgress={loadWorkbenchProgress}
-            onNotify={notify}
-            onGoStep={goTab}
-            onShotChanged={async () => { await Promise.all([ensureQueueRunning(), loadWorkbenchProgress()]); }}
-            onDeleteAsset={handleDeleteAsset}
-          />
+        {visited.has('storyboard') && <StepContainer active={panelKey === 'storyboard'} deferWhileHidden>
+            <ShotSetStep active={panelKey === 'storyboard'}
+              team={team}
+              projectId={project.id}
+              providerOptions={providers}
+              shotSourceImages={shotSourceImages}
+              images={project.images}
+              sceneReferences={sceneRefs}
+              jobs={shotJobs}
+              onUploaded={loadProject}
+              defaultShotPrompt={project.shotPrompt || ''}
+              defaultProviderId={project.providerId}
+              onApplyScene={(shotSetId) => void openApplySceneModal(shotSetId)}
+              onGenerate={applySceneToShotSet}
+              onRefreshProgress={loadWorkbenchProgress}
+              onNotify={notify}
+              onGoStep={goTab}
+              onShotChanged={async () => { await Promise.all([ensureQueueRunning(), loadWorkbenchProgress()]); }}
+              onDeleteAsset={handleDeleteAsset}
+            />
         </StepContainer>}
 
         {visited.has('script') && <StepContainer active={panelKey === 'script'}>
@@ -848,7 +932,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         </StepContainer>}
 
         {visited.has('final-edit') && <StepContainer active={panelKey === 'final-edit'}>
-            {!hasAnyMaterial ? (
+            {panelKey === 'final-edit' && !hasAnyMaterial ? (
               <StepEmptyBanner
                 title="还没有可用视频"
                 description="先在「视频」做好视频，这里才能混剪。"

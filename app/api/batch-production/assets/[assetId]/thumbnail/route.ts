@@ -27,7 +27,9 @@ async function __teamRouteGET(
   try {
     await assertBatchApiReady();
     const media = await materializeProjectAssetThumbnail(getDb(), projectId, assetId);
-    return projectAssetMediaResponse(request, media.absolutePath, 'image/jpeg', PROJECT_ASSET_THUMBNAIL_HEADERS);
+    return projectAssetMediaResponse(request, media.absolutePath, 'image/jpeg', {}, undefined, {
+      cacheControl: PROJECT_ASSET_THUMBNAIL_HEADERS['Cache-Control'],
+    });
   } catch (error) {
     return batchRouteErrorResponse(error, 'asset_thumbnail_failed', '素材缩略图生成失败');
   }

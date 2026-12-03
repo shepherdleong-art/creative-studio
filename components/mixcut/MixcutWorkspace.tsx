@@ -4,10 +4,48 @@ import { useState } from 'react';
 import BatchPreparationPanel from '@/components/batch-production/BatchPreparationPanel';
 import { Segmented } from '@/components/ui/Appearance';
 import type { ProjectInfoValue } from '@/components/ProjectInfoDialog';
-import MixcutPanel, { type MixcutTarget } from './MixcutPanel';
+import { useTeamStepPreview } from '@/components/team/TeamViewContext';
+import { definePreloadedStep } from '@/components/workbench/preloaded-step';
+import type { MixcutTarget } from './MixcutPanel';
 import styles from './mixcut-shell.module.css';
 
 export type { MixcutTarget } from './MixcutPanel';
+
+interface CachedMixcutShellPreview {
+  currentShotSetId?: string;
+  shotSets?: Array<{ id: string; name: string }>;
+  videoAssets?: unknown[];
+}
+
+function CachedMixcutShell({ projectId, target }: { projectId: string; target?: MixcutTarget }) {
+  const requestedShotSetId = target?.shotSetId;
+  const [preview] = useTeamStepPreview<CachedMixcutShellPreview>(
+    projectId,
+    requestedShotSetId ? `mixcut-shot-set:${requestedShotSetId}` : 'mixcut-default',
+  );
+  const shotSetId = requestedShotSetId || preview?.currentShotSetId || '';
+  const shotSetName = preview?.shotSets?.find((shotSet) => shotSet.id === shotSetId)?.name || '当前分镜组';
+  const materialCount = preview?.videoAssets?.length ?? 0;
+  return (
+    <div
+      className="card flex min-h-[280px] flex-col gap-2 p-6"
+      data-mixcut-shot-set-id={shotSetId}
+      aria-busy="true"
+    >
+      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-tertiary">STEP 01</p>
+      <h1 className="text-xl font-semibold text-ink">正在读取混剪素材</h1>
+      <p className="text-sm text-ink-secondary">
+        {shotSetName}{materialCount ? ` · ${materialCount} 个完成视频` : ''}
+      </p>
+    </div>
+  );
+}
+
+const { Component: MixcutPanel, preload: preloadMixcutPanel } = definePreloadedStep(
+  () => import('./MixcutPanel'),
+  ({ projectId, target }) => <CachedMixcutShell projectId={projectId} target={target} />,
+);
+export { preloadMixcutPanel };
 
 interface MixcutWorkspaceProps {
   projectId: string;

@@ -118,6 +118,10 @@ async function loginWithCsrf(employeeId: string, password: string, remember = tr
   const response = await loginPOST(writeRequest('/api/team/auth/login', { employeeId, password, remember }, {
     cookie: csrf.cookie, csrf: csrf.token,
   }));
+  if (response.status === 200) {
+    assert.equal(response.headers.get('Clear-Site-Data'), '"cache"');
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  }
   const sessionCookie = response.headers.get('set-cookie')
     ? cookiePair(response.headers.get('set-cookie'))
     : '';
@@ -298,6 +302,8 @@ try {
     cookie: admin.cookie, csrf: admin.csrf.token,
   }));
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Clear-Site-Data'), '"cache"');
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
   assert.match(response.headers.get('set-cookie') ?? '', /Max-Age=0/i);
   response = await sessionGET(new Request(endpoint('/api/team/auth/session'), { headers: { Cookie: admin.cookie } }));
   assert.equal((await response.json()).authenticated, false);

@@ -114,12 +114,7 @@ export class RemoteClientController {
     }
     await this.transfers.synchronizeIdentity();
     void this.transfers.syncDeliveries().catch(() => undefined);
-    this.session.cookies.on('changed', (_event, cookie) => {
-      const sessionCookie = process.env.CREATIVE_STUDIO_CLIENT_MODE === 'local-team'
-        ? 'creative_studio_team_session_local'
-        : '__Host-team_session';
-      if (cookie.name === sessionCookie) void this.transfers?.synchronizeIdentity().catch(() => undefined);
-    });
+    this.session.cookies.on('changed', (_event, cookie) => this.onSessionCookieChanged(cookie));
     this.identityTimer = setInterval(() => {
       void this.syncUpdateGate().catch(() => undefined);
       void this.transfers?.synchronizeIdentity()
@@ -127,6 +122,15 @@ export class RemoteClientController {
         .catch(() => undefined);
     }, 1000);
     this.identityTimer.unref();
+  }
+
+  private onSessionCookieChanged(cookie: Electron.Cookie): void {
+    const sessionCookie = process.env.CREATIVE_STUDIO_CLIENT_MODE === 'local-team'
+      ? 'creative_studio_team_session_local'
+      : '__Host-team_session';
+    if (cookie.name !== sessionCookie) return;
+    void this.session.clearCache().catch(() => undefined);
+    void this.transfers?.synchronizeIdentity().catch(() => undefined);
   }
 
   private updateGateBlocked(): boolean {

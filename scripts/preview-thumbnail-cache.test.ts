@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import Database from 'better-sqlite3';
 import { setTimeout as delay } from 'node:timers/promises';
 import module from 'node:module';
+import { mock } from 'node:test';
 import { toPreviewThumbnailUrl } from '../lib/media-core/preview-thumbnail-url.ts';
 
 module.register('./typescript-extension-loader.mjs', import.meta.url);
@@ -25,6 +26,7 @@ assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png'), '/api/images/inp
 assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png?mode=workbench&thumbnail=1#image'),
   '/api/images/inputs/a.png?mode=workbench&thumbnail=480#image');
 assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 240), '/api/images/inputs/a.png?thumbnail=1');
+assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 1280), '/api/images/inputs/a.png?thumbnail=1280');
 assert.equal(toPreviewThumbnailUrl('/api/images/../videos/a.jpg'), '/api/images/../videos/a.jpg');
 assert.equal(toPreviewThumbnailUrl('https://example.test/api/images/a.png'), 'https://example.test/api/images/a.png');
 
@@ -56,14 +58,19 @@ try {
   assert.equal(metadata.width, 480);
   assert.equal(metadata.height, 720);
   const { runWithAccessContext, createLocalAccessContext } = await import('../lib/media-core/access-context.ts');
-  const { imageThumbnailResponse, stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
+  const { imageThumbnailResponse, stopPreviewThumbnailWarmup, trackPreviewThumbnailStaging } = await import('../lib/media-core/image-thumbnail.ts');
   const readTeam = (original: string, fingerprint: string) => {
     const context = {
       ...createLocalAccessContext(),
       kind: 'team' as const,
       authorizeFileRead: () => ({ fileId: 'test-file', seriesId: 'test-file', version: 1, sha256: fingerprint }),
     };
-    return runWithAccessContext(context, () => imageThumbnailResponse(original, 480, storageRoot));
+    return runWithAccessContext(context, () => imageThumbnailResponse(
+      new Request('https://studio.example.test/api/images/preview.png?thumbnail=480'),
+      original,
+      480,
+      storageRoot,
+    ));
   };
   const fingerprint = digest(fs.readFileSync(source));
   const cached = thumbnail(fingerprint);
@@ -74,7 +81,13 @@ try {
   };
   fs.mkdirSync(path.dirname(cached), { recursive: true });
   const interrupted = thumbnail('a'.repeat(64)) + '.00000000-0000-4000-8000-000000000000.tmp';
-  const leftovers = [interrupted, interrupted + '.sha256', thumbnail('b'.repeat(64)) + '.sha256'];
+  const frameDir = path.join(cacheDirectory, 'video-frames');
+  fs.mkdirSync(frameDir, { recursive: true });
+  const extracting = path.join(frameDir, `${'c'.repeat(40)}-unmanaged-v2-2-480.webp.00000000-0000-4000-8000-000000000000.tmp.jpg`);
+  const orphanFrame = extracting.replace('-v2-2-', '-v2-3-');
+  const untrackFrame = trackPreviewThumbnailStaging(extracting);
+  fs.writeFileSync(extracting, 'active frame extraction');
+  const leftovers = [interrupted, interrupted + '.sha256', thumbnail('b'.repeat(64)) + '.sha256', orphanFrame];
   for (const file of leftovers) fs.writeFileSync(file, 'orphan');
   const scanStarted = Promise.withResolvers<void>();
   const resumeScan = Promise.withResolvers<void>();
@@ -103,7 +116,12 @@ try {
   const cleanupDeadline = performance.now() + 3000;
   while (leftovers.some(file => fs.existsSync(file)) && performance.now() < cleanupDeadline) await delay(10);
   assert.deepEqual(leftovers.filter(file => fs.existsSync(file)), []);
-  assert.equal(first.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(fs.existsSync(extracting), true, 'a cache scan must not unlink a frame being extracted');
+  untrackFrame();
+  fs.unlinkSync(extracting);
+  assert.equal(first.headers.get('Cache-Control'), 'private, no-cache');
+  assert.match(first.headers.get('ETag') ?? '', /^"[a-f0-9]{64}"$/);
+  assert.match(first.headers.get('Vary') ?? '', /Cookie/i);
   const firstBytes = Buffer.from(await first.arrayBuffer());
   assert.deepEqual(Buffer.from(await concurrent.arrayBuffer()), firstBytes);
   assert.equal(renders, 1, 'concurrent GETs share one render');
@@ -230,11 +248,38 @@ try {
     console.log('PASS: nested generated-file publication returns during warmup; rollback never renders');
     const { softDeleteResource, requestPermanentCleanup, runPermanentCleanup } = await import('../lib/team-service/lifecycle/index.ts');
     const actor = { userId: 'employee', role: 'admin' as const };
+    const video = path.join(outputs, 'fixture.mp4');
+    fs.writeFileSync(video, 'managed video fixture');
+    const videoFile = registerReadyTeamFile(db, {
+      storageRoot, absolutePath: video, mimeType: 'video/mp4', ownerUserId: 'employee', references: [ref],
+    });
+    const framePrefix = videoFile.sha256.slice(0, 40) + '-fixture-v2-0-';
+    const videoFrames = ['480.webp', '960-cover-3x4.webp'].flatMap(name =>
+      ['', '.sha256', '.access'].map(suffix => path.join(frameDir, framePrefix + name + suffix)));
+    const unrelatedFrame = path.join(frameDir, 'd'.repeat(40) + '-fixture-v2-0-480.webp');
+    fs.mkdirSync(frameDir, { recursive: true });
+    for (const file of [...videoFrames, unrelatedFrame]) fs.writeFileSync(file, 'fixture');
     softDeleteResource(db, actor, ref);
     const job = requestPermanentCleanup(db, actor, ref);
+    const readdirSync = fs.readdirSync;
+    const lockedDirectory = mock.method(fs, 'readdirSync', (...args: Parameters<typeof readdirSync>) => {
+      if (args[0] === frameDir && !fs.existsSync(video)) {
+        throw Object.assign(new Error('fixture cache directory busy'), { code: 'EBUSY' });
+      }
+      return readdirSync(...args);
+    });
+    try {
+      assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'failed');
+      assert.equal(fs.existsSync(video), false, 'the source was already unlinked before the cache cleanup failed');
+    } finally {
+      lockedDirectory.mock.restore();
+    }
     assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'completed');
     assert.equal(fs.existsSync(generated), false);
     assert.equal(fs.existsSync(warmed), false, 'physical deletion must unlink associated previews');
+    assert.equal(fs.existsSync(video), false);
+    assert.deepEqual(videoFrames.filter(file => fs.existsSync(file)), [], 'cleanup removes both frame sizes and their sidecars');
+    assert.ok(fs.existsSync(unrelatedFrame), 'cleanup must preserve other fingerprints');
     assert.equal(runPermanentCleanup(db, { jobId: job.id, storageRoot }).status, 'completed');
 
     const inflightRef = { resourceType: 'project', resourceId: 'inflight' };

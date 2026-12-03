@@ -461,6 +461,8 @@ body {
   }
   .video-stage video, .video-stage img, .video-stage .video-player { width: 100%; height: 100%; object-fit: contain; background: rgba(255,255,255,.72); }
   .video-stage .stage-placeholder { width: 100%; height: 100%; color: var(--color-ink-tertiary); font-size: 0.9rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+  .video-stage .stage-play-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border: 0; background: color-mix(in srgb, var(--color-ink) 16%, transparent); color: var(--color-card); cursor: pointer; }
+  .video-stage .stage-play-overlay:hover { background: color-mix(in srgb, var(--color-ink) 24%, transparent); }
   .video-preview-shell::after { display: none; }
   .panel-col-header { flex: 0 0 auto; display: flex; flex-direction: column; gap: 14px; margin-bottom: 16px; }
   .panel-scroll-area { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 2px; }

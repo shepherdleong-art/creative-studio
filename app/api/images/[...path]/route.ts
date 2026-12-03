@@ -68,8 +68,13 @@ async function __teamRouteGET(
     }
 
     const thumbnail = new URL(request.url).searchParams.get('thumbnail');
-    if (thumbnail === '1' || thumbnail === '480') {
-      return await imageThumbnailResponse(resolvedPath, thumbnail === '480' ? 480 : 240, storagePath);
+    if (thumbnail === '1' || thumbnail === '240' || thumbnail === '480' || thumbnail === '1280') {
+      return await imageThumbnailResponse(
+        request,
+        resolvedPath,
+        thumbnail === '1' || thumbnail === '240' ? 240 : Number(thumbnail) as 480 | 1280,
+        storagePath,
+      );
     }
     if (serverMode) {
       const mimeTypes: Record<string, string> = {

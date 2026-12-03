@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
@@ -82,13 +83,17 @@ const modules = {
 process.env.CREATIVE_STUDIO_CLIENT_MODE = 'remote';
 process.env.CREATIVE_STUDIO_SERVER_ORIGIN = 'https://studio.example.test/path-that-must-be-rejected';
 const folderDialog = {};
-const { readRemoteClientConfig, configureRemotePermissions, RemoteClientController } = load('desktop/client/remote-host.ts', {
+const remoteHostModules = {
   electron: { app, dialog: folderDialog },
   './remote-transfer': { RemoteTransferController: class {} },
   './update-check': { checkClientUpdate: async () => ({ upToDate: true }) },
   './client-diagnostic-reporter': { ClientDiagnosticReporter: class { setIdentity() {} report() {} } },
   './ui-diagnostics': { installClientUiDiagnostics: () => () => {} }, './client-diagnostics': {},
-}, { process: { ...process, env: { ...process.env, CREATIVE_STUDIO_CLIENT_MODE: 'local' } } });
+};
+const remoteHostModule = load('desktop/client/remote-host.ts', remoteHostModules, {
+  process: { ...process, env: { ...process.env, CREATIVE_STUDIO_CLIENT_MODE: 'local' } },
+});
+const { readRemoteClientConfig, configureRemotePermissions, RemoteClientController } = remoteHostModule;
 let requestPermission, checkPermission;
 const folderHost = new RemoteClientController({ origin: 'https://studio.example.test', stateRoot: 'fake-electron' }, remoteSession);
 let chooserUser = 'user-a';
@@ -145,6 +150,45 @@ for (const untrustedContents of [
   requestPermission(untrustedContents, 'clipboard-sanitized-write', result => assert.equal(result, false), details);
   assert.equal(checkPermission(untrustedContents, 'clipboard-sanitized-write', 'https://studio.example.test', details), false);
 }
+
+const cookieCacheFixture = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-team-cookie-cache-'));
+const cacheSession = {
+  cacheClears: 0,
+  async clearCache() { this.cacheClears += 1; },
+};
+const remoteControllerForCookies = new RemoteClientController({
+  origin: 'https://studio.example.test',
+  stateRoot: cookieCacheFixture,
+  preloadPath: 'preload.js',
+  isQuitRequested: () => false,
+  setIpcHandlerRemover() {},
+  clearIpcHandlers() {},
+  onWindowClosed() {},
+  shutdown: async () => {},
+}, cacheSession);
+remoteControllerForCookies.onSessionCookieChanged({ name: '__Host-team_session' });
+await tick();
+assert.equal(cacheSession.cacheClears, 1, '团队会话 Cookie 变更必须清理 Electron 缓存');
+remoteControllerForCookies.onSessionCookieChanged({ name: 'unrelated' });
+await tick();
+assert.equal(cacheSession.cacheClears, 1, '无关 Cookie 不得触发媒体缓存清理');
+const localTeamHostModule = load('desktop/client/remote-host.ts', remoteHostModules, {
+  process: { ...process, env: { ...process.env, CREATIVE_STUDIO_CLIENT_MODE: 'local-team' } },
+});
+const localTeamCookieController = new localTeamHostModule.RemoteClientController({
+  origin: 'https://studio.example.test',
+  stateRoot: cookieCacheFixture,
+  preloadPath: 'preload.js',
+  isQuitRequested: () => false,
+  setIpcHandlerRemover() {},
+  clearIpcHandlers() {},
+  onWindowClosed() {},
+  shutdown: async () => {},
+}, cacheSession);
+localTeamCookieController.onSessionCookieChanged({ name: 'creative_studio_team_session_local' });
+await tick();
+assert.equal(cacheSession.cacheClears, 2, 'local-team 会话 Cookie 变更同样必须清理缓存');
+fs.rmSync(cookieCacheFixture, { recursive: true, force: true });
 assert.throws(() => readRemoteClientConfig(process.env), /origin|来源|地址/i);
 const localTeamConfig = {
   CREATIVE_STUDIO_CLIENT_MODE: 'local-team',

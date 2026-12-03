@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import { WAITING_REASON_LABELS } from '@/lib/team-task-labels';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
 interface VideoJob {
   id: string;
@@ -177,7 +178,7 @@ export default function VideoGenerationResults({ active = true, videoJobs, onPre
               {hasResult ? (
                 <>
                   {job.posterImageUrl ? (
-                    <Image src={job.posterImageUrl} alt="视频缩略图" fill sizes="300px" className="object-cover" unoptimized />
+                    <Image src={toPreviewThumbnailUrl(job.posterImageUrl, 480)} alt="视频缩略图" fill sizes="300px" className="object-cover" unoptimized />
                   ) : (
                     <video
                       src={job.videoUrl ? `${job.videoUrl}?preview=1` : undefined}

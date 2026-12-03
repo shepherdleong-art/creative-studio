@@ -2,11 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { runVideoQueue, getVideoQueueStatus, DEFAULT_VIDEO_TIMEOUT_MS } from '@/lib/video-queue';
 import { createVideoJobsForShot, parseVideoJobCreationItem } from '@/lib/video-job-create';
-import { resolveVideoJobDisplayNames } from '@/lib/video-output-filenames';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { productionParamsFor } from '@/lib/team-service/production-defaults';
-import { videoJobForClient } from '@/lib/client-media-dto';
+import { readShotSetVideoJobs } from '@/lib/shot-set-read';
 
 
 async function __teamRoutePOST(
@@ -60,42 +59,7 @@ async function __teamRouteGET(
 ) {
   try {
     const { id: shotSetId } = await params;
-    const db = getDb();
-    const jobs = db.prepare(`
-      SELECT vj.*, vp.name as providerName, vpt.name as templateName, ia.path as posterImagePath
-      FROM video_jobs vj
-      LEFT JOIN video_providers vp ON vp.id = vj.providerId
-      LEFT JOIN video_prompt_templates vpt ON vpt.id = vj.templateId
-      LEFT JOIN image_assets ia ON ia.id = vj.sourceImageId
-      WHERE vj.shotSetId = ?
-      ORDER BY vj.createdAt DESC, vj.rowid ASC
-    `).all(shotSetId) as Array<Record<string, unknown> & { posterImagePath?: string | null }>;
-
-    // 播放与下载按登记路径生成 URL，filename 仅表示文件名。
-    // 旧任务 displayName 为 NULL，由共享 helper 确定性派生，不回写数据库。
-    const displayNames = resolveVideoJobDisplayNames(db, jobs.map((job) => String(job.id)));
-    const assetsByJob = new Map<string, Record<string, unknown>[]>();
-    const assetRows = db.prepare(`
-      SELECT job.id AS jobId, asset.id, asset.kind, asset.filename,
-             asset.mimeType, asset.byteSize, asset.durationSec
-      FROM video_jobs job
-      JOIN video_job_references link ON link.jobId = job.id
-      JOIN video_reference_assets asset ON asset.id = link.assetId AND asset.projectId = job.projectId
-      WHERE job.shotSetId = ?
-      ORDER BY job.id, link.orderIndex
-    `).all(shotSetId) as Array<{ jobId: string; id: string } & Record<string, unknown>>;
-    for (const { jobId, ...asset } of assetRows) {
-      const list = assetsByJob.get(jobId) ?? [];
-      list.push({ ...asset, url: `/api/video-reference-assets/${encodeURIComponent(asset.id)}` });
-      assetsByJob.set(jobId, list);
-    }
-    const jobsWithPosters = jobs.map((job) => ({
-      ...videoJobForClient(job),
-      displayName: displayNames.get(String(job.id)) ?? null,
-      referenceAssets: assetsByJob.get(String(job.id)) ?? [],
-    }));
-
-    return NextResponse.json({ jobs: jobsWithPosters });
+    return NextResponse.json({ jobs: readShotSetVideoJobs(getDb(), shotSetId) });
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

@@ -152,6 +152,7 @@ try {
   const projectPatches = [];
   const rejectedReasons = [];
   const unrejectedJobIds = [];
+  const imageRequests = [];
   let heldVideoJobsResponse;
   let videoJobReads = 0;
   let reworkReads = 0;
@@ -179,7 +180,27 @@ try {
         };
       }
     } else if (pathname === '/api/projects/p1/shot-sets') {
-      body = shotSets.map((set) => set.id === freeSet.id ? { ...set, shotCount: freeShots.length } : set);
+      const sets = shotSets.map((set) => set.id === freeSet.id ? { ...set, shotCount: freeShots.length } : set);
+      if (url.searchParams.get('include') === 'video-initial') {
+        const preferredSetId = url.searchParams.get('preferredSetId');
+        const initialSet = sets.find((set) => set.id === preferredSetId)
+          ?? sets.find((set) => set.kind !== 'free')
+          ?? sets[0]
+          ?? null;
+        const initialShots = initialSet?.id === freeSet.id
+          ? freeShots.map((shot) => ({ ...shot, imageUrl: shot.sourceImageUrl }))
+          : initialSet?.id === 'set-1'
+            ? shots.map((shot) => ({ ...shot, imageUrl: shot.sourceImageUrl }))
+            : [];
+        body = {
+          sets,
+          initialSetId: initialSet?.id ?? null,
+          initialShots,
+          initialVideoJobs: initialSet?.id === 'set-1' ? videoJobs : [],
+        };
+      } else {
+        body = sets;
+      }
     } else if (pathname === '/api/projects/p1/free-shot-set' && method === 'POST') {
       freeSetOpenAttempts += 1;
       if (freeSetOpenAttempts === 1) {
@@ -269,7 +290,11 @@ try {
       body: videoFixture.subarray(start, end + 1),
     });
   });
-  await page.route('**/api/images/**', (route) => route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture }));
+  await page.route('**/api/images/**', (route) => {
+    const url = new URL(route.request().url());
+    imageRequests.push(url.pathname + url.search);
+    return route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture });
+  });
 
   await page.goto(`${baseUrl}/projects/p1?tab=video&filmGroup=stale-group`);
   const setSelect = page.getByLabel('选择分镜组', { exact: true });
@@ -373,6 +398,12 @@ try {
   const cards = page.getByTestId('video-result-card');
   await expect(cards).toHaveCount(1);
   await expect(cards).toContainText('素材 A');
+  await expect.poll(() => imageRequests.filter((url) => url.includes('thumbnail=480')).length).toBeGreaterThan(0);
+  const posterRequests = imageRequests.filter((url) => url.includes('thumbnail=480'));
+  assert.ok(posterRequests.every((url) => new URL(url, baseUrl).searchParams.get('thumbnail') === '480'),
+    `视频结果卡封面必须请求 480px 预览：${posterRequests.join(', ')}`);
+  await expect(cards.locator('.result-thumb img').first()).toHaveAttribute('src', /[?&]thumbnail=480(?:&|$)/);
+  await expect(cards.locator('.result-thumb video')).toHaveCount(0, '有 poster 的结果卡不得再挂载 video');
   const savedPanel = page.getByTestId('video-saved-settings');
   await expect(savedPanel).toHaveCount(0, { timeout: 5_000 }); // 还没点选时不显示
 
@@ -502,8 +533,25 @@ try {
     await expect(motionCard.getByTestId('video-generation-mode')).toContainText('全能参考');
     await expect(motionCard.getByText('添加尾帧图', { exact: true })).toBeVisible();
     await expect(motionCard.getByTestId('video-frame-pair')).toBeVisible();
+    const tailOriginalUrl = '/api/images/uploads/tail.png';
+    const tailPreviewUrl = `${tailOriginalUrl}?thumbnail=480`;
+    const tailPreviewRequestsBefore = imageRequests.filter((url) => url === tailPreviewUrl).length;
+    const tailOriginalRequestsBefore = imageRequests.filter((url) => url === tailOriginalUrl).length;
     await motionCard.locator('input[type=file]').first().setInputFiles({ name: 'tail.png', mimeType: 'image/png', buffer: imageFixture });
-    await expect(motionCard.getByAltText('尾帧预览', { exact: true })).toBeVisible();
+    const tailTile = motionCard.getByAltText('尾帧预览', { exact: true });
+    await expect(tailTile).toBeVisible();
+    await expect(tailTile).toHaveAttribute('src', tailPreviewUrl);
+    if (model === 'minimax-h3') {
+      await expect.poll(() => imageRequests.filter((url) => url === tailPreviewUrl).length)
+        .toBeGreaterThan(tailPreviewRequestsBefore);
+      assert.equal(imageRequests.filter((url) => url === tailOriginalUrl).length, tailOriginalRequestsBefore,
+        'tail-frame small tile must not request the full-resolution original');
+      await tailTile.hover();
+      await expect.poll(() => imageRequests.filter((url) => url === tailOriginalUrl).length)
+        .toBe(tailOriginalRequestsBefore + 1);
+      await expect(page.locator('.theme-preview-popover img')).toHaveAttribute('src', tailOriginalUrl);
+      await page.mouse.move(0, 0);
+    }
     await expect(motionCard.getByTestId('video-generation-mode')).toHaveText('首尾帧生成');
     await promptInput.fill('从首帧平滑过渡到尾帧');
     const before = submittedBatches.length;

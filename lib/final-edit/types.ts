@@ -130,6 +130,8 @@ export interface FinalEditVariantView {
   lastRenderedRevision: number | null;
   renderStatus: string | null;
   previewUrl?: string | null;
+  /** Current canonical auto-layout input hash for this variant; compared with layoutResolution.inputHash before skipping revalidation. */
+  layoutInputHash?: string;
 }
 
 export interface FinalEditGroupView {
@@ -172,6 +174,30 @@ export interface FinalEditGroupView {
   bgmTracks: FinalEditBgmTrackView[];
   coverCandidates: Array<{ coverKey: string; sourceUrl: string; kind: 'storyboard_image' | 'video_keyframe' }>;
   jobs: Array<{ id: string; variantId: string | null; kind: string; status: string; phase: string; progress: number; estimatedCost: number | null; costCurrency: string; errorCode: string | null; errorMessage: string | null; startedAt: string | null; finishedAt: string | null; createdAt: string; renderRevision: { groupRevision: number; variantRevision: number } | null }>;
+}
+
+/** Lightweight sidebar/version projection. Full group detail is fetched on selection. */
+export interface FinalEditGroupSummary {
+  id: string;
+  projectId: string;
+  shotSetId: string;
+  status: string;
+  phase: string;
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+  script: {
+    title: string;
+    narrationConfig: { speed: number };
+  };
+  variantCount: number;
+  prepareCreatedAt: string;
+}
+
+export type FinalEditGroupListItem = FinalEditGroupView | FinalEditGroupSummary;
+
+export function isFinalEditPreparePending({ status, phase }: { status: string; phase: string }): boolean {
+  return status === 'queued' || status === 'running' || (status === 'needs_input' && phase === 'duration_review');
 }
 
 export interface CapacityEstimate {

@@ -19,6 +19,10 @@ export function assertSafeRelativePath(value: string): string {
   return parts.join('/');
 }
 
+export function isCachedPreviewFile(file: { relativePath: string; derivedFromFileId: string | null }): boolean {
+  return file.derivedFromFileId !== null && file.relativePath.startsWith('.preview-thumbnails/');
+}
+
 export function assertPathInside(root: string, target: string): string {
   const resolvedRoot = path.resolve(root);
   const resolvedTarget = path.resolve(target);

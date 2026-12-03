@@ -15,6 +15,7 @@ import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES, FINAL_EDIT_MIN_CLIP_FRAMES, OU
 import { NARRATION_GAIN_DB_DEFAULT } from '@/lib/media-core/audio-gain';
 import type { PackagingLayoutsPatch, PackagingPointLayout, PackagingVars } from '@/lib/final-edit/packaging-vars';
 import type { PointCue } from '@/lib/final-edit/packaging-cues';
+import { packagingLayoutNeedsRevalidation } from '@/lib/media-core/packaging-preview-state';
 import { MixcutTimeline } from './MixcutTimeline';
 import { NarrationPlaybackRateControl } from './NarrationPlaybackRateControl';
 import { NarrationGainControl } from './NarrationGainControl';
@@ -96,6 +97,10 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const [playheadSec, setPlayheadSec] = useState(0);
   const [seekRequestId, setSeekRequestId] = useState(0);
   const [message, setMessage] = useState('已从本地草稿恢复');
+  const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
+  const [packagingPreviewError, setPackagingPreviewError] = useState('');
+  const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
+  const packagingMetadataLoadedKey = useRef('');
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
   const closeDiagnostics = useCallback(() => {
@@ -249,7 +254,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
       } catch { /* Keep the local edit on a transient refresh failure. */ }
       finally { refreshing = false; }
     };
-    void refreshAssets();
     const timer = window.setInterval(() => void refreshAssets(), 10_000);
     const refresh = () => void refreshAssets();
     window.addEventListener('focus', refresh);
@@ -402,29 +406,12 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     const expectedRevision = currentGroup.revision;
     const expectedPackaging = currentGroup.packaging;
     const presetSize = OUTPUT_PRESETS[selected.outputPreset];
-    const alreadyResolvedForVariant = expectedPackaging.layoutResolution?.status === 'resolved'
-      && expectedPackaging.layoutResolution.outputWidth === presetSize.width
-      && expectedPackaging.layoutResolution.outputHeight === presetSize.height;
-    const controller = new AbortController();
-    let shownPending = false;
-    let pendingMessageTimer: number | null = null;
-    if (!alreadyResolvedForVariant) {
-      shownPending = true;
-      setMessage('正在更新自动布局…');
-    } else {
-      pendingMessageTimer = window.setTimeout(() => {
-        if (!controller.signal.aborted && layoutRevalidateRef.current.generation === generation) {
-          shownPending = true;
-          setMessage('正在更新自动布局…');
-        }
-      }, 300);
+    if (!packagingLayoutNeedsRevalidation(expectedPackaging, presetSize, selected.layoutInputHash ?? '')) {
+      layoutRevalidateRef.current = { key, generation };
+      return;
     }
-    const clearPendingTimer = () => {
-      if (pendingMessageTimer !== null) {
-        window.clearTimeout(pendingMessageTimer);
-        pendingMessageTimer = null;
-      }
-    };
+    const controller = new AbortController();
+    setMessage('正在更新自动布局…');
     void (async () => {
       try {
         const result = await responseBody<{ status: string; view?: FinalEditGroupView; message?: string }>(await fetch(`/api/final-edit-groups/${currentGroup.id}/packaging-layout`, {
@@ -433,32 +420,22 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
           signal: controller.signal,
           body: JSON.stringify({ operation: 'revalidate', expectedRevision, expectedPackaging, variantId: previewVariantId }),
         }));
-        clearPendingTimer();
         if (controller.signal.aborted || layoutRevalidateRef.current.generation !== generation) return;
         if (result.status === 'resolved' && result.view && groupRef.current.revision === expectedRevision) {
-          const nextResolution = result.view.packaging.layoutResolution;
-          const changed = !alreadyResolvedForVariant
-            || nextResolution?.inputHash !== expectedPackaging.layoutResolution?.inputHash
-            || nextResolution?.geometryManifestHash !== expectedPackaging.layoutResolution?.geometryManifestHash;
-          if (changed) {
-            publishGroupRef.current(result.view);
-            setMessage('自动布局已更新');
-          } else if (shownPending) {
-            setMessage('');
-          }
+          publishGroupRef.current(result.view);
+          setPackagingPreviewRefreshId((value) => value + 1);
+          setMessage('自动布局已更新');
         } else if (result.status !== 'resolved') {
           layoutRevalidateRef.current.key = '';
           setMessage(result.message || '自动布局未完成，请调整后重试');
         }
       } catch (error) {
-        clearPendingTimer();
         if (layoutRevalidateRef.current.generation !== generation || controller.signal.aborted) return;
         layoutRevalidateRef.current.key = '';
         setMessage(`自动布局更新失败：${error instanceof Error ? error.message : String(error)}`);
       }
     })();
     return () => {
-      clearPendingTimer();
       controller.abort();
       if (layoutRevalidateRef.current.generation === generation) layoutRevalidateRef.current.key = '';
     };
@@ -569,9 +546,6 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     };
   }, [active, previewMaterial?.previewUrl, previewMode]);
 
-  const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
-  const [packagingPreviewError, setPackagingPreviewError] = useState('');
-  const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
   // §B 画面内文字直改：桥 dblclick 上报打开的浮框状态（rect=元素在 iframe 内的视口 rect，frame=iframe 自身视口左上）
   const [packagingTextEdit, setPackagingTextEdit] = useState<{
     pointId: string;
@@ -1279,6 +1253,10 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   // 包装设置和卖点补提取与画面加载并行。
   useEffect(() => {
     if (!active || !packagingEnabled || !previewVariantId) return;
+    const metadataKey = JSON.stringify([
+      group.id, group.revision, previewVariantId, packagingTemplate, packagingPreviewRefreshId,
+    ]);
+    if (packagingMetadataLoadedKey.current === metadataKey) return;
     const controller = new AbortController();
     void (async () => {
       try {
@@ -1287,6 +1265,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
           await fetch(`/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?${query}`, { signal: controller.signal }),
         );
         if (!controller.signal.aborted) {
+          packagingMetadataLoadedKey.current = metadataKey;
           setPackagingPreview(next);
           setPackagingPreviewError('');
           // 预览端点会按需补提取卖点并静默落库（派生缓存不 bump revision，组视图感知不到）：
@@ -1310,7 +1289,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
       }
     })();
     return () => controller.abort();
-  }, [active, packagingEnabled, packagingTemplate, group.id, previewVariantId, packagingPreviewRefreshId]);
+  }, [active, packagingEnabled, packagingTemplate, group.id, group.revision, previewVariantId, packagingPreviewRefreshId]);
 
   // 播放头转发（暂停态 rAF 节流 seek；播放态仅更新漂移基准）——沿用既有 playheadSec state，不新增订阅
   useEffect(() => {
@@ -1338,9 +1317,17 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   // 与批量共用 PR #14 的原地同步，布局保存和撤销不重建 iframe。
   const overlayStructureKey = JSON.stringify([previewVariantId, packagingDocumentConfig(packagingConfig)]);
   const packagingOverlayKey = usePackagingPreviewGeometry(packagingIframeRef, packagingConfig, overlayStructureKey, busy, overlayMounted);
-  const packagingOverlaySrc = active && packagingEnabled && previewVariantId
+  const packagingOverlaySrc = packagingEnabled && previewVariantId
     ? `/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?variantId=${encodeURIComponent(previewVariantId)}&template=${encodeURIComponent(packagingTemplate)}&format=html&sync=1&edit=1`
     : '';
+  const overlayReadyKey = `${packagingOverlayKey}|${packagingOverlaySrc}`;
+  const [readyOverlay, setReadyOverlay] = useState<{ key: string; ready: boolean }>({ key: '', ready: false });
+  const overlayReady = readyOverlay.key === overlayReadyKey && readyOverlay.ready;
+
+  useEffect(() => {
+    if (active) return;
+    packagingSyncRef.current?.setPlaying(false);
+  }, [active]);
 
   // §6 编辑模式三态：封面段（播放头 < coverSec）封面 point1-3 可拖（only=null）——封面段正片气泡本就不可见，
   // 封面编辑必须优先于选中态（否则选中过正片卖点后封面全部被 only 过滤锁死，2026-10-09 实锤）；
@@ -1491,7 +1478,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                     title={`选择素材「${materialName(asset)}」`}
                   >
                     <span className={styles.repThumb}>
-                      {asset.thumbnailUrl ? <img src={asset.thumbnailUrl} alt="" /> : <Icon name="video" size={14} />}
+                      {asset.thumbnailUrl ? <img src={asset.thumbnailUrl} alt="" loading="lazy" decoding="async" /> : <Icon name="video" size={14} />}
                     </span>
                     <span className={styles.repInfo}>
                       <span className={styles.repN}>{materialName(asset)}</span>
@@ -1676,7 +1663,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                       />
                     ) : previewMaterial?.thumbnailUrl ? (
                       // eslint-disable-next-line @next/next/no-img-element
-                      <img className={styles.materialPreviewImage} src={previewMaterial.thumbnailUrl} alt={materialName(previewMaterial)} />
+                      <img className={styles.materialPreviewImage} src={previewMaterial.thumbnailUrl} alt={materialName(previewMaterial)} loading="lazy" decoding="async" />
                     ) : (
                       <p className={styles.materialPreviewEmpty}>请从左侧素材列表点击“预览”</p>
                     )}
@@ -1694,6 +1681,8 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                     seekRequestId={seekRequestId}
                     stopRequestId={previewStopRequestId}
                     active={active}
+                    overlayReady={!packagingOverlaySrc || overlayReady}
+                    trimPreviewActive={Boolean(trimClip)}
                     textTarget={null}
                     narrationGainDb={effectiveNarrationGainDb}
                     bgmGainDb={effectiveBgmGainDb}
@@ -1704,6 +1693,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                       ref={attachPackagingOverlay}
                       data-packaging-overlay=""
                       src={packagingOverlaySrc}
+                      onLoad={() => setReadyOverlay({ key: overlayReadyKey, ready: true })}
                       title="包装效果叠加层"
                       aria-hidden="true"
                       tabIndex={-1}

@@ -1,7 +1,17 @@
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
 import { authorizeManagedFileRead, type ManagedFileGrant } from './access-context.ts';
+import {
+  currentTeamActorUserId,
+  ifNoneMatchMatches,
+  managedMediaEtag,
+  managedMediaFileIdentity,
+  mergeVaryCookie,
+  requestAllowsConditionalRead,
+  TEAM_PRIVATE_NO_STORE,
+  TEAM_PRIVATE_REVALIDATE,
+} from './conditional-cache.ts';
+import { createHash } from 'node:crypto';
 
 export const PROJECT_ASSET_MEDIA_HEADERS = {
   'Cache-Control': 'no-store, private',
@@ -19,17 +29,13 @@ export interface ProjectAssetMediaResponseOptions {
   cacheControl?: string;
   /** 强 ETag(带双引号)。传入后启用 If-None-Match / If-Range。 */
   etag?: string;
+  etagParts?: string[];
   onClose?: () => void;
   grant?: ManagedFileGrant;
 }
 
 export function buildMediaEtag(parts: string[]): string {
   return `"${createHash('sha1').update(parts.join('\0')).digest('hex')}"`;
-}
-
-function ifNoneMatchMatches(headerValue: string, etag: string): boolean {
-  if (headerValue.trim() === '*') return true;
-  return headerValue.split(',').some((candidate) => candidate.trim() === etag);
 }
 
 export const PROJECT_ASSET_THUMBNAIL_HEADERS = {
@@ -59,14 +65,20 @@ export function projectAssetMediaResponse(
     throw new Error('素材文件在最终打开时发生变化');
   }
   const size = stat.size;
-  const cacheControl = grant ? 'private, no-store' : options.cacheControl ?? PROJECT_ASSET_MEDIA_HEADERS['Cache-Control'];
-  const etag = options.etag ?? (grant
-    ? `"${createHash('sha256').update(`${grant.fileId}\0${grant.version}\0${grant.sha256}`).digest('hex')}"`
-    : undefined);
+  const noStore = options.cacheControl?.toLowerCase().includes('no-store');
+  const cacheControl = grant
+    ? (noStore ? TEAM_PRIVATE_NO_STORE : TEAM_PRIVATE_REVALIDATE)
+    : options.cacheControl ?? PROJECT_ASSET_MEDIA_HEADERS['Cache-Control'];
+  const teamActorUserId = grant ? currentTeamActorUserId() : null;
+  const etag = teamActorUserId
+    ? managedMediaEtag(grant!, options.etagParts, managedMediaFileIdentity(stat))
+    : options.etag;
+  const varyCookie = Boolean(grant && cacheControl === TEAM_PRIVATE_REVALIDATE);
   const baseHeaders: Record<string, string> = {
     'Cache-Control': cacheControl,
     'Accept-Ranges': 'bytes',
     ...(etag ? { ETag: etag } : {}),
+    ...(varyCookie ? { Vary: mergeVaryCookie(extraHeaders.Vary ?? null) } : {}),
     'Content-Type': contentType,
     ...extraHeaders,
   };
@@ -90,7 +102,7 @@ export function projectAssetMediaResponse(
     return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
   };
 
-  if (etag) {
+  if (etag && requestAllowsConditionalRead(request)) {
     const ifNoneMatch = request.headers.get('if-none-match');
     if (ifNoneMatch !== null && ifNoneMatchMatches(ifNoneMatch, etag)) {
       fs.closeSync(fd);

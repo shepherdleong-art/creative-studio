@@ -28,7 +28,12 @@ import { getFinalEditWorkspace } from '@/lib/final-edit/runtime';
 import { FINAL_EDIT_INTRO_DURATION_US } from '@/lib/media-core/render-contract';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { resolvePackagingStickerAssets } from '@/lib/media-core/packaging-sticker-assets';
-import { packagingPreviewResources, registerPackagingPreviewBundle } from '@/lib/media-core/packaging-preview-resources';
+import {
+  packagingPreviewResources,
+  registerPackagingPreviewBundle,
+  rewritePackagingPreviewResources,
+  sharedPackagingStickerAssets,
+} from '@/lib/media-core/packaging-preview-resources';
 import type { PackagingTemplateId } from '@/lib/media-core/packaging-vars';
 import { OUTPUT_PRESETS } from '@/lib/final-edit/types';
 
@@ -56,11 +61,24 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     const editorOverlay = format === 'html' && syncMode && editMode;
     const db = getDb();
     let group = getFinalEditWorkspace().load(groupId);
-    const variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
+    let variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
     if (!variant) throw new FinalEditError('variant_not_found', '成片草稿不存在', 404);
-    const templateDir = group.packaging.layoutRuntimeBundleVersion === 2 && group.packaging.layoutResolution?.status === 'resolved'
-      ? packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId }, `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`).templateDir
-      : resolvePackagingTemplateDir(resolvePackagingDir(), template);
+    const layoutPendingResponse = () => new Response('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body data-packaging-layout-pending style="margin:0;display:grid;place-items:center;background:transparent;color:#6e6e73;font:13px -apple-system,BlinkMacSystemFont,sans-serif">正在更新自动布局…</body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
+    const layoutPending = (currentGroup: typeof group, currentVariant: NonNullable<typeof variant>, cuesNeedRefresh: boolean) => {
+      const resolution = currentGroup.packaging.layoutResolution;
+      return currentGroup.packaging.layoutRuntimeBundleVersion === 2 && (cuesNeedRefresh || resolution?.status !== 'resolved'
+        || resolution.outputWidth !== OUTPUT_PRESETS[currentVariant.outputPreset].width
+        || resolution.outputHeight !== OUTPUT_PRESETS[currentVariant.outputPreset].height
+        || !currentVariant.layoutInputHash
+        || resolution.inputHash !== currentVariant.layoutInputHash);
+    };
+    if (format === 'html') {
+      const editorCuesNeedRefresh = editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2
+        && (!group.packaging.pointCues || (!group.packaging.pointCuesEdited
+          && group.packaging.pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
+      if (layoutPending(group, variant, editorCuesNeedRefresh)) return layoutPendingResponse();
+    }
+    const templateDir = resolvePackagingTemplateDir(resolvePackagingDir(), template);
 
     const storageRoot = path.join(dataRoot(), 'storage');
     const project = loadProjectPackagingData(db, group.projectId);
@@ -81,9 +99,11 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           sourceKey: variant.cover.sourceKey,
           timeUs: variant.cover.frameTimeUs,
           preset: variant.outputPreset,
+          preview: true,
         });
         const frameAbs = path.join(storageRoot, frame.relativePath);
         const frameStat = fs.statSync(frameAbs);
+        const frameBytes = fs.readFileSync(frameAbs);
         const hueMode = format === 'html' ? resolveTemplateHueMode(templateDir) : null;
         const needAccents = template === 'overlay-poster';
         const paletteKey = JSON.stringify([frameAbs, frameStat.size, frameStat.mtimeMs, needAccents, hueMode]);
@@ -94,8 +114,8 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           palette = cachedColors.palette;
         } else {
           [accents, palette] = await Promise.all([
-            needAccents ? extractAccentColorsFromImage(frameAbs) : [],
-            hueMode ? extractPackagingPalette(frameAbs, hueMode) : null,
+            needAccents ? extractAccentColorsFromImage(frameBytes) : [],
+            hueMode ? extractPackagingPalette(frameBytes, hueMode) : null,
           ]);
           cache.set(paletteKey, { accents, palette });
           if (cache.size > 128) cache.delete(cache.keys().next().value!);
@@ -116,7 +136,11 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
         pointCues = ensured.pointCues;
         pointCuesMode = ensured.mode;
         pointCuesKey = ensured.pointCuesKey;
-        if (cuesUpdated && group.packaging.layoutRuntimeBundleVersion === 2) group = getFinalEditWorkspace().load(groupId);
+        if (cuesUpdated && group.packaging.layoutRuntimeBundleVersion === 2) {
+          group = getFinalEditWorkspace().load(groupId);
+          variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
+          if (!variant) throw new FinalEditError('variant_not_found', '成片草稿不存在', 404);
+        }
       } catch (error) { if (group.packaging.layoutRuntimeBundleVersion === 2) throw error; /* 旧配置提取失败沿用已存/空 */ }
     }
     const defaults = buildPackagingVars({ coverTitle: { primary: group.coverTitle.primary.text, secondary: group.coverTitle.secondary.text }, subtitleCues: group.subtitleCues, exportIdentity, project, accents });
@@ -134,17 +158,19 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     const cuesNeedRefresh = editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2
       && (!group.packaging.pointCues || (!group.packaging.pointCuesEdited
         && pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
-    if (group.packaging.layoutRuntimeBundleVersion === 2 && (cuesNeedRefresh || group.packaging.layoutResolution?.status !== 'resolved'
-      || group.packaging.layoutResolution.outputWidth !== OUTPUT_PRESETS[variant.outputPreset].width
-      || group.packaging.layoutResolution.outputHeight !== OUTPUT_PRESETS[variant.outputPreset].height)) {
-      return new Response('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body data-packaging-layout-pending style="margin:0;display:grid;place-items:center;background:transparent;color:#6e6e73;font:13px -apple-system,BlinkMacSystemFont,sans-serif">正在更新自动布局…</body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
-    }
+    if (layoutPending(group, variant, cuesNeedRefresh)) return layoutPendingResponse();
 
     const resources = packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId },
       `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
-    let html = fs.readFileSync(path.join(resources.templateDir, 'index.html'), 'utf-8');
+    let html = rewritePackagingPreviewResources(
+      fs.readFileSync(path.join(resources.templateDir, 'index.html'), 'utf-8'),
+      resources,
+    );
     // §7：layouts 随 vars 注入，模板端经 window.__vars.layouts 读取（与导出渲染同契约）
-    const stickerAssets = resolvePackagingStickerAssets({ packagingDir: resources.packagingDir, template, stickers: group.packaging.stickers });
+    const stickerAssets = sharedPackagingStickerAssets(
+      resolvePackagingStickerAssets({ packagingDir: resources.packagingDir, template, stickers: group.packaging.stickers }),
+      resources,
+    );
     const timelineVars = buildTimelineVars({ vars, totalSec, coverSec, pointCues, pointCuesMode, layouts,
       pointCuesLayoutVersion: group.packaging.pointCuesLayoutVersion,
       layoutRuntimeBundleVersion: group.packaging.layoutRuntimeBundleVersion,
@@ -181,7 +207,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     // §6：edit=1 注入文字与贴纸两套独立编辑桥（同源 iframe 内运行，均幂等）
     const editBridge = editMode ? `<script>${PACKAGING_EDIT_BRIDGE_JS}</script><script>${PACKAGING_STICKER_EDIT_BRIDGE_JS}</script>` : '';
     const replay = group.packaging.layoutResolution?.status === 'resolved'
-      ? '<script src="auto-layout/replay.js"></script>'
+      ? `<script src="${resources.sharedAssetUrl('auto-layout/replay.js') ?? 'auto-layout/replay.js'}"></script>`
       : '';
     html = html
       .replace('<head>', `<head><base href="${baseHref}">`)

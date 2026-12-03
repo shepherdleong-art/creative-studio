@@ -1,34 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { createShotSet } from '@/lib/shot-set-service';
-import { readProjectShotSetStatuses } from '@/lib/shot-set-status';
-import { requireAccessContext } from '@/lib/media-core/access-context';
+import {
+  firstStoryboardSetId,
+  listProjectShotSets,
+  readShotSetDetail,
+  readShotSetVideoJobs,
+  readShotSetVideoShots,
+  videoInitialSetId,
+} from '@/lib/shot-set-read';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
 async function __teamRouteGET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await params;
     const db = getDb();
-    const lifecycle = requireAccessContext().kind === 'local' ? '' : `AND EXISTS (
-      SELECT 1 FROM team_resource_scopes scope
-      WHERE scope.resourceType = 'shot_set' AND scope.resourceId = ss.id
-        AND scope.deletedAt IS NULL
-    )`;
-    const sets = db.prepare(`
-      SELECT ss.*,
-        (SELECT COUNT(*) FROM shots WHERE shotSetId = ss.id) as shotCount,
-        (SELECT COUNT(*) FROM shots WHERE shotSetId = ss.id AND latestGeneratedImageId IS NOT NULL) as generatedCount,
-        (SELECT COUNT(*) FROM shots WHERE shotSetId = ss.id AND reviewMark = 'available') as approvedCount
-      FROM shot_sets ss
-      WHERE ss.projectId = ? ${lifecycle}
-      ORDER BY ss.createdAt DESC
-    `).all(id) as Array<{ id: string; status: string }>;
-    const statuses = readProjectShotSetStatuses(db, id);
-    return NextResponse.json(sets.map((set) => ({ ...set, status: statuses.get(set.id) ?? set.status })));
+    const sets = listProjectShotSets(db, id);
+    const url = new URL(request.url);
+    const include = url.searchParams.get('include');
+    if (include === 'first-detail') {
+      const initialSetId = firstStoryboardSetId(sets);
+      return NextResponse.json({
+        sets,
+        initialSetId,
+        initialDetail: initialSetId ? readShotSetDetail(db, initialSetId) : null,
+      });
+    }
+    if (include === 'video-initial') {
+      const initialSetId = videoInitialSetId(sets, url.searchParams.get('preferredSetId'));
+      return NextResponse.json({
+        sets,
+        initialSetId,
+        initialShots: initialSetId ? readShotSetVideoShots(db, initialSetId) : [],
+        initialVideoJobs: initialSetId ? readShotSetVideoJobs(db, initialSetId) : [],
+      });
+    }
+    return NextResponse.json(sets);
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

@@ -188,3 +188,53 @@ export function fileIdentityMatches(
     && witness.head === expected.witness.head
     && witness.tail === expected.witness.tail;
 }
+
+export interface VerifiedFileFingerprint {
+  verified: boolean;
+  identityJson: string | null;
+  digest: string | null;
+}
+
+/** Hash from offset zero without buffering the whole video or changing the caller's fd position. */
+export async function readFileHandleSha256(handle: FileHandle): Promise<string> {
+  const hash = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(256 * 1024);
+  let offset = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+    if (!bytesRead) return hash.digest('hex');
+    hash.update(chunk.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+}
+
+/**
+ * Verify a file fingerprint using the same open fd that was authorized.
+ * A matching persisted identity only reads the bounded head/tail witness;
+ * a replacement or old record without identity falls back to one full hash
+ * and returns a refreshed identity for the caller to persist.
+ */
+export async function verifyFileHandleFingerprint(input: {
+  handle: FileHandle;
+  stat: fs.Stats;
+  expectedSha256: string;
+  identityJson: string | null;
+}): Promise<VerifiedFileFingerprint> {
+  const witness = await readFileHandleWitness(input.handle, input.stat.size);
+  if (input.identityJson && fileIdentityMatches(input.stat, witness, input.identityJson)) {
+    return {
+      verified: true,
+      identityJson: input.identityJson,
+      digest: null,
+    };
+  }
+  const digest = await readFileHandleSha256(input.handle);
+  if (digest !== input.expectedSha256) {
+    return { verified: false, identityJson: null, digest };
+  }
+  return {
+    verified: true,
+    identityJson: fileIdentityJson(input.stat, witness),
+    digest,
+  };
+}

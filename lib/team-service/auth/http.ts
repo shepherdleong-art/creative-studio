@@ -2,10 +2,11 @@ import { TeamAuthError, type AuthPrincipal, type TeamRole } from './types.ts';
 
 export function authJson(
   body: unknown,
-  options: { status?: number; setCookie?: string } = {},
+  options: { status?: number; setCookie?: string; clearSiteData?: boolean } = {},
 ): Response {
   const headers = new Headers({ 'Cache-Control': 'no-store' });
   if (options.setCookie) headers.set('Set-Cookie', options.setCookie);
+  if (options.clearSiteData) headers.set('Clear-Site-Data', '"cache"');
   return Response.json(body, { status: options.status ?? 200, headers });
 }
 

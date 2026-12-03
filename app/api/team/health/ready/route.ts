@@ -1,9 +1,11 @@
 import { getTeamRuntimeState } from '../../../../../lib/team-service/runtime/state.ts';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
+import { warmTeamHttpRoutes } from '@/lib/team-service/http-warmup';
 
 
-function __teamRouteGET(): Response {
+async function __teamRouteGET(): Promise<Response> {
   const state = getTeamRuntimeState();
+  if (state.ready) await warmTeamHttpRoutes();
   return Response.json(
     {
       ready: state.ready,
