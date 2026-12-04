@@ -139,7 +139,7 @@ try {
   const afterRead = fs.statSync(cached, { bigint: true });
   assert.deepEqual([afterRead.mtimeNs, afterRead.ctimeNs], [cachedIdentity.mtimeNs, cachedIdentity.ctimeNs],
     'normal 480px reads preserve the file identity used by batch conditional downloads');
-  assert.ok(fs.existsSync(cached + '.access'));
+  assert.equal(fs.statSync(cached + '.access').size, 0);
   assert.equal(batchRead(batchEtag).status, 304);
   assert.deepEqual(Buffer.from(await second.arrayBuffer()), firstBytes);
   assert.equal(renders, 1, 'disk hits must skip sharp');

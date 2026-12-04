@@ -91,8 +91,8 @@ export async function readPreviewThumbnailCache(file: string): Promise<Buffer | 
   try {
     const [bytes, digest] = await Promise.all([readFile(file), readFile(file + '.sha256', 'utf8')]);
     if (sha256(bytes) !== digest) return null;
-    const access = new Date();
-    await writeFile(file + '.access', access.toISOString(), { mode: 0o600 }).catch(() => undefined);
+    // Only the sidecar's mtime is used for LRU.
+    await writeFile(file + '.access', '', { mode: 0o600 }).catch(() => undefined);
     // Maintenance can unlink the preview while the access timestamp is being written.
     if (!fs.existsSync(file)) {
       await rm(file + '.access', { force: true });
@@ -147,7 +147,7 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
       const info = await stat(file).catch(() => null);
       if (info?.isFile()) {
         const access = await stat(file + '.access').catch(() => null);
-        entries.push({ file, size: info.size + 64, lastAccess: access?.mtimeMs ?? info.mtimeMs });
+        entries.push({ file, size: info.size + 64 + (access?.size ?? 0), lastAccess: access?.mtimeMs ?? info.mtimeMs });
       }
     }
   }
