@@ -254,6 +254,7 @@ const expectedRevalidate = new Set([
   '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail GET',
   '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
   '/api/batch-production/assets/[assetId]/thumbnail GET',
+  '/api/batch-production/assets/[assetId]/scrub-strip GET',
   '/api/packaging/templates/[...path] GET',
   '/api/packaging/stickers/[...path] GET',
   '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',

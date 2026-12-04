@@ -18,7 +18,7 @@ import {
 import { getAsset, syncAssetStatusFromSources, type BatchAssetRow } from './assets.ts';
 import { authorizeManagedFileRead, type ManagedFileGrant } from '../media-core/access-context.ts';
 import { fileIdentityMatches, readFileHandleWitness, verifyFileHandleFingerprint } from '../media-core/file-identity.ts';
-import { materializePreviewVideoFrame, videoPreviewFrameBucket } from '../media-core/video-preview-cache.ts';
+import { materializePreviewVideoFrame, materializeVideoScrubStrip, videoPreviewFrameBucket } from '../media-core/video-preview-cache.ts';
 import { materializeImageThumbnail } from '../media-core/image-thumbnail.ts';
 
 export interface VerifiedProjectAssetMedia {
@@ -354,6 +354,23 @@ export async function materializeProjectAssetThumbnail(
   return { ...frame, fingerprint: source.fingerprint, mimeType: 'image/webp',
     sourceAbsolutePath: source.filePath, grant: current.grant,
     etagParts: ['batch-thumbnail', source.fingerprint, frame.relativePath] };
+}
+
+/** The original source remains the authority even when the strip is already cached. */
+export async function materializeProjectAssetScrubStrip(
+  db: Database.Database, projectId: string, assetId: string, signal?: AbortSignal,
+): Promise<MaterializedAssetThumbnail> {
+  const asset = getAsset(db, projectId, assetId);
+  if (!asset || asset.mediaKind !== 'video') throw new BatchDomainError('not_found', '视频划屏预览不可用');
+  const source = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
+  const frame = await materializeVideoScrubStrip({ storageRoot: storageRoot(), sourcePath: source.filePath,
+    sourceFingerprint: source.fingerprint, durationUs: source.media.durationUs, signal });
+  const current = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
+  if (current.source.id !== source.source.id || current.filePath !== source.filePath || current.fingerprint !== source.fingerprint) {
+    throw new BatchDomainError('conflict', '素材来源在划屏预览生成期间变化');
+  }
+  return { ...frame, fingerprint: source.fingerprint, sourceAbsolutePath: source.filePath,
+    grant: current.grant, etagParts: ['batch-scrub-strip-v1', source.fingerprint, frame.relativePath] };
 }
 
 export function projectAssetMimeType(filePath: string): string {
