@@ -93,3 +93,17 @@
 - 来源 `codex/phase3-scrub-lifecycle-fix`，固定提交 `3d6745bbb2b1e65ea67b22f0cfd779964b3142e8`（含 `19cda477` 生命周期与 `34201d98` 指针事件内真实 CSS 格位更新）。父任务明确放行后，从 clean 的 `afaa9c457c9d42328161307eec173aff8cc7ec6f` 以 `--no-ff --no-edit` 合入，合并提交 `882e20a30bc614bff190b3ef6c631f417be5d019`，实际退出 0、无冲突。范围仅 PoolDock、既有 browser test、媒体预览缓存参考三文件，均与固定 source 及实际测试提交 `e7f7b1b` 的 blob 一致；history 6 个、visible-frame 2 个 source blob 完整保留，diffcheck 实际退出 0。
 - 每卡保留跨 leave 的单个在途请求，新 entry 重新鉴权成功前不展示；换源／卸载 abort、Blob URL 清理与来源 key 失效保留。核对原始 27 份日志 SHA-256、25 份独立退出记录；两个历史中断仅有工具观察退出记录，未计作通过。旧 `19cda477` exclusive 实际退出 1（WebKit 浅色 p95 **31ms**），捕获的首 rAF 滞后一格回放退出 1；后来未复现该竞态的 fresh tracer 退出 0 也保留。新代码 exclusive 实际退出 **0**，双内核浅深 4/4：Chromium p95 **0.6/0.6ms**、WebKit **15/13ms**，首 rAF 真实 computed CSS **40/40**，同事件真实 CSS 格位与 React 进度均验证；来源 hotpath tsc、ESLint、core/auth 均退出 **0**，没有降低 30ms 阈值、改 collector 或只写 fake marker。
 - 本次重跑测试为 **0**，未运行 FFmpeg／browser／tsc／main-path／build；冻结基线的只读属性、长度、修改时间及 SHA-256、冻结 collector 均未变。仅追加本 README 记录，保留源工作树，顶层与 07 保持 `ready-for-agent`；07 负责最终集成对象的 production build、冻结 0/200ms 全 200 样本及完整验收。证据与原始日志／exit 快照：[verification.json](I:/m7-studio/outputs/2026-12-04-phase3-execution/integration-scrub-lifecycle-fix/verification.json)。
+
+
+### 2026-12-04：thumbnail consumer 修复集成
+
+- 来源 `codex/phase3-thumbnail-consumer-fix`，固定实现提交 `a5094bdf11f592d08bfe3f07e5773f542af0e31e`；从 clean 的 `aa0d1d87` 以 `--no-ff --no-edit` 合入，merge `bb2683a83fb60673b4d39e23659e17d95790aa0b`。无冲突，整棵 merge tree 与 source 一致，10 文件逐项 blob 一致，diffcheck 退出 0；范围限媒体共享内核、shutdown、测试及参考，无 UI、collector 或正式导出改动。旧 video-frame 与 legacy materializeVideoFrame 的 30 秒信号缺口保留，history/visible/lifecycle 无关文件完整保留。
+- 逐项核对 source 21 项 final 的实际退出码均为 0、34 份原始日志与结果 SHA；其中 18 项运行源码与最终 blob 一致（区分 CRLF/LF），3 项较早快照的精确差异与证据限制另列，不能宣称 21 项均在最终整树运行。追加测试／registerHooks 类型 helper、视频读取后取消检查与旧 detached-Sharp 期望修正已分开记录；早期 red、regress、type 失败均保留且不计通过。父级真实 video A 取消连带 B 的 red 已 green，image 同类 red/green、真实 held write／SQLite 关闭顺序、排队、重入及 stop generation 均有来源覆盖。
+- 集成重跑测试 **0**，仅 Git/hash 校验，未运行 heavy tests、tsc、browser、main-path 或 build，保留性能独占。Windows asset-preparation 的 symlink 越界子例因权限跳过，不能算通过。source 树 clean 保留；冻结 collector `47d63f…`、只读基线 `a316fb…` 均未变。证据：[verification.json](I:/m7-studio/outputs/2026-12-04-phase3-execution/integration-thumbnail-consumer-fix/verification.json)。仅追加本 Comments，顶层与 07 仍为 `ready-for-agent`；returnfix 仍在独立树，最终 production 与全量验收归 07 v4。
+
+
+### 2026-12-04：两个 P2 reviewfix 集成
+
+- 来源 `codex/phase3-review-fixes`，固定 delivery `e5c2578fcacac1f1a6e7d40062c47323fc9a990f`（实现 `5bf4eb27` / `d067ea5b`，含测试 cast 与参考文档）。来源 clean 且包含当前 main `2806bea114f823d7635abdd7766b8006ef978592`，以 `--no-ff --no-edit` 合入，merge `73423aa252d120fe738cffae34f0f8d19734023e`，实际退出 0、无冲突；整棵 merge tree 与 source 一致，9 文件逐 blob 一致。完整批量 source 调用纳入 shutdown 取消、排空与 generation fence；修订不匹配当次隐藏旧 projection，保留未保存草稿。
+- 核对来源 18 项独立 command / actualExit 与日志 SHA，全部实际退出 0；恢复后 tsc、main-path、完整 browser、seek 与四模板 packaging 均有最终 exit 0。6 次早期失败原件保留、不计通过；runner 未记录逐次源码哈希，不能宣称所有回归均在最终整树执行。Windows WebKit 缺少 rVFC 的暂停像素 gap 保留。父级误穿 nested junction 的依赖事故及 offline exact 7 包 / 165 文件 parity、native 恢复证据均保留，本次未修复或清理。
+- 本次测试重跑 **0**，仅 Git/hash/小读取；main 仅追加此记录，运行时代码与 pinned source 一致。source 工作树保留供最终 review；冻结 collector `47d63f…`、只读 baseline `a316fb…` 均未变，未操作真实数据、storage、密钥或 3000。顶层与 07 仍为 `ready-for-agent`；Return 最终回归、最终不可变 tip review、新 production build 与冻结 0/200ms 全 200 样本等门槛仍待父级与 07 完成。证据：[verification.json](I:/m7-studio/outputs/2026-12-04-phase3-execution/integration-review-fixes/verification.json)。

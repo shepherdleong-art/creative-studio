@@ -174,6 +174,38 @@ export default function BatchTimelinePreview({
   const stageRef = useRef<HTMLDivElement>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement>(null);
   const lastGoodCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [previewPixels, setPreviewPixels] = useState<{ width: number; height: number }>({ width: size.width, height: size.height });
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    if (!active || !stage) return;
+    // The video canvas follows visible physical pixels. Output coordinates for
+    // SVG/cover overlays and the final renderer continue using the preset.
+    const unit = outputPreset === '3x4' ? [3, 4] : outputPreset === '9x16' ? [9, 16] : [16, 9];
+    const measure = () => {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const dpr = window.devicePixelRatio || 1;
+      const units = Math.max(1, Math.min(size.width / unit[0], Math.ceil(Math.max(rect.width * dpr / unit[0], rect.height * dpr / unit[1]))));
+      const width = units * unit[0], height = units * unit[1];
+      setPreviewPixels(current => current.width === width && current.height === height ? current : { width, height });
+    };
+    let densityQuery: MediaQueryList;
+    const densityChanged = () => {
+      densityQuery?.removeEventListener('change', densityChanged);
+      densityQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      densityQuery.addEventListener('change', densityChanged);
+      measure();
+    };
+    densityChanged();
+    const observer = new ResizeObserver(measure);
+    observer.observe(stage);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      densityQuery.removeEventListener('change', densityChanged);
+      window.removeEventListener('resize', measure);
+    };
+  }, [active, outputPreset, size.width, size.height]);
   const videoARef = useRef<HTMLVideoElement>(null);
   const videoBRef = useRef<HTMLVideoElement>(null);
   const narrationRef = useRef<HTMLAudioElement>(null);
@@ -511,7 +543,7 @@ export default function BatchTimelinePreview({
   // 且暂停态 seek 完成时也会触发,拖动进度条画面能持续跟随。回退到 rAF 循环 + seeked/loadeddata 补帧。
   // C3:每个 slot 的帧先过该 clip 素材 LUT(离屏 WebGL,复用 C1 渲染器)再进 2D 合成管线;
   // 无 LUT 的 slot 直通 video 源(不创建 GL,零成本);所有 clip 无 LUT 时整体零 GL。
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
     const canvas = frameCanvasRef.current;
     const context = canvas?.getContext('2d');
@@ -524,8 +556,8 @@ export default function BatchTimelinePreview({
     let lastPaintAt = 0;
     const restoreLastGoodFrame = () => {
       const lastGood = lastGoodCanvasRef.current;
-      if (lastGood && lastGood.width === canvas.width && lastGood.height === canvas.height) {
-        context.drawImage(lastGood, 0, 0);
+      if (lastGood && lastGood.width > 0 && lastGood.height > 0) {
+        context.drawImage(lastGood, 0, 0, canvas.width, canvas.height);
       }
     };
     const paint = () => {
@@ -598,7 +630,11 @@ export default function BatchTimelinePreview({
     scheduleVideoFrame();
     video?.addEventListener('loadeddata', onFrameReady);
     video?.addEventListener('seeked', onFrameReady);
-    if (playing) loop(); else onFrameReady();
+    // A decoder callback already supplies every presented video frame. Running
+    // a second display-rate loop duplicates full-canvas paint/snapshot work.
+    if (playing) {
+      if (videoFrameActive) paint(); else loop();
+    } else onFrameReady();
     return () => {
       cancelAnimationFrame(frame);
       if (videoFrameActive) video?.cancelVideoFrameCallback(videoFrameHandle);
@@ -606,7 +642,7 @@ export default function BatchTimelinePreview({
       video?.removeEventListener('loadeddata', onFrameReady);
       video?.removeEventListener('seeked', onFrameReady);
     };
-  }, [active, activeClip, activeSlot, bodyFrame, outputPreset, playing]);
+  }, [active, activeClip, activeSlot, outputPreset, playing, previewPixels.width, previewPixels.height]);
 
   // 播放时钟:performance.now() 推进播放头,同时驱动口播/BGM 音量包络。
   const audioLevels = useCallback((input: Parameters<typeof previewAudioLevelsAtTime>[0]) => {
@@ -1023,7 +1059,7 @@ export default function BatchTimelinePreview({
         >
           <video ref={videoARef} src={videoASrc} className="pointer-events-none absolute h-px w-px opacity-0" muted playsInline preload="auto" aria-hidden="true" />
           <video ref={videoBRef} src={videoBSrc} className="pointer-events-none absolute h-px w-px opacity-0" muted playsInline preload="auto" aria-hidden="true" />
-          <canvas ref={frameCanvasRef} width={size.width} height={size.height} className="absolute inset-0 h-full w-full" />
+          <canvas ref={frameCanvasRef} width={previewPixels.width} height={previewPixels.height} className="absolute inset-0 h-full w-full" />
           {showCover && (
             coverDraft?.asset
               ? <BatchCoverDraftPreview

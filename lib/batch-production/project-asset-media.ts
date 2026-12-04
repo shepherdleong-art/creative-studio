@@ -20,6 +20,7 @@ import { authorizeManagedFileRead, type ManagedFileGrant } from '../media-core/a
 import { fileIdentityMatches, readFileHandleWitness, verifyFileHandleFingerprint } from '../media-core/file-identity.ts';
 import { materializePreviewVideoFrame, materializeVideoScrubStrip, videoPreviewFrameBucket } from '../media-core/video-preview-cache.ts';
 import { materializeImageThumbnail } from '../media-core/image-thumbnail.ts';
+import { runPreviewSourceOperation } from '../media-core/shared-preview-job.ts';
 
 export interface VerifiedProjectAssetMedia {
   asset: BatchAssetRow;
@@ -262,6 +263,7 @@ export async function resolveVerifiedProjectAssetPreview(
   const cache = previewWitnesses(db);
   let changed = false;
   for (const source of listAssetSources(db, assetId)) {
+    checkPreviewAbort(signal);
     const key = JSON.stringify([source.id, asset.contentFingerprint, source.locationJson,
       process.env.CREATIVE_STUDIO_FFPROBE, process.env.CREATIVE_STUDIO_FFMPEG]);
     let filePath: string;
@@ -279,6 +281,7 @@ export async function resolveVerifiedProjectAssetPreview(
     if (!/^[a-f0-9]{64}$/i.test(fingerprint)) throw new BatchDomainError('conflict', '素材内容指纹无效');
     const handle = await open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)).catch(() => null);
     if (!handle) {
+      checkPreviewAbort(signal);
       cache.delete(key);
       markSourceHealth(db, source, 'offline');
       continue;
@@ -286,6 +289,7 @@ export async function resolveVerifiedProjectAssetPreview(
     let result: (VerifiedProjectAssetMedia & { grant?: ManagedFileGrant }) | undefined;
     try {
       const stat = await handle.stat();
+      checkPreviewAbort(signal);
       if (!stat.isFile()) throw new Error('素材不是普通文件');
       const previous = source.health === 'healthy' ? cache.get(key) : undefined;
       const verification = await verifyFileHandleFingerprint({ handle, stat,
@@ -298,7 +302,9 @@ export async function resolveVerifiedProjectAssetPreview(
       if (asset.mediaKind === 'video') assertVideoContainer(filePath, media);
       checkPreviewAbort(signal);
       const finalStat = await handle.stat();
+      checkPreviewAbort(signal);
       const witness = await readFileHandleWitness(handle, finalStat.size);
+      checkPreviewAbort(signal);
       if (!fileIdentityMatches(finalStat, witness, verification.identityJson)) throw new Error('素材在核验期间发生变化');
       assertProjectAssetFileIdentity(filePath, projectAssetFileIdentity(finalStat));
       cache.delete(key);
@@ -320,6 +326,7 @@ export async function resolveVerifiedProjectAssetPreview(
       await handle.close();
     }
     if (result) {
+      checkPreviewAbort(signal);
       // Access errors must stay outside the source-health catch, including revocation mid-I/O.
       if (getAsset(db, projectId, assetId)?.status !== 'online') {
         throw new BatchDomainError('conflict', '素材已离线或归档');
@@ -328,6 +335,7 @@ export async function resolveVerifiedProjectAssetPreview(
       return result;
     }
   }
+  checkPreviewAbort(signal);
   syncAssetStatusFromSources(db, assetId);
   throw new BatchDomainError('conflict', changed
     ? '素材内容已变化,请重新登记素材' : '素材来源离线或不可读,请重新定位原片');
@@ -340,39 +348,43 @@ export async function materializeProjectAssetThumbnail(
   assetId: string,
   signal?: AbortSignal,
 ): Promise<MaterializedAssetThumbnail> {
-  const source = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
-  const frame = source.asset.mediaKind === 'video'
-    ? await materializePreviewVideoFrame({ storageRoot: storageRoot(), sourcePath: source.filePath,
-        sourceFingerprint: source.fingerprint, frameBucket: videoPreviewFrameBucket(source.media.durationUs).bucket,
-        maxEdge: 480, signal })
-    : await materializeImageThumbnail({ storageRoot: storageRoot(), absolutePath: source.filePath,
-        fingerprint: source.fingerprint }, signal);
-  checkPreviewAbort(signal);
-  // Verify again after extraction/cache I/O; a stale image cannot escape during a source change.
-  const current = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
-  if (current.source.id !== source.source.id || current.filePath !== source.filePath || current.fingerprint !== source.fingerprint) {
-    throw new BatchDomainError('conflict', '素材来源在缩略图生成期间变化');
-  }
-  return { ...frame, fingerprint: source.fingerprint, mimeType: 'image/webp',
-    sourceAbsolutePath: source.filePath, grant: current.grant,
-    etagParts: ['batch-thumbnail', source.fingerprint, frame.relativePath] };
+  return runPreviewSourceOperation(async (signal) => {
+    const source = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
+    const frame = source.asset.mediaKind === 'video'
+      ? await materializePreviewVideoFrame({ storageRoot: storageRoot(), sourcePath: source.filePath,
+          sourceFingerprint: source.fingerprint, frameBucket: videoPreviewFrameBucket(source.media.durationUs).bucket,
+          maxEdge: 480, signal })
+      : await materializeImageThumbnail({ storageRoot: storageRoot(), absolutePath: source.filePath,
+          fingerprint: source.fingerprint }, signal);
+    checkPreviewAbort(signal);
+    // Verify again after extraction/cache I/O; a stale image cannot escape during a source change.
+    const current = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
+    if (current.source.id !== source.source.id || current.filePath !== source.filePath || current.fingerprint !== source.fingerprint) {
+      throw new BatchDomainError('conflict', '素材来源在缩略图生成期间变化');
+    }
+    return { ...frame, fingerprint: source.fingerprint, mimeType: 'image/webp',
+      sourceAbsolutePath: source.filePath, grant: current.grant,
+      etagParts: ['batch-thumbnail', source.fingerprint, frame.relativePath] };
+  }, signal);
 }
 
 /** The original source remains the authority even when the strip is already cached. */
 export async function materializeProjectAssetScrubStrip(
   db: Database.Database, projectId: string, assetId: string, signal?: AbortSignal,
 ): Promise<MaterializedAssetThumbnail> {
-  const asset = getAsset(db, projectId, assetId);
-  if (!asset || asset.mediaKind !== 'video') throw new BatchDomainError('not_found', '视频划屏预览不可用');
-  const source = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
-  const frame = await materializeVideoScrubStrip({ storageRoot: storageRoot(), sourcePath: source.filePath,
-    sourceFingerprint: source.fingerprint, durationUs: source.media.durationUs, signal });
-  const current = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
-  if (current.source.id !== source.source.id || current.filePath !== source.filePath || current.fingerprint !== source.fingerprint) {
-    throw new BatchDomainError('conflict', '素材来源在划屏预览生成期间变化');
-  }
-  return { ...frame, fingerprint: source.fingerprint, sourceAbsolutePath: source.filePath,
-    grant: current.grant, etagParts: ['batch-scrub-strip-v1', source.fingerprint, frame.relativePath] };
+  return runPreviewSourceOperation(async (signal) => {
+    const asset = getAsset(db, projectId, assetId);
+    if (!asset || asset.mediaKind !== 'video') throw new BatchDomainError('not_found', '视频划屏预览不可用');
+    const source = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
+    const frame = await materializeVideoScrubStrip({ storageRoot: storageRoot(), sourcePath: source.filePath,
+      sourceFingerprint: source.fingerprint, durationUs: source.media.durationUs, signal });
+    const current = await resolveVerifiedProjectAssetPreview(db, projectId, assetId, signal);
+    if (current.source.id !== source.source.id || current.filePath !== source.filePath || current.fingerprint !== source.fingerprint) {
+      throw new BatchDomainError('conflict', '素材来源在划屏预览生成期间变化');
+    }
+    return { ...frame, fingerprint: source.fingerprint, sourceAbsolutePath: source.filePath,
+      grant: current.grant, etagParts: ['batch-scrub-strip-v1', source.fingerprint, frame.relativePath] };
+  }, signal);
 }
 
 export function projectAssetMimeType(filePath: string): string {

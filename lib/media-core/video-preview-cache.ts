@@ -13,21 +13,19 @@ import {
   writePreviewThumbnailCache,
 } from './image-thumbnail.ts';
 import { FINAL_EDIT_FPS } from './render-contract.ts';
+import {
+  consumePreviewJob, createPreviewJobLifecycle, runPreviewOperation, stopPreviewJobs, stopPreviewSourceOperations,
+  waitForPreviewJob, type PreviewJobLifecycle, type SharedPreviewJob,
+} from './shared-preview-job.ts';
 
 // 单帧缩略图提取（-frames:v 1 + -threads 1）属于短耗时轻量操作，使用进程级共享的有界并发槽，
 // 既避免跨 Next.js 路由 chunk 失控拉起过多 ffmpeg 进程，也不被后台重型成片渲染（默认并发 1）阻塞。
 const MAX_CONCURRENT_FRAME_EXTRACTIONS = 3;
-interface SharedScrubStripJob {
-  controller: AbortController;
-  promise: Promise<void>;
-  consumers: number;
-}
 interface VideoFrameGlobalState {
   inFlightFrames: Map<string, Promise<void>>;
-  inFlightPreviewFrames?: Map<string, Promise<void>>;
-  inFlightScrubStrips?: Map<string, SharedScrubStripJob>;
-  scrubStripGeneration?: number;
-  drainingScrubStrips?: Promise<void>;
+  inFlightPreviewFrames?: Map<string, SharedPreviewJob<void>>;
+  inFlightScrubStrips?: Map<string, SharedPreviewJob<void>>;
+  previewLifecycle?: PreviewJobLifecycle;
   frameWaiters: Array<() => void>;
   activeFrameExtractions: number;
 }
@@ -44,21 +42,21 @@ function videoFrameState(): VideoFrameGlobalState {
   return globals[VIDEO_FRAME_STATE_KEY] as VideoFrameGlobalState;
 }
 const inFlightFrames = videoFrameState().inFlightFrames;
-const inFlightPreviewFrames = videoFrameState().inFlightPreviewFrames ??= new Map<string, Promise<void>>();
-const inFlightScrubStrips = videoFrameState().inFlightScrubStrips ??= new Map<string, SharedScrubStripJob>();
+const inFlightPreviewFrames = videoFrameState().inFlightPreviewFrames ??= new Map<string, SharedPreviewJob<void>>();
+const inFlightScrubStrips = videoFrameState().inFlightScrubStrips ??= new Map<string, SharedPreviewJob<void>>();
+const previewLifecycle = videoFrameState().previewLifecycle ??= createPreviewJobLifecycle();
 
 /** Process shutdown owns real jobs, even when their original warmup reader left. */
+export function stopVideoPreviewJobs(): Promise<void> {
+  return Promise.all([
+    stopPreviewSourceOperations(),
+    stopPreviewJobs(previewLifecycle, [...inFlightPreviewFrames.values(), ...inFlightScrubStrips.values()]),
+  ]).then(() => undefined);
+}
+
+/** Compatibility entry; shared frames and strips now drain together. */
 export function stopVideoScrubStripJobs(): Promise<void> {
-  const state = videoFrameState();
-  if (state.drainingScrubStrips) return state.drainingScrubStrips;
-  state.scrubStripGeneration = (state.scrubStripGeneration ?? 0) + 1;
-  const jobs = [...inFlightScrubStrips.values()];
-  for (const job of jobs) job.controller.abort();
-  const drain = Promise.allSettled(jobs.map(job => job.promise)).then(() => undefined).finally(() => {
-    if (state.drainingScrubStrips === drain) state.drainingScrubStrips = undefined;
-  });
-  state.drainingScrubStrips = drain;
-  return drain;
+  return stopVideoPreviewJobs();
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -291,99 +289,114 @@ export async function materializePreviewVideoFrame(input: {
   cacheTag?: string;
   signal?: AbortSignal;
 }): Promise<MaterializedPreviewVideoFrame> {
-  throwIfAborted(input.signal);
-  if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
-  if (!Number.isSafeInteger(input.frameBucket) || input.frameBucket < 0) throw new Error('视频帧编号无效');
-  const sourceAbsolutePath = path.isAbsolute(input.sourcePath)
-    ? path.resolve(input.sourcePath)
-    : resolveStoragePath(input.storageRoot, input.sourcePath);
-  const sourceGrant = authorizeManagedFileRead(sourceAbsolutePath);
-  const sourceStat = fs.lstatSync(sourceAbsolutePath);
-  if (!sourceStat.isFile()) throw new Error('视频素材不是普通文件');
-  const sourceIdentity = statIdentity(sourceStat);
-  const sourceScope = sourceGrant
-    ? crypto.createHash('sha256').update(sourceGrant.fileId).digest('hex').slice(0, 12)
-    : 'unmanaged';
-  const tag = input.cacheTag && /^[a-z0-9-]{1,64}$/i.test(input.cacheTag) ? `-${input.cacheTag}` : '';
-  const cacheFileName = `${input.sourceFingerprint.slice(0, 40)}-${sourceScope}-v2-${input.frameBucket}-${input.maxEdge}${tag}.webp`;
-  const relativePath = path.join('.preview-thumbnails', 'video-frames', cacheFileName);
-  const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-frames', cacheFileName));
-  const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
-  const cached = await readPreviewThumbnailCache(absolutePath, { preserveMtime: true });
-  if (cached) {
-    assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+  return runPreviewOperation(previewLifecycle, async (assertActive) => {
     throwIfAborted(input.signal);
-    return result;
-  }
+    if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
+    if (!Number.isSafeInteger(input.frameBucket) || input.frameBucket < 0) throw new Error('视频帧编号无效');
+    const sourceAbsolutePath = path.isAbsolute(input.sourcePath)
+      ? path.resolve(input.sourcePath)
+      : resolveStoragePath(input.storageRoot, input.sourcePath);
+    const sourceGrant = authorizeManagedFileRead(sourceAbsolutePath);
+    const sourceStat = fs.lstatSync(sourceAbsolutePath);
+    if (!sourceStat.isFile()) throw new Error('视频素材不是普通文件');
+    const sourceIdentity = statIdentity(sourceStat);
+    const sourceScope = sourceGrant
+      ? crypto.createHash('sha256').update(sourceGrant.fileId).digest('hex').slice(0, 12)
+      : 'unmanaged';
+    const tag = input.cacheTag && /^[a-z0-9-]{1,64}$/i.test(input.cacheTag) ? `-${input.cacheTag}` : '';
+    const cacheFileName = `${input.sourceFingerprint.slice(0, 40)}-${sourceScope}-v2-${input.frameBucket}-${input.maxEdge}${tag}.webp`;
+    const relativePath = path.join('.preview-thumbnails', 'video-frames', cacheFileName);
+    const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-frames', cacheFileName));
+    const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
+    const cached = await readPreviewThumbnailCache(absolutePath, { preserveMtime: true });
+    if (cached) {
+      assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+      throwIfAborted(input.signal);
+      return result;
+    }
 
-  let frameJob = inFlightPreviewFrames.get(absolutePath);
-  const createdJob = !frameJob;
-  if (!frameJob) {
-    frameJob = (async () => {
-      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-      fs.rmSync(absolutePath, { force: true });
-      fs.rmSync(absolutePath + '.sha256', { force: true });
-      const temporaryPath = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
-      const untrack = trackPreviewThumbnailStaging(temporaryPath);
-      try {
-        await withFrameExtractSlot(async () => {
-          if (fs.existsSync(absolutePath)) return;
-          await runFfmpeg([
-            '-ss', (frameBucketTimeUs(input.frameBucket) / 1_000_000).toFixed(6),
-            '-i', sourceAbsolutePath,
-            '-frames:v', '1',
-            '-q:v', '2',
-            '-threads', '1',
-            '-y', temporaryPath,
-          ], { timeoutMs: 30_000, signal: input.signal });
-        }, input.signal);
-        throwIfAborted(input.signal);
-        if (!fs.existsSync(absolutePath)) {
-          if (!fs.existsSync(temporaryPath)) throw new Error('无法生成视频缩略图');
-          const { default: sharp } = await import('sharp');
-          // Node can read long Windows paths that libvips cannot open by filename.
-          const bytes = await waitForSharedJob(sharp(await readFile(temporaryPath))
-            .rotate()
-            .resize(input.maxEdge, input.maxEdge, { fit: 'inside', withoutEnlargement: true })
-            .webp({ quality: 82 })
-            .toBuffer(), input.signal);
-          await writePreviewThumbnailCache({
-            file: absolutePath,
-            bytes,
-            storageRoot: input.storageRoot,
-            beforePublish: () => {
-              throwIfAborted(input.signal);
-              assertPreviewSource(sourceAbsolutePath, sourceIdentity);
-            },
-            afterPublish: () => {
-              try {
-                assertPreviewSource(sourceAbsolutePath, sourceIdentity);
-              } catch (error) {
-                fs.rmSync(absolutePath, { force: true });
-                fs.rmSync(absolutePath + '.sha256', { force: true });
-                fs.rmSync(absolutePath + '.access', { force: true });
-                throw error;
-              }
-            },
-          });
-        }
-      } finally {
+    let frameJob = inFlightPreviewFrames.get(absolutePath);
+    while (frameJob?.controller.signal.aborted) {
+      await waitForPreviewJob(frameJob.promise.catch(() => undefined), input.signal);
+      frameJob = inFlightPreviewFrames.get(absolutePath);
+    }
+    assertActive();
+    throwIfAborted(input.signal);
+    assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+    if (!frameJob) {
+      const controller = new AbortController();
+      const signal = controller.signal;
+      const promise = (async () => {
+        fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+        fs.rmSync(absolutePath, { force: true });
+        fs.rmSync(absolutePath + '.sha256', { force: true });
+        const temporaryPath = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
+        const untrack = trackPreviewThumbnailStaging(temporaryPath);
         try {
-          fs.rmSync(temporaryPath, { force: true });
+          await withFrameExtractSlot(async () => {
+            if (fs.existsSync(absolutePath)) return;
+            await runFfmpeg([
+              '-ss', (frameBucketTimeUs(input.frameBucket) / 1_000_000).toFixed(6),
+              '-i', sourceAbsolutePath,
+              '-frames:v', '1',
+              '-q:v', '2',
+              '-threads', '1',
+              '-y', temporaryPath,
+            ], { timeoutMs: 30_000, signal });
+          }, signal);
+          throwIfAborted(signal);
+          if (!fs.existsSync(absolutePath)) {
+            if (!fs.existsSync(temporaryPath)) throw new Error('无法生成视频缩略图');
+            const { default: sharp } = await import('sharp');
+            // Node can read long Windows paths that libvips cannot open by filename.
+            const sourceBytes = await readFile(temporaryPath);
+            throwIfAborted(signal);
+            const bytes = await sharp(sourceBytes)
+              .rotate()
+              .resize(input.maxEdge, input.maxEdge, { fit: 'inside', withoutEnlargement: true })
+              .webp({ quality: 82 })
+              .toBuffer();
+            throwIfAborted(signal);
+            await writePreviewThumbnailCache({
+              file: absolutePath,
+              bytes,
+              storageRoot: input.storageRoot,
+              beforePublish: () => {
+                throwIfAborted(signal);
+                assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+              },
+              afterPublish: () => {
+                try {
+                  assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+                } catch (error) {
+                  fs.rmSync(absolutePath, { force: true });
+                  fs.rmSync(absolutePath + '.sha256', { force: true });
+                  fs.rmSync(absolutePath + '.access', { force: true });
+                  throw error;
+                }
+              },
+            });
+          }
         } finally {
-          untrack();
+          try {
+            fs.rmSync(temporaryPath, { force: true });
+          } finally {
+            untrack();
+          }
         }
-      }
-    })();
-    inFlightPreviewFrames.set(absolutePath, frameJob);
-    void frameJob.finally(() => {
-      if (inFlightPreviewFrames.get(absolutePath) === frameJob) inFlightPreviewFrames.delete(absolutePath);
-    }).catch(() => undefined);
-  }
-  await (createdJob ? frameJob : waitForSharedJob(frameJob, input.signal));
-  throwIfAborted(input.signal);
-  assertPreviewSource(sourceAbsolutePath, sourceIdentity);
-  return result;
+      })();
+      frameJob = { controller, promise, consumers: 0 };
+      inFlightPreviewFrames.set(absolutePath, frameJob);
+      const currentJob = frameJob;
+      void promise.finally(() => {
+        if (inFlightPreviewFrames.get(absolutePath) === currentJob) inFlightPreviewFrames.delete(absolutePath);
+      }).catch(() => undefined);
+    }
+    await consumePreviewJob(frameJob, input.signal);
+    throwIfAborted(input.signal);
+    assertPreviewSource(sourceAbsolutePath, sourceIdentity);
+    return result;
+  });
 }
 
 /** Preview-only, fixed 4:3 cells. Callers verify the registered source fingerprint. */
@@ -394,106 +407,91 @@ export async function materializeVideoScrubStrip(input: {
   durationUs: number;
   signal?: AbortSignal;
 }): Promise<MaterializedPreviewVideoFrame> {
-  const state = videoFrameState(), generation = state.scrubStripGeneration ?? 0;
-  const assertActive = () => {
-    if (state.drainingScrubStrips || generation !== (state.scrubStripGeneration ?? 0)) {
-      throw new DOMException('划屏预览任务已停止', 'AbortError');
-    }
-  };
-  assertActive();
-  throwIfAborted(input.signal);
-  if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
-  if (!Number.isFinite(input.durationUs) || input.durationUs <= 0) throw new Error('视频时长无效');
-  const sourceAbsolutePath = path.isAbsolute(input.sourcePath)
-    ? path.resolve(input.sourcePath) : resolveStoragePath(input.storageRoot, input.sourcePath);
-  const grant = authorizeManagedFileRead(sourceAbsolutePath);
-  const stat = fs.lstatSync(sourceAbsolutePath);
-  if (!stat.isFile()) throw new Error('视频素材不是普通文件');
-  const identity = statIdentity(stat);
-  const scope = grant ? crypto.createHash('sha256').update(grant.fileId).digest('hex').slice(0, 12) : 'unmanaged';
-  const name = `${input.sourceFingerprint.slice(0, 40)}-${scope}-strip-v1-10-240x180.webp`;
-  const relativePath = path.join('.preview-thumbnails', 'video-strips', name);
-  const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-strips', name));
-  const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
-  if (await readPreviewThumbnailCache(absolutePath, { preserveMtime: true })) {
-    assertActive();
-    assertPreviewSource(sourceAbsolutePath, identity);
+  return runPreviewOperation(previewLifecycle, async (assertActive) => {
     throwIfAborted(input.signal);
-    return result;
-  }
-  let job = inFlightScrubStrips.get(absolutePath);
-  // A new hover may arrive while the last cancelled reader is draining FFmpeg.
-  // Wait for its cleanup, then start fresh instead of sharing its AbortError.
-  while (job?.controller.signal.aborted) {
-    await waitForSharedJob(job.promise.catch(() => undefined), input.signal);
-    job = inFlightScrubStrips.get(absolutePath);
-  }
-  assertActive();
-  throwIfAborted(input.signal);
-  assertPreviewSource(sourceAbsolutePath, identity);
-  if (!job) {
-    const controller = new AbortController();
-    const signal = controller.signal;
-    const promise = (async () => {
-      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-      const temporary = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
-      const untrack = trackPreviewThumbnailStaging(temporary);
-      try {
-        await withFrameExtractSlot(async () => {
-          // tpad before fps also covers a single decoded frame and sub-frame durations.
-          const duration = input.durationUs / 1_000_000;
-          await runFfmpeg(['-i', sourceAbsolutePath, '-an', '-vf',
-            `scale=240:180:force_original_aspect_ratio=increase,crop=240:180,setsar=1,tpad=stop_mode=clone:stop_duration=${duration},fps=${10 / duration}:start_time=0:round=up,trim=end_frame=10,tile=10x1`,
-            '-frames:v', '1', '-q:v', '2', '-threads', '1', '-y', temporary,
-          ], { timeoutMs: 30_000, signal });
-        }, signal);
-        throwIfAborted(signal);
-        const sourceBytes = await readFile(temporary);
-        throwIfAborted(signal);
-        const { default: sharp } = await import('sharp');
-        let bytes: Buffer = Buffer.alloc(0);
-        for (const quality of [72, 50, 30, 10, 1]) {
-          bytes = await sharp(sourceBytes).webp({ quality }).toBuffer();
-          throwIfAborted(signal);
-          if (bytes.length <= 100_000) break;
-        }
-        if (bytes.length > 100_000) throw new Error('划屏预览图超出大小限制');
-        await writePreviewThumbnailCache({ file: absolutePath, bytes, storageRoot: input.storageRoot,
-          beforePublish: () => {
-            throwIfAborted(signal);
-            assertPreviewSource(sourceAbsolutePath, identity);
-          },
-          afterPublish: () => {
-            try { assertPreviewSource(sourceAbsolutePath, identity); }
-            catch (error) {
-              for (const suffix of ['', '.sha256', '.access']) fs.rmSync(absolutePath + suffix, { force: true });
-              throw error;
-            }
-          },
-        });
-      } finally {
-        try { fs.rmSync(temporary, { force: true }); } finally { untrack(); }
-      }
-    })();
-    job = { controller, promise, consumers: 0 };
-    inFlightScrubStrips.set(absolutePath, job);
-    const currentJob = job;
-    void promise.finally(() => {
-      if (inFlightScrubStrips.get(absolutePath) === currentJob) inFlightScrubStrips.delete(absolutePath);
-    }).catch(() => undefined);
-  }
-  job.consumers += 1;
-  try {
-    await waitForSharedJob(job.promise, input.signal);
-  } finally {
-    job.consumers -= 1;
-    if (job.consumers === 0 && input.signal?.aborted) {
-      job.controller.abort();
-      // The last reader owns draining the real task and atomic staging cleanup.
-      await job.promise.catch(() => undefined);
+    if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
+    if (!Number.isFinite(input.durationUs) || input.durationUs <= 0) throw new Error('视频时长无效');
+    const sourceAbsolutePath = path.isAbsolute(input.sourcePath)
+      ? path.resolve(input.sourcePath) : resolveStoragePath(input.storageRoot, input.sourcePath);
+    const grant = authorizeManagedFileRead(sourceAbsolutePath);
+    const stat = fs.lstatSync(sourceAbsolutePath);
+    if (!stat.isFile()) throw new Error('视频素材不是普通文件');
+    const identity = statIdentity(stat);
+    const scope = grant ? crypto.createHash('sha256').update(grant.fileId).digest('hex').slice(0, 12) : 'unmanaged';
+    const name = `${input.sourceFingerprint.slice(0, 40)}-${scope}-strip-v1-10-240x180.webp`;
+    const relativePath = path.join('.preview-thumbnails', 'video-strips', name);
+    const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-strips', name));
+    const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
+    if (await readPreviewThumbnailCache(absolutePath, { preserveMtime: true })) {
+      assertActive();
+      assertPreviewSource(sourceAbsolutePath, identity);
+      throwIfAborted(input.signal);
+      return result;
     }
-  }
-  throwIfAborted(input.signal);
-  assertPreviewSource(sourceAbsolutePath, identity);
-  return result;
+    let job = inFlightScrubStrips.get(absolutePath);
+    // A new hover may arrive while the last cancelled reader is draining FFmpeg.
+    // Wait for its cleanup, then start fresh instead of sharing its AbortError.
+    while (job?.controller.signal.aborted) {
+      await waitForPreviewJob(job.promise.catch(() => undefined), input.signal);
+      job = inFlightScrubStrips.get(absolutePath);
+    }
+    assertActive();
+    throwIfAborted(input.signal);
+    assertPreviewSource(sourceAbsolutePath, identity);
+    if (!job) {
+      const controller = new AbortController();
+      const signal = controller.signal;
+      const promise = (async () => {
+        fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+        const temporary = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
+        const untrack = trackPreviewThumbnailStaging(temporary);
+        try {
+          await withFrameExtractSlot(async () => {
+            // tpad before fps also covers a single decoded frame and sub-frame durations.
+            const duration = input.durationUs / 1_000_000;
+            await runFfmpeg(['-i', sourceAbsolutePath, '-an', '-vf',
+              `scale=240:180:force_original_aspect_ratio=increase,crop=240:180,setsar=1,tpad=stop_mode=clone:stop_duration=${duration},fps=${10 / duration}:start_time=0:round=up,trim=end_frame=10,tile=10x1`,
+              '-frames:v', '1', '-q:v', '2', '-threads', '1', '-y', temporary,
+            ], { timeoutMs: 30_000, signal });
+          }, signal);
+          throwIfAborted(signal);
+          const sourceBytes = await readFile(temporary);
+          throwIfAborted(signal);
+          const { default: sharp } = await import('sharp');
+          let bytes: Buffer = Buffer.alloc(0);
+          for (const quality of [72, 50, 30, 10, 1]) {
+            bytes = await sharp(sourceBytes).webp({ quality }).toBuffer();
+            throwIfAborted(signal);
+            if (bytes.length <= 100_000) break;
+          }
+          if (bytes.length > 100_000) throw new Error('划屏预览图超出大小限制');
+          await writePreviewThumbnailCache({ file: absolutePath, bytes, storageRoot: input.storageRoot,
+            beforePublish: () => {
+              throwIfAborted(signal);
+              assertPreviewSource(sourceAbsolutePath, identity);
+            },
+            afterPublish: () => {
+              try { assertPreviewSource(sourceAbsolutePath, identity); }
+              catch (error) {
+                for (const suffix of ['', '.sha256', '.access']) fs.rmSync(absolutePath + suffix, { force: true });
+                throw error;
+              }
+            },
+          });
+        } finally {
+          try { fs.rmSync(temporary, { force: true }); } finally { untrack(); }
+        }
+      })();
+      job = { controller, promise, consumers: 0 };
+      inFlightScrubStrips.set(absolutePath, job);
+      const currentJob = job;
+      void promise.finally(() => {
+        if (inFlightScrubStrips.get(absolutePath) === currentJob) inFlightScrubStrips.delete(absolutePath);
+      }).catch(() => undefined);
+    }
+    await consumePreviewJob(job, input.signal);
+    throwIfAborted(input.signal);
+    assertPreviewSource(sourceAbsolutePath, identity);
+    return result;
+  });
 }

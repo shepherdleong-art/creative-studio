@@ -12,6 +12,15 @@ import { chromium } from 'playwright';
 import ffmpeg from 'ffmpeg-static';
 import postcss from 'postcss';
 import tailwind from '@tailwindcss/postcss';
+import { installBrowserProbe } from './team-batch-preview-speed-benchmark.mjs';
+
+const returnOnly = process.env.BATCH_REVIEW_RETURN_ONLY === '1';
+const delayMs = returnOnly ? Number(process.env.BATCH_REVIEW_RETURN_DELAY_MS ?? 0) : 200;
+// Optional larger public-return case; the frozen collector/fixtures stay read-only.
+const largeReturn = returnOnly && process.env.BATCH_REVIEW_RETURN_SCALE === 'large';
+const portraitReturn = largeReturn && process.env.BATCH_REVIEW_RETURN_PRESET === '9:16';
+const returnMedia = largeReturn ? process.env.BATCH_REVIEW_RETURN_MEDIA_DIR : null;
+if(largeReturn&&!returnMedia)throw Error('Large return requires the read-only fixture-media-v1 directory');
 
 const root = process.cwd(), temp = fs.mkdtempSync(path.join(os.tmpdir(), 'b06-'));
 const modules = new Map(), styles = [];
@@ -53,12 +62,18 @@ for(const {filename,raw,entry} of styles){
 }
 const cssInput=fs.readFileSync(path.join(root,'app/globals.css'),'utf8').replace('@import "tailwindcss";','@import "tailwindcss" source(none);')+'\n@source "../components/batch-production";\n@source "../components/mixcut";\n@source "../components/ui";\n@source "../components/timeline";\n@source "../components/audio";';
 const globalCss=(await postcss([tailwind()]).process(cssInput,{from:path.join(root,'app/globals.css')})).css;
-const clips = ['a', 'b', 'c'].map((assetId, i) => ({ clipId: assetId, assetId, sourceStartUs: 1000000, sourceEndUs: 3000000, timelineStartUs: i * 2000000, timelineEndUs: (i + 1) * 2000000, playbackRate: 1 }));
+const clips = (largeReturn?['a','b','c','d','e']:['a', 'b', 'c']).map((assetId, i) => ({ clipId: assetId, assetId, sourceStartUs: largeReturn?0:1000000, sourceEndUs: largeReturn?2000000:3000000, timelineStartUs: i * 2000000, timelineEndUs: (i + 1) * 2000000, playbackRate: 1 }));
 const view = { planId: 'one', outputVersionId: 'v1', editRevision: 0, editable: true, clips, preserveGaps: true, coverTimeUs: 0, subtitleCues: [], narration: { durationUs: 6000000, gainDb: 0, audioRelativePath: 'test.wav' }, music: { trackId: 'music', gainDb: -12, fadeInSec: 0, fadeOutSec: 0 }, musicLibrary: [{ id: 'music' }] };
-const assets = ['a', 'b', 'c', 'd', 'e'].map(assetId => ({ assetId, displayName: assetId, durationSec: 8, role:'body', useCountByPlanId:{},coverUsedByPlanIds:[], thumbnailUrl:'/thumb.svg', previewUrl: '/' + assetId + '.mp4' }));
+const assets = (largeReturn?'abcdefghijkl'.split(''):['a', 'b', 'c', 'd', 'e']).map((assetId,i) => ({ assetId, displayName: assetId, durationSec: largeReturn?6:8, role:returnOnly&&(!largeReturn||i<4)?'opening':'body', useCountByPlanId:{},coverUsedByPlanIds:[], thumbnailUrl:'/thumb.svg', previewUrl: '/' + assetId + '.mp4' }));
 const batch={id:'test',name:'06批次',status:'completed',controlState:'stopped',currentVersionId:'batch-v1'};
-const cards=['one','two'].map((planId,i)=>({planId,seq:i+1,versionId:'v1',arrangementRevision:'r1',scriptTitle:planId,status:'reviewable',reviewable:true,approvable:true,approved:false,coverStatus:'ready',warnings:[],blockers:[],sourceWarnings:[],sourceConflictAssetIds:[],sourceConflictGroups:[],narrationTask:null,coverTask:null,fullRenderTask:null}));
-const workspace={batch,cards,counts:{total:2,reviewable:2,approvable:2,approved:0,processing:0,needsAttention:0,failed:0},exclusions:[],allocationReport:null,phase:'review',exportDirName:''};
+const cards=(largeReturn?['one','two','three','four']:['one','two']).map((planId,i)=>({planId,seq:i+1,versionId:'v1',arrangementRevision:'r1',scriptTitle:planId,status:'reviewable',reviewable:true,approvable:true,approved:false,coverStatus:'ready',warnings:[],blockers:[],sourceWarnings:[],sourceConflictAssetIds:[],sourceConflictGroups:[],narrationTask:null,coverTask:null,fullRenderTask:null}));
+const workspace={batch,cards,counts:{total:cards.length,reviewable:cards.length,approvable:cards.length,approved:0,processing:0,needsAttention:0,failed:0},exclusions:[],allocationReport:null,phase:'review',exportDirName:''};
+if(largeReturn){
+  view.narration.durationUs=10000000;
+  view.music.trackId=null;
+  view.musicLibrary=[];
+  view.subtitleCues=clips.map((c,i)=>({id:'cue-'+i,startUs:c.timelineStartUs,endUs:c.timelineEndUs,text:'第'+(i+1)+'段产品展示'}));
+}
 const script = `
 const process={env:{NODE_ENV:'production'}};
 const modules={${[...modules.values()].map(m => `${m.id}:[function(require,module,exports){${m.source}\n},${JSON.stringify(m.deps)}]`).join(',')}};
@@ -75,6 +90,7 @@ function App(){
 const requests = [], errors = [];
 let browser, server;
 let workspaceStatus=200;
+let arrangementGate=Promise.resolve(), arrangementStatus=200;
 let materialMode=false, proxyReady=false;
 let thumbnailBodies=0;
 const snapshot = page => page.evaluate(() => ({ time: window.fixture.time, audio: [...document.querySelectorAll('audio')].map(a => ({ paused: a.paused, time: a.currentTime })), videos: [...document.querySelectorAll('[data-media-frame] > video')].map(v => ({ src: v.getAttribute('src'), time: v.currentTime, paused: v.paused, ready: v.readyState, seeking: v.seeking })), buffering: [...document.querySelectorAll('[role=status]')].some(e => e.textContent.includes('缓冲中')) }));
@@ -89,6 +105,92 @@ async function fault(page, kind = 'waiting') {
 }
 async function release(page) {
   await page.evaluate(() => { delete window.blocked.readyState; window.blocked.dispatchEvent(new Event('canplay')); });
+}
+// BATCH_REVISION_ONLY=1 runs only the real panel revision/draft cases.
+async function checkReviewRevisions() {
+    const panel = await browser.newPage({viewport:{width:1280,height:900}});
+    panel.on('pageerror',e=>{errors.push(e.message);console.error('panel pageerror:',e.message);});
+    await panel.goto(`http://127.0.0.1:${server.address().port}/?panel=1`);
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2,{},{timeout:5000}).catch(async e=>{console.error(await panel.locator('body').innerText());throw e;});
+    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
+    const musicPanel=panel.getByText('成片背景音乐',{exact:true}).locator('..').locator('..');
+    assert.equal(await musicPanel.locator('select').inputValue(),'music','cold asynchronous arrangement must populate the saved BGM selection');
+    assert.equal(await panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input').inputValue(),'-12','cold asynchronous arrangement must populate saved BGM gain');
+    const narrationDraft=panel.getByText('成片口播音量',{exact:true}).locator('..').locator('..').locator('input');
+    const musicDraft=panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input');
+    await narrationDraft.focus();await narrationDraft.press('ArrowLeft');
+    await musicDraft.focus();await musicDraft.press('ArrowLeft');
+    view.narration.gainDb=3;view.music.gainDb=-25;
+    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-external'}));
+    const heldDetails=Promise.withResolvers();arrangementGate=heldDetails.promise;
+    const received=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
+    void received.catch(()=>undefined); // An earlier assertion may close the browser before the held HTTP reply.
+    const revisedWorkspace=panel.waitForResponse(r=>r.url().includes('/workspace')&&r.ok());
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await revisedWorkspace;await panel.waitForTimeout(100);
+    try {
+      assert.equal(await panel.locator('[data-media-frame]').count(),0,'confirmed revision mismatch must immediately remove the old player before details arrive');
+      assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'old timeline clips must not survive the revision mismatch');
+      assert.equal(await panel.getByAltText('a',{exact:true}).count(),0,'old arrangement pool must not survive the revision mismatch');
+      assert.equal(await narrationDraft.count(),0,'Inspector must show its shell while the saved projection is invalid');
+      assert.equal(await musicDraft.count(),0,'Inspector must not expose old saved BGM through delayed details');
+    } finally { heldDetails.resolve();arrangementGate=Promise.resolve(); }
+    assert.equal((await (await received).json()).narration.gainDb,3);
+    await panel.waitForTimeout(100);
+    assert.equal(await narrationDraft.inputValue(),'-1','new saved narration must not overwrite an edited local draft');
+    assert.equal(await musicDraft.inputValue(),'-13','new saved BGM must not overwrite an edited local draft');
+    view.narration.gainDb=0;view.music.gainDb=-12;
+    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-reset'}));
+    const reset=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await reset;await panel.waitForTimeout(100);
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
+    assert.equal(await narrationDraft.inputValue(),'0','return initializes clean narration from saved projection');
+    assert.equal(await musicDraft.inputValue(),'-12','return initializes clean BGM from saved projection');
+    console.log('PASS inspector: asynchronous saved narration/BGM synchronize clean forms and preserve edited drafts');
+    const reads=requests.filter(r=>r.path.endsWith('/arrangement')).length;
+    const thumbnailBefore=thumbnailBodies;
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    assert.equal(await panel.locator('[data-media-frame] > video').count(),0,'hidden review must release media/DOM, retaining only light state');
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    assert.equal(await panel.locator('[data-media-frame]').count(),1,'cached review shell must render before the 200ms revision check completes');
+    await panel.waitForTimeout(650);
+    assert.equal(requests.filter(r=>r.path.endsWith('/arrangement')).length,reads,'same revision substep return must reuse loaded arrangements');
+    assert.equal(thumbnailBodies,thumbnailBefore,'return must reuse thumbnail bytes through real HTTP validation');
+    console.log('PASS substeps: same revision restores light projection without full arrangement reload');
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    await panel.setViewportSize({width:1024,height:720});
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.waitForFunction(()=>{
+      const stage=document.querySelector('[data-media-frame]'),r=stage?.getBoundingClientRect();
+      return r&&r.width>=100&&r.x>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1&&Math.abs(r.width/r.height-.75)<.015;
+    });
+    assert.equal(requests.filter(r=>r.path.endsWith('/arrangement')).length,reads,'viewport-only changes must retain the valid arrangement projection');
+    await panel.setViewportSize({width:1280,height:900});
+    console.log('PASS viewport: hidden resize rejects stale geometry and restores an in-bounds 3:4 preview');
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r2'}));
+    const failedDetails=Promise.withResolvers();arrangementGate=failedDetails.promise;arrangementStatus=500;
+    const failedResponse=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.status()===500);
+    void failedResponse.catch(()=>undefined);
+    const changedWorkspace=panel.waitForResponse(r=>r.url().includes('/workspace')&&r.ok());
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await changedWorkspace;await panel.waitForTimeout(100);
+    try {
+      assert.equal(await panel.locator('[data-media-frame]').count(),0,'substep return must remove a stale restored player as soon as workspace confirms a revision change');
+      assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'no old timeline while refreshed details are delayed');
+    } finally { failedDetails.resolve();arrangementGate=Promise.resolve(); }
+    await failedResponse;await panel.waitForTimeout(100);
+    assert.equal(await panel.locator('[data-media-frame]').count(),0,'failed details must never resurrect the stale projection');
+    assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'failed details retain only the lightweight shell');
+    assert.ok(requests.filter(r=>r.path.endsWith('/arrangement')).length>reads,'return must silently revalidate and discard stale arrangement revision');
+    arrangementStatus=200;workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r3'}));
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2);
+    console.log('PASS revisions: active and restored stale projections disappear during delayed/failed details; matching details recover');
+    return panel;
 }
 try {
   const file = path.join(temp, 'source.mp4'), wav = path.join(temp, 'audio.wav');
@@ -106,8 +208,12 @@ try {
     const previewMedia=url.pathname==='/api/batch-production/preview/a'&&!url.searchParams.has('previewInfo');
     if (url.pathname.startsWith('/api/')&&!url.pathname.endsWith('/file')&&!url.pathname.endsWith('/media')&&!previewMedia) {
       requests.push({path:url.pathname,at:Date.now()});
-      await new Promise(resolve=>setTimeout(resolve,200));
+      await new Promise(resolve=>setTimeout(resolve,delayMs));
       if(url.pathname.endsWith('/workspace')&&workspaceStatus!==200){res.writeHead(workspaceStatus,{'Content-Type':'application/json'}).end(JSON.stringify({message:'Access revoked'}));return;}
+      if(url.pathname.endsWith('/arrangement')){
+        await arrangementGate;
+        if(arrangementStatus!==200){res.writeHead(arrangementStatus,{'Content-Type':'application/json'}).end(JSON.stringify({message:'Detail temporarily unavailable'}));return;}
+      }
       let data=[];
       if(url.pathname.endsWith('/clips')&&req.method==='POST'){
         let body='';for await(const chunk of req)body+=chunk;const edit=JSON.parse(body);
@@ -119,7 +225,10 @@ try {
       if(url.pathname.endsWith('/readiness'))data={available:true};
       else if(url.pathname.endsWith('/prepare'))data={project:{id:'test',name:'06项目',productCode:'06'},assets:materialMode?[{id:'a',status:'online',mediaKind:'video',currentAnalysisId:null,analysisLevel:'none',previewUrl:'/a.mp4',thumbnailUrl:'',media:{displayName:'素材A',durationSec:8,width:96,height:128},sources:[]}]:[],scripts:[],warnings:[]};
       else if(url.pathname.endsWith('/workspace'))data={...workspace,batch:{...workspace.batch,id:url.pathname.split('/')[4]}};
-      else if(url.pathname.endsWith('/arrangement'))data={...view,planId:url.pathname.split('/').at(-2),poolAssets:assets,coverTitle:null,musicLibrary:[{id:'music',filename:'测试配乐.wav',durationUs:8000000}],warnings:[],blockers:[]};
+      else if(url.pathname.endsWith('/arrangement')){
+        const planId=url.pathname.split('/').at(-2),planIndex=cards.findIndex(c=>c.planId===planId);
+        data={...view,planId,clips:largeReturn?clips.map((c,i)=>({...c,clipId:planId+'-'+i,assetId:assets[(Math.max(0,planIndex)+i)%10].assetId})):clips,poolAssets:assets,coverTitle:null,musicLibrary:largeReturn?[]:[{id:'music',filename:'测试配乐.wav',durationUs:8000000}],warnings:[],blockers:[]};
+      }
       else if(url.pathname==='/api/batch-production/batches')data={projectId:'test',batches:[batch,{...batch,id:'other',name:'06另一批'}]};
       else if(/^\/api\/batch-production\/batches\/(test|other)$/.test(url.pathname))data={batch:{...batch,id:url.pathname.split('/')[4]},version:{id:batch.currentVersionId,inputState:materialMode?'draft':'frozen',defaultsJson:{}},outputPlans:cards.map(c=>({id:c.planId,seq:c.seq})),scriptSnapshots:[],assetPool:[]};
       else if(url.pathname.endsWith('/tasks'))data={tasks:[]};
@@ -134,9 +243,13 @@ try {
     }
     if (url.pathname.endsWith('.mp4') || url.pathname.endsWith('/media') || url.pathname.endsWith('/file')||previewMedia) {
       requests.push({ path: url.pathname, range: req.headers.range, at: Date.now() });
-      await new Promise(resolve => setTimeout(resolve, url.pathname==='/e.mp4'?800:200));
+      await new Promise(resolve => setTimeout(resolve, url.pathname==='/e.mp4'?800:delayMs));
       if (res.destroyed) return;
-      const isAudio = !previewMedia&&url.pathname.startsWith('/api/'), bytes = fs.readFileSync(isAudio ? wav : file);
+      const isAudio = !previewMedia&&url.pathname.startsWith('/api/');
+      const assetIndex=Math.max(0,assets.findIndex(a=>url.pathname===`/${a.assetId}.mp4`));
+      const bytes = fs.readFileSync(returnMedia
+        ?path.join(returnMedia,isAudio?'benchmark-narration.wav':`source-videos/seed-20261203-${assetIndex}.mp4`)
+        :isAudio ? wav : file);
       const match = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? ''), start = match ? Number(match[1]) : 0, end = match?.[2] ? Math.min(Number(match[2]), bytes.length-1) : bytes.length-1;
       res.writeHead(match ? 206 : 200, {'Content-Type':isAudio?'audio/wav':'video/mp4','Cache-Control':'private,max-age=3600','ETag':'"fixture-v1"','Accept-Ranges':'bytes','Content-Length':end-start+1,...(match?{'Content-Range':`bytes ${start}-${end}/${bytes.length}`}:{})});
       res.end(bytes.subarray(start,end+1));return;
@@ -145,6 +258,112 @@ try {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   browser = await chromium.launch({headless:true});
+  if (returnOnly) {
+    const rows=[];
+    for (let sampleIndex=0;sampleIndex<5;sampleIndex++) {
+      const context=await browser.newContext({viewport:{width:1536,height:864},locale:'zh-CN',serviceWorkers:'block'});
+      await installBrowserProbe(context);
+      if(process.env.BATCH_REVIEW_RETURN_PROFILE)await context.addInitScript(()=>{
+        window.returnProfile={draws:[],clicks:[],positions:[],playheadCommits:[],longTasks:[]};
+        new MutationObserver(records=>{
+          for(const {target}of records)if(target.matches?.('input[aria-label="播放位置"]'))window.returnProfile.playheadCommits.push({at:performance.now(),value:Number(target.value)});
+        }).observe(document,{subtree:true,attributes:true,attributeFilter:['value']});
+        new PerformanceObserver(list=>{for(const e of list.getEntries())window.returnProfile.longTasks.push({at:e.startTime,ms:e.duration});}).observe({type:'longtask',buffered:true});
+        const draw=CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage=function(...args){
+          const at=performance.now();try{return draw.apply(this,args);}finally{
+            window.returnProfile.draws.push({at,ms:performance.now()-at,visible:!!this.canvas.closest('[aria-label="成片实时预览"]'),w:this.canvas.width,h:this.canvas.height,video:args[0] instanceof HTMLVideoElement,time:args[0] instanceof HTMLVideoElement?args[0].currentTime:null});
+          }
+        };
+        document.addEventListener('click',event=>{const b=event.target.closest?.('button');if(b)window.returnProfile.clicks.push({at:performance.now(),name:b.getAttribute('aria-label')||b.textContent.trim()});},true);
+        const sample=()=>{
+          const buttons=[...document.querySelectorAll('button')].filter(b=>/^(播放|暂停|检查成片)$/.test(b.getAttribute('aria-label')||b.textContent.trim()));
+          window.returnProfile.positions.push({at:performance.now(),rects:buttons.map(b=>{const r=b.getBoundingClientRect();return {name:b.getAttribute('aria-label')||b.textContent.trim(),x:r.x,y:r.y,w:r.width,h:r.height};})});
+          requestAnimationFrame(sample);
+        };requestAnimationFrame(sample);
+      });
+      const page=await context.newPage();
+      const profiler=process.env.BATCH_REVIEW_RETURN_PROFILE?await context.newCDPSession(page):null;
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.goto(`http://127.0.0.1:${server.address().port}/?panel=1`);
+      if(portraitReturn)await page.getByRole('button',{name:'9:16',exact:true}).click();
+      await page.getByRole('button',{name:'检查成片',exact:true}).click();
+      await page.waitForFunction(()=>{
+        const imgs=[...document.querySelectorAll('section[aria-label="素材池"] article img')].filter(img=>{
+          const r=img.getBoundingClientRect();return r.width>0&&r.bottom>0&&r.top<innerHeight&&r.right>0&&r.left<innerWidth;
+        });
+        return imgs.length>=3&&imgs.every(i=>i.complete&&i.naturalWidth>0);
+      },null,{timeout:5000}).catch(async error=>{console.log(await page.locator('body').innerText());throw error;});
+      await page.waitForTimeout(500);
+      const preview=page.locator('div[aria-label="成片实时预览"]');
+      const spans=[];
+      const timed=async(name,fn)=>{const at=performance.now();try{return await fn();}finally{spans.push({name,ms:performance.now()-at});}};
+      const playFrame=async()=>{
+        const since=await timed('since',()=>page.evaluate(()=>performance.now()));
+        await timed('slider',()=>preview.getByRole('slider',{name:'播放位置'}).evaluate(element=>{
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(element,'3.4');
+          element.dispatchEvent(new Event('input',{bubbles:true}));
+          element.dispatchEvent(new Event('change',{bubbles:true}));
+        }));
+        const play=preview.getByRole('button',{name:'播放',exact:true});
+        if(await play.count())await timed('play',()=>play.click());
+        const handle=await timed('draw',()=>page.waitForFunction(since=>{
+          const draw=window.__batchDraws?.find(d=>d.at>=since&&new URL(d.src).pathname==='/b.mp4');
+          const canvas=document.querySelector('[aria-label="成片实时预览"] canvas');
+          if(!draw||!canvas)return false;
+          const pixels=canvas.getContext('2d').getImageData(Math.floor(canvas.width/4),Math.floor(canvas.height/4),8,8).data;
+          return pixels.some((v,i)=>i%4!==3&&v>20)?draw:false;
+        },since));
+        const draw=await handle.jsonValue();
+        const pause=preview.getByRole('button',{name:'暂停',exact:true});
+        if(await pause.count())await timed('pause',()=>pause.click());
+        return draw.at-since;
+      };
+      await playFrame();
+      await page.getByRole('button',{name:/导出成片/}).first().click();
+      let metricsBefore;
+      if(profiler){
+        await profiler.send('Profiler.enable');await profiler.send('Profiler.start');
+        await profiler.send('Performance.enable');metricsBefore=await profiler.send('Performance.getMetrics');
+        if(sampleIndex===0)await profiler.send('Tracing.start',{categories:'devtools.timeline,blink.user_timing,disabled-by-default-devtools.timeline',transferMode:'ReturnAsStream'});
+      }
+      const started=performance.now(),before=requests.length;
+      spans.length=0;
+      await timed('review',()=>page.getByRole('button',{name:'检查成片',exact:true}).click());
+      await timed('visible',()=>preview.waitFor({state:'visible'}));
+      const visibleMs=performance.now()-started;
+      const frameMs=await playFrame();
+      const durationMs=performance.now()-started;
+      const scale=await page.evaluate(()=>{
+        const c=document.querySelector('[aria-label="成片实时预览"] canvas'),r=c.getBoundingClientRect();
+        return {renderedFilmRows:document.querySelectorAll('[aria-label="统一时间轴"] [class*="_filmRow"]').length,canvas:[c.width,c.height],css:[r.width,r.height],dpr:devicePixelRatio,preset:c.parentElement.dataset.outputPreset};
+      });
+      const output=portraitReturn?[1080,1920]:[1080,1440];
+      assert.equal(scale.preset,portraitReturn?'9x16':'3x4');
+      assert.ok(scale.canvas[0]>=Math.min(output[0],Math.ceil(scale.css[0]*scale.dpr))&&scale.canvas[0]<=Math.min(output[0],Math.ceil(scale.css[0]*scale.dpr)+(portraitReturn?9:3)),'preview must render all visible physical pixels, capped at output preset');
+      assert.ok(scale.canvas[1]>=Math.min(output[1],Math.ceil(scale.css[1]*scale.dpr))&&scale.canvas[1]<=Math.min(output[1],Math.ceil(scale.css[1]*scale.dpr)+(portraitReturn?16:4)));
+      const row={sampleIndex,delayMs,durationMs,visibleMs,frameMs,spans,scale:{plans:cards.length,clipsPerPlan:clips.length,pool:assets.length,...scale},requests:requests.slice(before)};
+      rows.push(row);console.log('RETURN',JSON.stringify(row));
+      if(profiler){
+        const evidence=process.env.BATCH_REVIEW_RETURN_PROFILE;
+        fs.writeFileSync(path.join(evidence,`return-${sampleIndex}.cpuprofile`),JSON.stringify((await profiler.send('Profiler.stop')).profile));
+        fs.writeFileSync(path.join(evidence,`return-${sampleIndex}-metrics.json`),JSON.stringify({before:metricsBefore,after:await profiler.send('Performance.getMetrics')}));
+        if(sampleIndex===0){
+          const completed=new Promise(resolve=>profiler.once('Tracing.tracingComplete',resolve));await profiler.send('Tracing.end');
+          const {stream}=await completed;let trace='';for(;;){const chunk=await profiler.send('IO.read',{handle:stream});trace+=chunk.data;if(chunk.eof)break;}
+          await profiler.send('IO.close',{handle:stream});fs.writeFileSync(path.join(evidence,'return-0.trace.json'),trace);
+        }
+        fs.writeFileSync(path.join(evidence,`return-${sampleIndex}-browser.json`),JSON.stringify(await page.evaluate(()=>({...window.returnProfile,decoded:[...document.querySelectorAll('video')].map(v=>v.getVideoPlaybackQuality().totalVideoFrames)}))));
+      }
+      await context.close();
+    }
+    const p50=rows.map(r=>r.durationMs).sort((a,b)=>a-b)[2];
+    const target=delayMs===0?269.343:377.420;
+    console.log('RETURN_GATE',JSON.stringify({delayMs,p50,target,passed:p50<=target}));
+    assert.ok(p50<=target,`public return through click/visible/seek 3.4/play/decoded pixels/pause p50 ${p50.toFixed(3)}ms must be <=${target}ms`);
+  } else if (process.env.BATCH_REVISION_ONLY) {
+    await (await checkReviewRevisions()).close();
+  } else {
   // Use the same public path as opening an already auto-selected running batch.
   // Observe recovery before asserting so a red run records the polling delay.
   for (const status of ['running','completed']) {
@@ -288,53 +507,7 @@ try {
     await page.waitForFunction(()=>document.querySelector('audio')?.paused===false&&![...document.querySelectorAll('[role=status]')].some(e=>e.textContent.includes('缓冲中')));
     await page.getByRole('button',{name:'暂停',exact:true}).click();
     console.log('PASS delayed new source: readyState<2 retains the canvas with only a corner hint');
-    const panel = await browser.newPage({viewport:{width:1280,height:900}});
-    panel.on('pageerror',e=>{errors.push(e.message);console.error('panel pageerror:',e.message);});
-    await panel.goto(`http://127.0.0.1:${server.address().port}/?panel=1`);
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2,{},{timeout:5000}).catch(async e=>{console.error(await panel.locator('body').innerText());throw e;});
-    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
-    const musicPanel=panel.getByText('成片背景音乐',{exact:true}).locator('..').locator('..');
-    assert.equal(await musicPanel.locator('select').inputValue(),'music','cold asynchronous arrangement must populate the saved BGM selection');
-    assert.equal(await panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input').inputValue(),'-12','cold asynchronous arrangement must populate saved BGM gain');
-    const narrationDraft=panel.getByText('成片口播音量',{exact:true}).locator('..').locator('..').locator('input');
-    const musicDraft=panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input');
-    await narrationDraft.focus();await narrationDraft.press('ArrowLeft');
-    await musicDraft.focus();await musicDraft.press('ArrowLeft');
-    view.narration.gainDb=3;view.music.gainDb=-25;
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-external'}));
-    const received=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
-    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
-    assert.equal((await (await received).json()).narration.gainDb,3);
-    await panel.waitForTimeout(100);
-    assert.equal(await narrationDraft.inputValue(),'-1','new saved narration must not overwrite an edited local draft');
-    assert.equal(await musicDraft.inputValue(),'-13','new saved BGM must not overwrite an edited local draft');
-    view.narration.gainDb=0;view.music.gainDb=-12;
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-reset'}));
-    const reset=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
-    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await reset;await panel.waitForTimeout(100);
-    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
-    assert.equal(await narrationDraft.inputValue(),'0','return initializes clean narration from saved projection');
-    assert.equal(await musicDraft.inputValue(),'-12','return initializes clean BGM from saved projection');
-    console.log('PASS inspector: asynchronous saved narration/BGM synchronize clean forms and preserve edited drafts');
-    const reads=requests.filter(r=>r.path.endsWith('/arrangement')).length;
-    const thumbnailBefore=thumbnailBodies;
-    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    assert.equal(await panel.locator('[data-media-frame] > video').count(),0,'hidden review must release media/DOM, retaining only light state');
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    assert.equal(await panel.locator('[data-media-frame]').count(),1,'cached review shell must render before the 200ms revision check completes');
-    await panel.waitForTimeout(650);
-    assert.equal(requests.filter(r=>r.path.endsWith('/arrangement')).length,reads,'same revision substep return must reuse loaded arrangements');
-    assert.equal(thumbnailBodies,thumbnailBefore,'return must reuse thumbnail bytes through real HTTP validation');
-    console.log('PASS substeps: same revision restores light projection without full arrangement reload');
-    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r2'}));
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    await panel.waitForTimeout(850);
-    assert.ok(requests.filter(r=>r.path.endsWith('/arrangement')).length>reads,'return must silently revalidate and discard stale arrangement revision');
-    console.log('PASS revisions: hidden revision change invalidates cached arrangements');
+    const panel = await checkReviewRevisions();
     await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
     const beforeAccount=requests.filter(r=>r.path.endsWith('/arrangement')).length;
     await panel.evaluate(()=>window.teamCache.bind('B'));
@@ -466,6 +639,7 @@ try {
     assert.ok(await material.evaluate(()=>window.materialVideo===document.querySelector('[role=dialog] video')),'background proxy completion must preserve the active video instance');
     assert.ok(await material.evaluate(()=>!window.materialVideo.paused&&window.materialVideo.currentTime>.3),'proxy-ready must not interrupt or reset playback');
     console.log('PASS proxy: real preparation task completion updates status without busting the playing source');
+  }
   }
   }
   assert.deepEqual(errors, []);

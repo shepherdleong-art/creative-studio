@@ -117,13 +117,16 @@ export default function BatchUnifiedReviewWorkspace({
   const [resizing, setResizing] = useState<'left' | 'right' | 'top' | null>(null);
 
   const workbenchRef = useRef<HTMLDivElement>(null);
-  const [workbenchSize, setWorkbenchSize] = useState({ width: 1000, height: 694 });
-  const [minimumTimelineHeight, setMinimumTimelineHeight] = useState(320);
+  const restoredGeometry = typeof window !== 'undefined' && restored?.geometry.viewportWidth === window.innerWidth
+    && restored.geometry.viewportHeight === window.innerHeight ? restored.geometry : null;
+  const [workbenchSize, setWorkbenchSize] = useState(restoredGeometry?.workbenchSize ?? { width: 1000, height: 694 });
+  const [minimumTimelineHeight, setMinimumTimelineHeight] = useState(restoredGeometry?.minimumTimelineHeight ?? 320);
   useEffect(() => {
     const element = workbenchRef.current;
     if (!element) return;
     const observer = new ResizeObserver(([entry]) => {
-      setWorkbenchSize({ width: entry.borderBoxSize[0].inlineSize, height: entry.borderBoxSize[0].blockSize });
+      const width = entry.borderBoxSize[0].inlineSize, height = entry.borderBoxSize[0].blockSize;
+      setWorkbenchSize(current => current.width === width && current.height === height ? current : { width, height });
     });
     observer.observe(element);
     // 下限包含真实工具栏、标尺和一条完整成片行；窄窗口换行也计入，不能只留 240px。
@@ -179,7 +182,11 @@ export default function BatchUnifiedReviewWorkspace({
   const [arrangementState, setArrangementState] = useState<{ revision: string; values: Record<string, BatchOutputClipEditView> }>({
     revision: restored ? arrangementRevision : '', values: restored?.arrangements ?? {},
   });
-  const arrangements = arrangementState.values;
+  // An authoritative workspace revision invalidates the active projection in
+  // this render, even if new details are delayed or fail. Inspector keeps its
+  // local unsaved drafts while the matching plan shell remains mounted.
+  const arrangements = useMemo<Record<string, BatchOutputClipEditView>>(() => arrangementState.revision === arrangementRevision
+    ? arrangementState.values : {}, [arrangementState, arrangementRevision]);
   // Eye visibility map: planId -> boolean (default true)
   const [eyeMap, setEyeMap] = useState<Record<string, boolean>>(restored?.eyeMap ?? {});
   const reviewPendingRef = useRef(false);
@@ -216,9 +223,10 @@ export default function BatchUnifiedReviewWorkspace({
   useLayoutEffect(() => {
     memory?.write(!historyPending && arrangementState.revision === arrangementRevision
       ? { key: memoryKey, arrangements, playheadSec, selectedPlanId, selection,
-          eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct }
+          eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct,
+          geometry: { viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, workbenchSize, minimumTimelineHeight } }
       : null);
-  }, [memory, memoryKey, historyPending, arrangementState.revision, arrangementRevision, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct]);
+  }, [memory, memoryKey, historyPending, arrangementState.revision, arrangementRevision, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct, workbenchSize, minimumTimelineHeight]);
   const arrangementTargetsRef = useRef({ revision: '', plans: [] as string[], priority: [] as string[] });
   useEffect(() => {
     const loader = createArrangementLoader<BatchOutputClipEditView>({
