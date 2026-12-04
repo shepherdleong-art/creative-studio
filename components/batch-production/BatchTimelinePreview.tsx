@@ -173,7 +173,7 @@ export default function BatchTimelinePreview({
   const fullscreenRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement>(null);
-  const decodedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastGoodCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoARef = useRef<HTMLVideoElement>(null);
   const videoBRef = useRef<HTMLVideoElement>(null);
   const narrationRef = useRef<HTMLAudioElement>(null);
@@ -522,6 +522,12 @@ export default function BatchTimelinePreview({
     let readyFrame = 0;
     let slowFrames = 0;
     let lastPaintAt = 0;
+    const restoreLastGoodFrame = () => {
+      const lastGood = lastGoodCanvasRef.current;
+      if (lastGood && lastGood.width === canvas.width && lastGood.height === canvas.height) {
+        context.drawImage(lastGood, 0, 0);
+      }
+    };
     const paint = () => {
       // 掉帧度量:持续 >48ms/帧 达 30 帧时提示一次(检测做简单的,不调参与自适应)
       const now = performance.now();
@@ -535,6 +541,7 @@ export default function BatchTimelinePreview({
       const slotRenderer = activeSlot === 0 ? slotRendererARef.current : activeSlot === 1 ? slotRendererBRef.current : null;
       const slotGlCanvas = activeSlot === 0 ? slotGlCanvasARef.current : activeSlot === 1 ? slotGlCanvasBRef.current : null;
       let source = slotVideo;
+      let drawingFrame = false;
       try {
       if (slotVideo && slotRenderer && slotGlCanvas) {
         if (slotVideo.readyState < 2 || slotVideo.seeking) return;
@@ -543,23 +550,30 @@ export default function BatchTimelinePreview({
         source = toPaintableSource(slotGlCanvas);
       }
       if (activeClip && source) {
-        // Commit only a successfully composed frame. The decoder can become
-        // unavailable between readyState and drawImage; never clear the visible
-        // canvas before that operation succeeds.
-        const decoded = decodedCanvasRef.current ??= document.createElement('canvas');
-        if (decoded.width !== canvas.width) decoded.width = canvas.width;
-        if (decoded.height !== canvas.height) decoded.height = canvas.height;
-        const decodedContext = decoded.getContext('2d');
-        if (decodedContext && paintDecodedVideoFrame(decodedContext, decoded, source, outputPreset, activeClip.framing ?? { scale: 1, offsetX: 0, offsetY: 0 }, 'cover')) {
-          context.drawImage(decoded, 0, 0);
+        // Paint the complete video frame on the visible canvas, then retain a
+        // full last-good snapshot. Decoder races must restore it synchronously,
+        // before the browser can present the partially cleared/painted canvas.
+        drawingFrame = true;
+        const painted = paintDecodedVideoFrame(context, canvas, source, outputPreset, activeClip.framing ?? { scale: 1, offsetX: 0, offsetY: 0 }, 'cover');
+        drawingFrame = false;
+        if (painted) {
+          const lastGood = lastGoodCanvasRef.current ??= document.createElement('canvas');
+          if (lastGood.width !== canvas.width) lastGood.width = canvas.width;
+          if (lastGood.height !== canvas.height) lastGood.height = canvas.height;
+          lastGood.getContext('2d')?.drawImage(canvas, 0, 0);
+        } else {
+          restoreLastGoodFrame();
         }
       } else {
         context.fillStyle = 'black';
         context.fillRect(0, 0, canvas.width, canvas.height);
+        lastGoodCanvasRef.current = null;
       }
       } catch {
-        // Reset the staging context as a failed draw may leave save() unmatched.
-        decodedCanvasRef.current = null;
+        // paintDecodedVideoFrame saves before clearing/drawing; a native draw
+        // failure skips its restore. Unwind it before restoring the full frame.
+        if (drawingFrame) context.restore();
+        restoreLastGoodFrame();
       }
     };
     const loop = () => { paint(); frame = requestAnimationFrame(loop); };
