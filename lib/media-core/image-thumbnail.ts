@@ -7,7 +7,7 @@ import { authorizeManagedFileRead, requireAccessContext } from './access-context
 import { assertNoStorageSymlink } from './storage-path.ts';
 import { fileContentWitness, fileIdentityJson, fileIdentityMatches, readFileHandleWitness } from './file-identity.ts';
 import {
-  consumePreviewJob, createPreviewJobLifecycle, runPreviewOperation, stopPreviewJobs,
+  consumePreviewJob, createPreviewJobLifecycle, runPreviewOperation, stopPreviewJobs, stopPreviewSourceOperations,
   waitForPreviewJob, type PreviewJobLifecycle, type SharedPreviewJob,
 } from './shared-preview-job.ts';
 import {
@@ -425,7 +425,7 @@ export function schedulePreviewThumbnailWarmup(source: ThumbnailSource): void {
 export async function stopPreviewThumbnailWarmup(): Promise<void> {
   state.stopping = true;
   state.queued.clear();
-  await Promise.all([...state.warming.values(), stopPreviewJobs(previewLifecycle, state.inflight.values())]);
+  await Promise.all([...state.warming.values(), stopPreviewSourceOperations(), stopPreviewJobs(previewLifecycle, state.inflight.values())]);
   await Promise.all(Array.from(state.usage.values(), usage => usage.prune));
 }
 

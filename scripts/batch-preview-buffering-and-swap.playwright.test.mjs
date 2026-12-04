@@ -75,6 +75,7 @@ function App(){
 const requests = [], errors = [];
 let browser, server;
 let workspaceStatus=200;
+let arrangementGate=Promise.resolve(), arrangementStatus=200;
 let materialMode=false, proxyReady=false;
 let thumbnailBodies=0;
 const snapshot = page => page.evaluate(() => ({ time: window.fixture.time, audio: [...document.querySelectorAll('audio')].map(a => ({ paused: a.paused, time: a.currentTime })), videos: [...document.querySelectorAll('[data-media-frame] > video')].map(v => ({ src: v.getAttribute('src'), time: v.currentTime, paused: v.paused, ready: v.readyState, seeking: v.seeking })), buffering: [...document.querySelectorAll('[role=status]')].some(e => e.textContent.includes('缓冲中')) }));
@@ -89,6 +90,82 @@ async function fault(page, kind = 'waiting') {
 }
 async function release(page) {
   await page.evaluate(() => { delete window.blocked.readyState; window.blocked.dispatchEvent(new Event('canplay')); });
+}
+// BATCH_REVISION_ONLY=1 runs only the real panel revision/draft cases.
+async function checkReviewRevisions() {
+    const panel = await browser.newPage({viewport:{width:1280,height:900}});
+    panel.on('pageerror',e=>{errors.push(e.message);console.error('panel pageerror:',e.message);});
+    await panel.goto(`http://127.0.0.1:${server.address().port}/?panel=1`);
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2,{},{timeout:5000}).catch(async e=>{console.error(await panel.locator('body').innerText());throw e;});
+    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
+    const musicPanel=panel.getByText('成片背景音乐',{exact:true}).locator('..').locator('..');
+    assert.equal(await musicPanel.locator('select').inputValue(),'music','cold asynchronous arrangement must populate the saved BGM selection');
+    assert.equal(await panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input').inputValue(),'-12','cold asynchronous arrangement must populate saved BGM gain');
+    const narrationDraft=panel.getByText('成片口播音量',{exact:true}).locator('..').locator('..').locator('input');
+    const musicDraft=panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input');
+    await narrationDraft.focus();await narrationDraft.press('ArrowLeft');
+    await musicDraft.focus();await musicDraft.press('ArrowLeft');
+    view.narration.gainDb=3;view.music.gainDb=-25;
+    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-external'}));
+    const heldDetails=Promise.withResolvers();arrangementGate=heldDetails.promise;
+    const received=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
+    void received.catch(()=>undefined); // An earlier assertion may close the browser before the held HTTP reply.
+    const revisedWorkspace=panel.waitForResponse(r=>r.url().includes('/workspace')&&r.ok());
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await revisedWorkspace;await panel.waitForTimeout(100);
+    try {
+      assert.equal(await panel.locator('[data-media-frame]').count(),0,'confirmed revision mismatch must immediately remove the old player before details arrive');
+      assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'old timeline clips must not survive the revision mismatch');
+      assert.equal(await panel.getByAltText('a',{exact:true}).count(),0,'old arrangement pool must not survive the revision mismatch');
+      assert.equal(await narrationDraft.count(),0,'Inspector must show its shell while the saved projection is invalid');
+      assert.equal(await musicDraft.count(),0,'Inspector must not expose old saved BGM through delayed details');
+    } finally { heldDetails.resolve();arrangementGate=Promise.resolve(); }
+    assert.equal((await (await received).json()).narration.gainDb,3);
+    await panel.waitForTimeout(100);
+    assert.equal(await narrationDraft.inputValue(),'-1','new saved narration must not overwrite an edited local draft');
+    assert.equal(await musicDraft.inputValue(),'-13','new saved BGM must not overwrite an edited local draft');
+    view.narration.gainDb=0;view.music.gainDb=-12;
+    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-reset'}));
+    const reset=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await reset;await panel.waitForTimeout(100);
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
+    assert.equal(await narrationDraft.inputValue(),'0','return initializes clean narration from saved projection');
+    assert.equal(await musicDraft.inputValue(),'-12','return initializes clean BGM from saved projection');
+    console.log('PASS inspector: asynchronous saved narration/BGM synchronize clean forms and preserve edited drafts');
+    const reads=requests.filter(r=>r.path.endsWith('/arrangement')).length;
+    const thumbnailBefore=thumbnailBodies;
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    assert.equal(await panel.locator('[data-media-frame] > video').count(),0,'hidden review must release media/DOM, retaining only light state');
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    assert.equal(await panel.locator('[data-media-frame]').count(),1,'cached review shell must render before the 200ms revision check completes');
+    await panel.waitForTimeout(650);
+    assert.equal(requests.filter(r=>r.path.endsWith('/arrangement')).length,reads,'same revision substep return must reuse loaded arrangements');
+    assert.equal(thumbnailBodies,thumbnailBefore,'return must reuse thumbnail bytes through real HTTP validation');
+    console.log('PASS substeps: same revision restores light projection without full arrangement reload');
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r2'}));
+    const failedDetails=Promise.withResolvers();arrangementGate=failedDetails.promise;arrangementStatus=500;
+    const failedResponse=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.status()===500);
+    void failedResponse.catch(()=>undefined);
+    const changedWorkspace=panel.waitForResponse(r=>r.url().includes('/workspace')&&r.ok());
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await changedWorkspace;await panel.waitForTimeout(100);
+    try {
+      assert.equal(await panel.locator('[data-media-frame]').count(),0,'substep return must remove a stale restored player as soon as workspace confirms a revision change');
+      assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'no old timeline while refreshed details are delayed');
+    } finally { failedDetails.resolve();arrangementGate=Promise.resolve(); }
+    await failedResponse;await panel.waitForTimeout(100);
+    assert.equal(await panel.locator('[data-media-frame]').count(),0,'failed details must never resurrect the stale projection');
+    assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'failed details retain only the lightweight shell');
+    assert.ok(requests.filter(r=>r.path.endsWith('/arrangement')).length>reads,'return must silently revalidate and discard stale arrangement revision');
+    arrangementStatus=200;workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r3'}));
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2);
+    console.log('PASS revisions: active and restored stale projections disappear during delayed/failed details; matching details recover');
+    return panel;
 }
 try {
   const file = path.join(temp, 'source.mp4'), wav = path.join(temp, 'audio.wav');
@@ -108,6 +185,10 @@ try {
       requests.push({path:url.pathname,at:Date.now()});
       await new Promise(resolve=>setTimeout(resolve,200));
       if(url.pathname.endsWith('/workspace')&&workspaceStatus!==200){res.writeHead(workspaceStatus,{'Content-Type':'application/json'}).end(JSON.stringify({message:'Access revoked'}));return;}
+      if(url.pathname.endsWith('/arrangement')){
+        await arrangementGate;
+        if(arrangementStatus!==200){res.writeHead(arrangementStatus,{'Content-Type':'application/json'}).end(JSON.stringify({message:'Detail temporarily unavailable'}));return;}
+      }
       let data=[];
       if(url.pathname.endsWith('/clips')&&req.method==='POST'){
         let body='';for await(const chunk of req)body+=chunk;const edit=JSON.parse(body);
@@ -145,6 +226,9 @@ try {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   browser = await chromium.launch({headless:true});
+  if (process.env.BATCH_REVISION_ONLY) {
+    await (await checkReviewRevisions()).close();
+  } else {
   // Use the same public path as opening an already auto-selected running batch.
   // Observe recovery before asserting so a red run records the polling delay.
   for (const status of ['running','completed']) {
@@ -288,53 +372,7 @@ try {
     await page.waitForFunction(()=>document.querySelector('audio')?.paused===false&&![...document.querySelectorAll('[role=status]')].some(e=>e.textContent.includes('缓冲中')));
     await page.getByRole('button',{name:'暂停',exact:true}).click();
     console.log('PASS delayed new source: readyState<2 retains the canvas with only a corner hint');
-    const panel = await browser.newPage({viewport:{width:1280,height:900}});
-    panel.on('pageerror',e=>{errors.push(e.message);console.error('panel pageerror:',e.message);});
-    await panel.goto(`http://127.0.0.1:${server.address().port}/?panel=1`);
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2,{},{timeout:5000}).catch(async e=>{console.error(await panel.locator('body').innerText());throw e;});
-    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
-    const musicPanel=panel.getByText('成片背景音乐',{exact:true}).locator('..').locator('..');
-    assert.equal(await musicPanel.locator('select').inputValue(),'music','cold asynchronous arrangement must populate the saved BGM selection');
-    assert.equal(await panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input').inputValue(),'-12','cold asynchronous arrangement must populate saved BGM gain');
-    const narrationDraft=panel.getByText('成片口播音量',{exact:true}).locator('..').locator('..').locator('input');
-    const musicDraft=panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input');
-    await narrationDraft.focus();await narrationDraft.press('ArrowLeft');
-    await musicDraft.focus();await musicDraft.press('ArrowLeft');
-    view.narration.gainDb=3;view.music.gainDb=-25;
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-external'}));
-    const received=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
-    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
-    assert.equal((await (await received).json()).narration.gainDb,3);
-    await panel.waitForTimeout(100);
-    assert.equal(await narrationDraft.inputValue(),'-1','new saved narration must not overwrite an edited local draft');
-    assert.equal(await musicDraft.inputValue(),'-13','new saved BGM must not overwrite an edited local draft');
-    view.narration.gainDb=0;view.music.gainDb=-12;
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-reset'}));
-    const reset=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
-    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));await reset;await panel.waitForTimeout(100);
-    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
-    assert.equal(await narrationDraft.inputValue(),'0','return initializes clean narration from saved projection');
-    assert.equal(await musicDraft.inputValue(),'-12','return initializes clean BGM from saved projection');
-    console.log('PASS inspector: asynchronous saved narration/BGM synchronize clean forms and preserve edited drafts');
-    const reads=requests.filter(r=>r.path.endsWith('/arrangement')).length;
-    const thumbnailBefore=thumbnailBodies;
-    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    assert.equal(await panel.locator('[data-media-frame] > video').count(),0,'hidden review must release media/DOM, retaining only light state');
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    assert.equal(await panel.locator('[data-media-frame]').count(),1,'cached review shell must render before the 200ms revision check completes');
-    await panel.waitForTimeout(650);
-    assert.equal(requests.filter(r=>r.path.endsWith('/arrangement')).length,reads,'same revision substep return must reuse loaded arrangements');
-    assert.equal(thumbnailBodies,thumbnailBefore,'return must reuse thumbnail bytes through real HTTP validation');
-    console.log('PASS substeps: same revision restores light projection without full arrangement reload');
-    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r2'}));
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
-    await panel.waitForTimeout(850);
-    assert.ok(requests.filter(r=>r.path.endsWith('/arrangement')).length>reads,'return must silently revalidate and discard stale arrangement revision');
-    console.log('PASS revisions: hidden revision change invalidates cached arrangements');
+    const panel = await checkReviewRevisions();
     await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
     const beforeAccount=requests.filter(r=>r.path.endsWith('/arrangement')).length;
     await panel.evaluate(()=>window.teamCache.bind('B'));
@@ -466,6 +504,7 @@ try {
     assert.ok(await material.evaluate(()=>window.materialVideo===document.querySelector('[role=dialog] video')),'background proxy completion must preserve the active video instance');
     assert.ok(await material.evaluate(()=>!window.materialVideo.paused&&window.materialVideo.currentTime>.3),'proxy-ready must not interrupt or reset playback');
     console.log('PASS proxy: real preparation task completion updates status without busting the playing source');
+  }
   }
   }
   assert.deepEqual(errors, []);
