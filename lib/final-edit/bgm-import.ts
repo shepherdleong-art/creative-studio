@@ -4,6 +4,8 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type Database from 'better-sqlite3';
 import { registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
+import { hasBgmCategory } from '../media-core/bgm-catalog.ts';
+import { cleanBgmCategory, MAX_BGM_CATEGORY_CHARS } from '../media-core/bgm-category.ts';
 import { probeDurationSec } from '../ffmpeg.ts';
 import {
   FINAL_EDIT_BGM_EXTENSIONS,
@@ -18,7 +20,10 @@ export interface BgmUpload {
   mimeType: string;
   temporaryPath: string;
   size: number;
+  category?: string;
 }
+
+export { cleanBgmCategory, MAX_BGM_CATEGORY_CHARS };
 
 export interface BgmImportBatchResult {
   firstSuccessfulTrackId: string | null;
@@ -165,22 +170,33 @@ async function importSingleFile(
 
   const access = requireAccessContext();
   const ownerKey = access.kind === 'team' ? access.actor.userId : 'local';
+  const category = cleanBgmCategory(upload.category);
+  const categorized = hasBgmCategory(db);
+  if (category && !categorized) throw new FinalEditError('schema_unavailable', '音乐分类尚未完成安全升级', 503);
+  const projection = categorized ? 'category' : "'' AS category";
   const existing = db.prepare(`
-    SELECT id, relativePath, fileFingerprint, durationUs, status
+    SELECT id, relativePath, fileFingerprint, durationUs, status, ${projection}
     FROM final_edit_bgm_tracks
     WHERE fileFingerprint = ? AND ownerKey = ?
-  `).get(fingerprint, ownerKey) as { id: string; relativePath: string; fileFingerprint: string; durationUs: number; status: string } | undefined;
+  `).get(fingerprint, ownerKey) as {
+    id: string; relativePath: string; fileFingerprint: string; durationUs: number; status: string; category: string;
+  } | undefined;
 
   if (existing) {
     if (access.kind === 'team') access.assertAccess('bgm', existing.id, 'read');
     const existingPath = path.resolve(storageRoot, existing.relativePath);
     if (existing.status === 'ready' && fs.existsSync(existingPath)) {
+      const nextCategory = category || existing.category || '';
+      if (category && category !== existing.category) {
+        db.prepare('UPDATE final_edit_bgm_tracks SET category = ? WHERE id = ?').run(category, existing.id);
+      }
       return {
         reused: {
           id: existing.id,
           filename: finalEditBgmFilename(existing.relativePath),
           relativePath: existing.relativePath,
           durationUs: existing.durationUs,
+          category: nextCategory,
         },
       };
     }
@@ -209,12 +225,13 @@ async function importSingleFile(
   try {
     const publish = db.transaction(() => {
       db.prepare(`INSERT INTO final_edit_bgm_tracks
-        (id, relativePath, fileFingerprint, ownerKey, durationUs, format, status, errorMessage, scannedAt)
-        VALUES (?, ?, ?, ?, ?, ?, 'ready', NULL, ?)
+        (id, relativePath, fileFingerprint, ownerKey, durationUs, format, ${categorized ? 'category,' : ''} status, errorMessage, scannedAt)
+        VALUES (?, ?, ?, ?, ?, ?, ${categorized ? '?,' : ''} 'ready', NULL, ?)
         ON CONFLICT(ownerKey, fileFingerprint) DO UPDATE SET
           relativePath=excluded.relativePath,
           durationUs=excluded.durationUs,
           format=excluded.format,
+          ${categorized ? "category=CASE WHEN excluded.category <> '' THEN excluded.category ELSE final_edit_bgm_tracks.category END," : ''}
           status='ready',
           errorMessage=NULL,
           scannedAt=excluded.scannedAt`).run(
@@ -224,6 +241,7 @@ async function importSingleFile(
         ownerKey,
         durationUs,
         format,
+        ...(categorized ? [category] : []),
         new Date().toISOString(),
       );
       if (!existing) {
@@ -241,10 +259,10 @@ async function importSingleFile(
     publish.immediate();
 
     const row = db.prepare(`
-      SELECT id, relativePath, durationUs
+      SELECT id, relativePath, durationUs, ${projection}
       FROM final_edit_bgm_tracks
       WHERE fileFingerprint = ? AND ownerKey = ?
-    `).get(fingerprint, ownerKey) as { id: string; relativePath: string; durationUs: number } | undefined;
+    `).get(fingerprint, ownerKey) as { id: string; relativePath: string; durationUs: number; category: string } | undefined;
 
     if (!row) {
       try { fs.unlinkSync(placed.absolutePath); } catch { /* best effort */ }
@@ -259,6 +277,7 @@ async function importSingleFile(
           filename: finalEditBgmFilename(row.relativePath),
           relativePath: row.relativePath,
           durationUs: row.durationUs,
+          category: row.category,
         },
       };
     }
@@ -269,6 +288,7 @@ async function importSingleFile(
         filename: finalEditBgmFilename(row.relativePath),
         relativePath: row.relativePath,
         durationUs: row.durationUs,
+        category: row.category,
       },
     };
   } catch (error) {

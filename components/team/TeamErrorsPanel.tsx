@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { teamError } from './client';
+import { teamError, teamWrite } from './client';
 import PageToolbar from './PageToolbar';
 import ResolveErrorButton from './ResolveErrorButton';
+import { useTeamView } from './TeamViewContext';
 import {
   EmptyState,
   GroupList,
@@ -58,12 +59,15 @@ const ORIGIN_LABELS = { server: '服务端自动捕获', server_api: '接口自�
  */
 export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
   const searchParams = useSearchParams();
+  const view = useTeamView();
   const [items, setItems] = useState<ErrorItem[]>([]);
   const [errorId, setErrorId] = useState(() => searchParams.get('errorId') ?? '');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [copied, setCopied] = useState('');
   const [loading, setLoading] = useState(true);
+  const [resolvingAll, setResolvingAll] = useState(false);
+  const unresolved = items.filter((item) => !item.resolvedAt && item.outcome !== 'recovered');
 
   const refresh = useCallback(async () => {
     setError('');
@@ -100,12 +104,46 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
     }
   }
 
+  async function resolveAll() {
+    if (!unresolved.length || resolvingAll) return;
+    setResolvingAll(true);
+    setError('');
+    try {
+      const response = await teamWrite('/api/team/errors/resolve-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ errorId: errorId.trim() || undefined }),
+      });
+      if (!response.ok) throw new Error(await teamError(response, '全部标记已处理失败'));
+      const result = await response.json() as { resolved?: unknown };
+      const resolved = typeof result.resolved === 'number' ? result.resolved : unresolved.length;
+      setNotice(`已标记 ${resolved} 条错误为已处理；诊断记录已保留。`);
+      await refresh();
+      view?.refreshCounts(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '全部标记已处理失败');
+    } finally {
+      setResolvingAll(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
       <PageToolbar
         role={role}
         subtitle="已处理和已自动恢复的错误不再显示在首页，诊断记录保留。员工只看本人，管理员可排查团队记录。"
-        actions={<ToolbarButton icon="retry" onClick={() => void refresh()}>刷新</ToolbarButton>}
+        actions={<>
+          {unresolved.length > 0 && (
+            <ToolbarButton
+              icon="check"
+              onClick={() => void resolveAll()}
+              disabled={resolvingAll}
+            >
+              {resolvingAll ? '正在处理…' : '全部标记已处理'}
+            </ToolbarButton>
+          )}
+          <ToolbarButton icon="retry" onClick={() => void refresh()}>刷新</ToolbarButton>
+        </>}
       />
 
       <GroupList>

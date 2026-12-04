@@ -145,8 +145,9 @@ async function recognizeRevisionSubtitles(db: Database.Database, run: OneClickFi
         ? syncFilmPointStickers(currentStickers, points, playable.frames)
         : latest.options.assetStickers;
       const saved = db.prepare(
-        "UPDATE one_click_film_packaging SET subtitleCuesJson=?, pointCuesJson=?, optionsJson=?, title=?, audioSignature=?, status='pending', revision=revision+1, errorMessage=NULL, updatedAt=datetime('now') WHERE id=? AND revision=?",
-      ).run(JSON.stringify(cues), JSON.stringify(points), JSON.stringify({ ...latest.options, assetStickers }), latest.title, filmAudioSignature(body), latest.id, latest.revision);
+        "UPDATE one_click_film_packaging SET subtitleCuesJson=?, pointCuesJson=?, optionsJson=?, title=?, audioSignature=?, coverRelativePath=NULL, status='pending', revision=revision+1, errorMessage=NULL, updatedAt=datetime('now') WHERE id=? AND revision=?",
+      ).run(JSON.stringify(cues), JSON.stringify(points), JSON.stringify({ ...latest.options, assetStickers, subtitleCuesEdited: false }),
+        latest.title, filmAudioSignature(body), latest.id, latest.revision);
       if (!saved.changes) throw new OneClickFilmError('conflict', '包装草稿已更新，请重新打开', 409);
     }).immediate();
   } finally {
@@ -175,7 +176,7 @@ function assTime(seconds: number): string {
 
 // PNGs use the same single-line SVG as the monitor. One timed image stream also
 // handles gaps without opening a separate FFmpeg input for each subtitle.
-async function burnCaptions(video: string, work: string, cues: TextCue[], style: TextStyle, offsetFrames: number, totalFrames: number) {
+async function burnCaptions(video: string, work: string, cues: TextCue[], style: TextStyle, offsetFrames: number, totalFrames: number, manuallyEdited: boolean) {
   const { width, height } = await probeVideoMedia(video);
   const frameAt = (sec: number) => Math.max(0, Math.min(totalFrames, offsetFrames + Math.ceil(sec * FINAL_EDIT_FPS - 1e-6)));
   const ranges = cues.map(cue => ({ start: frameAt(cue.startSec), end: frameAt(cue.endSec), text: cue.text }));
@@ -188,7 +189,7 @@ async function burnCaptions(video: string, work: string, cues: TextCue[], style:
     let name = files.get(caption);
     if (!name) {
       name = `caption-${files.size}.png`;
-      await sharp(Buffer.from(filmCaptionSvg(style, caption, width, height))).png().toFile(path.join(work, name));
+      await sharp(Buffer.from(filmCaptionSvg(style, caption, width, height, manuallyEdited))).png().toFile(path.join(work, name));
       files.set(caption, name);
     }
     manifest.push(`file '${name}'`, `option framerate ${FINAL_EDIT_FPS}`,
@@ -246,7 +247,7 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
   const body = await playableFilmBody(saved);
   const introFrames = record.options.cover ? FINAL_EDIT_INTRO_FRAMES : 0;
   const cover = resolveFilmCoverMedia(record.options.coverMedia, body);
-  const imagePath = introFrames && 'assetId' in cover ? resolveFilmCoverImagePath(db, run, body, cover) : undefined;
+  const imagePath = 'assetId' in cover ? resolveFilmCoverImagePath(db, run, body, cover) : undefined;
   const useSubtitles = record.options.subtitles && body.snapshot.soundMode !== 'none';
   if (useSubtitles && record.subtitleCues.length && !refreshSubtitles && !record.subtitlesPrepared) {
     throw new Error('请先在字幕面板完成口播对时，或关闭口播字幕后再导出。');
@@ -257,6 +258,7 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
   await fs.mkdir(directory, { recursive: true });
   const work = await fs.mkdtemp(path.join(directory, 'render-'));
   const finalName = path.join(directory, `${record.entryCode}-${record.revision}-${randomUUID()}.mp4`);
+  const finalCoverName = path.join(directory, `${record.entryCode}-${record.revision}-${randomUUID()}-cover.jpg`);
   try {
     const bodyFile = path.join(work, 'body.mp4');
     await renderFilmBody(body, bodyFile, body.draft ? readyHdPaths(db, run, body) : undefined);
@@ -271,9 +273,12 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
     const stickers = record.options.stickers?.length
       ? await writeStickerFile(work, record.options.stickers, offset, body.frames / FINAL_EDIT_FPS) : '';
     const coverPath = path.join(work, 'cover.jpg');
-    if (introFrames || overlay.enabled) {
-      await writeFilmCover({ bodyPath: bodyFile, cover: introFrames ? cover : resolveFilmCoverMedia(undefined, body),
-        imagePath, jpgPath: coverPath });
+    await writeFilmCover({ bodyPath: bodyFile, cover, imagePath, jpgPath: coverPath });
+    let paletteCoverPath = coverPath;
+    if (!introFrames && overlay.enabled) {
+      const paletteCover = resolveFilmCoverMedia(undefined, body);
+      paletteCoverPath = path.join(work, 'palette-cover.jpg');
+      await writeFilmCover({ bodyPath: bodyFile, cover: paletteCover, jpgPath: paletteCoverPath });
     }
     const intro = introFrames
       ? `[1:v]trim=end_frame=${introFrames},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[intro];[intro][0:v]concat=n=2:v=1:a=0[base];`
@@ -295,28 +300,31 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
     if (overlay.enabled) {
       await resolveRenderFonts(overlay);
       await renderVideoPackaging({
-        videoPath, coverPath, paletteImagePath: coverPath, totalSec, staticCover: true, coverEnabled: record.options.cover,
+        videoPath, coverPath, paletteImagePath: paletteCoverPath, totalSec, staticCover: true, coverEnabled: record.options.cover,
         config: overlay,
       });
     }
     if (subtitle.length) await burnCaptions(videoPath, work, subtitle,
-      resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames);
+      resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames,
+      !refreshSubtitles && record.options.subtitleCuesEdited === true);
     const result = await probeVideoMedia(videoPath);
     if (await countFilmFrames(videoPath) !== totalFrames || bodyFrame(result.durationUs) !== totalFrames || result.fps !== FINAL_EDIT_FPS || !result.hasAudio) {
       throw new Error('包装产物帧率、长度或音轨校验失败');
     }
     await fs.rename(videoPath, finalName);
+    await fs.rename(coverPath, finalCoverName);
     const relative = path.relative(path.join(dataRoot(), 'storage'), finalName).split(path.sep).join('/');
+    const coverRelativePath = path.relative(path.join(dataRoot(), 'storage'), finalCoverName).split(path.sep).join('/');
     db.transaction(() => {
       const current = readFilmBody(db, run, record.entryCode);
       if (current?.signature !== body.signature || !packagingEligibility(db, run, record.entryCode).ready) {
         throw new Error('渲染期间成片版本已变更，请重新包装。');
       }
       const updated = db.prepare(`
-        UPDATE one_click_film_packaging SET status='ready', relativePath=?, sourceSignature=?, audioSignature=?, subtitleCuesJson=?,
+        UPDATE one_click_film_packaging SET status='ready', relativePath=?, coverRelativePath=?, sourceSignature=?, audioSignature=?, subtitleCuesJson=?,
           title=?, pointCuesJson=?, optionsJson=json_set(optionsJson, '$.captionRenderer', ?, '$.renderedCoverMedia', json(?)),
           errorMessage=NULL, updatedAt=datetime('now') WHERE id=? AND revision=?
-      `).run(relative, body.signature, useSubtitles && refreshSubtitles ? audioSignature : previousAudioSignature,
+      `).run(relative, coverRelativePath, body.signature, useSubtitles && refreshSubtitles ? audioSignature : previousAudioSignature,
         JSON.stringify(useSubtitles ? subtitle : record.subtitleCues), record.title, JSON.stringify(record.pointCues),
         CAPTION_RENDERER, JSON.stringify(cover), record.id, record.revision);
       if (!updated.changes) throw new Error('已保存了更新的包装版本。');
@@ -325,6 +333,7 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
     }).immediate();
   } catch (error) {
     await fs.rm(finalName, { force: true });
+    await fs.rm(finalCoverName, { force: true });
     throw error;
   } finally {
     await fs.rm(work, { recursive: true, force: true });
@@ -349,7 +358,14 @@ export async function renderFilmPackaging(db: Database.Database, run: OneClickFi
         if (!body) throw new OneClickFilmError('invalid_input', '还没有生成原片');
         resolveFilmCoverImagePath(db, run, body, cover);
       }
-      return;
+      if (record.coverRelativePath) {
+        try {
+          await fs.access(filmStoragePath(record.coverRelativePath));
+          return;
+        } catch {
+          // v18 及更早的正式包装没有配对封面，按 v19 重新渲染补齐。
+        }
+      }
     }
   }
   const key = `${run.id}/${record.id}/${record.revision}`;

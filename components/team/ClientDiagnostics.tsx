@@ -1,6 +1,12 @@
 'use client';
 
 import { useEffect } from 'react';
+import {
+  diagnosticMessageFingerprint,
+  diagnosticRoute,
+  diagnosticEventSignature,
+  isTransientClientDiagnostic,
+} from '../../lib/team-service/client-diagnostics-policy';
 
 type DiagnosticStage = 'client_ui' | 'upload' | 'download' | 'client_update';
 type DiagnosticEvent = {
@@ -8,6 +14,8 @@ type DiagnosticEvent = {
   stage: DiagnosticStage;
   phase: string;
   code: string;
+  route?: string;
+  messageFingerprint?: string;
 };
 type AccountQueue = { userId: string; events: DiagnosticEvent[] };
 type StoredQueue = AccountQueue & { updatedAt: number };
@@ -30,6 +38,10 @@ function normalize(value: unknown): DiagnosticEvent | null {
     clientEventId: candidate.clientEventId,
     stage: candidate.stage as DiagnosticStage,
     phase: token(candidate.phase, 'unknown'), code: token(candidate.code, 'client_error'),
+    ...(diagnosticRoute(candidate.route) ? { route: diagnosticRoute(candidate.route) } : {}),
+    ...(typeof candidate.messageFingerprint === 'string'
+      && /^[a-f0-9]{8,32}$/i.test(candidate.messageFingerprint)
+      ? { messageFingerprint: candidate.messageFingerprint.toLowerCase() } : {}),
   };
 }
 
@@ -44,10 +56,16 @@ function readQueues(): StoredQueue[] {
       const account = value as Partial<StoredQueue>;
       if (typeof account.userId !== 'string' || !Array.isArray(account.events)
         || typeof account.updatedAt !== 'number' || account.updatedAt < cutoff) return [];
-      const events = account.events.flatMap((event) => {
+      const events: DiagnosticEvent[] = [];
+      const signatures = new Set<string>();
+      for (const event of account.events) {
         const safe = normalize(event);
-        return safe ? [safe] : [];
-      });
+        if (!safe) continue;
+        const signature = diagnosticEventSignature(safe);
+        if (signatures.has(signature)) continue;
+        signatures.add(signature);
+        events.push(safe);
+      }
       return events.length ? [{ userId: account.userId, events: events.slice(-MAX_EVENTS), updatedAt: account.updatedAt }] : [];
     }).slice(-MAX_ACCOUNTS);
   } catch { return []; }
@@ -122,7 +140,9 @@ export default function ClientDiagnostics() {
         const account = queues.find((candidate) => candidate.userId === identity)
           ?? { userId: identity, events: [], updatedAt: now };
         account.updatedAt = now;
-        if (account.events.some((candidate) => candidate.clientEventId === safe.clientEventId)) return;
+        const signature = diagnosticEventSignature(safe);
+        if (account.events.some((candidate) => candidate.clientEventId === safe.clientEventId
+          || diagnosticEventSignature(candidate) === signature)) return;
         account.events = [...account.events, safe].slice(-MAX_EVENTS);
         queues = [...queues.filter((candidate) => candidate.userId !== identity), account].slice(-MAX_ACCOUNTS);
         save();
@@ -131,7 +151,7 @@ export default function ClientDiagnostics() {
     };
 
     const emit = (reason: unknown, phase: 'error' | 'unhandledrejection') => {
-      if (reason instanceof DOMException && reason.name === 'AbortError') return;
+      if (isTransientClientDiagnostic(reason)) return;
       if (reason && typeof reason === 'object') {
         if (seen.has(reason)) return;
         seen.add(reason);
@@ -141,9 +161,11 @@ export default function ClientDiagnostics() {
         reported.add(key);
       }
       report({ clientEventId: crypto.randomUUID(), stage: 'client_ui', phase,
-        code: phase === 'error' ? 'ui_runtime_error' : 'unhandled_rejection' });
+        code: phase === 'error' ? 'ui_runtime_error' : 'unhandled_rejection',
+        messageFingerprint: diagnosticMessageFingerprint(reason),
+        route: diagnosticRoute(window.location.pathname) });
     };
-    const onError = (event: ErrorEvent) => emit(event.error ?? 'unknown_ui_error', 'error');
+    const onError = (event: ErrorEvent) => emit(event.error ?? event.message ?? 'unknown_ui_error', 'error');
     const onRejection = (event: PromiseRejectionEvent) => emit(event.reason, 'unhandledrejection');
     window.addEventListener('error', onError);
     window.addEventListener('unhandledrejection', onRejection);
@@ -155,7 +177,11 @@ export default function ClientDiagnostics() {
       if (!detail || typeof detail !== 'object') return;
       const candidate = detail as Partial<DiagnosticEvent>;
       report({ clientEventId: typeof candidate.clientEventId === 'string' ? candidate.clientEventId : crypto.randomUUID(),
-        stage: 'client_ui', phase: token(candidate.phase, 'error'), code: token(candidate.code, 'ui_runtime_error') });
+        stage: 'client_ui', phase: token(candidate.phase, 'error'), code: token(candidate.code, 'ui_runtime_error'),
+        ...(diagnosticRoute(candidate.route) ? { route: diagnosticRoute(candidate.route) } : {}),
+        ...(typeof candidate.messageFingerprint === 'string'
+          && /^[a-f0-9]{8,32}$/i.test(candidate.messageFingerprint)
+          ? { messageFingerprint: candidate.messageFingerprint.toLowerCase() } : {}) });
     };
     window.addEventListener('creative-studio:client-diagnostic', bridged);
     void synchronize();

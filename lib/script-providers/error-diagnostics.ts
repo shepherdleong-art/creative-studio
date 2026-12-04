@@ -1,6 +1,41 @@
 export const PROVIDER_CONTENT_FILTER_HINT = '上游内容审核拒绝';
+export const PROVIDER_PROMPT_CONTENT_FILTER_HINT = `${PROVIDER_CONTENT_FILTER_HINT}（请求图片）`;
+export const PROVIDER_RESPONSE_CONTENT_FILTER_HINT = `${PROVIDER_CONTENT_FILTER_HINT}（响应内容）`;
 export const PROVIDER_REGIONAL_ENDPOINT_HINT = '上游账号要求使用区域端点或配置自定义域名';
 export const LLM_REGIONAL_ENDPOINT_REQUIRED = 'llm_regional_endpoint_required';
+
+function contentFilterDirection(message: string): 'prompt' | 'response' | 'unknown' {
+  if (/prompt.{0,50}filtered|input image|InputImageSensitiveContentDetected|SensitiveContent|content\[\d+\]|image.{0,80}(?:real person|sensitive)/i
+    .test(message)) return 'prompt';
+  if (/prompt.{0,120}(?:triggering|triggered).{0,120}content management policy/i.test(message)) return 'prompt';
+  if (/response.{0,50}filtered|output.{0,50}filtered|completion.{0,50}filtered/i.test(message)) return 'response';
+  return 'unknown';
+}
+
+export interface ProviderErrorDiagnostic {
+  code: string;
+  category: 'content_policy' | 'sensitive_input' | 'unknown';
+  direction: 'prompt' | 'response' | 'unknown';
+}
+
+/** 只返回固定安全分类，不保存上游正文、提示词、密钥或 URL。 */
+export function providerErrorDiagnostic(error: unknown): ProviderErrorDiagnostic {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const isContentRejection = message.includes(PROVIDER_CONTENT_FILTER_HINT)
+    || /content[_ ]filter|content[_ ]policy|content management policy|(?:prompt|response|output).{0,40}filtered|敏感内容|内容审核/i
+      .test(message);
+  if (!isContentRejection) {
+    return { code: 'provider_error', category: 'unknown', direction: 'unknown' };
+  }
+  const direction = contentFilterDirection(message);
+  const category = /InputImageSensitiveContentDetected|SensitiveContent|input image|real person|请求图片/i.test(message)
+    ? 'sensitive_input' : 'content_policy';
+  return {
+    code: `provider_${direction}_${category}`,
+    category,
+    direction,
+  };
+}
 
 /**
  * Provider errors are persisted by callers. Only return locally defined labels;
@@ -47,7 +82,12 @@ export function safeProviderErrorHint(body: string): string {
   if (['content_policy_violation', 'content_filter', 'content_filter_error'].includes(code)
     || /content[_ ]policy[_ ]violation|content.{0,30}(?:blocked|rejected).{0,30}(?:safety|policy)|safety system/i.test(message)
     || /\b(?:response|prompt) was filtered due to [^\r\n]{1,120}\bcontent management policy\b/i.test(message)) {
-    return PROVIDER_CONTENT_FILTER_HINT;
+    const direction = contentFilterDirection(message);
+    return direction === 'prompt'
+      ? PROVIDER_PROMPT_CONTENT_FILTER_HINT
+      : direction === 'response'
+        ? PROVIDER_RESPONSE_CONTENT_FILTER_HINT
+        : PROVIDER_CONTENT_FILTER_HINT;
   }
   if (code === 'model_not_found' || /model.{0,60}(?:does not exist|not found)|no available (?:channel|deployment)/i.test(message)) {
     return '模型不存在或上游没有可用通道';

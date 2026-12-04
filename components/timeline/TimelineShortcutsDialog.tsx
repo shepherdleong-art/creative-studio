@@ -3,7 +3,9 @@
 import { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 
-const shortcuts = [
+export type TimelineShortcut = readonly [keys: string, description: string];
+
+const defaultShortcuts: readonly TimelineShortcut[] = [
   ['Space', '播放 / 暂停'],
   ['V / B', '选择工具 / 分割工具'],
   ['⌘ / Ctrl + B', '在播放头分割选中片段'],
@@ -19,7 +21,10 @@ const shortcuts = [
 ] as const;
 
 /** 单条与批量共用说明；原生 modal 隔离背景快捷键并管理焦点。 */
-export function TimelineShortcutsDialog({ onClose }: { onClose: () => void }) {
+export function TimelineShortcutsDialog({ onClose, shortcuts = defaultShortcuts }: {
+  onClose: () => void;
+  shortcuts?: readonly TimelineShortcut[];
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;

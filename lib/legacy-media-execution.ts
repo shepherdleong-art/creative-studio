@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { sha256Canonical } from './canonical-json.ts';
 import { getDb } from './db.ts';
+import { readLegacyMediaSubmission } from './legacy-media-submission.ts';
+export { legacyMediaExecutionRevision } from './legacy-media-submission.ts';
 import { requireAccessContext } from './media-core/access-context.ts';
 import {
   ExecutionError,
@@ -580,36 +582,14 @@ export async function cancelLegacyMediaNewStage(input: {
   `).run(new Date().toISOString(), operation.id);
 }
 
-export function legacyMediaExecutionRevision(value: unknown): string {
-  const revision = typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
-  return `r${revision}`;
-}
-
 export function recoverLegacyMediaSubmission(input: {
   module: 'image' | 'video';
   taskId: string;
   inputRevision: string;
   providerTaskId?: string | null;
 }): { status: 'pending' | 'needs_check'; remoteId?: string; resultRef?: string } {
-  const operationKey = `${input.module}/${input.taskId}/submit/${input.inputRevision}`;
-  const row = getDb().prepare(`
-    SELECT o.status, o.resultJson, a.remoteId, a.receiptJson
-    FROM execution_operations o
-    LEFT JOIN execution_attempts a ON a.id = o.currentAttemptId
-    WHERE o.module = ? AND o.taskId = ? AND o.operationKey = ?
-  `).get(input.module, input.taskId, operationKey) as {
-    status: string; resultJson: string | null; remoteId: string | null; receiptJson: string | null;
-  } | undefined;
-  let resultRef: string | undefined;
-  for (const serialized of [row?.resultJson, row?.receiptJson]) {
-    if (resultRef || !serialized) continue;
-    try {
-      const parsed = JSON.parse(serialized) as { resultRef?: unknown };
-      if (typeof parsed.resultRef === 'string' && parsed.resultRef.trim()) resultRef = parsed.resultRef;
-    } catch {
-      // 损坏的回执不能凭猜测变成可下载地址；保留 needs_check。
-    }
-  }
+  const row = readLegacyMediaSubmission(getDb(), input);
+  const resultRef = row?.resultRef;
   if (input.providerTaskId?.trim()) {
     return { status: 'needs_check', remoteId: input.providerTaskId.trim(), resultRef };
   }

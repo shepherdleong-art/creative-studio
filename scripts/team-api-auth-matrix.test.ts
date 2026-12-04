@@ -65,6 +65,8 @@ ensureServerDeploymentMarker({
 const db = getDb();
 assert.equal((await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(fixtureRoot) })).available, true);
 assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(fixtureRoot) })).available, true);
+const { upgradeFinalEditSchema } = await import('../lib/final-edit/schema.ts');
+assert.equal((await upgradeFinalEditSchema(db, fixtureRoot)).available, true);
 const kdf = new BoundedKdfScheduler({ maxConcurrent: 1, maxQueue: 8 });
 const passwordParams = { N: 1024, r: 8, p: 1 };
 const initialized = await initializeFirstAdministrator({
@@ -175,6 +177,7 @@ const scriptGenerationRoute = await import('../app/api/projects/[id]/script-gene
 const scriptCurrentRoute = await import('../app/api/projects/[id]/script-studio/scripts/[scriptId]/current/route.ts');
 const viralEntriesRoute = await import('../app/api/script-studio/viral-templates/entries/route.ts');
 const finalVideoRoute = await import('../app/api/final-edit-jobs/[id]/video/route.ts');
+const teamBgmRoute = await import('../app/api/team/public-resources/bgm/route.ts');
 const { stopCanvasScheduler } = await import('../lib/creative-canvas/bootstrap.ts');
 
 const get = (url: string, cookie?: string) => new Request(url, { headers: cookie ? { Cookie: cookie } : {} });
@@ -188,6 +191,14 @@ const write = (url: string, cookie: string, body: unknown) => new Request(url, {
 });
 const put = (url: string, cookie: string, body: unknown) => new Request(url, {
   method: 'PUT',
+  headers: {
+    'Content-Type': 'application/json', Cookie: `${cookie}; __Host-team_csrf=matrix-csrf`,
+    Origin: 'https://studio.example.test', 'x-csrf-token': 'matrix-csrf',
+  },
+  body: JSON.stringify(body),
+});
+const patch = (url: string, cookie: string, body: unknown) => new Request(url, {
+  method: 'PATCH',
   headers: {
     'Content-Type': 'application/json', Cookie: `${cookie}; __Host-team_csrf=matrix-csrf`,
     Origin: 'https://studio.example.test', 'x-csrf-token': 'matrix-csrf',
@@ -220,8 +231,6 @@ insertUsage.run('usage-b-legacy', 'usage-b-legacy', 'project-b', 'job-b', '');
 
 try {
   // 旧包装成片首次预览：经真实会话、任务授权、补登及 Range 文件响应完整走一遍。
-  const { initFinalEditSchema } = await import('../lib/final-edit/schema.ts');
-  initFinalEditSchema(db);
   const packagedPath = 'projects/project-a/packaged.mp4';
   fs.mkdirSync(path.join(fixtureRoot, 'storage', 'projects', 'project-a'), { recursive: true });
   fs.writeFileSync(path.join(fixtureRoot, 'storage', packagedPath), 'packaged-video-bytes');
@@ -599,6 +608,7 @@ try {
 
   const failures: string[] = [];
   const resolveRoute = await import('../app/api/team/errors/[id]/resolve/route.ts');
+  const resolveAllRoute = await import('../app/api/team/errors/resolve-all/route.ts');
   const { recordTeamError, listTeamErrors } = await import('../lib/team-service/diagnostics.ts');
   const errorToResolve = recordTeamError(db, { actorUserId: userA.principal.userId, module: 'projects', stage: 'server_api', code: 'thumbnail_failed' });
   const resolveUrl = `https://studio.example.test/api/team/errors/${errorToResolve.errorId}/resolve`;
@@ -609,6 +619,23 @@ try {
   assert.equal((await resolveRoute.POST(write(resolveUrl, admin.cookie, {}), params(errorToResolve.errorId))).status, 200);
   assert.equal(listTeamErrors(db, userA.principal, { errorId: errorToResolve.errorId }).items.length, 1);
   assert.equal(listTeamErrors(db, userA.principal, { errorId: errorToResolve.errorId, actionableOnly: true }).items.length, 0);
+  const batchErrorA = recordTeamError(db, { actorUserId: userA.principal.userId, module: 'projects', stage: 'server_api', code: 'batch_resolve_own' });
+  const batchErrorB = recordTeamError(db, { actorUserId: userB.principal.userId, module: 'projects', stage: 'server_api', code: 'batch_resolve_other' });
+  const resolveAllUrl = 'https://studio.example.test/api/team/errors/resolve-all';
+  assert.equal((await resolveAllRoute.POST(new Request(resolveAllUrl, { method: 'POST', headers: { Cookie: userA.cookie } }))).status, 403,
+    '批量处理接口必须校验 CSRF');
+  assert.equal((await resolveAllRoute.POST(write(resolveAllUrl, '', {}))).status, 401);
+  assert.equal((await resolveAllRoute.POST(write(resolveAllUrl, userA.cookie, { actorUserId: userB.principal.userId }))).status, 403,
+    '员工不得批量处理他人的错误');
+  const ownBatch = await resolveAllRoute.POST(write(resolveAllUrl, userA.cookie, {}));
+  assert.equal(ownBatch.status, 200, await ownBatch.clone().text());
+  assert.ok(listTeamErrors(db, userA.principal, { errorId: batchErrorA.errorId }).items[0]?.resolvedAt);
+  assert.equal(listTeamErrors(db, userB.principal, { errorId: batchErrorB.errorId }).items[0]?.resolvedAt, null,
+    '员工批量处理不得碰他人记录');
+  const adminBatch = await resolveAllRoute.POST(write(resolveAllUrl, admin.cookie, { actorUserId: userB.principal.userId }));
+  assert.equal(adminBatch.status, 200, await adminBatch.clone().text());
+  assert.ok(listTeamErrors(db, userB.principal, { errorId: batchErrorB.errorId }).items[0]?.resolvedAt,
+    '管理员可按筛选批量处理指定成员记录');
   const { withTeamRoute } = await import('../lib/team-service/route-wrapper.ts');
   // Built-in sticker assetId values are catalog keys, not private media IDs.
   // Exercise the real authorization wrapper before a handler can mutate data.
@@ -791,6 +818,29 @@ try {
   if (readiness.status !== 200) failures.push(`batch readiness: expected 200, got ${readiness.status} ${await readiness.text()}`);
   const recovery = withTeamRoute('/api/batch-production/recovery', 'GET', async () => Response.json({ accepted: true }));
   assert.equal((await recovery(get('https://studio.example.test/api/batch-production/recovery', userA.cookie))).status, 403, '开放状态读取不能开放管理员恢复检查');
+
+  const matrixBgmPath = path.join(fixtureRoot, 'storage', 'bgm', 'matrix-a.mp3');
+  fs.mkdirSync(path.dirname(matrixBgmPath), { recursive: true });
+  fs.writeFileSync(matrixBgmPath, 'matrix-bgm');
+  db.prepare(`INSERT INTO final_edit_bgm_tracks
+    (id, relativePath, fileFingerprint, ownerKey, durationUs, format, category, status, scannedAt)
+    VALUES ('bgm-matrix-a', 'bgm/matrix-a.mp3', 'matrix-bgm-hash', 'admin-owner', 8000000, 'mp3', '', 'ready', ?)`)
+    .run(filmTime);
+  registerRootScope(db, {
+    resourceType: 'bgm', resourceId: 'bgm-matrix-a',
+    ownerUserId: admin.principal.userId, visibility: 'public',
+  });
+  const bgmUrl = 'https://studio.example.test/api/team/public-resources/bgm';
+  const categoryPatch = { trackIds: ['bgm-matrix-a'], category: '温馨童趣' };
+  const withoutBgmCsrf = patch(bgmUrl, admin.cookie, categoryPatch);
+  withoutBgmCsrf.headers.delete('x-csrf-token');
+  assert.equal((await teamBgmRoute.PATCH(withoutBgmCsrf)).status, 403, 'BGM 批量改分类必须校验 CSRF');
+  assert.equal((await teamBgmRoute.PATCH(patch(bgmUrl, userA.cookie, categoryPatch))).status, 403, '普通员工不能批量改 BGM 分类');
+  const updatedBgm = await teamBgmRoute.PATCH(patch(bgmUrl, admin.cookie, categoryPatch));
+  assert.equal(updatedBgm.status, 200, await updatedBgm.clone().text());
+  const bgmTracks = (await updatedBgm.json()).tracks as Array<{ id: string; category: string }>;
+  assert.equal(bgmTracks.find((track) => track.id === 'bgm-matrix-a')?.category, '温馨童趣');
+
   assert.deepEqual(failures, [], '员工混剪与批量生产入口应可访问');
 
   console.log('team API A/B/admin matrix tests passed');

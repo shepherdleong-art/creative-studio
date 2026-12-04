@@ -2,22 +2,40 @@
 
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '@/lib/media-core/render-contract';
-import { clamp, filmCaptionSvg, isUneditedFilmPointSticker, resolveFilmSubtitleStyle, splitFilmCoverTitle, syncFilmPointStickers, STICKERS, type Position } from '@/lib/one-click-film/packaging-edit';
+import { clamp, filmCaptionSvg, isUneditedFilmPointSticker, resolveFilmCoverTitleParts, resolveFilmSubtitleStyle, syncFilmPointStickers, STICKERS, type Position } from '@/lib/one-click-film/packaging-edit';
 import { applyPackagingStickerEdit, createManualPackagingSticker, MAX_STICKER_INSTANCES, planStickerFramesAtPlayhead, STICKER_MIN_DURATION_FRAMES, type PackagingStickerEditPatch } from '@/lib/media-core/packaging-stickers';
+import { measureSubtitleOverflowWidths, subtitleOverflowIds } from '@/lib/media-core/subtitle-overflow';
 import type { PackagingOptions, PackagingRecord, TextCue } from '@/lib/one-click-film/packaging';
+import {
+  addPointCueAt,
+  addSubtitleCueAt,
+  createDraftHistory,
+  deletePointCue,
+  deleteSubtitleCue,
+  mergeSubtitleWithNext,
+  pushDraftHistory,
+  redoDraft,
+  splitPointCueAt,
+  splitSubtitleCueAt,
+  undoDraft,
+  type PackagingDraftSnapshot,
+} from '@/lib/one-click-film/packaging-timeline-ops';
 import { fallbackFilmCover, resolveFilmCoverMedia, type FilmCoverMedia } from '@/lib/one-click-film/cover-media';
 import type { CoverFraming } from '@/lib/media-core/cover-types';
 import { FilmCoverAutoControls } from './FilmCoverAutoControls';
 import { FilmCoverPanel } from './FilmCoverPanel';
 import { FilmCoverFramingPreview } from './FilmCoverFramingPreview';
-import { PackagingTimeline, type PackagingTrack, type TimelineClip } from './PackagingTimeline';
+import { PackagingTimeline, type PackagingTrack, type TimelineClip, type TimelineOverflowItem, type TimelineTool } from './PackagingTimeline';
 import { useShotThumbnails } from './useShotThumbnails';
 import { ensureServerFontLoaded } from '@/components/system-fonts';
 import BatchTextStyleEditor from '@/components/batch-production/BatchTextStyleEditor';
 import { PackagingAppearanceControls } from '@/components/packaging/PackagingAppearanceControls';
 import PackagingOverlay from '@/components/packaging/PackagingOverlay';
 import { StickerPanel, type StickerAssetChoice } from '@/components/mixcut/StickerPanel';
+import { BgmTrackOptions } from '@/components/ui/BgmTrackOptions';
 import { Segmented, ToolbarButton } from '@/components/ui/Appearance';
+import { Dialog } from '@/components/ui/Dialog';
+import { TimelineShortcutsDialog, type TimelineShortcut } from '@/components/timeline/TimelineShortcutsDialog';
 import { ShotInspector, type FilmReview } from './ReviewStage';
 import type { FilmImage, FilmEntry } from './types';
 import styles from './one-click-film.module.css';
@@ -36,12 +54,52 @@ const TABS: Array<{ id: Tab; label: string }> = [
 ];
 const frameSec = 1 / FINAL_EDIT_FPS;
 const CENTERED_COVER: CoverFraming = { scale: 1, offsetX: 0, offsetY: 0 };
+const ONE_CLICK_FILM_SHORTCUTS: readonly TimelineShortcut[] = [
+  ['Space', '播放 / 暂停'],
+  ['V / B', '选择工具 / 切割工具'],
+  ['⌘ / Ctrl + B', '在播放头处切割当前选中片段'],
+  ['← / →', '后退 / 前进 1 帧'],
+  ['Shift + ← / →', '后退 / 前进 10 帧'],
+  ['Delete / Backspace', '删除选中的字幕、花字或贴纸'],
+  ['⌘ / Ctrl + Z', '撤销包装草稿修改'],
+  ['⌘ / Ctrl + Shift + Z', '重做包装草稿修改'],
+  ['+ / −', '以播放头为中心缩放时间轴'],
+  ['Esc', '退出切割工具并清空选中'],
+];
 
 function activeAt<T extends Pick<TextCue, 'startSec' | 'endSec'>>(rows: T[], position: number) {
   return rows.find((cue) => position >= cue.startSec && position < cue.endSec);
 }
 
-export function PackagingDraftEditor({ projectId, images, entry, initialShot, draft, media, tracks, busy, onChange, onRecognize, onRefresh, onAdjustSound, onRetryAutoCover }: {
+function draftSnapshot(draft: PackagingRecord): PackagingDraftSnapshot {
+  return {
+    title: draft.title,
+    template: draft.template,
+    options: draft.options,
+    subtitleCues: draft.subtitleCues,
+    pointCues: draft.pointCues,
+    coverFrameClamped: draft.coverFrameClamped,
+  };
+}
+
+function applyDraftSnapshot(draft: PackagingRecord, snapshot: PackagingDraftSnapshot): PackagingRecord {
+  return {
+    ...draft,
+    title: snapshot.title,
+    template: snapshot.template,
+    options: structuredClone(snapshot.options),
+    subtitleCues: structuredClone(snapshot.subtitleCues),
+    pointCues: structuredClone(snapshot.pointCues),
+    coverFrameClamped: snapshot.coverFrameClamped,
+  };
+}
+
+function isEditableShortcutTarget(target: EventTarget | null) {
+  return target instanceof HTMLElement
+    && Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"], dialog'));
+}
+
+export function PackagingDraftEditor({ projectId, images, entry, initialShot, draft, media, tracks, busy, onChange: onDraftChange, onRecognize, onRefresh, onAdjustSound, onRetryAutoCover }: {
   projectId: string;
   images: FilmImage[];
   entry: FilmEntry;
@@ -76,6 +134,14 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   const [coverMode, setCoverMode] = useState<'overlay' | 'framing'>('overlay');
   const [previewError, setPreviewError] = useState('');
   const [coverField, setCoverField] = useState('title');
+  const [tool, setTool] = useState<TimelineTool>('select');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [recognizeConfirm, setRecognizeConfirm] = useState(false);
+  const [overflow, setOverflow] = useState<TimelineOverflowItem[]>([]);
+  const [historyState, setHistoryState] = useState({ undo: false, redo: false });
+  const history = useRef(createDraftHistory(draftSnapshot(draft)));
+  const historyRevision = useRef(draft.revision);
+  const historyRecordId = useRef(draft.id);
   const monitor = useRef<HTMLDivElement>(null);
   const overlayFrame = useRef<HTMLIFrameElement | null>(null);
   const handleOverlayFrame = useCallback((frame: HTMLIFrameElement | null) => { overlayFrame.current = frame; }, []);
@@ -83,7 +149,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   const music = useRef<HTMLAudioElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const time = useRef(position);
-  const positionDrag = useRef<{ pointer: number; x: number; y: number; origin: Position; width: number; height: number } | null>(null);
+  const positionDrag = useRef<{ pointer: number; x: number; y: number; origin: Position; width: number; height: number; token: string } | null>(null);
+  const positionGesture = useRef(0);
   const captionText = useRef<HTMLTextAreaElement>(null);
   const coverInput = useRef<HTMLInputElement>(null);
   const coverPanel = useRef<HTMLDivElement>(null);
@@ -102,6 +169,37 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     document.addEventListener('keydown', close);
     return () => document.removeEventListener('keydown', close);
   }, [expanded]);
+
+  const syncHistoryState = () => setHistoryState({
+    undo: history.current.past.length > 0,
+    redo: history.current.future.length > 0,
+  });
+  const changeDraft = (next: PackagingRecord, coalesceKey?: string) => {
+    history.current = pushDraftHistory(history.current, draftSnapshot(next), { coalesceKey });
+    syncHistoryState();
+    onDraftChange(next);
+  };
+  const undo = () => {
+    const next = undoDraft(history.current);
+    if (next === history.current) return;
+    history.current = next;
+    syncHistoryState();
+    onDraftChange(applyDraftSnapshot(draft, next.present));
+  };
+  const redo = () => {
+    const next = redoDraft(history.current);
+    if (next === history.current) return;
+    history.current = next;
+    syncHistoryState();
+    onDraftChange(applyDraftSnapshot(draft, next.present));
+  };
+  useEffect(() => {
+    if (historyRevision.current === draft.revision && historyRecordId.current === draft.id) return;
+    historyRevision.current = draft.revision;
+    historyRecordId.current = draft.id;
+    history.current = createDraftHistory(draftSnapshot(draft));
+    syncHistoryState();
+  }, [draft]);
 
   const toggleFullscreen = async () => {
     if (expanded) { setExpanded(false); return; }
@@ -141,8 +239,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     return () => { clearTimeout(timer); abort.abort(); };
   }, [projectId, media.signature, media.url, overlayInput]);
 
-  const updateOptions = (patch: Partial<PackagingOptions>) =>
-    onChange({ ...draft, options: { ...draft.options, ...patch } });
+  const updateOptions = (patch: Partial<PackagingOptions>, coalesceKey?: string) =>
+    changeDraft({ ...draft, options: { ...draft.options, ...patch } }, coalesceKey);
 
   const musicId = draft.options.bgm ? draft.options.bgmId || tracks[0]?.id : undefined;
   const seek = (value: number) => {
@@ -214,12 +312,13 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   const coverFraming = coverMedia.framing ?? CENTERED_COVER;
   const coverFramingInput = JSON.stringify({ action: 'cover-framing-source', entryCode: draft.entryCode,
     options: { coverMedia: { ...coverMedia, framing: undefined } } });
-  const updateFraming = (framing?: CoverFraming) => updateOptions({ coverMedia: { ...coverMedia, framing } });
+  const updateFraming = (framing?: CoverFraming, coalesceKey?: string) =>
+    updateOptions({ coverMedia: { ...coverMedia, framing } }, coalesceKey);
   const selectCover = (coverMedia?: FilmCoverMedia) => {
     const automatic = draft.autoCover?.sourceSignature === media.signature ? draft.autoCover.media : undefined;
     const selected = coverMedia ?? automatic
       ?? fallbackFilmCover(media.signature);
-    onChange({ ...draft, coverFrameClamped: false, options: { ...draft.options, coverMedia: selected } });
+    changeDraft({ ...draft, coverFrameClamped: false, options: { ...draft.options, coverMedia: selected } });
     if (offset) seek(0);
   };
   const takeCurrentCover = () => {
@@ -238,7 +337,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   useEffect(() => {
     if (media.sharedFonts) void ensureServerFontLoaded(subtitleStyle.fontFamily).catch(() => setPreviewError('字幕预览字体加载失败'));
   }, [media.sharedFonts, subtitleStyle.fontFamily]);
-  const changeStyle = (next: typeof subtitleStyle) => updateOptions({ subtitleStyle: next, subtitlePosition: { x: next.x * 100, y: next.y * 100 } });
+  const changeStyle = (next: typeof subtitleStyle, coalesceKey?: string) =>
+    updateOptions({ subtitleStyle: next, subtitlePosition: { x: next.x * 100, y: next.y * 100 } }, coalesceKey);
   const positionOfSubtitle = { x: subtitleStyle.x * 100, y: subtitleStyle.y * 100 };
   const bodyUs = Math.round(bodyTime * 1e6);
   const shot = media.review.shots.find(item => item.id === pickedShot) ?? media.review.shots.find(item => bodyUs >= item.startUs && bodyUs < item.endUs)
@@ -254,7 +354,15 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     const bounds = canvas.current?.getBoundingClientRect();
     if (!bounds?.width || !bounds.height) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    positionDrag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, origin, width: bounds.width, height: bounds.height };
+    positionDrag.current = {
+      pointer: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      origin,
+      width: bounds.width,
+      height: bounds.height,
+      token: `canvas:${id}:${positionGesture.current += 1}`,
+    };
     seek(time.current);
     setSelected(id);
     setTab(target);
@@ -286,22 +394,11 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   ];
 
   const selectedText = tab === 'subtitle' ? selectedSubtitle : selectedPoint;
-  const updateSubtitleText = (cue: TextCue, text: string) => onChange({
-    ...draft, subtitleCues: draft.subtitleCues.map((item) => item.id === cue.id ? { ...item, text } : item),
+  const updateSubtitleText = (cue: TextCue, text: string) => changeDraft({
+    ...draft,
+    subtitleCues: draft.subtitleCues.map((item) => item.id === cue.id ? { ...item, text } : item),
+    options: { ...draft.options, subtitleCuesEdited: true },
   });
-  const canSplit = selectedSubtitle && bodyTime - selectedSubtitle.startSec >= frameSec && selectedSubtitle.endSec - bodyTime >= frameSec;
-  const split = () => {
-    if (!selectedSubtitle || !canSplit || busy) return;
-    const chars = Array.from(selectedSubtitle.text);
-    if (chars.length < 2) return;
-    const at = Math.round(bodyTime * FINAL_EDIT_FPS) / FINAL_EDIT_FPS;
-    if (at - selectedSubtitle.startSec < frameSec - 0.000001 || selectedSubtitle.endSec - at < frameSec - 0.000001) return;
-    const index = clamp(Math.round(chars.length * (at - selectedSubtitle.startSec) / (selectedSubtitle.endSec - selectedSubtitle.startSec)), 1, chars.length - 1);
-    const right = { ...selectedSubtitle, id: crypto.randomUUID(), startSec: at, text: chars.slice(index).join('') };
-    const left = { ...selectedSubtitle, endSec: at, text: chars.slice(0, index).join('') };
-    onChange({ ...draft, subtitleCues: draft.subtitleCues.flatMap((cue) => cue.id === left.id ? [left, right] : [cue]) });
-    setSelected(`subtitle:${right.id}`);
-  };
   const stickerFrames = planStickerFramesAtPlayhead(bodyTime + FINAL_EDIT_INTRO_FRAMES * frameSec, bodyFrames);
   const addSticker = (choice: StickerAssetChoice, center?: Position) => {
     if (!stickerFrames || assetStickers.length >= MAX_STICKER_INSTANCES) return;
@@ -313,8 +410,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     setTab('sticker');
     seek((sticker.startFrame - FINAL_EDIT_INTRO_FRAMES) * frameSec + offset);
   };
-  const editSticker = (id: string, patch: PackagingStickerEditPatch) => {
-    updateOptions({ assetStickers: assetStickers.map(sticker => sticker.id === id ? applyPackagingStickerEdit(sticker, patch) : sticker) });
+  const editSticker = (id: string, patch: PackagingStickerEditPatch, coalesceKey?: string) => {
+    updateOptions({ assetStickers: assetStickers.map(sticker => sticker.id === id ? applyPackagingStickerEdit(sticker, patch) : sticker) }, coalesceKey);
     return true;
   };
   const replaceAutomaticStickers = (points: TextCue[]) => syncFilmPointStickers(assetStickers, points, bodyFrames);
@@ -330,7 +427,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
       if (!response.ok || !result.pointCues) throw new Error(result.message || '无法提取卖点');
       if (request.signal.aborted) return;
       const layouts = Object.fromEntries(Object.entries(draft.options.layouts ?? {}).map(([template, layout]) => [template, { ...layout, cues: {} }]));
-      onChange({ ...draft, pointCues: result.pointCues, options: { ...draft.options, layouts, pointCuesEdited: false,
+      changeDraft({ ...draft, pointCues: result.pointCues, options: { ...draft.options, layouts, pointCuesEdited: false,
         assetStickers: replaceAutomaticStickers(result.pointCues) } });
       setPreviewError('');
       setSelected(result.pointCues[0] ? `point:${result.pointCues[0].id}` : '');
@@ -338,12 +435,263 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     } catch (error) { if (!request.signal.aborted) setPreviewError(error instanceof Error ? error.message : String(error)); }
   };
 
-  return <div className={styles.draftEditor} onKeyDown={(event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b' && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement)) {
-      event.preventDefault();
-      split();
+  const commitSubtitleCues = (cues: TextCue[], cueId?: string | null, coalesceKey?: string) => {
+    changeDraft({
+      ...draft,
+      subtitleCues: cues,
+      options: { ...draft.options, subtitleCuesEdited: true },
+    }, coalesceKey);
+    if (cueId) setSelected(`subtitle:${cueId}`);
+    setTab('subtitle');
+  };
+  const clonePointLayouts = (sourceId: string, targetId: string) => {
+    if (!draft.options.layouts) return draft.options.layouts;
+    return Object.fromEntries(Object.entries(draft.options.layouts).map(([template, layout]) => {
+      const source = layout.cues?.[sourceId];
+      return [template, source
+        ? { ...layout, cues: { ...layout.cues, [targetId]: structuredClone(source) } }
+        : layout];
+    }));
+  };
+  const commitPointCues = (cues: TextCue[], cueId?: string | null, layouts = draft.options.layouts, coalesceKey?: string) => {
+    changeDraft({
+      ...draft,
+      pointCues: cues,
+      options: {
+        ...draft.options,
+        pointCuesEdited: true,
+        layouts,
+        assetStickers: assetStickers.some(isUneditedFilmPointSticker)
+          ? replaceAutomaticStickers(cues)
+          : draft.options.assetStickers,
+      },
+    }, coalesceKey);
+    if (cueId) setSelected(`point:${cueId}`);
+    setTab('packaging');
+  };
+  const splitSubtitleCue = (id: string, atBodySec: number) => {
+    if (busy) return;
+    const result = splitSubtitleCueAt(draft.subtitleCues, id, atBodySec);
+    if (!result.newId) return;
+    commitSubtitleCues(result.cues, result.newId);
+  };
+  const splitPointCue = (id: string, atBodySec: number) => {
+    if (busy) return;
+    const result = splitPointCueAt(draft.pointCues, id, atBodySec);
+    if (!result.newId) return;
+    commitPointCues(result.cues, result.newId, clonePointLayouts(id, result.newId));
+  };
+  const splitShotAt = async (shotId: string, atBodySec: number) => {
+    if (busy) return;
+    const target = media.review.shots.find((item) => item.id === shotId);
+    const atUs = Math.round(atBodySec * 1e6);
+    if (!target || atUs <= target.startUs + 100_000 || atUs >= target.endUs - 100_000) return;
+    setPreviewError('');
+    try {
+      const response = await fetch(`/api/one-click-film/${projectId}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'split', jobId: media.review.jobId, shotId, atUs }),
+      });
+      if (!response.ok) {
+        const payload = await response.json() as { message?: string };
+        throw new Error(payload.message || '镜头切分失败');
+      }
+      await onRefresh();
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : String(error));
     }
-  }}>
+  };
+  const splitSelected = () => {
+    if (busy) return;
+    if (tab === 'picture' && shot) {
+      void splitShotAt(shot.id, bodyTime);
+      return;
+    }
+    if (selectedSubtitle) splitSubtitleCue(selectedSubtitle.id, bodyTime);
+    else if (selectedPoint) splitPointCue(selectedPoint.id, bodyTime);
+  };
+  const splitTimelineClip = (kind: PackagingTrack['kind'], clip: TimelineClip, at: number) => {
+    const key = clip.id.slice(clip.id.indexOf(':') + 1);
+    const atBodySec = at - offset;
+    if (kind === 'subtitle') splitSubtitleCue(key, atBodySec);
+    else if (kind === 'packaging') splitPointCue(key, atBodySec);
+    else if (kind === 'picture') void splitShotAt(clip.id, atBodySec);
+  };
+  const updateTimelineText = (kind: PackagingTrack['kind'], clip: TimelineClip, text: string) => {
+    const key = clip.id.slice(clip.id.indexOf(':') + 1);
+    if (kind === 'subtitle') {
+      commitSubtitleCues(draft.subtitleCues.map((cue) => cue.id === key ? { ...cue, text } : cue));
+    } else if (kind === 'packaging') {
+      commitPointCues(draft.pointCues.map((cue) => cue.id === key ? { ...cue, text } : cue), key);
+    }
+  };
+  const addSubtitle = () => {
+    if (busy) return;
+    const desired = Math.min(2.5, media.durationSec - bodyTime);
+    const result = addSubtitleCueAt(draft.subtitleCues, bodyTime, desired, media.durationSec);
+    if (!result.newId) {
+      setPreviewError('当前播放头没有足够空档，请先移开字幕或把播放头放到空档。');
+      return;
+    }
+    const added = result.cues.find((cue) => cue.id === result.newId);
+    changeDraft({
+      ...draft,
+      subtitleCues: result.cues,
+      options: { ...draft.options, subtitles: true, subtitleCuesEdited: true },
+    });
+    setSelected(`subtitle:${result.newId}`);
+    setTab('subtitle');
+    if (added) seek(added.startSec + offset);
+    setPreviewError('');
+  };
+  const addPoint = () => {
+    if (busy) return;
+    const result = addPointCueAt(draft.pointCues, bodyTime, '新花字', media.durationSec);
+    if (!result.newId) {
+      setPreviewError('当前播放头没有足够空档，请把播放头移到空白位置。');
+      return;
+    }
+    const added = result.cues.find((cue) => cue.id === result.newId);
+    changeDraft({
+      ...draft,
+      pointCues: result.cues,
+      options: { ...draft.options, decoration: true, pointCuesEdited: true },
+    });
+    setSelected(`point:${result.newId}`);
+    setTab('packaging');
+    if (added) seek(added.startSec + offset);
+    setPreviewError('');
+  };
+  const mergeNext = () => {
+    if (busy || !selectedSubtitle) return;
+    const result = mergeSubtitleWithNext(draft.subtitleCues, selectedSubtitle.id);
+    if (!result.newId) return;
+    commitSubtitleCues(result.cues, result.newId);
+  };
+  const deleteSelected = () => {
+    if (busy) return;
+    if (selectedSubtitle) {
+      commitSubtitleCues(deleteSubtitleCue(draft.subtitleCues, selectedSubtitle.id));
+      setSelected('');
+    } else if (selectedPoint) {
+      commitPointCues(deletePointCue(draft.pointCues, selectedPoint.id));
+      setSelected('');
+    } else if (selectedSticker) {
+      updateOptions({ stickers: stickers.filter((cue) => cue.id !== selectedSticker.id) });
+      setSelected('');
+    } else if (selectedAssetSticker) {
+      updateOptions({ assetStickers: assetStickers.filter((sticker) => sticker.id !== selectedAssetSticker.id) });
+      setSelected('');
+    }
+  };
+  const locateOverflow = (item: TimelineOverflowItem) => {
+    setSelected(item.id);
+    setTab('subtitle');
+    setTool('select');
+    seek(item.start);
+  };
+  const canMergeNext = Boolean(selectedSubtitle
+    && draft.subtitleCues.findIndex((cue) => cue.id === selectedSubtitle.id) >= 0
+    && draft.subtitleCues.findIndex((cue) => cue.id === selectedSubtitle.id) < draft.subtitleCues.length - 1);
+  const canSplitCurrent = tab === 'picture'
+    ? Boolean(shot && bodyUs > shot.startUs + 100_000 && bodyUs < shot.endUs - 100_000)
+    : Boolean(selectedSubtitle
+      ? bodyTime - selectedSubtitle.startSec >= frameSec - 1e-9 && selectedSubtitle.endSec - bodyTime >= frameSec - 1e-9
+      : selectedPoint
+        ? bodyTime - selectedPoint.startSec >= frameSec - 1e-9 && selectedPoint.endSec - bodyTime >= frameSec - 1e-9
+        : false);
+
+  const subtitleStyleSignature = JSON.stringify(subtitleStyle);
+  useEffect(() => {
+    const cues: TextCue[] = draft.options.subtitles ? draft.subtitleCues : [];
+    if (!cues.length) {
+      setOverflow([]);
+      return;
+    }
+    const abort = new AbortController();
+    void measureSubtitleOverflowWidths(cues, '3x4', subtitleStyle, abort.signal, {
+      ensureFont: media.sharedFonts ? ensureServerFontLoaded : undefined,
+    }).then((widths) => {
+      if (abort.signal.aborted) return;
+      const ids = new Set(subtitleOverflowIds(cues, widths, subtitleStyle.boxWidthPx));
+      setOverflow(cues.filter((cue) => ids.has(cue.id)).map((cue) => ({
+        id: `subtitle:${cue.id}`,
+        text: cue.text,
+        track: 'subtitle' as const,
+        start: cue.startSec + offset,
+      })));
+    }).catch((error) => {
+      if (!abort.signal.aborted) setPreviewError(error instanceof Error ? error.message : String(error));
+    });
+    return () => abort.abort();
+    // subtitleStyleSignature deliberately captures nested style changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.options.subtitles, draft.subtitleCues, media.sharedFonts, offset, subtitleStyleSignature]);
+
+  const requestRecognize = () => {
+    if (draft.options.subtitleCuesEdited) setRecognizeConfirm(true);
+    else onRecognize();
+  };
+
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || isEditableShortcutTarget(event.target)) return;
+      const command = event.ctrlKey || event.metaKey;
+      if (command && event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        splitSelected();
+        return;
+      }
+      if (command && event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) redo();
+        else undo();
+        return;
+      }
+      if (command || event.altKey) return;
+      if (event.code === 'Space') {
+        event.preventDefault();
+        if (!busy) {
+          if (playing) seek(time.current);
+          else startPlayback();
+        }
+        return;
+      }
+      if (event.key.toLowerCase() === 'v') {
+        event.preventDefault();
+        setTool('select');
+        return;
+      }
+      if (event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        setTool('split');
+        return;
+      }
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        const frames = event.shiftKey ? 10 : 1;
+        seek(position + (event.key === 'ArrowLeft' ? -frames : frames) * frameSec);
+        return;
+      }
+      if (event.key === 'Delete' || event.key === 'Backspace') {
+        event.preventDefault();
+        deleteSelected();
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        window.dispatchEvent(new Event('one-click-film-cancel-drag'));
+        stopDrag();
+        setTool('select');
+        setSelected('');
+      }
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  });
+
+  return <div className={styles.draftEditor}>
     <div className={styles.draftCenter}>
       <div className={styles.draftMonitor} ref={monitor} data-expanded={expanded}>
         <div className={styles.draftCanvas} ref={canvas} style={{ aspectRatio: size.width / size.height }}
@@ -370,13 +718,15 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           ) : null}
           {framingMode ? <FilmCoverFramingPreview key={`${media.url}:${coverFramingInput}`}
             url={`/api/one-click-film/${encodeURIComponent(projectId)}/packaging`} input={coverFramingInput}
-            size={size} framing={coverFraming} onChange={updateFraming} onError={setPreviewError} /> : null}
+            size={size} framing={coverFraming} onChange={(framing) => updateFraming(framing, 'cover-framing')}
+            onError={setPreviewError} /> : null}
           {stickers.filter((cue) => bodyTime >= cue.startSec && bodyTime < cue.endSec).map((cue) =>
             <button key={cue.id} type="button" className={styles.previewSticker} data-active={selected === `sticker:${cue.id}`}
               style={{ left: `${cue.x}%`, top: `${cue.y}%` }} aria-label={`移动${STICKERS[cue.kind].label}贴纸`}
               onPointerDown={(event) => startCanvasDrag(event, cue, 'sticker', `sticker:${cue.id}`)}
               onPointerMove={(event) => moveOnCanvas(event, positionDrag.current?.origin ?? cue,
-                (next) => updateOptions({ stickers: stickers.map((item) => item.id === cue.id ? { ...item, ...next } : item) }))}
+                (next) => updateOptions({ stickers: stickers.map((item) => item.id === cue.id ? { ...item, ...next } : item) },
+                  positionDrag.current?.token))}
               onPointerUp={stopDrag} onPointerCancel={stopDrag}>
               <svg viewBox="-15 -15 30 30" aria-hidden="true"><path d={STICKERS[cue.kind].path} fill={STICKERS[cue.kind].fill} /></svg>
             </button>)}
@@ -423,7 +773,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             onStickerExit={() => { if (tab === 'sticker') setSelected(''); }} /> : null}
           {caption ? <div className={styles.captionLayer}>
             <div className={styles.captionArt} aria-hidden="true"
-              dangerouslySetInnerHTML={{ __html: filmCaptionSvg(subtitleStyle, caption.text, size.width, size.height) }} />
+              dangerouslySetInnerHTML={{ __html: filmCaptionSvg(subtitleStyle, caption.text, size.width, size.height, draft.options.subtitleCuesEdited) }} />
             <button type="button" className={styles.captionHandle} data-active={selected === `subtitle:${caption.id}`}
               style={{ left: `${positionOfSubtitle.x}%`, top: `${positionOfSubtitle.y}%`,
                 width: `${subtitleStyle.boxWidthPx / 1080 * 100}%`,
@@ -431,7 +781,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
                 transform: `translate(${subtitleStyle.align === 'left' ? 0 : subtitleStyle.align === 'right' ? -100 : -50}%, -85%)` }}
               onPointerDown={event => startCanvasDrag(event, positionOfSubtitle, 'subtitle', `subtitle:${caption.id}`)}
               onPointerMove={event => moveOnCanvas(event, positionDrag.current?.origin ?? positionOfSubtitle,
-                next => changeStyle({ ...subtitleStyle, x: next.x / 100, y: next.y / 100 }))}
+                next => changeStyle({ ...subtitleStyle, x: next.x / 100, y: next.y / 100 }, positionDrag.current?.token))}
               onPointerUp={stopDrag} onPointerCancel={stopDrag} onDoubleClick={() => captionText.current?.focus()}
               aria-label="移动画面字幕" />
           </div> : null}
@@ -456,7 +806,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           {framingMode ? <>
             <label className={styles.coverZoom}>缩放 <output className="tnum">{Math.round(coverFraming.scale * 100)}%</output>
               <input type="range" min={1} max={3} step={0.05} aria-label="封面缩放" value={coverFraming.scale}
-                onChange={event => updateFraming({ ...coverFraming, scale: event.target.valueAsNumber })} />
+                onChange={event => updateFraming({ ...coverFraming, scale: event.target.valueAsNumber }, 'cover-zoom')} />
             </label>
             <button type="button" className="cap" disabled={!coverMedia.framing} onClick={() => updateFraming()}>重置构图</button>
           </> : null}
@@ -464,7 +814,14 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
         </div>
       </div>
       {musicId ? <audio ref={music} src={`/api/final-edit-bgm/${encodeURIComponent(musicId)}/file`} preload="auto" loop /> : null}
-      <PackagingTimeline tracks={rows} duration={duration} position={position} selected={tab === 'picture' ? shot?.id ?? '' : selected} onSeek={at => {
+      <PackagingTimeline tracks={rows} duration={duration} position={position}
+        selected={tab === 'picture' ? shot?.id ?? '' : selected}
+        tool={tool} disabled={busy} canMergeNext={canMergeNext}
+        canUndo={historyState.undo} canRedo={historyState.redo} overflow={overflow}
+        onToolChange={setTool} onAddSubtitle={addSubtitle} onAddPoint={addPoint} onMergeNext={mergeNext}
+        onUndo={undo} onRedo={redo} onLocateOverflow={locateOverflow}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onSeek={at => {
           const us = Math.round((at - offset) * 1e6);
           setPickedShot(media.review.shots.find(item => us >= item.startUs && us < item.endUs)?.id);
           seek(at);
@@ -477,23 +834,26 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             setCoverExpanded(true);
             requestAnimationFrame(() => coverPanel.current?.scrollIntoView({ block: 'nearest' }));
           }
-          seek(clip.start);
         }}
-        onRange={(kind, clip, range, at) => {
+        onSplit={splitTimelineClip}
+        onText={updateTimelineText}
+        onRange={(kind, clip, range, at, gesture) => {
           const key = clip.id.slice(clip.id.indexOf(':') + 1);
           const times = { startSec: Math.max(0, range.start - offset), endSec: range.end - offset };
-          if (kind === 'subtitle') onChange({ ...draft, subtitleCues: draft.subtitleCues.map((cue) => cue.id === key ? { ...cue, ...times } : cue) });
+          if (kind === 'subtitle') changeDraft({ ...draft,
+            subtitleCues: draft.subtitleCues.map((cue) => cue.id === key ? { ...cue, ...times } : cue),
+            options: { ...draft.options, subtitleCuesEdited: true } }, gesture);
           if (kind === 'packaging') {
             const pointCues = draft.pointCues.map((cue) => cue.id === key ? { ...cue, ...times } : cue);
-            onChange({ ...draft, pointCues, options: { ...draft.options, pointCuesEdited: true,
+            changeDraft({ ...draft, pointCues, options: { ...draft.options, pointCuesEdited: true,
               assetStickers: assetStickers.some(isUneditedFilmPointSticker)
-                ? replaceAutomaticStickers(pointCues) : draft.options.assetStickers } });
+                ? replaceAutomaticStickers(pointCues) : draft.options.assetStickers } }, gesture);
           }
           if (kind === 'sticker' && clip.id.startsWith('asset:')) {
             const startFrame = Math.round(times.startSec * FINAL_EDIT_FPS) + FINAL_EDIT_INTRO_FRAMES;
             const endFrame = Math.min(bodyFrames + FINAL_EDIT_INTRO_FRAMES, Math.round(times.endSec * FINAL_EDIT_FPS) + FINAL_EDIT_INTRO_FRAMES);
-            if (endFrame - startFrame >= STICKER_MIN_DURATION_FRAMES) editSticker(key, { startFrame, endFrame });
-          } else if (kind === 'sticker') updateOptions({ stickers: stickers.map((cue) => cue.id === key ? { ...cue, ...times } : cue) });
+            if (endFrame - startFrame >= STICKER_MIN_DURATION_FRAMES) editSticker(key, { startFrame, endFrame }, gesture);
+          } else if (kind === 'sticker') updateOptions({ stickers: stickers.map((cue) => cue.id === key ? { ...cue, ...times } : cue) }, gesture);
           seek(at);
         }} />
     </div>
@@ -523,13 +883,20 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           onChange={(event) => updateOptions({ subtitles: event.target.checked })} /></label>
         {draft.options.subtitles && !draft.subtitlesPrepared ? <p className={styles.hint}>时间轴为草稿字幕。识别实际口播后，播放时显示已对时的字幕。</p> : null}
         {selectedText ? <label className={styles.editRow}>当前字幕
-          <textarea ref={captionText} className="input-field" value={selectedText.text} maxLength={60}
+          <textarea ref={captionText} className="input-field" value={selectedText.text}
             onChange={(event) => updateSubtitleText(selectedText, event.target.value)} />
         </label> : <p className={styles.hint}>点选时间轴上的字幕即可改字。</p>}
         <div className={styles.inlineActions}>
-          <button type="button" className="cap" disabled={busy || !canSplit} onClick={split}>在播放头处分割</button>
+          <button type="button" className="cap" disabled={busy || !canSplitCurrent} onClick={splitSelected}>在播放头处分割</button>
+          <button type="button" className="cap" disabled={busy || !canMergeNext} onClick={mergeNext}>与下一句合并</button>
+          <button type="button" className="cap" disabled={busy || !selectedSubtitle}
+            onClick={() => {
+              if (!selectedSubtitle) return;
+              commitSubtitleCues(deleteSubtitleCue(draft.subtitleCues, selectedSubtitle.id));
+              setSelected('');
+            }}>删除本句</button>
           <button type="button" className="cap" disabled={busy} onClick={() => changeStyle(resolveFilmSubtitleStyle())}>恢复默认样式</button>
-          <button type="button" className="cap" disabled={busy || !draft.options.subtitles} onClick={onRecognize}>
+          <button type="button" className="cap" disabled={busy || !draft.options.subtitles} onClick={requestRecognize}>
             {draft.subtitlesPrepared ? '重新识别口播' : '识别口播字幕'}
           </button>
         </div>
@@ -538,7 +905,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
       {tab === 'packaging' ? <>
         <PackagingAppearanceControls config={draft.options} disabled={busy} inlinePanel sharedFonts={media.sharedFonts} onChange={patch => {
           const template = patch.template ?? draft.template;
-          onChange({ ...draft, template, options: { ...draft.options, ...patch, template } });
+          changeDraft({ ...draft, template, options: { ...draft.options, ...patch, template } });
         }} />
         <div className={styles.inlineActions}>
           <label><input type="checkbox" checked={draft.options.cover} onChange={(event) => { seek(0); updateOptions({ cover: event.target.checked }); }} /> 封面</label>
@@ -554,9 +921,20 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             current={!draft.options.coverMedia || draft.options.coverMedia.kind === 'auto_frame'}
             disabled={busy || draft.autoCover?.sourceSignature !== media.signature} onRetry={onRetryAutoCover} /> : null}
         </div>
-        {selectedPoint ? <label className={styles.editRow}>当前花字<input ref={pointInput} className="input-field" maxLength={60}
-          value={selectedPoint.text} onChange={(event) => onChange({ ...draft, options: { ...draft.options, pointCuesEdited: true }, pointCues: draft.pointCues.map((cue) =>
-            cue.id === selectedPoint.id ? { ...cue, text: event.target.value } : cue) })} /></label>
+        {selectedPoint ? <>
+          <label className={styles.editRow}>当前花字<input ref={pointInput} className="input-field" maxLength={60}
+            value={selectedPoint.text} onChange={(event) => changeDraft({ ...draft, options: { ...draft.options, pointCuesEdited: true }, pointCues: draft.pointCues.map((cue) =>
+              cue.id === selectedPoint.id ? { ...cue, text: event.target.value } : cue) })} /></label>
+          <div className={styles.inlineActions}>
+            <button type="button" className="cap" disabled={busy || !canSplitCurrent}
+              onClick={() => splitPointCue(selectedPoint.id, bodyTime)}>在播放头处分割</button>
+            <button type="button" className="cap" disabled={busy}
+              onClick={() => {
+                commitPointCues(deletePointCue(draft.pointCues, selectedPoint.id));
+                setSelected('');
+              }}>删除本条</button>
+          </div>
+        </>
           : <label className={styles.editRow}>封面文字
             <select className="input-field" aria-label="封面文字对象" value={coverField} onChange={(event) => setCoverField(event.target.value)}>
               <option value="title">主标题</option><option value="subtitle">副标题</option>
@@ -565,16 +943,30 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             <input ref={coverInput} className="input-field" aria-label={`${draft.entryCode} 标题`} maxLength={60}
               value={coverField === 'title' ? draft.title : draft.options.coverText?.[coverField as 'subtitle' | 'point1' | 'point2' | 'point3'] ?? ''}
               onChange={(event) => {
-                if (coverField === 'title') onChange({ ...draft, title: event.target.value });
-                else updateOptions({ coverText: { ...draft.options.coverText, [coverField]: event.target.value } });
+                if (coverField === 'title') {
+                  changeDraft({ ...draft, title: event.target.value, options: { ...draft.options, coverTextMode: 'manual' } });
+                } else if (coverField === 'subtitle') {
+                  updateOptions({
+                    coverText: { ...draft.options.coverText, subtitle: event.target.value },
+                    coverTextMode: 'manual',
+                  });
+                } else updateOptions({ coverText: { ...draft.options.coverText, [coverField]: event.target.value } });
               }} />
           </label>}
         <div className={styles.inlineActions}>
           <button type="button" className="cap" disabled={!offset} onClick={() => { setSelected('cover'); seek(0); }}>跳到封面</button>
           <button type="button" className="cap" onClick={() => updateOptions({ layouts: { ...draft.options.layouts, [draft.template]: {} } })}>恢复默认版式</button>
           <button type="button" className="cap" onClick={() => {
-            const title = splitFilmCoverTitle(draft.options.titleMode === 'shared' ? draft.options.title || entry.title : entry.title);
-            onChange({ ...draft, title: title.title, options: { ...draft.options, coverText: { subtitle: title.subtitle } } });
+            const title = resolveFilmCoverTitleParts(entry);
+            changeDraft({
+              ...draft,
+              title: title.title,
+              options: {
+                ...draft.options,
+                coverText: { ...draft.options.coverText, subtitle: title.subtitle },
+                coverTextMode: 'auto',
+              },
+            });
           }}>恢复默认文案</button>
           <button type="button" className="cap" disabled={busy} onClick={() => void extractPoints()}>重新提取卖点</button>
         </div>
@@ -608,14 +1000,26 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
         }} /></label>
         <label className={styles.editRow}>配乐<select className="input-field" value={draft.options.bgmId ?? ''} onChange={(event) => {
           seek(time.current); updateOptions({ bgmId: event.target.value });
-        }}><option value="">曲库默认</option>{tracks.map((track) => <option key={track.id} value={track.id}>{track.name}</option>)}</select></label>
+        }}><option value="">曲库默认</option><BgmTrackOptions tracks={tracks} getLabel={(track) => track.name} /></select></label>
         <label className={styles.editRow}>音量 {draft.options.bgmVolume}%<input type="range" min={0} max={100} value={draft.options.bgmVolume}
           onChange={(event) => {
             const bgmVolume = Number(event.target.value);
             if (music.current) music.current.volume = bgmVolume / 100;
-            updateOptions({ bgmVolume });
+            updateOptions({ bgmVolume }, 'bgm-volume');
           }} /></label>
       </> : null}
     </aside>
+    {shortcutsOpen ? <TimelineShortcutsDialog shortcuts={ONE_CLICK_FILM_SHORTCUTS} onClose={() => setShortcutsOpen(false)} /> : null}
+    <Dialog open={recognizeConfirm} title="重新识别会覆盖已改字幕"
+      description="当前草稿里的字幕文字或时间已手动调整。继续后会重新对时并用识别结果覆盖这些修改。"
+      onClose={() => setRecognizeConfirm(false)} footer={<>
+        <button type="button" className="cap" onClick={() => setRecognizeConfirm(false)}>取消</button>
+        <button type="button" className="cap cap-primary" onClick={() => {
+          setRecognizeConfirm(false);
+          onRecognize();
+        }}>覆盖并重新识别</button>
+      </>}>
+      <p className={styles.hint}>取消会保留当前字幕与所有未保存修改。</p>
+    </Dialog>
   </div>;
 }

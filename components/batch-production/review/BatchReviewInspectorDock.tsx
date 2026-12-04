@@ -10,6 +10,7 @@ import { NARRATION_GAIN_DB_DEFAULT, NARRATION_GAIN_DB_MAX, NARRATION_GAIN_DB_MIN
 import type { BatchOutputPoolAssetView } from '@/lib/batch-production/output-arrangement';
 import { VideoPlaybackRateControl } from '@/components/mixcut/VideoPlaybackRateControl';
 import { ClipFramingControl } from '@/components/mixcut/ClipFramingControl';
+import { BgmTrackOptions } from '@/components/ui/BgmTrackOptions';
 import BatchTextStyleEditor from '../BatchTextStyleEditor';
 import BatchCoverDraftPreview from '../BatchCoverDraftPreview';
 import BatchCoverEditorDrawer, { type BatchCoverEditorDraft } from '../BatchCoverEditorDrawer';
@@ -501,11 +502,10 @@ export default function BatchReviewInspectorDock({
                   onChange={(e) => setMusicDraft((c) => ({ ...c, trackId: e.target.value || null }))}
                 >
                   <option value="">关闭 BGM</option>
-                  {arrangement.musicLibrary?.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.filename} · {(t.durationUs / 1e6).toFixed(1)}s
-                    </option>
-                  ))}
+                  <BgmTrackOptions
+                    tracks={arrangement.musicLibrary ?? []}
+                    getLabel={(track) => `${track.filename} · ${(track.durationUs / 1e6).toFixed(1)}s`}
+                  />
                 </select>
 
                 {musicDraft.trackId && (

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import type { VariantCommandInput } from '@/components/final-edit/command-types';
+import { BgmTrackOptions } from '@/components/ui/BgmTrackOptions';
 import { Icon } from '@/components/ui/Icon';
 import type { FinalEditBgmTrackView, FinalEditVariantView } from '@/lib/final-edit/types';
 import styles from './mixcut-content.module.css';
@@ -197,11 +198,7 @@ export function BgmCard({
         title={selectedTrackName || '无 BGM'}
       >
         <option value="">无 BGM</option>
-        {tracks.map((track) => (
-          <option key={track.id} value={track.id}>
-            {track.filename}
-          </option>
-        ))}
+        <BgmTrackOptions tracks={tracks} getLabel={(track) => track.filename} />
       </select>
 
       <div className={styles.bgmActions}>

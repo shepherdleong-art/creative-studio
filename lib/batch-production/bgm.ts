@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { bgmCategoryProjection } from '../media-core/bgm-catalog.ts';
 import { requireAccessContext } from '../media-core/access-context.ts';
 
 /** 冻结的 BGM 池条目:身份 + 受管相对路径 + 内容指纹,全部在锁定时快照。 */
@@ -15,6 +16,7 @@ export interface BatchBgmTrackView {
   relativePath: string;
   filename: string;
   durationUs: number;
+  category: string;
 }
 
 export const BATCH_MUSIC_POOL_KEY = 'batchMusicPool';
@@ -50,12 +52,34 @@ export function readBatchBgmPool(db: Database.Database): BatchBgmPoolEntry[] {
 
 /** 曲库列表视图:文件名从相对路径推导,供 UI 展示与手动指定。 */
 export function listBatchBgmTracks(db: Database.Database): BatchBgmTrackView[] {
-  return readBatchBgmPool(db).map(({ trackId, relativePath, durationUs }) => ({
-    id: trackId,
-    relativePath,
-    filename: relativePath.split(/[\\/]/).filter(Boolean).at(-1) || relativePath,
-    durationUs,
-  }));
+  const access = requireAccessContext();
+  try {
+    const rows = db.prepare(`
+      SELECT id AS trackId, relativePath, durationUs, ${bgmCategoryProjection(db)}
+      FROM final_edit_bgm_tracks
+      WHERE status = 'ready'
+      ORDER BY CASE WHEN category = '' THEN 1 ELSE 0 END, category, relativePath, id
+    `).all() as Array<{ trackId: string; relativePath: string; durationUs: number; category: string }>;
+    return rows.flatMap((row) => {
+      if (!row.trackId || !row.relativePath) return [];
+      if (access.kind === 'team') {
+        try {
+          access.assertAccess('bgm', row.trackId, 'read');
+        } catch {
+          return [];
+        }
+      }
+      return [{
+        id: row.trackId,
+        relativePath: row.relativePath,
+        filename: row.relativePath.split(/[\\/]/).filter(Boolean).at(-1) || row.relativePath,
+        durationUs: row.durationUs,
+        category: row.category || '',
+      }];
+    });
+  } catch {
+    return [];
+  }
 }
 
 /**

@@ -12,6 +12,7 @@ import { defaultTextStyle, normalizeTextStyle } from '@/lib/media-core/cover-dom
 // 纯字符串模块(无 sharp/fs 依赖),与渲染端封面合成共用同一份 SVG 构造。
 import { textStyleToSvgElements } from '@/lib/media-core/cover-title-svg';
 import { defaultTtsVoice, type TtsVoice } from '@/lib/media-core/tts-voice';
+import { groupBgmTracksByCategory } from '@/lib/media-core/bgm-category';
 import {
   OUTPUT_PRESETS,
   type CoverFraming,
@@ -43,6 +44,7 @@ export interface BatchBgmTrackView {
   relativePath: string;
   filename: string;
   durationUs: number;
+  category: string;
 }
 
 export interface BatchMusicSelectionDraft {
@@ -328,6 +330,7 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
 
   function renderBgmSection() {
     const manualCount = bgmSelection.mode === 'manual' ? bgmSelection.trackIds.length : 0;
+    const bgmGroups = groupBgmTracksByCategory(bgmLibrary);
     const sliderRow = (label: string, ariaLabel: string, children: React.ReactNode, value: string) => (
       <div className="flex items-center gap-3">
         <span className="w-9 shrink-0 text-xs text-ink-secondary">{label}</span>
@@ -366,41 +369,51 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
               >{bgmListOpen ? '收起曲目' : '曲目（可手动指定）'}</button>
             </div>
             {bgmListOpen && (
-              <ul className="grid gap-1.5 sm:grid-cols-2">
-                {bgmLibrary.map((track) => (
-                  <li key={track.id} className="flex items-center gap-2 rounded-xl bg-surface-subtle px-3 py-2 text-xs">
-                    <input
-                      type="checkbox"
-                      aria-label={`手动指定 ${track.filename}`}
-                      checked={bgmSelection.trackIds.includes(track.id)}
-                      onChange={(event) => {
-                        const checked = event.target.checked;
-                        const trackIds = checked
-                          ? [...new Set([...bgmSelection.trackIds, track.id])]
-                          : bgmSelection.trackIds.filter((id) => id !== track.id);
-                        onBgmSelectionChange({ mode: trackIds.length > 0 ? 'manual' : 'auto', trackIds });
-                      }}
-                      className="h-3.5 w-3.5 accent-[var(--color-accent)]"
-                    />
-                    <span className="min-w-0 flex-1 truncate text-ink-secondary" title={track.filename}>{track.filename}</span>
-                    <span className="shrink-0 tabular-nums text-ink-tertiary">{formatDuration(track.durationUs)}</span>
-                    <button
-                      type="button"
-                      className="flex shrink-0 items-center gap-1 text-accent underline"
-                      onClick={() => auditionBgm(track.id)}
-                      aria-pressed={auditioningTrackId === track.id}
-                    >
-                      <Icon name={auditioningTrackId === track.id ? 'stop' : 'play'} size={10} />
-                      {auditioningTrackId === track.id ? '停止' : '试听'}
-                    </button>
-                  </li>
+              <div className="space-y-3">
+                {bgmGroups.map((group) => (
+                  <section key={group.category || '__uncategorized__'} aria-label={`${group.label}曲目`}>
+                    <div className="mb-1.5 flex items-center gap-2">
+                      <Tag tone="idle">{group.label}</Tag>
+                      <span className="tnum text-[11px] text-ink-tertiary">{group.tracks.length} 首</span>
+                    </div>
+                    <ul className="grid gap-1.5 sm:grid-cols-2">
+                      {group.tracks.map((track) => (
+                        <li key={track.id} className="flex items-center gap-2 rounded-xl bg-surface-subtle px-3 py-2 text-xs">
+                          <input
+                            type="checkbox"
+                            aria-label={`手动指定 ${track.filename}`}
+                            checked={bgmSelection.trackIds.includes(track.id)}
+                            onChange={(event) => {
+                              const checked = event.target.checked;
+                              const trackIds = checked
+                                ? [...new Set([...bgmSelection.trackIds, track.id])]
+                                : bgmSelection.trackIds.filter((id) => id !== track.id);
+                              onBgmSelectionChange({ mode: trackIds.length > 0 ? 'manual' : 'auto', trackIds });
+                            }}
+                            className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                          />
+                          <span className="min-w-0 flex-1 truncate text-ink-secondary" title={track.filename}>{track.filename}</span>
+                          <span className="shrink-0 tabular-nums text-ink-tertiary">{formatDuration(track.durationUs)}</span>
+                          <button
+                            type="button"
+                            className="flex shrink-0 items-center gap-1 text-accent underline"
+                            onClick={() => auditionBgm(track.id)}
+                            aria-pressed={auditioningTrackId === track.id}
+                          >
+                            <Icon name={auditioningTrackId === track.id ? 'stop' : 'play'} size={10} />
+                            {auditioningTrackId === track.id ? '停止' : '试听'}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
                 ))}
                 {bgmSelection.mode === 'manual' && bgmSelection.trackIds.length > 0 && (
-                  <li className="flex items-center gap-2 rounded-xl bg-accent/5 px-3 py-2 text-[11px] text-ink-secondary">
+                  <p className="flex items-center gap-2 rounded-xl bg-accent/5 px-3 py-2 text-[11px] text-ink-secondary">
                     已手动指定 {bgmSelection.trackIds.length} 首，成片只在这几首之间轮流使用；取消全部勾选恢复自动分配。
-                  </li>
+                  </p>
                 )}
-              </ul>
+              </div>
             )}
           </>
         )}

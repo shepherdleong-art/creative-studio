@@ -4,6 +4,7 @@ import { listTeamTaskRecords } from './tasks.ts';
 import { readTeamMemberSummary } from './usage.ts';
 import { readProjectProgress } from '../project-progress-query.ts';
 import { deriveProjectProgress, type ProjectProgress } from '../project-progress.ts';
+import { projectThumbnailSubquery } from '../project-thumbnail-query.ts';
 import { toStorageImageUrl } from '../storage-url.ts';
 import {
   describeRunningTask,
@@ -15,11 +16,11 @@ import {
 /**
  * 员工首页的数据聚合（06 号票）。
  *
- * 首页要同时显示「出错的任务 / 接着做 / 正在生产 / 本月用量」四块，如果让浏览器
+ * 首页要同时显示「接着做 / 正在生产 / 新建 / 本月用量」四块，如果让浏览器
  * 分别打 4–5 个接口再各自拼规则，「做没做完」「第几步」「要不要显示百分比」这些
  * 判断就会散在组件里、也没法在接口级断言。这里把它们收成一个只读聚合：
  *
- * - 出错的任务：复用 `listTeamErrors`（与「出错的任务」页同一口径、同一可见范围）；
+ * - 出错的任务：继续返回用于兼容与角标口径，首页不再渲染这一块；
  * - 接着做：项目列表 + `readProjectProgress`（纯函数判断第几步）；
  * - 正在生产：**有界**的 `listTeamTaskRecords`（按有效状态过滤、只取前几条）+ 真实百分比；
  * - 本月用量：`readTeamMemberSummary`（本人额度，只读）。
@@ -100,22 +101,14 @@ function visibleProjectsSql(viewer: TeamViewer): { sql: string; params: string[]
 
 function readProjects(db: Database.Database, viewer: TeamViewer): ProjectRow[] {
   const visibility = visibleProjectsSql(viewer);
-  const thumbnailLifecycle = `AND EXISTS (
-    SELECT 1 FROM team_resource_scopes scope
-    WHERE scope.resourceType = 'image' AND scope.resourceId = image_assets.id
-      AND scope.deletedAt IS NULL
-  )`;
+  const thumbnail = projectThumbnailSubquery({ projectIdExpression: 'p.id', team: true });
   return db.prepare(`
     SELECT p.id, p.name, p.workflowType, p.storeCode, p.productionType, p.productCode, p.lastOpenedAt,
       (SELECT COUNT(*) FROM jobs WHERE projectId = p.id)
         + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id) AS totalJobs,
       (SELECT COUNT(*) FROM jobs WHERE projectId = p.id AND status = 'succeeded')
         + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id AND status = 'succeeded') AS completedJobs,
-      (SELECT path FROM (
-        SELECT path, ROW_NUMBER() OVER (ORDER BY createdAt ASC) AS rn
-        FROM image_assets
-        WHERE role = 'output' AND usage = 'scene_gen' AND projectId = p.id ${thumbnailLifecycle}
-      ) WHERE rn = 1) AS thumbnailPath
+      ${thumbnail} AS thumbnailPath
     FROM projects p
     ${visibility.sql}
     ORDER BY COALESCE(p.lastOpenedAt, p.createdAt) DESC

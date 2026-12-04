@@ -33,6 +33,9 @@ interface VideoJob {
   id: string;
   videoJobId: string | null;
   entryCode: string;
+  sourceImageId: string | null;
+  sourceImageDeleted: boolean;
+  recoverExistingTask: boolean;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_check' | 'canceled';
   errorMessage: string | null;
   rejected?: boolean;
@@ -41,6 +44,17 @@ interface VideoJob {
   aspectRatio: string;
   videoUrl?: string | null;
   cuts: { status: string; durationUs: number; fps: number; cuts: number[]; errorMessage: string | null } | null;
+}
+
+function canRetryVideo(job: VideoJob): boolean {
+  return Boolean(job.videoJobId && (job.status === 'failed' || (job.status === 'canceled' && !job.videoUrl)));
+}
+
+interface ReferenceImage {
+  id: string;
+  filename: string;
+  usage: string;
+  url: string;
 }
 
 const STATUS_LABEL: Record<VideoJob['status'], string> = {
@@ -60,6 +74,9 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
 }) {
   const [providers, setProviders] = useState<VideoProvider[]>([]);
   const [jobs, setJobs] = useState<VideoJob[]>([]);
+  const [referenceImages, setReferenceImages] = useState<ReferenceImage[]>([]);
+  const [defaultSourceImageId, setDefaultSourceImageId] = useState('');
+  const [sourceImageOverrides, setSourceImageOverrides] = useState<Record<string, string>>({});
   const [providerId, setProviderId] = useState('');
   const [models, setModels] = useState<ModelOption[]>([]);
   const [mode, setMode] = useState<'draft' | 'direct'>('direct');
@@ -75,12 +92,20 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     try {
       const response = await fetch(`/api/one-click-film/${state.project.id}/generation`, { cache: 'no-store' });
       const body = await response.json() as {
-        providers?: VideoProvider[]; jobs?: VideoJob[]; message?: string; error?: string;
+        providers?: VideoProvider[]; jobs?: VideoJob[]; referenceImages?: ReferenceImage[];
+        message?: string; error?: string;
       };
       if (!response.ok) throw new Error(body.message || body.error || '读取生成队列失败');
       setProviders(body.providers ?? []);
       setJobs(body.jobs ?? []);
+      const nextReferences = body.referenceImages ?? [];
+      setReferenceImages(nextReferences);
+      setDefaultSourceImageId((current) => nextReferences.some((image) => image.id === current)
+        ? current : nextReferences[0]?.id ?? '');
+      setSourceImageOverrides((current) => Object.fromEntries(Object.entries(current)
+        .filter(([, imageId]) => nextReferences.some((image) => image.id === imageId))));
       setProviderId((current) => current || body.providers?.find((provider) => provider.hasApiKey)?.id || '');
+      return { jobs: body.jobs ?? [], references: nextReferences };
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -127,6 +152,13 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
   const ratioValid = ratios.includes(effectiveAspectRatio);
   const modeValid = modes.includes(effectiveMode);
   const needsReview = entries.filter((entry) => entry.promptDurationSec !== effectiveDurationSec || entry.promptAspectRatio !== effectiveAspectRatio);
+  const effectiveDefaultSourceImageId = referenceImages.some((image) => image.id === defaultSourceImageId)
+    ? defaultSourceImageId : referenceImages[0]?.id ?? '';
+  const defaultReference = referenceImages.find((image) => image.id === effectiveDefaultSourceImageId) ?? null;
+  const overrideFor = (code: string) => {
+    const selected = sourceImageOverrides[code] ?? '';
+    return referenceImages.some((image) => image.id === selected) ? selected : '';
+  };
 
   const openPrompt = async (entry: FilmEntry) => {
     setError('');
@@ -157,20 +189,30 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
 
-  const submit = async (rejectedJob?: VideoJob) => {
+  const submit = async (rejectedJob?: VideoJob, images = referenceImages) => {
     setError('');
     if (!providerId) { setError('请选择视频通道。'); return; }
+    if (!rejectedJob && !effectiveDefaultSourceImageId) { setError('没有可用参考图，请先回到上传素材页补充图片。'); return; }
     if (!durationValid) { setError(`正文时长须为 ${option?.durationLabel ?? '通道支持的范围'}`); return; }
     if (!ratioValid) { setError(`该通道不支持 ${aspectRatio} 画幅`); return; }
     if (!modeValid) { setError('该通道不支持所选生成模式'); return; }
     setSubmitting(true);
     try {
+      const activeIds = new Set(images.map(image => image.id));
+      const submissionOverrides = Object.fromEntries(Object.entries(sourceImageOverrides)
+        .filter(([, id]) => activeIds.has(id)));
+      const sourceImageId = activeIds.has(defaultSourceImageId) ? defaultSourceImageId : images[0]?.id;
       const response = await fetch(`/api/one-click-film/${state.project.id}/generation`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           providerId, durationSec: effectiveDurationSec, aspectRatio: effectiveAspectRatio, mode: effectiveMode,
-          ...(rejectedJob ? { codes: [rejectedJob.entryCode], retryRejectedJobId: rejectedJob.videoJobId } : {}),
+          sourceImageId,
+          sourceImageOverrides: submissionOverrides,
+          ...(rejectedJob ? {
+            codes: [rejectedJob.entryCode],
+            retryJobId: rejectedJob.videoJobId,
+          } : {}),
         }),
       });
       const body = await response.json() as { message?: string; error?: string };
@@ -183,16 +225,34 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     }
   };
 
-  const retry = async (id: string) => {
+  const retry = async (job: VideoJob) => {
     setError('');
     setSubmitting(true);
     try {
-      const response = await fetch(`/api/video-jobs/${id}/retry`, { method: 'POST' });
+      const fresh = await load();
+      if (!fresh) return;
+      const current = fresh.jobs.find(item => item.videoJobId === job.videoJobId);
+      if (!current || !canRetryVideo(current)) return;
+      const selectedId = [sourceImageOverrides[current.entryCode], defaultSourceImageId]
+        .find(id => fresh.references.some(image => image.id === id)) ?? fresh.references[0]?.id;
+      if (!current.recoverExistingTask && (current.rejected || current.sourceImageDeleted
+        || (selectedId && current.sourceImageId && selectedId !== current.sourceImageId))) {
+        await submit(current, fresh.references);
+        return;
+      }
+      const response = await fetch(`/api/video-jobs/${current.videoJobId}/retry`, { method: 'POST' });
       const result = await response.json() as { message?: string; error?: string };
       if (!response.ok) throw new Error(result.message || result.error || '重试失败');
       await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setSubmitting(false); }
+  };
+
+  const needsReferenceResubmit = (job: VideoJob) => {
+    if (!canRetryVideo(job) || job.recoverExistingTask) return false;
+    if (job.rejected || job.sourceImageDeleted) return true;
+    const selected = overrideFor(job.entryCode) || effectiveDefaultSourceImageId;
+    return Boolean(job.sourceImageId && selected && job.sourceImageId !== selected);
   };
 
   const sounds = [...new Set(entries.map((entry) => SOUND_LABELS[entry.soundMode]))];
@@ -247,7 +307,27 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
               {modes.map((value) => <option key={value} value={value}>{value === 'draft' ? '样片生成' : '直接生成'}</option>)}
             </select>
           </label>
+          <label className={`${styles.field} ${styles.referencePicker}`}>
+            <span>默认参考图</span>
+            <select className="input-field" value={effectiveDefaultSourceImageId}
+              disabled={submitting || referenceImages.length === 0}
+              onChange={(event) => setDefaultSourceImageId(event.target.value)}>
+              {referenceImages.length === 0 ? <option value="">没有可用参考图</option> : referenceImages.map((image) => (
+                <option key={image.id} value={image.id}>
+                  {image.usage === 'scene_seed' ? '场景图' : '详情页'} · {image.filename}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
+        {defaultReference ? <div className={styles.referencePreview}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={defaultReference.url} alt={defaultReference.filename} />
+          <span>
+            <strong>{defaultReference.usage === 'scene_seed' ? '场景图' : '详情页'}</strong>
+            {defaultReference.filename}
+          </span>
+        </div> : <p className={styles.hintWarn}>项目没有可读取的参考图，请先回到上传素材页处理。</p>}
         {option ? <p className={styles.hint}>
           {option.label} · {option.durationLabel} · 可选 {option.aspectRatios.join('、')}
         </p> : null}
@@ -301,6 +381,24 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
                 {entry ? <Tag tone={entry.status === 'confirmed' ? 'ok' : 'warn'}>{entry.status === 'confirmed' ? '确认稿' : '待确认'}</Tag> : null}
               </div>
               {entry ? <small className={styles.hint}>{SOUND_LABELS[entry.soundMode]}</small> : null}
+              {referenceImages.length > 1 ? <label className={styles.jobReference}>
+                <span>本条参考图</span>
+                <select className="input-field" value={overrideFor(code)} disabled={submitting}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setSourceImageOverrides((current) => {
+                      const next = { ...current };
+                      if (value) next[code] = value;
+                      else delete next[code];
+                      return next;
+                    });
+                  }}>
+                  <option value="">跟随本批（{defaultReference?.filename || '默认参考图'}）</option>
+                  {referenceImages.map((image) => <option key={image.id} value={image.id}>
+                    {image.usage === 'scene_seed' ? '场景图' : '详情页'} · {image.filename}
+                  </option>)}
+                </select>
+              </label> : null}
               {entryJobs.map((job) => {
                 const cuts = job.cuts;
                 const boundaries = cuts?.status === 'succeeded' ? [0, ...cuts.cuts, cuts.durationUs] : [];
@@ -321,9 +419,12 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
                     : job.status === 'succeeded' && cuts?.status !== 'succeeded' ? <p className={styles.hint}>正在识别实际切点…</p> : null}
                   {job.status === 'needs_check' ? <p className={styles.hintWarn}>{job.errorMessage || '等待核对供应商结果。'}</p> : null}
                   {job.status === 'failed' ? <p className={styles.hintFail}>{job.errorMessage || '生成失败，可以单独重试。'}</p> : null}
-                  {job.status === 'failed' && job.videoJobId && (!job.rejected || job.id === entryJobs[0].id) ? (
-                    <ToolbarButton disabled={submitting} onClick={() => void (job.rejected ? submit(job) : retry(job.videoJobId!))}>
-                      {job.rejected ? '按当前设置重新生成' : '重试'} {code}
+                  {canRetryVideo(job) && job.sourceImageDeleted && !job.recoverExistingTask ? <p className={styles.hintWarn}>
+                    原参考图已删除或不可读，重试会自动改用当前有效参考图。
+                  </p> : null}
+                  {canRetryVideo(job) ? (
+                    <ToolbarButton disabled={submitting} onClick={() => void retry(job)}>
+                      {needsReferenceResubmit(job) ? '换图重新生成' : '重试'} {code}
                     </ToolbarButton>
                   ) : null}
                   {job.videoUrl ? <>

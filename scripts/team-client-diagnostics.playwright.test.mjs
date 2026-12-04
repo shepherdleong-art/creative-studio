@@ -61,7 +61,15 @@ try {
     window.offline = (window.initializations || 0) === 0;
     window.initializations = (window.initializations || 0) + 1;
     window.offline = window.initializations === 1;
+    window.history.pushState({}, '', '/team/errors');
     window.failure = new Error('private source https://example.test/?signature=secret');
+    window.secondFailure = new Error('timeline reference is missing');
+    window.transients = [
+      new TypeError('Failed to fetch'),
+      new TypeError('Load failed'),
+      Object.assign(new Error('Loading chunk 42 failed.'), { name: 'ChunkLoadError' }),
+      new SyntaxError("Unexpected token '<', \"<!DOCTYPE html>\" is not valid JSON"),
+    ];
     window.calls = [];
     window.fetch = async (url, options) => {
       window.calls.push({ url, offline: window.offline });
@@ -86,14 +94,29 @@ try {
     const cancelled = new PromiseRejectionEvent('unhandledrejection', { reason: new DOMException('Aborted', 'AbortError'), promise: Promise.resolve() });
     cancelled.preventDefault();
     window.dispatchEvent(cancelled);
+    for (const reason of window.transients) {
+      const rejection = new PromiseRejectionEvent('unhandledrejection', { reason, promise: Promise.resolve() });
+      rejection.preventDefault();
+      window.dispatchEvent(rejection);
+    }
+    const duplicate = new PromiseRejectionEvent('unhandledrejection', { reason: window.secondFailure, promise: Promise.resolve() });
+    duplicate.preventDefault();
+    window.dispatchEvent(duplicate);
+    window.history.pushState({}, '', '/team/tasks');
+    const otherRoute = new PromiseRejectionEvent('unhandledrejection', { reason: new Error('private source https://example.test/?signature=secret'), promise: Promise.resolve() });
+    otherRoute.preventDefault();
+    window.dispatchEvent(otherRoute);
   });
   await page.waitForFunction(() => localStorage.getItem('creative-studio-client-diagnostics-v1') !== null);
   const stored = await page.evaluate(() => localStorage.getItem('creative-studio-client-diagnostics-v1'));
   const state = JSON.parse(stored);
   assert.equal(state.accounts.length, 1);
   assert.equal(state.accounts[0].userId, 'alice');
-  assert.equal(state.accounts[0].events.length, 1, '同一原始异常不得从两个监听器重复上报');
+  assert.equal(state.accounts[0].events.length, 3, '同一异常只留一条；不同 message 或 route 不得合并');
   assert.equal(state.accounts[0].events[0].stage, 'client_ui');
+  assert.ok(state.accounts[0].events.every((event) => event.messageFingerprint && event.route));
+  assert.deepEqual(state.accounts[0].events.map((event) => event.route), ['/team/errors', '/team/errors', '/team/tasks']);
+  assert.ok(state.accounts[0].events.every((event) => Object.hasOwn(event, 'message') === false));
   assert.equal(stored.includes('secret'), false);
   await page.evaluate(() => { window.offline = false; });
   await page.close();
@@ -112,14 +135,15 @@ try {
     };
   });
   await reopened.goto(origin);
-  await reopened.waitForFunction(() => window.sent.length === 1);
+  await reopened.waitForFunction(() => window.sent.length === 3);
   const sent = await reopened.evaluate(() => window.sent);
-  assert.equal(sent[0].clientEventId, state.accounts[0].events[0].clientEventId, '重载后保留同一稳定事件身份');
+  assert.deepEqual(sent.map((event) => event.clientEventId), state.accounts[0].events.map((event) => event.clientEventId),
+    '重载后保留同一稳定事件身份');
   await reopened.waitForFunction(() => localStorage.getItem('creative-studio-client-diagnostics-v1') === null);
   await reopened.evaluate(() => { window.userId = 'bob'; });
   await reopened.evaluate(() => window.dispatchEvent(new Event('online')));
   await reopened.waitForTimeout(100);
-  assert.equal(await reopened.evaluate(() => window.sent.length), 1, '换账号不得补报旧账号记录');
+  assert.equal(await reopened.evaluate(() => window.sent.length), 3, '换账号不得补报旧账号记录');
   assert.deepEqual(errors, []);
   console.log('PASS real browser UI capture, offline persistence, stable retry and account isolation');
 } finally {

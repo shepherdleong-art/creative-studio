@@ -822,7 +822,7 @@ export function getBatchWorkspace(
   // withdrawing a track in another window must invalidate it without an edit.
   // Read it once per workspace, not once per film, using the same access filter.
   const musicLibraryRevision = createHash('sha256').update(JSON.stringify(
-    listBatchBgmTracks(db).map(({ id, filename, durationUs }) => [id, filename, durationUs]),
+    listBatchBgmTracks(db).map(({ id, filename, durationUs, category }) => [id, filename, durationUs, category]),
   )).digest('hex');
   const cards = parsedPlans.map(({ plan, arrangement }): BatchOutputCardView => {
     const { sourceWarnings, sourceConflictAssetIds, sourceConflictGroups } = batchSourceReview(db, arrangement, sourceConflictPreload);

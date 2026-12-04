@@ -3,7 +3,7 @@ import { sha256Canonical } from '../../canonical-json.ts';
 import type Database from 'better-sqlite3';
 import { requireAccessContext } from '../access-context.ts';
 import { ensureMediaProviderPool } from '../execution/media-provider-pool.ts';
-import { classifySubmissionOutcome, type SubmissionEvidence } from '../submission-evidence.ts';
+import { classifySubmissionOutcome, videoInputRejectionHint, type SubmissionEvidence } from '../submission-evidence.ts';
 import {
   resolveVideoProviderRuntimeConfig,
   type VideoProviderEnvConfig,
@@ -204,7 +204,7 @@ export type UnifiedKlingFailureDecision =
     usedChannelCount: number;
   }
   | {
-    outcome: 'exhausted' | 'canceled' | 'ignored';
+    outcome: 'exhausted' | 'input_rejected' | 'canceled' | 'ignored';
     previousChannelKey: string | null;
     nextChannelKey?: undefined;
     nextExecutionRevision?: undefined;
@@ -768,6 +768,9 @@ export function prepareUnifiedKlingExecution(
         const decision = handleUnifiedKlingExplicitFailure(db, jobId, persistedFailure);
         if (decision.outcome === 'next_channel') throw new UnifiedKlingRecoveryPendingError();
         if (decision.outcome === 'canceled') throw new UnifiedKlingCanceledError();
+        if (decision.outcome === 'input_rejected') {
+          throw new Error(persistedFailure.evidence.employee.detail);
+        }
         throw new UnifiedKlingExecutionError(
           'channel_exhausted',
           decision.outcome === 'exhausted'
@@ -996,8 +999,10 @@ export function handleUnifiedKlingExplicitFailure(
         now: new Date(at),
       });
     }
-    const frozen = readFrozenRequest(job);
-    const selection = findNextChannel(db, job, task, frozen, channel.channelKey);
+    const rejection = videoInputRejectionHint(evidence.error);
+    const selection = rejection
+      ? { reason: 'input_rejected' as const, message: rejection }
+      : findNextChannel(db, job, task, readFrozenRequest(job), channel.channelKey);
     if ('reason' in selection) {
       const message = selection.reason === 'channel_limit'
         ? '可灵 3.0 的两条可用通道均已明确失败，任务已停止，不会发起第三次生成。'
@@ -1008,13 +1013,14 @@ export function handleUnifiedKlingExplicitFailure(
       db.prepare(`UPDATE execution_media_tasks
         SET status = 'failed', currentChannelKey = ?, resultJson = ?, updatedAt = ?
         WHERE id = ?`).run(channel.channelKey, JSON.stringify({
-          errorCode: selection.reason,
+          errorCode: selection.reason === 'input_rejected' ? evidence.error?.code : selection.reason,
           message,
           previousChannelKey: channel.channelKey,
           submittedChannelCount: submittedChannelCount(db, task.id),
         }), at, task.id);
       return {
-        outcome: 'exhausted', previousChannelKey: channel.channelKey, reason: selection.reason,
+        outcome: selection.reason === 'input_rejected' ? 'input_rejected' : 'exhausted',
+        previousChannelKey: channel.channelKey, reason: selection.reason,
         submissionCount: submittedChannelCount(db, task.id),
         usedChannelCount: submittedChannelCount(db, task.id),
       };

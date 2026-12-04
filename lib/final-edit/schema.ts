@@ -1,4 +1,8 @@
 import type Database from 'better-sqlite3';
+import { dataRoot } from '../data-root.ts';
+import { runSchemaUpgradeGate } from '../schema-upgrade/gate.ts';
+import { schemaUpgradeRuntimePaths } from '../schema-upgrade/runtime.ts';
+import { ensureVersionedSchemaReady } from '../schema-upgrade/versioned.ts';
 
 export const FINAL_EDIT_MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   {
@@ -302,7 +306,32 @@ export const FINAL_EDIT_MIGRATIONS: ReadonlyArray<{ version: number; sql: string
       ALTER TABLE final_edit_asset_analysis ADD COLUMN sourceIdentityJson TEXT;
     `,
   },
+  {
+    version: 18,
+    sql: `
+      ALTER TABLE final_edit_bgm_tracks ADD COLUMN category TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];
+
+export async function upgradeFinalEditSchema(db: Database.Database, root = dataRoot()) {
+  const paths = schemaUpgradeRuntimePaths(root);
+  return runSchemaUpgradeGate({
+    scope: 'final-edit', ...paths,
+    messages: {
+      current: '成片数据结构已就绪。',
+      ready: '成片数据结构已完成安全升级。',
+      lockUnavailable: '无法取得成片数据库升级锁。',
+      auditUnavailable: '无法记录成片数据库升级。',
+      auditFinishUnavailable: '无法保存成片数据库升级结果。',
+    },
+    execute: now => ensureVersionedSchemaReady({
+      db, scope: 'final-edit', migrations: FINAL_EDIT_MIGRATIONS, migrationTable: 'final_edit_schema_migrations',
+      backupRoot: paths.backupRoot, now,
+      validate: database => { database.prepare('SELECT category FROM final_edit_bgm_tracks LIMIT 0').all(); },
+    }),
+  });
+}
 
 export function initFinalEditSchema(db: Database.Database): void {
   db.exec(`
@@ -311,7 +340,9 @@ export function initFinalEditSchema(db: Database.Database): void {
       appliedAt TEXT NOT NULL
     )
   `);
-  for (const migration of FINAL_EDIT_MIGRATIONS) {
+  // The synchronous bootstrap preserves the original v1–17 startup contract.
+  // Later migrations are applied by the shared, asynchronous upgrade gate.
+  for (const migration of FINAL_EDIT_MIGRATIONS.filter(({ version }) => version <= 17)) {
     const applied = db.prepare(`SELECT 1 FROM final_edit_schema_migrations WHERE version = ?`).get(migration.version);
     if (applied) continue;
     db.transaction(() => {
