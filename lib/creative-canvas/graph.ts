@@ -661,17 +661,67 @@ export function remapCanvasMentions(
   });
 }
 
+/** 横向参考条调序：只改数组顺序，不重写 label，保证 @参考N 仍指向原来源。 */
+export function reorderCanvasReferenceSlots(
+  references: readonly CanvasReferenceSlot[],
+  refId: string,
+  targetIndex: number,
+): CanvasReferenceSlot[] {
+  const from = references.findIndex((slot) => slot.refId === refId);
+  if (from < 0) return references as CanvasReferenceSlot[];
+  const to = Math.max(0, Math.min(references.length - 1, Math.trunc(targetIndex)));
+  if (from === to) return references as CanvasReferenceSlot[];
+  const next = [...references];
+  const [slot] = next.splice(from, 1);
+  next.splice(to, 0, slot);
+  return next;
+}
+
 function reconcileReferences(previous: CanvasReferenceSlot[], sources: CanvasGraphNode[]): CanvasReferenceSlot[] {
   const connected = new Set(sources.map((source) => source.id));
   const kept = previous.filter((slot) => connected.has(slot.sourceNodeId));
-  const labels = new Map([...kept].sort((a, b) => a.label - b.label).map((slot, index) => [slot.sourceNodeId, index + 1]));
-  const next = kept.map((slot) => slot.label === labels.get(slot.sourceNodeId) ? slot : { ...slot, label: labels.get(slot.sourceNodeId)! });
-  for (const source of sources) {
-    if (labels.has(source.id)) continue;
-    labels.set(source.id, next.length + 1);
-    next.push({ refId: `ref-${source.id}`, label: next.length + 1, role: defaultRoleFor(source),
-      note: '', sourceNodeId: source.id, sourceKind: referenceSourceKindFor(source) });
+  const sourceById = new Map(sources.map((source) => [source.id, source]));
+  const kindOf = (slot: CanvasReferenceSlot) => {
+    const source = sourceById.get(slot.sourceNodeId);
+    return source ? referenceSourceKindFor(source) : slot.sourceKind;
+  };
+  const keptMedia = kept.filter((slot) => kindOf(slot) !== 'text');
+  const keptText = kept.filter((slot) => kindOf(slot) === 'text');
+  const known = new Set(kept.map((slot) => slot.sourceNodeId));
+  const newMedia = sources
+    .filter((source) => !known.has(source.id) && referenceSourceKindFor(source) !== 'text')
+    .map((source) => ({
+      refId: `ref-${source.id}`,
+      label: 0,
+      role: defaultRoleFor(source),
+      note: '',
+      sourceNodeId: source.id,
+      sourceKind: referenceSourceKindFor(source),
+    }));
+  const newText = sources
+    .filter((source) => !known.has(source.id) && referenceSourceKindFor(source) === 'text')
+    .map((source) => ({
+      refId: `ref-${source.id}`,
+      label: 0,
+      role: defaultRoleFor(source),
+      note: '',
+      sourceNodeId: source.id,
+      sourceKind: referenceSourceKindFor(source),
+    }));
+  // 编号按各分组原有编号顺序续接，保证纯调序不改变 @参考N 的指向；
+  // 媒体组始终先占 1..M，文本组只作为内部输入排在 M+1..N。
+  const labels = new Map<string, number>();
+  for (const slot of [...keptMedia].sort((a, b) => a.label - b.label)) {
+    labels.set(slot.sourceNodeId, labels.size + 1);
   }
+  for (const slot of newMedia) labels.set(slot.sourceNodeId, labels.size + 1);
+  for (const slot of [...keptText].sort((a, b) => a.label - b.label)) {
+    labels.set(slot.sourceNodeId, labels.size + 1);
+  }
+  for (const slot of newText) labels.set(slot.sourceNodeId, labels.size + 1);
+  const next = [...keptMedia, ...newMedia, ...keptText, ...newText].map((slot) => (
+    slot.label === labels.get(slot.sourceNodeId) ? slot : { ...slot, label: labels.get(slot.sourceNodeId)! }
+  ));
   return next.length === previous.length && next.every((slot, index) => slot === previous[index]) ? previous : next;
 }
 

@@ -20,6 +20,48 @@ const initial: CanvasGraph = {
 const video = (graph: CanvasGraph) => graph.nodes.find((node) => node.id === 'video') as CanvasGenerationNode;
 const connect = (graph: CanvasGraph, source: string) => appendEdge(graph, { id: source, source, target: 'video' });
 
+// 先连提示词再连图片：媒体参考仍从 1 连续编号，提示词槽位排在其后；
+// 提示词里的旧编号按来源身份迁移，不能改指新图片。
+{
+  let graph: CanvasGraph = {
+    ...initial,
+    nodes: [...initial.nodes, { id: 'prompt-first', kind: 'prompt', position: { x: 0, y: 200 }, data: { title: '先连的文字', text: '' } }],
+  };
+  graph = connect(graph, 'prompt-first');
+  video(graph).data.prompt = '保留 @参考1 的文字，再补图片';
+  graph = connect(graph, 'a');
+  graph = connect(graph, 'b');
+  assert.deepEqual(
+    video(graph).data.references.map((slot) => [slot.sourceNodeId, slot.label, slot.sourceKind]),
+    [['a', 1, 'asset'], ['b', 2, 'asset'], ['prompt-first', 3, 'text']],
+    '媒体参考必须优先占据 1..M，文本参考排在其后',
+  );
+  assert.equal(video(graph).data.prompt, '保留 @参考3 的文字，再补图片');
+}
+
+// 历史图中的文本槽位曾占 @参考1：打开对账后媒体迁到 1，文本迁到 2，
+// 原有提示词提及和 note 都按来源身份保留。
+{
+  let graph = connect(initial, 'b');
+  graph = {
+    ...graph,
+    nodes: [...graph.nodes, { id: 'legacy-prompt', kind: 'prompt', position: { x: 0, y: 200 }, data: { title: '旧提示词', text: '' } }],
+  };
+  graph = connect(graph, 'legacy-prompt');
+  video(graph).data.references = [
+    { refId: 'legacy-text', label: 1, role: 'reference', note: '旧文本备注', sourceNodeId: 'legacy-prompt', sourceKind: 'text' },
+    { refId: 'legacy-image', label: 2, role: 'subject', note: '旧图片备注', sourceNodeId: 'b', sourceKind: 'asset' },
+  ];
+  video(graph).data.prompt = '@参考1 的描述，搭配 @参考2 的图片';
+  const restored = reconcileCanvasGraph(parseCanvasGraph(graph));
+  assert.deepEqual(
+    video(restored).data.references.map((slot) => [slot.sourceNodeId, slot.label, slot.note]),
+    [['b', 1, '旧图片备注'], ['legacy-prompt', 2, '旧文本备注']],
+  );
+  assert.equal(video(restored).data.prompt, '@参考2 的描述，搭配 @参考1 的图片');
+  assert.deepEqual(resolveCanvasMentions(restored, video(restored), video(restored).data.prompt).unknownLabels, []);
+}
+
 // 清空参考后连接新素材，应从 1 开始。
 {
   const graph = connect(removeEdge(connect(initial, 'a'), 'a'), 'b');

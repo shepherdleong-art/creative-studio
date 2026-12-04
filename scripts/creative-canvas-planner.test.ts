@@ -1020,8 +1020,8 @@ function publishResultFor(canvasId: string, nodeId: string, assetId: string): vo
   assert.ok(image.ok);
   assert.ok(video.ok);
   assert.equal(image.plan.tasks[0].prompt, '用 @参考1 主体，@参考2 色调');
-  assert.equal(video.plan.tasks[0].prompt, '用 @参考3 主体，@参考2 色调');
-  assert.equal(video.plan.tasks[0].inputs.find((input) => input.kind === 'text')?.textContent, '用 @参考3 主体，@参考2 色调');
+  assert.equal(video.plan.tasks[0].prompt, '用 @参考2 主体，@参考1 色调');
+  assert.equal(video.plan.tasks[0].inputs.find((input) => input.kind === 'text')?.textContent, '用 @参考2 主体，@参考1 色调');
   const deleted = saveCanvasGraph({ db, canvasId: shared.id, expectedGraphRevision: saved.graphRevision,
     graph: { ...saved.graph, edges: saved.graph.edges.filter((edge) => edge.id !== 'a-image') } });
   const missing = planCanvasRun(db, { canvasId: shared.id, mode: 'single', targetNodeId: 'image', requestKey: 'shared-missing' });
@@ -1034,6 +1034,44 @@ function publishResultFor(canvasId: string, nodeId: string, assetId: string): vo
   } });
   const unknown = planCanvasRun(db, { canvasId: shared.id, mode: 'single', targetNodeId: 'image', requestKey: 'shared-unknown' });
   assert.equal(unknown.ok, false, '提示词本地的未知编号不能碰巧解析为下游的同号文本槽位');
+}
+
+// 先连提示词再连媒体：媒体仍从 1 开始，提示词继续参与最终拼接；
+// 历史 note 字段不因界面移除输入框而丢失。
+{
+  const seeded = createCanvas(db, { name: '提示词后置媒体' });
+  const imageAsset = await makeAsset(seeded.id, '主体.png');
+  const image = imageNode('image', IMAGE_CAP.key, '把 @参考2 放到客厅') as Extract<CanvasGraphNode, { kind: 'image-generation' }>;
+  image.data.references = [
+    { refId: 'ref-image', label: 2, role: 'subject', note: '历史主体说明', sourceNodeId: 'image-source', sourceKind: 'asset' },
+    { refId: 'ref-prompt', label: 1, role: 'reference', note: '旧文本说明', sourceNodeId: 'prompt-first', sourceKind: 'text' },
+  ];
+  image.data.referenceLabelCounter = 2;
+  const saved = saveCanvasGraph({ db, canvasId: seeded.id, expectedGraphRevision: 0, graph: {
+    schemaVersion: 1,
+    nodes: [
+      material('image-source', 'image', imageAsset),
+      promptNode('prompt-first', '暖色调'),
+      image,
+    ],
+    edges: [
+      { id: 'prompt-image', source: 'prompt-first', target: 'image' },
+      { id: 'asset-image', source: 'image-source', target: 'image' },
+    ],
+  } });
+  const generation = saved.graph.nodes.find((node) => node.id === 'image');
+  assert.ok(generation?.kind === 'image-generation');
+  assert.deepEqual(
+    generation.data.references.map((slot) => [slot.sourceNodeId, slot.label, slot.note]),
+    [['image-source', 1, '历史主体说明'], ['prompt-first', 2, '旧文本说明']],
+  );
+  assert.equal(generation.data.prompt, '把 @参考1 放到客厅');
+  const outcome = planCanvasRun(db, { canvasId: seeded.id, mode: 'single', targetNodeId: 'image', requestKey: 'prompt-first-media' });
+  assert.ok(outcome.ok);
+  assert.deepEqual(outcome.plan.tasks[0].inputs.map((input) => input.kind), ['asset', 'text']);
+  assert.equal(outcome.plan.tasks[0].inputs[0].note, '历史主体说明');
+  assert.equal(outcome.plan.tasks[0].inputs[1].note, '旧文本说明');
+  assert.equal(outcome.plan.tasks[0].prompt, '把 @参考1 放到客厅\n\n暖色调');
 }
 
 // 切换自时长下拉使用字符串枚举的模型后，旧节点仍可生成，任务冻结整数秒数。

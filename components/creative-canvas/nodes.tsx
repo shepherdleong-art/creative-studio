@@ -612,7 +612,21 @@ function CanvasPromptInput({ nodeId, data, field }: {
   });
   const [mention, setMention] = useState<MentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
-  const options = useMemo<MentionOption[]>(() => (data.references ?? []).flatMap((slot) => {
+  const mediaReferences = useMemo(
+    () => field === 'prompt' ? (data.references ?? []).filter((slot) => slot.sourceKind !== 'text') : [],
+    [data.references, field],
+  );
+  const attachedPromptReferences = useMemo(
+    () => field === 'prompt' ? (data.references ?? []).filter((slot) => slot.sourceKind === 'text') : [],
+    [data.references, field],
+  );
+  const mentionReferences = useMemo(
+    () => field === 'prompt'
+      ? (data.references ?? []).filter((slot) => slot.sourceKind !== 'text')
+      : (data.references ?? []),
+    [data.references, field],
+  );
+  const options = useMemo<MentionOption[]>(() => mentionReferences.flatMap((slot) => {
     const source = controller.nodes.find((candidate) => candidate.id === slot.sourceNodeId);
     if (!source) return [];
     const mediaKind = source.type === 'prompt' ? 'text'
@@ -622,7 +636,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
       assetId: resolveSourceAssetId(source.id), mediaKind,
       kindLabel: mediaKind === 'text' ? '文本' : mediaKind === 'video' ? '视频' : mediaKind === 'audio' ? '音频' : '图片',
       label: slot.label }];
-  }), [controller.nodes, data.references, resolveSourceAssetId]);
+  }), [controller.nodes, mentionReferences, resolveSourceAssetId]);
   const filtered = useMemo(() => mention ? filterMentionCandidates(options, mention.query) : [], [mention, options]);
   const activeIndex = Math.min(mentionIndex, Math.max(filtered.length - 1, 0));
   const syncMention = useCallback(() => {
@@ -645,6 +659,17 @@ function CanvasPromptInput({ nodeId, data, field }: {
     selectionAfterMention.current = replaced.caret;
     setValue(replaced.text);
   }, [controller, nodeId, field, setValue]);
+  const insertReferenceMention = useCallback((label: number) => {
+    const input = inputRef.current;
+    if (!input) return;
+    const caret = input.selectionStart ?? input.value.length;
+    const selectionEnd = input.selectionEnd ?? caret;
+    const replaced = replaceMentionWithLabel(input.value, caret, selectionEnd, label);
+    setMention(null);
+    setMentionIndex(0);
+    selectionAfterMention.current = replaced.caret;
+    setValue(replaced.text);
+  }, [setValue]);
   const onKeyDown = useCallback((event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || !mention) return;
     if (event.key === 'Escape') {
@@ -662,7 +687,17 @@ function CanvasPromptInput({ nodeId, data, field }: {
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   const unknownLabels = field === 'text' && node?.kind === 'prompt'
     ? resolveCanvasMentions(graph, node, String(data.text ?? '')).unknownLabels : [];
+  const referenceMode = ['image-to-image', 'image-to-video', 'video-to-video', 'reference-to-video',
+    'frames-to-video', 'video-edit', 'video-extend'].includes(String(data.generationMode));
   return <>
+    {field === 'prompt' && (mediaReferences.length > 0 || referenceMode) ? (
+      <GenerationReferenceStrip
+        nodeId={nodeId}
+        references={mediaReferences}
+        mode={String(data.generationMode ?? '')}
+        onInsert={insertReferenceMention}
+      />
+    ) : null}
     <div className="sc-canvas-prompt-area relative">
       <textarea
         ref={inputRef}
@@ -702,69 +737,159 @@ function CanvasPromptInput({ nodeId, data, field }: {
         </button>)}
       </CanvasMentionMenu> : null}
     </div>
+    {field === 'prompt' ? <AttachedPromptCapsules nodeId={nodeId} references={attachedPromptReferences} /> : null}
     {unknownLabels.length > 0 ? <div className="mt-2 text-[11px] text-[var(--color-fail)]" data-testid="mention-unknown">
       提示词中的参考已移除或不存在：@参考{unknownLabels.join('、@参考')}
     </div> : null}
   </>;
 }
 
-function ReferenceRow({
+type VisualMediaKind = 'image' | 'video' | 'audio';
+
+function visualMediaKindOf(source: CanvasFlowNode | undefined, slot: CanvasReferenceSlot): VisualMediaKind {
+  if (source?.type === 'video-generation') return 'video';
+  if (source?.data.mediaKind === 'video' || source?.data.mediaKind === 'audio') return source.data.mediaKind;
+  return slot.sourceKind === 'text' ? 'image' : 'image';
+}
+
+function AudioWaveIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7"
+      strokeLinecap="round" aria-hidden="true">
+      <path d="M3 12h2M7 8v8M11 5v14M15 8v8M19 10v4M22 12h-1" />
+    </svg>
+  );
+}
+
+function GenerationReferenceStrip({
   nodeId,
-  slot,
-  index,
-  total,
-  assetId,
+  references,
+  mode,
+  onInsert,
 }: {
   nodeId: string;
-  slot: CanvasReferenceSlot;
-  index: number;
-  total: number;
-  assetId: string | null;
+  references: CanvasReferenceSlot[];
+  mode: string;
+  onInsert: (label: number) => void;
 }) {
   const controller = useController();
-  const { field: noteField } = useNodeTextField(String(slot.note ?? ''), useCallback(
-    (next) => controller.updateReference(nodeId, slot.refId, { note: next }),
-    [controller, nodeId, slot.refId],
-  ));
-  const isAudio = controller.nodes.find((node) => node.id === slot.sourceNodeId)?.data.mediaKind === 'audio';
+  const [draggingRefId, setDraggingRefId] = useState<string | null>(null);
+  const pointerDragRef = useRef<{
+    refId: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressInsertRef = useRef(false);
+  const cards = references.map((slot, index) => {
+    const source = controller.nodes.find((node) => node.id === slot.sourceNodeId);
+    const kind = visualMediaKindOf(source, slot);
+    const imageOrdinal = kind === 'image'
+      ? references.slice(0, index).filter((candidate) => {
+        const predecessor = controller.nodes.find((node) => node.id === candidate.sourceNodeId);
+        return visualMediaKindOf(predecessor, candidate) === 'image';
+      }).length
+      : -1;
+    const assetId = source
+      ? source.type === 'material' ? (source.data.assetId as string | null) : controller.runtime.get(source.id)?.currentAssetId ?? null
+      : null;
+    const frameRole = mode === 'image-to-video' && kind === 'image'
+      ? imageOrdinal === 0 ? 'first' : imageOrdinal === 1 ? 'last' : null
+      : null;
+    return {
+      slot,
+      source,
+      kind,
+      assetId,
+      frameRole,
+      title: String(source?.data.title ?? '') || '未命名素材',
+    };
+  });
   return (
-    <div className="sc-canvas-reference" data-reference={slot.label}>
-      <div className="flex items-center gap-2">
-        <span className="sc-canvas-mention">@参考{slot.label}</span>
-        {assetId && !isAudio ? (
-          <img src={canvasAssetThumbnailUrl(assetId)} alt="" loading="lazy" decoding="async" className="h-8 w-8 rounded object-cover" />
-        ) : (
-          <span className="flex h-8 w-8 items-center justify-center rounded bg-surface-subtle text-[10px] text-ink-tertiary">
-            {isAudio ? '音频' : slot.sourceKind === 'text' ? '文本' : '—'}
-          </span>
-        )}
-        <input
-          className="nodrag sc-canvas-input flex-1 bg-transparent text-[11px] outline-none"
-          placeholder="说明（可选）"
-          {...noteField}
-        />
-        <div className="ml-auto flex items-center gap-1">
+    <div className="sc-canvas-reference-strip" data-testid="reference-strip">
+      {cards.map(({ slot, kind, assetId, frameRole, title }, index) => (
+        <div
+          key={slot.refId}
+          className={`sc-canvas-reference-card nodrag nowheel ${draggingRefId === slot.refId ? 'sc-canvas-reference-card-dragging' : ''}`}
+          data-reference={slot.label}
+          data-reference-index={index}
+          data-reference-kind={kind}
+          data-source-node={slot.sourceNodeId}
+          {...(frameRole ? { 'data-frame-role': frameRole } : {})}
+          title={`@参考${slot.label} · ${title}`}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || (event.target as Element).closest('.sc-canvas-reference-remove')) return;
+            pointerDragRef.current = {
+              refId: slot.refId,
+              pointerId: event.pointerId,
+              startX: event.clientX,
+              startY: event.clientY,
+              moved: false,
+            };
+          }}
+          onPointerMove={(event) => {
+            const drag = pointerDragRef.current;
+            if (!drag || drag.pointerId !== event.pointerId || drag.moved) return;
+            if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
+            drag.moved = true;
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            setDraggingRefId(drag.refId);
+          }}
+          onPointerUp={(event) => {
+            const drag = pointerDragRef.current;
+            if (!drag || drag.pointerId !== event.pointerId) return;
+            pointerDragRef.current = null;
+            setDraggingRefId(null);
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
+            if (!drag.moved) return;
+            suppressInsertRef.current = true;
+            window.setTimeout(() => { suppressInsertRef.current = false; }, 0);
+            const target = document.elementFromPoint(event.clientX, event.clientY)
+              ?.closest<HTMLElement>('[data-reference-index]');
+            const targetIndex = Number(target?.dataset.referenceIndex);
+            if (Number.isInteger(targetIndex)) controller.reorderReference(nodeId, drag.refId, targetIndex);
+          }}
+          onPointerCancel={(event) => {
+            if (pointerDragRef.current?.pointerId !== event.pointerId) return;
+            pointerDragRef.current = null;
+            setDraggingRefId(null);
+          }}
+        >
           <button
             type="button"
-            className="nodrag sc-canvas-icon-button"
-            aria-label="上移"
-            disabled={index === 0}
-            onClick={() => controller.moveReference(nodeId, slot.refId, -1)}
+            className="sc-canvas-reference-hit"
+            aria-label={`在光标处插入 @参考${slot.label}`}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (suppressInsertRef.current) return;
+              onInsert(slot.label);
+            }}
           >
-            ↑
+            {kind === 'audio' ? (
+              <span className="sc-canvas-reference-audio">
+                <AudioWaveIcon />
+                <span className="truncate">{title}</span>
+              </span>
+            ) : assetId && (kind === 'image' || kind === 'video') ? (
+              <img src={canvasAssetThumbnailUrl(assetId)} alt="" loading="lazy" decoding="async" />
+            ) : (
+              <span className="sc-canvas-reference-placeholder">{kind === 'video' ? '视频' : '图片'}</span>
+            )}
+            {kind === 'video' ? <span className="sc-canvas-reference-play" aria-hidden="true">▶</span> : null}
+            <span className="sc-canvas-reference-badge tnum" data-testid={`reference-badge-${slot.label}`}>{slot.label}</span>
+            {frameRole ? (
+              <span className="sc-canvas-reference-frame">
+                {frameRole === 'first' ? '首帧' : '尾帧'}
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
-            className="nodrag sc-canvas-icon-button"
-            aria-label="下移"
-            disabled={index === total - 1}
-            onClick={() => controller.moveReference(nodeId, slot.refId, 1)}
-          >
-            ↓
-          </button>
-          <button
-            type="button"
-            className="nodrag sc-canvas-icon-button"
+            className="sc-canvas-reference-remove nodrag"
             aria-label={`移除 @参考${slot.label}`}
             data-testid={`detach-ref-${slot.label}`}
             onClick={() => controller.disconnectReference(nodeId, slot.refId)}
@@ -772,7 +897,50 @@ function ReferenceRow({
             ×
           </button>
         </div>
+      ))}
+      <div className="sc-canvas-reference-add" data-testid="reference-add-slot"
+        aria-label="从素材节点拖线到本节点以添加参考">
+        +
       </div>
+    </div>
+  );
+}
+
+function AttachedPromptCapsules({
+  nodeId,
+  references,
+}: {
+  nodeId: string;
+  references: CanvasReferenceSlot[];
+}) {
+  const controller = useController();
+  if (references.length === 0) return null;
+  return (
+    <div className="sc-canvas-attached-prompts" data-testid="attached-prompts">
+      {references.map((slot) => {
+        const source = controller.nodes.find((node) => node.id === slot.sourceNodeId);
+        const title = String(source?.data.title ?? '') || '提示词';
+        const text = String(source?.data.text ?? '');
+        return (
+          <span
+            key={slot.refId}
+            className="sc-canvas-attached-prompt nodrag"
+            data-testid={`attached-prompt-ref-${slot.label}`}
+            title={text || title}
+          >
+            <span aria-hidden="true">T</span>
+            <span className="max-w-[180px] truncate">{title}</span>
+            <button
+              type="button"
+              className="sc-canvas-attached-prompt-remove"
+              aria-label={`解除提示词 @参考${slot.label}`}
+              onClick={() => controller.disconnectReference(nodeId, slot.refId)}
+            >
+              ×
+            </button>
+          </span>
+        );
+      })}
     </div>
   );
 }
@@ -787,14 +955,13 @@ export const GenerationNode = memo(function GenerationNode({
 }: NodeProps<CanvasFlowNode>) {
   const context = useContext(CanvasNodeContext);
   if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
-  const { controller, capabilities, graph, resolveSourceAssetId } = context;
+  const { controller, capabilities, graph } = context;
   // 媒体类型由节点种类决定，不能由当前模式推断（否则切模式会换掉整个能力列表）
   const mediaKind = type === 'video-generation' ? 'video' : 'image';
   const available = capabilities.filter((capability) => capability.mediaKind === mediaKind);
   const capability = available.find((candidate) => candidate.key === data.modelKey) ?? null;
   const [modelChangeNote, setModelChangeNote] = useState('');
 
-  const references = useMemo(() => data.references ?? [], [data.references]);
   const mentionIssues = useMemo(() => {
     const node = graph.nodes.find((candidate) => candidate.id === id);
     if (!node || (node.kind !== 'image-generation' && node.kind !== 'video-generation')) {
@@ -1069,21 +1236,6 @@ export const GenerationNode = memo(function GenerationNode({
         ) : null}
 
         <CanvasPromptInput nodeId={id} data={data} field="prompt" />
-
-        {references.length > 0 ? (
-          <div className="mt-2 space-y-1" data-testid="reference-list">
-            {references.map((slot, index) => (
-              <ReferenceRow
-                key={slot.refId}
-                nodeId={id}
-                slot={slot}
-                index={index}
-                total={references.length}
-                assetId={resolveSourceAssetId(slot.sourceNodeId)}
-              />
-            ))}
-          </div>
-        ) : null}
 
         {mentionIssues.unknownLabels.length > 0 ? (
           <div className="mt-2 text-[11px] text-[var(--color-fail)]" data-testid="mention-unknown">
