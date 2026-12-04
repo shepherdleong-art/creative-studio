@@ -599,6 +599,7 @@ try {
 
   const failures: string[] = [];
   const resolveRoute = await import('../app/api/team/errors/[id]/resolve/route.ts');
+  const resolveAllRoute = await import('../app/api/team/errors/resolve-all/route.ts');
   const { recordTeamError, listTeamErrors } = await import('../lib/team-service/diagnostics.ts');
   const errorToResolve = recordTeamError(db, { actorUserId: userA.principal.userId, module: 'projects', stage: 'server_api', code: 'thumbnail_failed' });
   const resolveUrl = `https://studio.example.test/api/team/errors/${errorToResolve.errorId}/resolve`;
@@ -609,6 +610,23 @@ try {
   assert.equal((await resolveRoute.POST(write(resolveUrl, admin.cookie, {}), params(errorToResolve.errorId))).status, 200);
   assert.equal(listTeamErrors(db, userA.principal, { errorId: errorToResolve.errorId }).items.length, 1);
   assert.equal(listTeamErrors(db, userA.principal, { errorId: errorToResolve.errorId, actionableOnly: true }).items.length, 0);
+  const batchErrorA = recordTeamError(db, { actorUserId: userA.principal.userId, module: 'projects', stage: 'server_api', code: 'batch_resolve_own' });
+  const batchErrorB = recordTeamError(db, { actorUserId: userB.principal.userId, module: 'projects', stage: 'server_api', code: 'batch_resolve_other' });
+  const resolveAllUrl = 'https://studio.example.test/api/team/errors/resolve-all';
+  assert.equal((await resolveAllRoute.POST(new Request(resolveAllUrl, { method: 'POST', headers: { Cookie: userA.cookie } }))).status, 403,
+    '批量处理接口必须校验 CSRF');
+  assert.equal((await resolveAllRoute.POST(write(resolveAllUrl, '', {}))).status, 401);
+  assert.equal((await resolveAllRoute.POST(write(resolveAllUrl, userA.cookie, { actorUserId: userB.principal.userId }))).status, 403,
+    '员工不得批量处理他人的错误');
+  const ownBatch = await resolveAllRoute.POST(write(resolveAllUrl, userA.cookie, {}));
+  assert.equal(ownBatch.status, 200, await ownBatch.clone().text());
+  assert.ok(listTeamErrors(db, userA.principal, { errorId: batchErrorA.errorId }).items[0]?.resolvedAt);
+  assert.equal(listTeamErrors(db, userB.principal, { errorId: batchErrorB.errorId }).items[0]?.resolvedAt, null,
+    '员工批量处理不得碰他人记录');
+  const adminBatch = await resolveAllRoute.POST(write(resolveAllUrl, admin.cookie, { actorUserId: userB.principal.userId }));
+  assert.equal(adminBatch.status, 200, await adminBatch.clone().text());
+  assert.ok(listTeamErrors(db, userB.principal, { errorId: batchErrorB.errorId }).items[0]?.resolvedAt,
+    '管理员可按筛选批量处理指定成员记录');
   const { withTeamRoute } = await import('../lib/team-service/route-wrapper.ts');
   // Built-in sticker assetId values are catalog keys, not private media IDs.
   // Exercise the real authorization wrapper before a handler can mutate data.
