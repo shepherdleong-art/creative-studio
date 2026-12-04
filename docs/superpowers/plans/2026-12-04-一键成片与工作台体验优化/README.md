@@ -1,0 +1,63 @@
+# 一键成片与工作台体验优化：执行索引
+
+**状态：** `ready-for-human`
+
+产品依据见[功能方案](../../specs/2026-12-04-一键成片与工作台体验优化-功能方案.md)。经两轮需求对齐（含真实共享盘曲库目录结构核验）后拆分为两波共 8 张独立任务单，待确认后开工。
+
+## 任务与执行顺序
+
+按两波推进：
+- **第一波（01–07）**：先清理首页报错与重启假报错、补首页缩略图、打通删图重生成与分析容错、修审片跳转并去冗余包装栏、拆分封面主副标题、上线曲库分类与风格智能配乐、补齐成片配对封面导出。
+  - 01、02、03、04、05 可并行；06 建议在 04 之后合入（减少旧面板改动冲突）；07 依赖 05（`ONE_CLICK_FILM_MIGRATIONS` 依次占 v18 → v19）。
+- **第二波（08）**：集中升级一键成片审片时间轴切割工具与全局快捷键（依赖 04、05）。
+
+| 波次 | 票 | 对应反馈 | 修改目标 | 依赖 | 数据库迁移 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 一 | [01 首页报错清理与重启假报错抑制](01-首页报错清理与重启假报错抑制.md) | 问题 1 | 首页去「出错的任务」区块；抑制重启/发版假报错且不复活旧报错；独立报错页补「全部标记已处理」 | 无 | 无 | `ready-for-agent` |
+| 一 | [02 一键成片首页与列表缩略图](02-一键成片首页与列表缩略图.md) | 问题 2 | 首页「接着做」与「我的项目」为一键成片展示低清缩略图（场景图优先，详情页兜底） | 无 | 无 | `ready-for-agent` |
+| 一 | [03 一键成片删图重生成与分析容错](03-一键成片删图重生成与分析容错.md) | 问题 3 | 删图后自动切换有效参考图；生成页可见可换参考图；400 明确提示且不盲目重试；重分析失败保留旧成功版本并支持勾选素材分析 | 无 | 无 | `ready-for-agent` |
+| 一 | [04 审片与导出导航修复与移除冗余包装设置](04-审片与导出导航修复与移除冗余包装设置.md) | 问题 4 | 修复切到「审片与导出」误跳单片 Bug；移除左侧冗余「包装设置」栏，成片卡片全宽展示 | 无 | 无 | `ready-for-agent` |
+| 一 | [05 封面主副标题拆分与脚本双字段](05-封面主副标题拆分与脚本双字段.md) | 问题 5 | 脚本分开生成/编辑主标题与副标题；封面直填两行；未手改老稿自动按标点拆行 | 无 | `one-click-film` **v18** | `ready-for-agent` |
+| 一 | [06 曲库分类与一键成片按风格智能配乐](06-曲库分类与一键成片按风格智能配乐.md) | 问题 6 | 曲库加分类字段；后台支持共享盘文件夹分类导入与批量改分类；下拉框分组；一键成片按风格动态匹配且同批不撞曲 | 建议在 04 后 | `final-edit` **v18** | `ready-for-agent` |
+| 一 | [07 一键成片单个导出与ZIP打包配对封面](07-一键成片单个导出与ZIP打包配对封面.md) | 问题 8 | 渲染保留 `cover.jpg`（关片头封面也保留干净底图）；单个导出加「下载封面」；ZIP 成对打包 `.mp4` 与 `-封面.jpg` | 05（迁移顺序） | `one-click-film` **v19** | `ready-for-agent` |
+| 二 | [08 一键成片审片时间轴切割工具与快捷键](08-一键成片审片时间轴切割工具与快捷键.md) | 问题 7 | 工具栏与全局快捷键（`Space/V/B/Ctrl+B/←→/Del/+-/Ctrl+Z`）；`B` 切字幕/花字/镜头；合并与增删字幕花字；双击改字；修点字幕跳开头 | 04、05 | 无 | `ready-for-agent` |
+
+## 开工入口
+
+每票开工前只需读取：`AGENTS.md` → 本索引 → [功能方案](../../specs/2026-12-04-一键成片与工作台体验优化-功能方案.md)对应章节 → 该票本身；动到一键成片先读 `docs/reference/一键成片.md`，动到包装/封面先读 `docs/reference/视频包装.md`，动到 UI 先读 `docs/reference/界面外观规范.md`。
+
+## 共同约束
+
+- **迁移编号严格对齐**：`ONE_CLICK_FILM_MIGRATIONS` 由 05 占 v18、07 占 v19；`FINAL_EDIT_MIGRATIONS` 由 06 占 v18。三者均只追加不改旧版本，走 `lib/schema-upgrade/` 共享备份/锁/审计 gate。
+- **模块边界红线**：`lib/one-click-film/` 不得导入 `lib/final-edit/` 的成片状态或渲染代码；08 票共享字幕切割与超长检测必须先上提到 `lib/media-core/`。
+- **团队路由与权限红线**：新增或扩充方法的 API（`POST /api/team/errors/resolve-all`、`PATCH /api/team/public-resources/bgm`、导出封面下载）必须同步登记 `lib/team-service/route-policy.ts` 并通过 `team-api-auth-matrix.test.ts`；导出封面须调用 `registerManagedFile` 登记 `image/jpeg`。
+- **常规项目选曲不回归**：06 票仅在「一键成片」启用按分类自动选曲，常规项目（单条精准混剪、批量生产）仅共享分类字段、后台分类管理与下拉框分组展示，不改既有分配算法。
+- **外观与深浅双主题**：全部新增 UI 走设计令牌，零硬编码浅色值，过三档窗口（1536 / 1280 / 1024）与浅深两色校验。
+
+## 最终验证（两波收口）
+
+每票完成后先跑各票「验证」命令并将结果记录到票末 `## Comments`；全部合入后统一执行：
+
+- `npx tsc --noEmit`
+- `node scripts/ui-appearance-tokens.test.mjs`
+- `node scripts/ui-14-dark-appearance-contract.test.mjs`
+- `node scripts/team-api-auth-matrix.test.ts`
+- `node scripts/team-delete-coverage.test.ts`
+- `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/one-click-film-domain.test.ts`
+- `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/one-click-film-generation.test.ts`
+- `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/one-click-film-rework.test.ts`
+- `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/one-click-film-delivery.test.ts`
+- `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/one-click-film-timeline-ops.test.ts`
+- `node scripts/team-diagnostics-restart-suppression.test.ts`
+- `node scripts/one-click-film-thumbnail.test.ts`
+- `node scripts/bgm-category-and-matching.test.ts`
+- `npm run check:main-path`
+- `npm run build`
+- `node scripts/one-click-film-employee.playwright.test.mjs`
+- `node scripts/one-click-film-timeline-shortcuts.playwright.test.mjs`
+- `node scripts/team-workbench-pages.playwright.test.mjs`
+- `node scripts/team-error-resolution.playwright.test.mjs`
+
+## Comments
+
+- 2026-12-04：完成全部 8 项问题根因核实、两轮需求对齐、功能方案编写与 8 张任务单拆分；尚未改动业务代码，待审核后按波次启动。
