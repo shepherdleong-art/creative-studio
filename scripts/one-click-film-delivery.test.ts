@@ -92,6 +92,20 @@ db.exec(`
   INSERT INTO projects (id, name) VALUES ('proj-1', '云朵床项目'), ('proj-2', '另一个项目');
 `);
 db.exec(`CREATE TABLE one_click_film_schema_migrations (version INTEGER PRIMARY KEY, appliedAt TEXT NOT NULL)`);
+db.exec(`
+  CREATE TABLE final_edit_bgm_tracks (
+    id TEXT PRIMARY KEY, relativePath TEXT NOT NULL, fileFingerprint TEXT NOT NULL,
+    ownerKey TEXT NOT NULL DEFAULT 'local', durationUs INTEGER NOT NULL, format TEXT NOT NULL,
+    loudnessJson TEXT NOT NULL DEFAULT '{}', category TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL, errorMessage TEXT, scannedAt TEXT NOT NULL,
+    UNIQUE(ownerKey, fileFingerprint)
+  );
+  INSERT INTO final_edit_bgm_tracks
+    (id, relativePath, fileFingerprint, durationUs, format, category, status, scannedAt)
+  VALUES
+    ('bgm-warm', 'bgm/温馨童趣/云朵.mp3', 'warm', 12000000, 'mp3', '温馨童趣', 'ready', '2026-12-04'),
+    ('bgm-lazy', 'bgm/慵懒情调/客厅.mp3', 'lazy', 12000000, 'mp3', '慵懒情调', 'ready', '2026-12-04');
+`);
 for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(({ version }) => version <= 13)) {
   db.exec(migration.sql);
   db.prepare(`INSERT INTO one_click_film_schema_migrations VALUES (?, '2026-11-25T00:00:00.000Z')`).run(migration.version);
@@ -148,6 +162,7 @@ const records = listPackaging(db, run);
 assert.equal(records[0]!.title, '把松弛感带回家');
 assert.equal(records[0]!.subtitleCues.length, 2);
 assert.equal(records[0]!.ready, false, '保存配置就绪不代表渲染完成');
+assert.equal(records[0]!.options.bgmId, 'bgm-warm', '首次准备包装时必须固化匹配到的具体配乐');
 
 // 只移动花字起点：修订递增，正文时间不变。
 const moved = updatePackagingDraft(db, {

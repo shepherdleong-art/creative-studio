@@ -73,7 +73,7 @@ async function __teamRouteGET(
       previews: run ? listPackagingPreviewSources(db, run) : [],
       coverGeneration: await filmCoverGenerationConfig(db),
       coverCandidates: run ? listFilmCoverCandidates(db, run) : [],
-      bgm: (await listFilmBgm(db)).map(({ id, name }) => ({ id, name })),
+      bgm: (await listFilmBgm(db)).map(({ id, name, category }) => ({ id, name, category })),
     });
   } catch (error) {
     return jsonError(error);

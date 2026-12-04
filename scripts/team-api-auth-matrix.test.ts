@@ -175,6 +175,7 @@ const scriptGenerationRoute = await import('../app/api/projects/[id]/script-gene
 const scriptCurrentRoute = await import('../app/api/projects/[id]/script-studio/scripts/[scriptId]/current/route.ts');
 const viralEntriesRoute = await import('../app/api/script-studio/viral-templates/entries/route.ts');
 const finalVideoRoute = await import('../app/api/final-edit-jobs/[id]/video/route.ts');
+const teamBgmRoute = await import('../app/api/team/public-resources/bgm/route.ts');
 const { stopCanvasScheduler } = await import('../lib/creative-canvas/bootstrap.ts');
 
 const get = (url: string, cookie?: string) => new Request(url, { headers: cookie ? { Cookie: cookie } : {} });
@@ -188,6 +189,14 @@ const write = (url: string, cookie: string, body: unknown) => new Request(url, {
 });
 const put = (url: string, cookie: string, body: unknown) => new Request(url, {
   method: 'PUT',
+  headers: {
+    'Content-Type': 'application/json', Cookie: `${cookie}; __Host-team_csrf=matrix-csrf`,
+    Origin: 'https://studio.example.test', 'x-csrf-token': 'matrix-csrf',
+  },
+  body: JSON.stringify(body),
+});
+const patch = (url: string, cookie: string, body: unknown) => new Request(url, {
+  method: 'PATCH',
   headers: {
     'Content-Type': 'application/json', Cookie: `${cookie}; __Host-team_csrf=matrix-csrf`,
     Origin: 'https://studio.example.test', 'x-csrf-token': 'matrix-csrf',
@@ -809,6 +818,29 @@ try {
   if (readiness.status !== 200) failures.push(`batch readiness: expected 200, got ${readiness.status} ${await readiness.text()}`);
   const recovery = withTeamRoute('/api/batch-production/recovery', 'GET', async () => Response.json({ accepted: true }));
   assert.equal((await recovery(get('https://studio.example.test/api/batch-production/recovery', userA.cookie))).status, 403, '开放状态读取不能开放管理员恢复检查');
+
+  const matrixBgmPath = path.join(fixtureRoot, 'storage', 'bgm', 'matrix-a.mp3');
+  fs.mkdirSync(path.dirname(matrixBgmPath), { recursive: true });
+  fs.writeFileSync(matrixBgmPath, 'matrix-bgm');
+  db.prepare(`INSERT INTO final_edit_bgm_tracks
+    (id, relativePath, fileFingerprint, ownerKey, durationUs, format, category, status, scannedAt)
+    VALUES ('bgm-matrix-a', 'bgm/matrix-a.mp3', 'matrix-bgm-hash', 'admin-owner', 8000000, 'mp3', '', 'ready', ?)`)
+    .run(filmTime);
+  registerRootScope(db, {
+    resourceType: 'bgm', resourceId: 'bgm-matrix-a',
+    ownerUserId: admin.principal.userId, visibility: 'public',
+  });
+  const bgmUrl = 'https://studio.example.test/api/team/public-resources/bgm';
+  const categoryPatch = { trackIds: ['bgm-matrix-a'], category: '温馨童趣' };
+  const withoutBgmCsrf = patch(bgmUrl, admin.cookie, categoryPatch);
+  withoutBgmCsrf.headers.delete('x-csrf-token');
+  assert.equal((await teamBgmRoute.PATCH(withoutBgmCsrf)).status, 403, 'BGM 批量改分类必须校验 CSRF');
+  assert.equal((await teamBgmRoute.PATCH(patch(bgmUrl, userA.cookie, categoryPatch))).status, 403, '普通员工不能批量改 BGM 分类');
+  const updatedBgm = await teamBgmRoute.PATCH(patch(bgmUrl, admin.cookie, categoryPatch));
+  assert.equal(updatedBgm.status, 200, await updatedBgm.clone().text());
+  const bgmTracks = (await updatedBgm.json()).tracks as Array<{ id: string; category: string }>;
+  assert.equal(bgmTracks.find((track) => track.id === 'bgm-matrix-a')?.category, '温馨童趣');
+
   assert.deepEqual(failures, [], '员工混剪与批量生产入口应可访问');
 
   console.log('team API A/B/admin matrix tests passed');

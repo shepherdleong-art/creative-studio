@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { FinalEditError } from './errors.ts';
-import type { BgmImportBatchResult, BgmUpload } from './bgm-import.ts';
+import { cleanBgmCategory, type BgmImportBatchResult, type BgmUpload } from './bgm-import.ts';
 
 export const MAX_BGM_FILES = 100;
 export const MAX_BGM_FILE_BYTES = 256 * 1024 * 1024;
@@ -79,6 +79,26 @@ function uploadedBgmFiles(formData: FormData): File[] {
   return files;
 }
 
+export function resolveBgmUploadCategories(formData: FormData, fileCount: number): string[] {
+  const raw = formData.getAll('category');
+  if (raw.some((value) => typeof value !== 'string')) {
+    throw new FinalEditError('invalid_category_metadata', '音乐分类必须是文本');
+  }
+  const categories = raw as string[];
+  if (categories.length === 0) return Array.from({ length: fileCount }, () => '');
+  if (categories.length === 1) {
+    const category = cleanBgmCategory(categories[0]);
+    return Array.from({ length: fileCount }, () => category);
+  }
+  if (categories.length !== fileCount) {
+    throw new FinalEditError(
+      'invalid_category_metadata',
+      `音乐分类数量必须为 1 个或与文件数一致（${fileCount} 个）`,
+    );
+  }
+  return categories.map(cleanBgmCategory);
+}
+
 export async function importFinalEditBgmFromFormData(
   request: Request,
   importFiles: (files: BgmUpload[]) => Promise<BgmImportBatchResult>,
@@ -87,6 +107,7 @@ export async function importFinalEditBgmFromFormData(
   const files = uploadedBgmFiles(formData);
   const entries = files.map((file) => ({ name: file.name, size: file.size }));
   validateBgmUploadMetadata(entries);
+  const categories = resolveBgmUploadCategories(formData, files.length);
 
   const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-bgm-upload-'));
   const imported: BgmImportBatchResult['imported'] = [];
@@ -105,6 +126,7 @@ export async function importFinalEditBgmFromFormData(
           mimeType: file.type,
           temporaryPath,
           size: file.size,
+          category: categories[index],
         }]);
         imported.push(...batch.imported);
         reused.push(...batch.reused);
