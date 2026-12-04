@@ -22,28 +22,26 @@ function readableFile(filePath: string): boolean {
 export function listActiveReferenceImages(
   db: Database.Database,
   projectId: string,
+  imageId?: string,
 ): OneClickFilmReferenceImage[] {
   const hasTeamScopes = Boolean(db.prepare(`
     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_resource_scopes'
   `).get());
   const teamFilter = oneClickFilmReferenceImageScopeSql({ team: hasTeamScopes });
   const rows = db.prepare(`
-    SELECT a.id, a.filename, COALESCE(a.usage, '') AS usage, a.path, a.createdAt
+    SELECT a.id, a.filename, COALESCE(a.usage, '') AS usage, a.path, a.createdAt,
+      COALESCE(NULLIF(a.originalPath,''), NULLIF(a.processedPath,''), a.path) AS videoPath
     FROM image_assets a
     WHERE a.projectId = ? AND a.role = 'input' AND a.usage IN ('scene_seed', 'detail_page')
+      ${imageId ? 'AND a.id = ?' : ''}
       ${teamFilter}
     ORDER BY CASE WHEN a.usage = 'scene_seed' THEN 0 ELSE 1 END, a.createdAt ASC, a.rowid ASC
-  `).all(projectId) as OneClickFilmReferenceImage[];
-  return rows.filter((image) => readableFile(image.path));
-}
-
-export function videoRetryNeedsSubmission(job: {
-  status: string; providerStatus: string | null; providerTaskId: string | null;
-  remoteVideoUrl: string | null; localVideoPath: string | null;
-}): boolean {
-  return !job.remoteVideoUrl && !job.localVideoPath && (
-    !job.providerTaskId || (job.status === 'failed' && job.providerStatus === 'failed')
-  );
+  `).all(projectId, ...(imageId ? [imageId] : [])) as Array<OneClickFilmReferenceImage & { videoPath: string }>;
+  const active: OneClickFilmReferenceImage[] = [];
+  for (const { videoPath, ...image } of rows) {
+    if (readableFile(image.path) && (videoPath === image.path || readableFile(videoPath))) active.push(image);
+  }
+  return active;
 }
 
 export function filmRetryReplacement(
@@ -55,7 +53,7 @@ export function filmRetryReplacement(
     FROM one_click_film_video_jobs WHERE videoJobId=? AND projectId=?`).get(job.id, job.projectId) as {
     entryCode: string; providerId: string; durationSec: number; aspectRatio: string; resolution: string; generationMode: string;
   } | undefined;
-  if (!film || listActiveReferenceImages(db, job.projectId).some(image => image.id === job.sourceImageId)) return null;
+  if (!film || listActiveReferenceImages(db, job.projectId, job.sourceImageId).length) return null;
   return {
     retryJobId: job.id, codes: [film.entryCode], providerId: film.providerId, durationSec: film.durationSec,
     aspectRatio: film.aspectRatio, resolution: film.resolution, mode: film.generationMode === 'draft' ? 'draft' : 'direct',

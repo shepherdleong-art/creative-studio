@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { installVideoRetryLedger, recordVideoSubmitAttempt } from './fixtures/video-retry-ledger.ts';
 
 const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ocf-generation-'));
 process.env.CREATIVE_STUDIO_DATA_ROOT = dataRoot;
@@ -22,6 +23,7 @@ const {
   submitOneClickFilmGeneration,
 } = await import('../lib/one-click-film/generation.ts');
 const { oneClickFilmReferenceImageScopeSql } = await import('../lib/one-click-film/reference-image-scope.ts');
+const { filmRetryReplacement } = await import('../lib/one-click-film/reference-images.ts');
 const { runningVideoQueues } = await import('../lib/video-queue.ts');
 const { narrationGate, narrationSignature, confirmNarration } = await import('../lib/one-click-film/tts.ts');
 const { splitShot, mergeShots, undoMerge, undoableMergeId, approveReview,
@@ -50,7 +52,7 @@ db.exec(`
   INSERT INTO projects (id, name) VALUES ('proj-1', '20261120-X店-XQ9A-AI种草-紫菜卷');
   CREATE TABLE image_assets (
     id TEXT PRIMARY KEY, projectId TEXT, role TEXT NOT NULL, filename TEXT NOT NULL, path TEXT NOT NULL,
-    createdAt TEXT NOT NULL DEFAULT (datetime('now')), usage TEXT DEFAULT ''
+    createdAt TEXT NOT NULL DEFAULT (datetime('now')), usage TEXT DEFAULT '', originalPath TEXT, processedPath TEXT
   );
   CREATE TABLE team_resource_scopes (
     resourceType TEXT NOT NULL, resourceId TEXT NOT NULL, deletedAt TEXT
@@ -135,7 +137,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     );
     CREATE TABLE image_assets (
       id TEXT PRIMARY KEY, projectId TEXT, role TEXT NOT NULL, filename TEXT NOT NULL, path TEXT NOT NULL,
-      createdAt TEXT NOT NULL DEFAULT (datetime('now')), usage TEXT DEFAULT ''
+      createdAt TEXT NOT NULL DEFAULT (datetime('now')), usage TEXT DEFAULT '', originalPath TEXT, processedPath TEXT
     );
     CREATE TABLE team_resource_scopes (
       resourceType TEXT NOT NULL, resourceId TEXT NOT NULL, deletedAt TEXT
@@ -206,8 +208,9 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
   const productPath = path.join(dataRoot, 'recovery-product.png');
   const overridePath = path.join(dataRoot, 'recovery-override.png');
   fs.writeFileSync(humanPath, 'human');
-  fs.writeFileSync(productPath, 'product');
-  fs.writeFileSync(overridePath, 'override');
+  const sharp = (await import('sharp')).default;
+  await sharp({ create: { width: 48, height: 64, channels: 3, background: 'white' } }).png().toFile(overridePath);
+  fs.copyFileSync(overridePath, productPath);
   recoveryDb.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, createdAt, usage) VALUES
     ('human-scene', 'proj-recovery', 'input', 'human.png', ?, '2026-08-01T00:00:00.000Z', 'scene_seed'),
     ('product-detail', 'proj-recovery', 'input', 'product.png', ?, '2026-08-02T00:00:00.000Z', 'detail_page'),
@@ -285,17 +288,136 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
       WHERE providerId='draft-provider' AND videoJobId<>?`).pluck().get(originalDraft) as string;
     const [key, tag, parent] = JSON.parse(draftReceipt);
     const legacyParts = JSON.parse(key);
-    legacyParts[8] = '';
-    recoveryDb.prepare('UPDATE one_click_film_video_jobs SET requestKey=? WHERE requestKey=?')
-      .run(JSON.stringify([JSON.stringify(legacyParts), tag, parent]), draftReceipt);
-    assert.deepEqual((await submitOneClickFilmGeneration({ ...withNewImage, resolution: '480p' })).reused, ['F01']);
+    for (const oldResolution of ['', '4k', 'provider-specific-tier']) {
+      legacyParts[8] = oldResolution;
+      recoveryDb.prepare("UPDATE one_click_film_video_jobs SET requestKey=? WHERE providerId='draft-provider' AND videoJobId<>?")
+        .run(JSON.stringify([JSON.stringify(legacyParts), tag, parent]), originalDraft);
+      assert.deepEqual((await submitOneClickFilmGeneration({ ...withNewImage, resolution: '480p' })).reused, ['F01']);
+    }
     assert.equal(recoveryDb.prepare("SELECT count(*) FROM video_jobs WHERE providerId='draft-provider'").pluck().get(), 2);
     recoveryDb.prepare("UPDATE video_jobs SET providerTaskId='accepted' WHERE id=?").run(originalDraft);
-    await assert.rejects(submitOneClickFilmGeneration(withNewImage), /恢复原视频任务/);
+    assert.deepEqual((await submitOneClickFilmGeneration(withNewImage)).reused, ['F01']);
+    await assert.rejects(submitOneClickFilmGeneration({ ...withNewImage, sourceImageId: 'product-detail' }), /恢复原视频任务/);
 
     const listed = listVideoJobs(recoveryDb, recoveryRun);
     assert.equal(listed.find((job) => job.videoJobId === firstRow.videoJobId)?.sourceImageDeleted, true);
     assert.equal(listed.find((job) => job.videoJobId === retryRow.videoJobId)?.sourceImageDeleted, false);
+
+    installVideoRetryLedger(recoveryDb);
+    recoveryDb.prepare(`INSERT INTO video_providers (id,name,type,defaultModel,baseUrl,apiKey)
+      VALUES ('reference-provider','参考图测试','openai-video','qiniuyun/kling-4.0','http://fixture.invalid','fixture')`).run();
+    const parentId = firstRow.videoJobId;
+    const replacement = { ...settings, retryJobId: parentId, providerId: 'reference-provider', sourceImageId: 'product-override' };
+    const jobCounts = () => [
+      recoveryDb.prepare('SELECT COUNT(*) FROM video_jobs').pluck().get(),
+      recoveryDb.prepare('SELECT COUNT(*) FROM one_click_film_video_jobs').pluck().get(),
+    ];
+    const initialCounts = jobCounts();
+    const mustRecover = () => listVideoJobs(recoveryDb, recoveryRun).find(job => job.videoJobId === parentId)!.recoverExistingTask;
+    recoveryDb.prepare("UPDATE video_jobs SET status='running', unifiedModel='kling', providerTaskId=NULL WHERE id=?").run(parentId);
+    recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'accepted', submissionState: 'accepted', remoteId: 'paid-id' });
+    const { applyUnifiedKlingJobCancel } = await import('../lib/media-core/unified-media/cancel-intent.ts');
+    assert.equal(applyUnifiedKlingJobCancel(recoveryDb, parentId)?.status, 'canceled');
+    for (const canceledAt of ['cancel-intent', null]) {
+      recoveryDb.prepare('UPDATE video_jobs SET cancelRequestedAt=? WHERE id=?').run(canceledAt, parentId);
+      assert.equal(mustRecover(), true);
+      await assert.rejects(submitOneClickFilmGeneration(replacement), /恢复原视频任务/);
+      assert.deepEqual(jobCounts(), initialCounts);
+    }
+    recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'unknown', submissionState: 'maybe_sent' });
+    assert.equal(mustRecover(), true);
+    await assert.rejects(submitOneClickFilmGeneration(replacement), /待核实/);
+    assert.deepEqual(jobCounts(), initialCounts);
+
+    // All mutations below happen after the initial read, while sharp is reading the file,
+    // before createVideoJobsForShot takes its immediate write transaction.
+    const markUnsent = () => recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'admitted', submissionState: 'not_sent' });
+    markUnsent();
+    assert.equal(mustRecover(), false);
+    const lateAcceptance = submitOneClickFilmGeneration(replacement);
+    recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'accepted', submissionState: 'accepted', remoteId: 'late-id' });
+    await assert.rejects(lateAcceptance, /恢复原视频任务/);
+    assert.deepEqual(jobCounts(), initialCounts);
+
+    markUnsent();
+    const lateUncertainty = submitOneClickFilmGeneration(replacement);
+    recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'maybe_sent', submissionState: 'maybe_sent' });
+    await assert.rejects(lateUncertainty, /待核实/);
+    assert.deepEqual(jobCounts(), initialCounts);
+
+    markUnsent();
+    const alreadyRecovering = submitOneClickFilmGeneration(replacement);
+    recoveryDb.prepare("UPDATE video_jobs SET status='pending', providerTaskId='recovering' WHERE id=?").run(parentId);
+    await assert.rejects(alreadyRecovering, /只有已失败或已取消/);
+    assert.deepEqual(jobCounts(), initialCounts);
+
+    recoveryDb.prepare("UPDATE video_jobs SET status='canceled', providerTaskId=NULL WHERE id=?").run(parentId);
+    const alreadyRetried = submitOneClickFilmGeneration(replacement);
+    recoveryDb.prepare("UPDATE video_jobs SET executionRevision=1 WHERE id=?").run(parentId);
+    await assert.rejects(alreadyRetried, /原视频任务已重试/);
+    assert.deepEqual(jobCounts(), initialCounts);
+
+    recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'failed', submissionState: 'terminal',
+      terminalState: 'failed', remoteId: 'failed-id', revision: 1 });
+    recordVideoSubmitAttempt(recoveryDb, parentId, { status: 'accepted', submissionState: 'accepted', remoteId: 'old-revision' });
+    assert.equal(mustRecover(), false);
+    // Both requests start eligible. Once the winner has a receipt, change the source status
+    // before the second writer runs: it must replay that receipt even though the source is now busy.
+    recoveryDb.exec(`CREATE TEMP TRIGGER source_recovered_after_replacement AFTER INSERT ON one_click_film_video_jobs
+      WHEN NEW.providerId='reference-provider' BEGIN
+        UPDATE video_jobs SET status='running' WHERE id=json_extract(NEW.requestKey,'$[2]');
+      END`);
+    const replacements = await Promise.all([submitOneClickFilmGeneration(replacement), submitOneClickFilmGeneration(replacement)]);
+    assert.equal(replacements.flatMap(result => result.submitted).length, 1);
+    assert.equal(replacements.flatMap(result => result.reused).length, 1);
+    assert.equal(recoveryDb.prepare('SELECT status FROM video_jobs WHERE id=?').pluck().get(parentId), 'running');
+    assert.deepEqual(jobCounts(), initialCounts.map(count => Number(count) + 1));
+    recoveryDb.exec('DROP TRIGGER source_recovered_after_replacement');
+
+    // The selected replacement disappears while sharp reads it. Both callers must converge
+    // on the remaining image's receipt, including when only the physical source file disappears.
+    const setOverrideDeleted = recoveryDb.prepare("UPDATE team_resource_scopes SET deletedAt=? WHERE resourceId='product-override'");
+    const originalOverridePath = path.join(dataRoot, 'override-original.png');
+    for (const [sourceJobId, softDelete] of [[retryRow.videoJobId, true], [overrideRow.videoJobId, false]] as const) {
+      setOverrideDeleted.run(null);
+      fs.copyFileSync(overridePath, originalOverridePath);
+      recoveryDb.prepare("UPDATE image_assets SET originalPath=? WHERE id='product-override'").run(originalOverridePath);
+      recoveryDb.prepare("UPDATE video_jobs SET status='failed' WHERE id=?").run(sourceJobId);
+      const counts = jobCounts();
+      const retry = { ...replacement, retryJobId: sourceJobId };
+      const inFlight = submitOneClickFilmGeneration(retry);
+      if (softDelete) setOverrideDeleted.run('removed-while-reading');
+      else fs.unlinkSync(originalOverridePath);
+      assert.equal(listVideoJobs(recoveryDb, recoveryRun).find(job => job.videoJobId === overrideRow.videoJobId)?.sourceImageDeleted, true);
+      assert.equal(filmRetryReplacement(recoveryDb, {
+        id: overrideRow.videoJobId, projectId: recoveryRun.projectId, sourceImageId: 'product-override',
+      })?.retryJobId, overrideRow.videoJobId);
+      const publicImages = listActiveReferenceImages(recoveryDb, recoveryRun.projectId);
+      assert.deepEqual(publicImages.map(image => image.id), ['product-detail']);
+      assert.equal('videoPath' in publicImages[0], false);
+      const other = submitOneClickFilmGeneration({ ...retry, sourceImageId: 'product-detail' });
+      const results = await Promise.all([inFlight, other]);
+      assert.equal(results.flatMap(result => result.submitted).length, 1);
+      assert.equal(results.flatMap(result => result.reused).length, 1);
+      assert.deepEqual(jobCounts(), counts.map(count => Number(count) + 1));
+      const saved = recoveryDb.prepare(`SELECT j.sourceImageId, s.sourceImageId AS shotImage,
+        json_extract(v.scriptSnapshotJson,'$.sourceImageId') AS snapshotImage,
+        json_extract(json_extract(v.requestKey,'$[0]'),'$[9]') AS keyImage
+        FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id=v.videoJobId JOIN shots s ON s.id=j.shotId
+        WHERE v.providerId='reference-provider' AND json_extract(v.requestKey,'$[2]')=?`).all(sourceJobId);
+      assert.deepEqual(saved, [{ sourceImageId: 'product-detail', shotImage: 'product-detail',
+        snapshotImage: 'product-detail', keyImage: 'product-detail' }]);
+    }
+
+    fs.copyFileSync(overridePath, originalOverridePath);
+    const countsBeforeLastImage = jobCounts();
+    recoveryDb.prepare("UPDATE video_jobs SET status='failed' WHERE id=?").run(originalDraft);
+    recoveryDb.prepare("UPDATE video_jobs SET providerTaskId=NULL WHERE id=?").run(originalDraft);
+    const lastImage = submitOneClickFilmGeneration({ ...replacement, retryJobId: originalDraft });
+    setOverrideDeleted.run('removed-last-image');
+    fs.unlinkSync(productPath);
+    await assert.rejects(lastImage, /没有可用的参考图/);
+    assert.deepEqual(jobCounts(), countsBeforeLastImage);
   } finally {
     runningVideoQueues.delete('proj-recovery');
     recoveryDb.close();

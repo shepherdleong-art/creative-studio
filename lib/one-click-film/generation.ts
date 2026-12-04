@@ -21,7 +21,8 @@ import { upsertReviewFromDetection } from './review.ts';
 import { narrationGate, narrationSignature } from './tts.ts';
 import { videoReferenceCapability } from '../video-reference-contract.ts';
 import { QINIU_KLING_4_PROJECT_RESOLUTION, supportsQiniuKling4Modes } from '../company-qiniu-kling-4.ts';
-import { listActiveReferenceImages, videoRetryNeedsSubmission } from './reference-images.ts';
+import { listActiveReferenceImages } from './reference-images.ts';
+import { decideVideoJobRetry, type VideoRetrySource } from '../legacy-media-submission.ts';
 export { listActiveReferenceImages, type OneClickFilmReferenceImage } from './reference-images.ts';
 
 /**
@@ -63,7 +64,8 @@ function videoPathOf(db: Database.Database, videoJobId: string | null): string |
 export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneClickFilmVideoJob[] {
   const activeReferenceIds = new Set(listActiveReferenceImages(db, run.projectId).map((image) => image.id));
   const rows = db.prepare(`
-    SELECT v.*, vj.status AS queueStatus, vj.providerStatus, vj.providerTaskId, vj.remoteVideoUrl, vj.localVideoPath, vj.displayName, vj.rejectedAt, vj.rejectReason
+    SELECT v.*, vj.status AS queueStatus, vj.executionRevision, vj.unifiedTaskId, vj.providerStatus, vj.providerTaskId,
+      vj.remoteVideoUrl, vj.localVideoPath, vj.displayName, vj.rejectedAt, vj.rejectReason
     FROM one_click_film_video_jobs v
     LEFT JOIN video_jobs vj ON vj.id = v.videoJobId
     WHERE v.runId = ?
@@ -73,7 +75,8 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
     videoJobId: string | null; errorMessage: string | null; model: string; providerId: string;
     aspectRatio: string; durationSec: number; localVideoPath: string | null;
     displayName: string | null; createdAt: string; rejectedAt: string | null; rejectReason: string | null;
-    queueStatus: string; providerStatus: string | null; providerTaskId: string | null; remoteVideoUrl: string | null;
+    queueStatus: string; executionRevision: number; unifiedTaskId: string | null;
+    providerStatus: string | null; providerTaskId: string | null; remoteVideoUrl: string | null;
     scriptSnapshotJson: string;
   }>;
   return rows.map((row) => {
@@ -91,12 +94,15 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
     } catch {
       sourceImageId = null;
     }
+    const recoverExistingTask = row.videoJobId && ['failed', 'canceled'].includes(row.queueStatus)
+      ? decideVideoJobRetry(db, { ...row, id: row.videoJobId, status: row.queueStatus }).kind !== 'resubmit'
+      : !row.rejectedAt && Boolean(row.queueStatus === 'needs_check' || row.providerTaskId || row.remoteVideoUrl || row.localVideoPath);
     return {
       id: row.id,
       entryId: row.entryId,
       entryCode: row.entryCode,
       sourceImageId,
-      recoverExistingTask: !row.rejectedAt && !videoRetryNeedsSubmission({ ...row, status: row.queueStatus }),
+      recoverExistingTask,
       sourceImageDeleted: Boolean(sourceImageId && !activeReferenceIds.has(sourceImageId)),
       status: row.rejectedAt ? 'failed' : row.queueStatus === 'needs_check' || row.queueStatus === 'canceled' ? row.queueStatus : row.status,
       videoJobId: row.videoJobId,
@@ -179,6 +185,21 @@ function ensureShotContainer(db: Database.Database, input: {
   }).immediate();
 }
 
+// Older draft receipts stored the caller's arbitrary resolution even though the provider always ran at 480p.
+function matchesLegacyDraftKey(storedKey: string, baseKey: string, retryJobId?: string): boolean {
+  try {
+    let fields = JSON.parse(storedKey);
+    if (retryJobId) {
+      if (!Array.isArray(fields) || fields.length !== 3 || fields[2] !== retryJobId
+        || !['retry-failed', 'retry-rejected'].includes(fields[1]) || typeof fields[0] !== 'string') return false;
+      fields = JSON.parse(fields[0]);
+    }
+    if (!Array.isArray(fields) || fields.length !== 10 || fields[7] !== 'draft') return false;
+    fields[8] = '480p';
+    return JSON.stringify(fields) === baseKey;
+  } catch { return false; }
+}
+
 export interface SubmitGenerationInput {
   run: OneClickFilmRun;
   providerId: string;
@@ -199,6 +220,12 @@ export interface SubmitGenerationInput {
   db?: Database.Database;
 }
 
+class FilmReferenceUnavailable extends OneClickFilmError {
+  constructor(code: string) {
+    super('invalid_input', `${code}：所选参考图不存在、已删除或不可读，请重新选择`, 409);
+  }
+}
+
 /**
  * 提交整批直出。requestKey 由「条目 + 确认稿哈希 + 参数」派生：
  * 双击或断线重发只会命中同一个任务，不会重复提交。
@@ -214,21 +241,30 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
     ? allEntries.filter((entry) => input.codes!.includes(entry.code))
     : allEntries;
   const retryJobId = input.retryJobId ?? input.retryRejectedJobId;
-  if (retryJobId) {
-    const retryJob = db.prepare(`
-      SELECT v.entryId, j.status, j.rejectedAt, j.providerStatus, j.providerTaskId, j.remoteVideoUrl, j.localVideoPath
+  if (retryJobId && entries.length !== 1) {
+    throw new OneClickFilmError('invalid_input', '待重新生成的原片与当前条目不匹配');
+  }
+  function assertRetrySource(entryId: string, expectedRevision?: number) {
+    const job = db.prepare(`
+      SELECT v.entryId, j.id, j.status, j.executionRevision, j.unifiedTaskId, j.rejectedAt,
+        j.providerStatus, j.providerTaskId, j.remoteVideoUrl, j.localVideoPath
       FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
       WHERE v.runId = ? AND j.id = ?
-    `).get(input.run.id, retryJobId) as ({ entryId: string; rejectedAt: string | null } & Parameters<typeof videoRetryNeedsSubmission>[0]) | undefined;
-    if (!retryJob || (!['failed', 'canceled'].includes(retryJob.status) && !retryJob.rejectedAt)) {
-      throw new OneClickFilmError('invalid_input', '只有已失败或已取消的原任务可以换图重新提交');
-    }
-    if (!retryJob.rejectedAt && !videoRetryNeedsSubmission(retryJob)) {
-      throw new OneClickFilmError('invalid_input', '请继续恢复原视频任务');
-    }
-    if (entries.length !== 1 || entries[0].id !== retryJob.entryId) {
+    `).get(input.run.id, retryJobId) as (VideoRetrySource & { entryId: string; rejectedAt: string | null }) | undefined;
+    if (!job || job.entryId !== entryId) {
       throw new OneClickFilmError('invalid_input', '待重新生成的原片与当前条目不匹配');
     }
+    if (expectedRevision !== undefined && job.executionRevision !== expectedRevision) {
+      throw new OneClickFilmError('invalid_input', '原视频任务已重试，请刷新后核对最新状态', 409);
+    }
+    if (job.rejectedAt && job.status === 'succeeded') return job.executionRevision;
+    if (!['failed', 'canceled'].includes(job.status)) {
+      throw new OneClickFilmError('invalid_input', '只有已失败或已取消的原任务可以换图重新提交');
+    }
+    const decision = decideVideoJobRetry(db, job);
+    if (decision.kind === 'check') throw new OneClickFilmError('invalid_input', decision.message, 409);
+    if (decision.kind === 'recover') throw new OneClickFilmError('invalid_input', '请继续恢复原视频任务', 409);
+    return job.executionRevision;
   }
   assertEntriesReadyWithNarration(db, entries, input.durationSec);
   const analysisId = db.prepare('SELECT currentAnalysisId FROM one_click_film_runs WHERE id=?').pluck().get(input.run.id);
@@ -249,28 +285,15 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const kling4 = supportsQiniuKling4Modes(provider.type, provider.defaultModel);
   const draft = input.mode === 'draft';
   const resolution = draft ? '480p' : input.resolution || (kling4 ? QINIU_KLING_4_PROJECT_RESOLUTION : '');
-  // Drafts always run at 480p; older callers keyed them by the requested tier.
-  const tiers = draft ? [...new Set([resolution, '', '720p', '1080p', input.resolution ?? ''])]
-    : kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION ? [resolution, ''] : [resolution];
+  const tiers = kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION ? [resolution, ''] : [resolution];
   const activeReferenceImages = listActiveReferenceImages(db, input.run.projectId);
   if (activeReferenceImages.length === 0) {
     throw new OneClickFilmError('invalid_input', '项目还没有可用作首帧的素材图');
   }
-  const activeReferenceById = new Map(activeReferenceImages.map((image) => [image.id, image]));
 
-  for (const entry of entries) {
-    const requestedSourceImageId = input.sourceImageOverrides?.[entry.code]?.trim()
-      || input.sourceImageId?.trim() || '';
-    const sourceImage = retryJobId
-      ? activeReferenceById.get(requestedSourceImageId) ?? activeReferenceById.get(input.sourceImageId ?? '') ?? activeReferenceImages[0]
-      : requestedSourceImageId ? activeReferenceById.get(requestedSourceImageId) : activeReferenceImages[0];
-    if (!sourceImage) {
-      throw new OneClickFilmError(
-        'invalid_input',
-        `${entry.code}：所选参考图不存在、已删除或不可读，请重新选择`,
-      );
-    }
-
+  // A retry has exactly one source job. Keep its original revision across reference changes.
+  let sourceRevision: number | undefined;
+  const submitWithReference = async (entry: OneClickFilmEntry, sourceImageId: string) => {
     const snapshot = {
       entryCode: entry.code,
       promptText: entry.promptText,
@@ -288,7 +311,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
       aspectRatio: input.aspectRatio,
       mode: input.mode ?? 'direct',
       analysisId: entry.analysisId,
-      sourceImageId: sourceImage.id,
+      sourceImageId,
       narrationPath: entry.soundMode === 'tts' ? db.prepare(`
         SELECT relativePath FROM one_click_film_narrations WHERE entryId=? AND signature=? AND confirmedAt IS NOT NULL
       `).pluck().get(entry.id, narrationSignature({
@@ -296,7 +319,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
       })) as string | undefined : undefined,
     };
     const keyWithResolution = (tier: string) => JSON.stringify([entry.id, entry.scriptConfirmedAt, entry.scriptRevision, input.providerId,
-      provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImage.id]);
+      provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImageId]);
     const keys = tiers.flatMap(tier => {
       const base = keyWithResolution(tier);
       return retryJobId
@@ -304,26 +327,40 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
         : [base];
     });
     const requestKey = keys[0];
-    const findExisting = () => db.prepare(`SELECT videoJobId FROM one_click_film_video_jobs
-      WHERE runId=? AND requestKey IN (${keys.map(() => '?').join(',')})`)
-      .pluck().get(input.run.id, ...keys) as string | undefined;
-    if (findExisting()) {
-      reused.push(entry.code);
-      continue;
-    }
+    const findExisting = () => {
+      const exact = db.prepare(`SELECT videoJobId FROM one_click_film_video_jobs
+        WHERE runId=? AND requestKey IN (${keys.map(() => '?').join(',')})`)
+        .pluck().get(input.run.id, ...keys) as string | undefined;
+      if (exact || !draft) return exact;
+      const previous = db.prepare(`SELECT videoJobId, requestKey FROM one_click_film_video_jobs
+        WHERE runId=? AND entryId=? AND generationMode='draft' AND providerId=? AND durationSec=? AND aspectRatio=?`)
+        .all(input.run.id, entry.id, input.providerId, input.durationSec, input.aspectRatio) as Array<{ videoJobId: string; requestKey: string }>;
+      return previous.find(row => matchesLegacyDraftKey(row.requestKey, keyWithResolution(resolution), retryJobId))?.videoJobId;
+    };
+    if (findExisting()) return 'reused';
+    if (retryJobId) sourceRevision = assertRetrySource(entry.id, sourceRevision);
+    const assertReferenceAvailable = () => {
+      if (!listActiveReferenceImages(db, input.run.projectId, sourceImageId).length) {
+        throw new FilmReferenceUnavailable(entry.code);
+      }
+    };
 
-    const container = ensureShotContainer(db, { run: input.run, entry, sourceImageId: sourceImage.id });
+    const container = ensureShotContainer(db, { run: input.run, entry, sourceImageId });
     const reference = videoReferenceCapability(provider.type, provider.defaultModel);
     const generationMode = reference.supported && provider.type !== 'jimeng' ? 'reference-to-video' : 'image-to-video';
     let wasCreated = false;
     const created = await createVideoJobsForShot({
       shotSetId: container.shotSetId,
       shotId: container.shotId,
-      frozenSourceImageId: sourceImage.id,
+      frozenSourceImageId: sourceImageId,
       db,
       replayJobIds() {
         const id = findExisting();
-        return id ? [id] : undefined;
+        if (id) return [id];
+        assertReferenceAvailable();
+        // 读参考图期间，另一入口可能已经恢复或重提原任务，或者执行账本刚收到回执。
+        if (retryJobId) assertRetrySource(entry.id, sourceRevision);
+        return undefined;
       },
       onJobsCreated([videoJobId]) {
         db.prepare(`
@@ -355,8 +392,34 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
         resolution: resolution || null,
       }],
     });
-    if (!created.ok) throw new OneClickFilmError('invalid_input', `${entry.code}：${created.error}`);
-    (wasCreated ? submitted : reused).push(entry.code);
+    if (!created.ok) {
+      // A disappearing file can also fail the asynchronous read before the write transaction.
+      if (findExisting()) return 'reused';
+      assertReferenceAvailable();
+      throw new OneClickFilmError('invalid_input', `${entry.code}：${created.error}`);
+    }
+    return wasCreated ? 'submitted' : 'reused';
+  };
+
+  for (const entry of entries) {
+    const requestedId = input.sourceImageOverrides?.[entry.code]?.trim() || input.sourceImageId?.trim();
+    let references = activeReferenceImages;
+    for (let changes = 0; ; changes++) {
+      const selected = references.find(image => image.id === requestedId)
+        ?? (retryJobId ? references.find(image => image.id === input.sourceImageId) : undefined)
+        ?? (retryJobId || !requestedId ? references[0] : undefined);
+      if (!selected) throw new FilmReferenceUnavailable(entry.code);
+      try {
+        const outcome = await submitWithReference(entry, selected.id);
+        (outcome === 'submitted' ? submitted : reused).push(entry.code);
+        break;
+      } catch (error) {
+        if (!(error instanceof FilmReferenceUnavailable) || !retryJobId) throw error;
+        references = listActiveReferenceImages(db, input.run.projectId);
+        if (!references.length) throw new OneClickFilmError('invalid_input', `${entry.code}：没有可用的参考图，请先添加素材图`, 409);
+        if (changes >= 2) throw new OneClickFilmError('invalid_input', `${entry.code}：参考图连续变更，请刷新后重试`, 409);
+      }
+    }
   }
 
   startOneClickFilmVideoQueue(db, input.run.projectId);

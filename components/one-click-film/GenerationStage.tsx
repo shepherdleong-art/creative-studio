@@ -46,6 +46,10 @@ interface VideoJob {
   cuts: { status: string; durationUs: number; fps: number; cuts: number[]; errorMessage: string | null } | null;
 }
 
+function canRetryVideo(job: VideoJob): boolean {
+  return Boolean(job.videoJobId && (job.status === 'failed' || (job.status === 'canceled' && !job.videoUrl)));
+}
+
 interface ReferenceImage {
   id: string;
   filename: string;
@@ -228,7 +232,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
       const fresh = await load();
       if (!fresh) return;
       const current = fresh.jobs.find(item => item.videoJobId === job.videoJobId);
-      if (!current || current.status !== 'failed') return;
+      if (!current || !canRetryVideo(current)) return;
       const selectedId = [sourceImageOverrides[current.entryCode], defaultSourceImageId]
         .find(id => fresh.references.some(image => image.id === id)) ?? fresh.references[0]?.id;
       if (!current.recoverExistingTask && (current.rejected || current.sourceImageDeleted
@@ -245,7 +249,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
   };
 
   const needsReferenceResubmit = (job: VideoJob) => {
-    if (!job.videoJobId || job.status !== 'failed' || job.recoverExistingTask) return false;
+    if (!canRetryVideo(job) || job.recoverExistingTask) return false;
     if (job.rejected || job.sourceImageDeleted) return true;
     const selected = overrideFor(job.entryCode) || effectiveDefaultSourceImageId;
     return Boolean(job.sourceImageId && selected && job.sourceImageId !== selected);
@@ -415,10 +419,10 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
                     : job.status === 'succeeded' && cuts?.status !== 'succeeded' ? <p className={styles.hint}>正在识别实际切点…</p> : null}
                   {job.status === 'needs_check' ? <p className={styles.hintWarn}>{job.errorMessage || '等待核对供应商结果。'}</p> : null}
                   {job.status === 'failed' ? <p className={styles.hintFail}>{job.errorMessage || '生成失败，可以单独重试。'}</p> : null}
-                  {job.status === 'failed' && job.sourceImageDeleted && !job.recoverExistingTask ? <p className={styles.hintWarn}>
+                  {canRetryVideo(job) && job.sourceImageDeleted && !job.recoverExistingTask ? <p className={styles.hintWarn}>
                     原参考图已删除或不可读，重试会自动改用当前有效参考图。
                   </p> : null}
-                  {job.status === 'failed' && job.videoJobId ? (
+                  {canRetryVideo(job) ? (
                     <ToolbarButton disabled={submitting} onClick={() => void retry(job)}>
                       {needsReferenceResubmit(job) ? '换图重新生成' : '重试'} {code}
                     </ToolbarButton>
