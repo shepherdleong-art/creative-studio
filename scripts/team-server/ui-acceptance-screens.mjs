@@ -649,6 +649,9 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       if (await stickerTab.getAttribute('aria-selected') !== 'true') await stickerTab.click();
       await page.locator('#batch-packaging-stickers-panel').getByRole('button', { name: /^添加贴纸 / }).first().waitFor({ timeout: 30_000 });
       await page.locator('[data-sticker-clip-id]').first().waitFor({ timeout: 30_000 });
+      await page.waitForFunction(() => [...document.querySelectorAll('[aria-label="成片实时预览"] video')]
+        .some(video => video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0),
+      null, { timeout: 60_000 });
     },
   }),
   // 贴纸接入票：动效浮窗六卡。这一屏单独量，因为浮窗是绝对定位弹层。
