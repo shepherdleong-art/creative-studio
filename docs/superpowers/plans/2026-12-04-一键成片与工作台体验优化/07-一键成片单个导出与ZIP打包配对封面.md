@@ -68,4 +68,4 @@
 ## Comments
 
 - 2026-12-04：经需求对齐后拆票建立，待确认开动。
-- 2026-12-04：完成 v19 追加迁移、包装渲染封面原子落盘、关闭片头时干净底图封面、成对导出事务与 `registerManagedFile`、受管单图下载、ZIP 成对及历史无封面兼容。已合并最新 `feat/one-click-film-ux-20261204`（`92ac28f9`）后复测：`npx tsc --noEmit`、delivery、team API matrix、两套 UI 外观测试、`npm run build`、员工端 Playwright 全部通过；员工验收真实覆盖 24 fps / 380 帧、带封面、关闭片头封面、单图鉴权与 ZIP 配对。合并前另跑 `npm run check:main-path` 通过。本票改动文件 ESLint 通过；全仓 `npm run lint` 仍有既有错误，与本票无关。
+- 2026-12-04：完成 v19 追加迁移、包装渲染封面原子落盘、关闭片头时干净底图封面、成对导出事务与 `registerManagedFile`、受管单图下载、ZIP 成对及历史无封面兼容。已合并最新 `feat/one-click-film-ux-20261204`（`5813b029`）后复测：`npx tsc --noEmit`、delivery、team API matrix、两套 UI 外观测试、`npm run build`、员工端 Playwright 全部通过；员工验收真实覆盖 24 fps / 380 帧、带封面、关闭片头封面、单图鉴权与 ZIP 配对。最新并入仅文档收口，未改运行源码。合并期间另跑 `npm run check:main-path` 与 BGM 分类匹配测试通过。本票改动文件 ESLint 通过；全仓 `npm run lint` 仍有既有错误，与本票无关。
