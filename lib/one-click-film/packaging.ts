@@ -3,7 +3,7 @@ import { resolveFilmSubtitleStyle } from './packaging-edit.ts';
 import type Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 import { OneClickFilmError } from './errors.ts';
-import { listEntries, type OneClickFilmRun } from './store.ts';
+import { getAnalysis, listEntries, type OneClickFilmRun } from './store.ts';
 import { FINAL_EDIT_FPS } from '../media-core/render-contract.ts';
 import { filmAudioSignature, readFilmBody } from './composition.ts';
 import { parseFilmCoverMedia, resolveFilmCoverMedia, type FilmCoverMedia } from './cover-media.ts';
@@ -29,6 +29,8 @@ import {
   ONE_CLICK_FILM_TEMPLATE_LABELS,
   type OneClickFilmTemplateId,
 } from './packaging-constants.ts';
+import { listReadyBgmTracks } from '../media-core/bgm-catalog.ts';
+import { pickBatchFilmBgm } from './bgm-matcher.ts';
 
 /**
  * 一键批量包装（13）与包装后继续编辑（14）。
@@ -324,6 +326,19 @@ export function preparePackaging(db: Database.Database, input: {
   const results: Array<{ entryCode: string; ok: boolean; reason?: string }> = [];
   const now = new Date().toISOString();
   const previous = new Map(listPackaging(db, input.run).map((record) => [record.entryCode, record]));
+  const rawOptions = input.options && typeof input.options === 'object' && !Array.isArray(input.options)
+    ? input.options as Record<string, unknown>
+    : {};
+  const hasExplicitBgmToggle = Object.hasOwn(rawOptions, 'bgm');
+  const hasExplicitBgmId = Object.hasOwn(rawOptions, 'bgmId');
+  const bgmLibrary = listReadyBgmTracks(db).map((track) => ({
+    id: track.id,
+    category: track.category,
+    name: track.relativePath.split(/[\\/]/).filter(Boolean).at(-1) || track.relativePath,
+  }));
+  const usedBgmIds = new Set([...previous.values()].flatMap((record) =>
+    record.options.bgmId ? [record.options.bgmId] : []));
+  if (hasExplicitBgmId && options.bgmId) usedBgmIds.add(options.bgmId);
 
   for (const entry of targets) {
     const eligibility = packagingEligibility(db, input.run, entry.code);
@@ -332,6 +347,22 @@ export function preparePackaging(db: Database.Database, input: {
       continue;
     }
     const existing = previous.get(entry.code);
+    const effectiveBgm = existing && !hasExplicitBgmToggle ? existing.options.bgm : options.bgm;
+    let effectiveBgmId = existing && !hasExplicitBgmId ? existing.options.bgmId : options.bgmId;
+    if (!existing && effectiveBgm && !effectiveBgmId) {
+      const analysis = entry.analysisId ? getAnalysis(db, entry.analysisId) : null;
+      effectiveBgmId = pickBatchFilmBgm(bgmLibrary, usedBgmIds, {
+        productName: entry.productNameSnapshot || analysis?.confirmedProductName || analysis?.productName,
+        sceneClues: analysis?.sceneClues,
+        suggestedModel: analysis?.suggestedModel,
+        appearance: analysis?.appearance,
+        sellingPoints: entry.sellingPointsSnapshot,
+        structure: entry.structure,
+        entryCode: entry.code,
+      }) ?? undefined;
+    }
+    if (effectiveBgm && effectiveBgmId) usedBgmIds.add(effectiveBgmId);
+    const effectiveOptions = { ...options, bgm: effectiveBgm, bgmId: effectiveBgmId };
     const titleSource = options.titleMode === 'shared' && options.title.trim()
       ? { ...entry, title: options.title }
       : entry;
@@ -367,7 +398,7 @@ export function preparePackaging(db: Database.Database, input: {
         errorMessage = NULL, updatedAt = excluded.updatedAt
     `).run(
       uuidv4(), input.run.id, entry.id, entry.code, options.template,
-      JSON.stringify({ ...options, coverMedia: existing?.options.coverMedia,
+      JSON.stringify({ ...effectiveOptions, coverMedia: existing?.options.coverMedia,
         titleFont: existing?.options.titleFont, subtitleFont: existing?.options.subtitleFont,
         pointFont: existing?.options.pointFont, subtitleStyle: existing?.options.subtitleStyle, layouts: existing?.options.layouts,
         coverText: { ...existing?.options.coverText, subtitle: fallbackTitle.subtitle },

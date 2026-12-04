@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import type { PublicResourceCandidate } from '@/lib/team-service/resource-candidates';
+import { cleanBgmCategory, MAX_BGM_CATEGORY_CHARS } from '@/lib/media-core/bgm-category';
 import { teamError, teamWrite } from './client';
 import { EmptyState, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 
@@ -25,6 +26,10 @@ export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?
   const [status, setStatus] = useState('all');
   const [expanded, setExpanded] = useState<string | null>(null);
   const [page, setPage] = useState(1);
+  const [bgmCategoryFilter, setBgmCategoryFilter] = useState('all');
+  const [selectedBgmIds, setSelectedBgmIds] = useState<string[]>([]);
+  const [bulkBgmCategory, setBulkBgmCategory] = useState('');
+  const [bgmBatchBusy, setBgmBatchBusy] = useState(false);
 
   async function refresh() {
     const response = await fetch('/api/team/public-resources', { cache: 'no-store' });
@@ -65,11 +70,41 @@ export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?
     } finally { setBusyId(''); }
   }
 
+  async function updateBgmCategories() {
+    if (!selectedBgmIds.length) return;
+    setBgmBatchBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const response = await teamWrite('/api/team/public-resources/bgm', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trackIds: selectedBgmIds,
+          category: cleanBgmCategory(bulkBgmCategory),
+        }),
+      });
+      if (!response.ok) throw new Error(await teamError(response, '批量修改分类失败'));
+      await refresh();
+      setNotice(`已更新 ${selectedBgmIds.length} 首曲目的分类。`);
+      setSelectedBgmIds([]);
+      setBulkBgmCategory('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '批量修改分类失败');
+    } finally {
+      setBgmBatchBusy(false);
+    }
+  }
+
   const query = search.trim().toLocaleLowerCase();
   const filtered = candidates.filter(candidate =>
     (!query || `${candidate.name} ${candidate.sourceFilename} ${candidate.preview}`.toLocaleLowerCase().includes(query))
     && (status === 'all' || candidate.published === (status === 'published')));
   const categories = [...new Set([...CATEGORIES, ...candidates.map(candidate => candidate.typeLabel)])];
+  const bgmCategories = [...new Set(candidates
+    .filter((candidate) => candidate.resourceType === 'bgm')
+    .map((candidate) => candidate.category || '')
+    .filter(Boolean))].sort((left, right) => left.localeCompare(right, 'zh-CN'));
 
   return <section className="card p-5" aria-labelledby="resource-candidates-heading">
     <div className="flex flex-wrap items-start justify-between gap-4">
@@ -94,7 +129,9 @@ export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?
     />}
     <div className="mt-4 space-y-3">
       {categories.map((category, index) => {
-        const items = filtered.filter(candidate => candidate.typeLabel === category);
+        const items = filtered.filter(candidate => candidate.typeLabel === category
+          && (category !== 'BGM' || bgmCategoryFilter === 'all'
+            || (bgmCategoryFilter === '__uncategorized__' ? !candidate.category : candidate.category === bgmCategoryFilter)));
         const total = candidates.filter(candidate => candidate.typeLabel === category).length;
         if (!total || (!items.length && (query || status !== 'all'))) return null;
         const open = expanded === category;
@@ -106,12 +143,60 @@ export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?
             <span className="text-[12px] text-ink-secondary">{open ? '收起 −' : '展开 +'}</span>
           </button>
           {open && <div id={`resource-category-${index}`} className="px-4">
+            {category === 'BGM' && <div className="space-y-2 border-b border-hairline py-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="按 BGM 分类筛选"
+                  className="input-field w-auto"
+                  value={bgmCategoryFilter}
+                  onChange={(event) => {
+                    setBgmCategoryFilter(event.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="all">全部分类</option>
+                  {bgmCategories.map((name) => <option key={name} value={name}>{name}</option>)}
+                  <option value="__uncategorized__">未分类</option>
+                </select>
+                <span className="tnum text-[12px] text-ink-tertiary">已选 {selectedBgmIds.length} 首</span>
+              </div>
+              {selectedBgmIds.length > 0 && <div className="flex flex-wrap items-center gap-2 rounded-[10px] bg-surface-subtle px-3 py-2">
+                <input
+                  aria-label="批量设置 BGM 分类"
+                  className="input-field min-w-[180px] flex-1"
+                  value={bulkBgmCategory}
+                  maxLength={MAX_BGM_CATEGORY_CHARS}
+                  placeholder="留空可清除分类"
+                  disabled={bgmBatchBusy}
+                  onChange={(event) => setBulkBgmCategory(event.target.value)}
+                />
+                <ToolbarButton
+                  variant="primary"
+                  disabled={bgmBatchBusy}
+                  onClick={() => void updateBgmCategories()}
+                >
+                  {bgmBatchBusy ? '正在更新…' : '应用到已选曲目'}
+                </ToolbarButton>
+                <ToolbarButton disabled={bgmBatchBusy} onClick={() => setSelectedBgmIds([])}>取消选择</ToolbarButton>
+              </div>}
+              {category === 'BGM' && !items.length && <p className="py-4 text-[13px] text-ink-secondary">该分类暂无曲目。</p>}
+            </div>}
             <div className="divide-y divide-hairline" role="list" aria-label={`${category}资源列表`}>
               {items.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE).map(candidate => <article role="listitem" key={`${candidate.resourceType}:${candidate.resourceId}`} className="grid gap-3 py-4 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
+                    {candidate.resourceType === 'bgm' && <input
+                      type="checkbox"
+                      className="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                      aria-label={`选择 ${candidate.name}`}
+                      checked={selectedBgmIds.includes(candidate.resourceId)}
+                      onChange={(event) => setSelectedBgmIds((current) => event.target.checked
+                        ? [...new Set([...current, candidate.resourceId])]
+                        : current.filter((id) => id !== candidate.resourceId))}
+                    />}
                     <h3 className="break-words text-[13px] font-medium text-ink">{candidate.name}</h3>
                     <Tag tone={candidate.published ? 'ok' : 'idle'}>{candidate.published ? '已发布' : candidate.previouslyPublished ? '历史版本 / 已撤回' : '未发布'}</Tag>
+                    {candidate.resourceType === 'bgm' && <Tag tone="idle">{candidate.category || '未分类'}</Tag>}
                     {candidate.revisionNumber !== null && <span className="tnum text-[12px] text-ink-secondary">v{candidate.revisionNumber} · {candidate.entryCount ?? 0} 条</span>}
                   </div>
                   {candidate.resourceType === 'bgm' ? <audio controls preload="none" aria-label={`试听 ${candidate.name}`} src={`/api/final-edit-bgm/${encodeURIComponent(candidate.resourceId)}/file`} className="mt-2 h-9 max-w-full" /> : <p className="mt-1 line-clamp-2 whitespace-pre-wrap text-[13px] leading-6 text-ink-secondary">{candidate.preview}</p>}

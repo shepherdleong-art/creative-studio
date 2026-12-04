@@ -30,7 +30,7 @@ type ResponseBody = {
   record?: PackagingRecord;
   media?: PackagingMedia;
   previews?: PreviewSource[];
-  bgm?: Array<{ id: string; name: string }>;
+  bgm?: Array<{ id: string; name: string; category: string }>;
   exports?: ExportRecord[];
   failed?: Array<{ entryCode: string; reason: string }>;
   message?: string;

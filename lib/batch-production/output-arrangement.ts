@@ -92,6 +92,7 @@ export interface BatchOutputMusicTrackView {
   id: string;
   filename: string;
   durationUs: number;
+  category: string;
 }
 
 export interface BatchOutputClipEditView {
@@ -711,7 +712,9 @@ export function getBatchOutputArrangementView(
   const bgmParams = resolveBatchBgmParamsForArrangement(defaultsJson, asRecord(arrangement?.music) as { trackId?: unknown; gainDb?: unknown; fadeInSec?: unknown; fadeOutSec?: unknown } | undefined);
   const batchMusicDefaults = resolveBatchBgmParams(defaultsJson);
   const currentTrackId = nonEmptyString(asRecord(arrangement?.music)?.trackId);
-  const liveMusicLibrary = listBatchBgmTracks(db).map(({ id, filename, durationUs }) => ({ id, filename, durationUs }));
+  const liveMusicLibrary = listBatchBgmTracks(db).map(({ id, filename, durationUs, category }) => ({
+    id, filename, durationUs, category,
+  }));
   const frozenCurrentTrack = currentTrackId
     ? readFrozenMusicPool(defaultsJson).find((track) => track.trackId === currentTrackId)
     : undefined;
@@ -722,6 +725,7 @@ export function getBatchOutputArrangementView(
         id: frozenCurrentTrack.trackId,
         filename: frozenCurrentTrack.relativePath.split(/[\\/]/).filter(Boolean).at(-1) || frozenCurrentTrack.relativePath,
         durationUs: frozenCurrentTrack.durationUs,
+        category: '',
       }]
       : []),
   ];
