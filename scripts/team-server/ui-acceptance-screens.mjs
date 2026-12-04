@@ -649,9 +649,17 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       if (await stickerTab.getAttribute('aria-selected') !== 'true') await stickerTab.click();
       await page.locator('#batch-packaging-stickers-panel').getByRole('button', { name: /^添加贴纸 / }).first().waitFor({ timeout: 30_000 });
       await page.locator('[data-sticker-clip-id]').first().waitFor({ timeout: 30_000 });
-      await page.waitForFunction(() => [...document.querySelectorAll('[aria-label="成片实时预览"] video')]
-        .some(video => video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0),
-      null, { timeout: 60_000 });
+      const player = page.locator('div[aria-label="成片实时预览"]').first();
+      await player.getByRole('button', { name: '封面', exact: true }).click();
+      const cover = player.getByRole('img', { name: '片头封面', exact: true });
+      await cover.waitFor({ state: 'visible', timeout: 60_000 });
+      await cover.evaluate(image => image.decode());
+      if (!await cover.evaluate(image => image.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+        && new URL(image.currentSrc).pathname.includes('/outputs/') && new URL(image.currentSrc).pathname.endsWith('/media'))) {
+        throw new Error('暂停封面必须显示实际受管成片封面候选图片');
+      }
+      await player.getByRole('button', { name: '播放', exact: true }).waitFor({ state: 'visible' });
+      await player.locator('[data-media-frame]').waitFor({ state: 'visible' });
     },
   }),
   // 贴纸接入票：动效浮窗六卡。这一屏单独量，因为浮窗是绝对定位弹层。
