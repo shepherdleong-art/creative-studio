@@ -76,6 +76,7 @@ export interface OneClickFilmEntry {
   modelSource: ModelSource;
   status: 'pending' | 'draft' | 'confirmed';
   title: string;
+  subtitle: string;
   outline: string;
   narration: string;
   promptText: string;
@@ -138,6 +139,7 @@ interface EntryRow {
   modelSource?: string;
   status: OneClickFilmEntry['status'];
   title: string;
+  subtitle?: string;
   outline: string;
   narration: string;
   promptText: string;
@@ -193,6 +195,7 @@ function toEntry(row: EntryRow): OneClickFilmEntry {
     modelCustom: row.modelCustom || '',
     modelSource: row.modelSource === 'individual' ? 'individual' : 'batch',
     title: (row.title?.trim() || previousTitle || row.productNameSnapshot || '').slice(0, SCRIPT_TITLE_LIMIT),
+    subtitle: (row.subtitle?.trim() || '').slice(0, SCRIPT_TITLE_LIMIT),
     promptBaseline,
     sellingPointsSnapshot: stringArray(row.sellingPointsSnapshotJson),
   };
@@ -407,10 +410,10 @@ export function listEntries(db: Database.Database, runId: string, scope: 'active
 }
 
 export function listScriptRevisions(db: Database.Database, runId: string, code: string) {
-  return db.prepare(`SELECT r.id, r.revisionNumber, r.title, r.outline, r.narration, r.promptText, r.createdAt
+  return db.prepare(`SELECT r.id, r.revisionNumber, r.title, r.subtitle, r.outline, r.narration, r.promptText, r.createdAt
     FROM one_click_film_script_revisions r JOIN one_click_film_entries e ON e.id = r.entryId
     WHERE e.runId = ? AND e.code = ? ORDER BY r.revisionNumber DESC`).all(runId, code) as Array<{
-      id: string; revisionNumber: number; title: string; outline: string; narration: string; promptText: string; createdAt: string;
+      id: string; revisionNumber: number; title: string; subtitle: string; outline: string; narration: string; promptText: string; createdAt: string;
     }>;
 }
 
@@ -459,6 +462,7 @@ function subjectOf(
 
 export interface ScriptCopy {
   title: string;
+  subtitle: string;
   angle: string;
   story: string;
   narration: string;
@@ -493,21 +497,24 @@ function scriptCopy(input: {
   switch (structure) {
     case 'result':
       return {
-        title: `为什么${moment}会选${product}`,
+        title: `${moment}选${product}`,
+        subtitle: '为什么它值得留在家里',
         angle: STRUCTURE_ANGLE.result,
         story: `${resultLine}。再回到${moment}刚用上${product}的时候，${action}`,
         narration: `${closing}刚才是怎么开始的？${opening}${voice}试过${product}，才知道这个细节对我有多重要。`,
       };
     case 'problem':
       return {
-        title: `${moment}，我最在意的一个细节`,
+        title: '我最在意的细节',
+        subtitle: `${moment}，用上${product}的真实感受`,
         angle: STRUCTURE_ANGLE.problem,
         story: `${question}带着这个疑问，${action}结尾用刚才的体验作答。`,
         narration: `${question}${opening}${voice}${closing}`,
       };
     default:
       return {
-        title: `${moment}，用上${product}的那一刻`,
+        title: `${moment}的那一刻`,
+        subtitle: `用上${product}，${point}`,
         angle: STRUCTURE_ANGLE.scene,
         story: `${moment}，${action}在这个日常片刻里，带出${product}的${point}。`,
         narration: `${opening}${voice}${closing}`,
@@ -599,15 +606,15 @@ export function applyScriptPlan(db: Database.Database, input: {
     const insert = db.prepare(`
       INSERT INTO one_click_film_entries
         (id, runId, projectId, ordinal, code, structure, structureSource, soundMode, modelPreset, modelCustom,
-         modelSource, status, title, outline, narration, promptText, promptBaselineJson, promptDurationSec,
+         modelSource, status, title, subtitle, outline, narration, promptText, promptBaselineJson, promptDurationSec,
          promptAspectRatio, scriptRevision, scriptConfirmedAt, scriptConfirmedJson, analysisId,
          productNameSnapshot, sellingPointsSnapshotJson, ttsProviderId, ttsVoice, ttsSpeed, createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, 0, NULL, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const update = db.prepare(`
       UPDATE one_click_film_entries
       SET structure = ?, structureSource = ?, soundMode = ?, modelPreset = ?, modelCustom = ?, modelSource = ?,
-          status = ?, title = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
+          status = ?, title = ?, subtitle = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
           promptDurationSec = ?, promptAspectRatio = ?, scriptRevision = ?, scriptConfirmedAt = ?,
           scriptConfirmedJson = '{}', analysisId = ?, productNameSnapshot = ?, sellingPointsSnapshotJson = ?,
           ttsProviderId = ?, ttsVoice = ?, ttsSpeed = ?, updatedAt = ?
@@ -650,7 +657,7 @@ export function applyScriptPlan(db: Database.Database, input: {
         insert.run(
           uuidv4(), input.run.id, input.run.projectId, ordinal, code, structure, structureSource, sound,
           targetModel.preset, targetModel.custom, targetModelSource,
-          copy.title, copy.story, copy.narration, prompt.text, JSON.stringify(prompt.baseline), durationSec, aspectRatio,
+          copy.title, copy.subtitle, copy.story, copy.narration, prompt.text, JSON.stringify(prompt.baseline), durationSec, aspectRatio,
           input.analysis.id, subject.product, JSON.stringify(subject.points),
           tts.providerId ?? '', tts.voice ?? '', Number(tts.speed) || 1, now, now,
         );
@@ -665,7 +672,7 @@ export function applyScriptPlan(db: Database.Database, input: {
         const prompt = promptFor({ subject, structure, sound, copy, durationSec, aspectRatio });
         update.run(
           structure, structureSource, sound, targetModel.preset, targetModel.custom, targetModelSource,
-          'pending', copy.title, copy.story, copy.narration, prompt.text,
+          'pending', copy.title, copy.subtitle, copy.story, copy.narration, prompt.text,
           JSON.stringify(prompt.baseline), durationSec, aspectRatio, previous.scriptRevision + 1,
           null, input.analysis.id, subject.product, JSON.stringify(subject.points),
           tts.providerId ?? previous.ttsProviderId, tts.voice ?? previous.ttsVoice,
@@ -691,7 +698,7 @@ export function applyScriptPlan(db: Database.Database, input: {
         }).split('\n\n');
         update.run(
           structure, structureSource, sound, targetModel.preset, targetModel.custom, targetModelSource,
-          'pending', previous.title, previous.outline, previous.narration, promptText,
+          'pending', previous.title, previous.subtitle, previous.outline, previous.narration, promptText,
           JSON.stringify(baseline), previous.promptDurationSec, previous.promptAspectRatio,
           previous.scriptRevision + 1, null, input.analysis.id, subject.product, JSON.stringify(subject.points),
           tts.providerId ?? previous.ttsProviderId, tts.voice ?? previous.ttsVoice,
@@ -712,9 +719,9 @@ export function applyScriptPlan(db: Database.Database, input: {
 }
 
 function preserveCurrentScript(db: Database.Database, entry: OneClickFilmEntry): void {
-  const last = db.prepare(`SELECT title, outline, narration, promptText FROM one_click_film_script_revisions
-    WHERE entryId = ? ORDER BY revisionNumber DESC LIMIT 1`).get(entry.id) as Pick<OneClickFilmEntry, 'title' | 'outline' | 'narration' | 'promptText'> | undefined;
-  if (last?.title === entry.title && last.outline === entry.outline && last.narration === entry.narration
+  const last = db.prepare(`SELECT title, subtitle, outline, narration, promptText FROM one_click_film_script_revisions
+    WHERE entryId = ? ORDER BY revisionNumber DESC LIMIT 1`).get(entry.id) as Pick<OneClickFilmEntry, 'title' | 'subtitle' | 'outline' | 'narration' | 'promptText'> | undefined;
+  if (last?.title === entry.title && last.subtitle === entry.subtitle && last.outline === entry.outline && last.narration === entry.narration
       && last.promptText === entry.promptText) return;
   saveRevision(db, entry, entry.status === 'pending' ? 'generated' : 'manual');
 }
@@ -724,12 +731,12 @@ function saveRevision(db: Database.Database, entry: OneClickFilmEntry, origin: '
     .get(entry.id) as { v: number | null }).v ?? 0) + 1;
   db.prepare(`
     INSERT INTO one_click_film_script_revisions
-      (id, entryId, revisionNumber, origin, title, outline, narration, promptText, promptBaselineJson,
+      (id, entryId, revisionNumber, origin, title, subtitle, outline, narration, promptText, promptBaselineJson,
        promptDurationSec, promptAspectRatio, structure, modelPreset, modelCustom, analysisId,
        sellingPointsSnapshotJson, createdAt)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    uuidv4(), entry.id, next, origin, entry.title, entry.outline, entry.narration, entry.promptText,
+    uuidv4(), entry.id, next, origin, entry.title, entry.subtitle, entry.outline, entry.narration, entry.promptText,
     JSON.stringify(entry.promptBaseline), entry.promptDurationSec, entry.promptAspectRatio,
     entry.structure, entry.modelPreset, entry.modelCustom, entry.analysisId,
     JSON.stringify(entry.sellingPointsSnapshot), new Date().toISOString(),
@@ -740,6 +747,7 @@ export function updateEntryDraft(db: Database.Database, input: {
   run: OneClickFilmRun;
   code: string;
   title?: string;
+  subtitle?: string;
   outline?: string;
   narration?: string;
   promptText?: string;
@@ -749,6 +757,7 @@ export function updateEntryDraft(db: Database.Database, input: {
   const entry = getEntry(db, input.run.id, input.code);
   const title = input.title === undefined ? entry.title : input.title.trim().slice(0, SCRIPT_TITLE_LIMIT);
   if (input.title !== undefined && !title) throw new OneClickFilmError('invalid_input', '成片标题不能为空');
+  const subtitle = input.subtitle === undefined ? entry.subtitle : input.subtitle.trim().slice(0, SCRIPT_TITLE_LIMIT);
   const nextModel = input.modelPreset !== undefined
     ? parseModelSelection(input.modelPreset, input.modelCustom)
     : { preset: entry.modelPreset, custom: entry.modelCustom };
@@ -769,11 +778,11 @@ export function updateEntryDraft(db: Database.Database, input: {
   const now = new Date().toISOString();
   db.prepare(`
     UPDATE one_click_film_entries
-    SET title = ?, outline = ?, narration = ?, promptText = ?, modelPreset = ?, modelCustom = ?, modelSource = ?,
+    SET title = ?, subtitle = ?, outline = ?, narration = ?, promptText = ?, modelPreset = ?, modelCustom = ?, modelSource = ?,
         status = ?, updatedAt = ?
     WHERE id = ?
   `).run(
-    title, input.outline ?? entry.outline,
+    title, subtitle, input.outline ?? entry.outline,
     input.narration ?? entry.narration,
     promptText,
     nextModel.preset,
@@ -788,6 +797,7 @@ export function confirmEntry(db: Database.Database, input: {
   run: OneClickFilmRun;
   code: string;
   title?: string;
+  subtitle?: string;
   outline?: string;
   narration?: string;
   promptText?: string;
@@ -813,7 +823,7 @@ export function confirmEntry(db: Database.Database, input: {
   }
   const now = new Date().toISOString();
   const confirmedJson = JSON.stringify({
-    title: entry.title, outline, narration, promptText: finalPrompt,
+    title: entry.title, subtitle: entry.subtitle, outline, narration, promptText: finalPrompt,
     soundMode: entry.soundMode,
     structure: entry.structure,
     modelPreset: entry.modelPreset,
@@ -882,16 +892,16 @@ export function redraftEntry(db: Database.Database, input: {
     preserveCurrentScript(db, entry);
     db.prepare(`
       UPDATE one_click_film_entries
-      SET title = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
+      SET title = ?, subtitle = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
           modelPreset = ?, modelCustom = ?, modelSource = ?, scriptRevision = ?,
           status = 'pending', scriptConfirmedAt = NULL, scriptConfirmedJson = '{}', updatedAt = ?
       WHERE id = ?
     `).run(
-      copy.title, copy.story, copy.narration, prompt.text, JSON.stringify(prompt.baseline),
+      copy.title, copy.subtitle, copy.story, copy.narration, prompt.text, JSON.stringify(prompt.baseline),
       nextModel.preset, nextModel.custom, nextModelSource, revision, now, entry.id,
     );
     saveRevision(db, {
-      ...entry, title: copy.title, outline: copy.story, narration: copy.narration, promptText: prompt.text,
+      ...entry, title: copy.title, subtitle: copy.subtitle, outline: copy.story, narration: copy.narration, promptText: prompt.text,
       promptBaseline: prompt.baseline, modelPreset: nextModel.preset, modelCustom: nextModel.custom,
       modelSource: nextModelSource,
     }, 'redraft');

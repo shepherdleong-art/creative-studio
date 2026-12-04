@@ -71,7 +71,7 @@ const ttsEntry = db.prepare(`SELECT * FROM one_click_film_entries WHERE runId = 
 db.prepare(`UPDATE one_click_film_entries SET soundMode = 'tts', ttsProviderId = 'doubao-seed-tts-2',
   ttsVoice = 'zh_female_vv_uranus_bigtts', ttsSpeed = 1 WHERE id = ?`).run(ttsEntry.id);
 const entries = db.prepare(`SELECT * FROM one_click_film_entries WHERE runId = ? ORDER BY ordinal`).all(run.id) as Array<{
-  id: string; code: string; narration: string; soundMode: string; ttsProviderId: string; ttsVoice: string;
+  id: string; code: string; title: string; subtitle: string; narration: string; soundMode: string; ttsProviderId: string; ttsVoice: string;
   ttsSpeed: number; promptDurationSec: number;
 }>;
 const signature = narrationSignature({
@@ -95,7 +95,7 @@ const gateEntries = entries.map((entry) => ({
   modelCustom: '',
   modelSource: 'batch' as const,
   status: 'confirmed' as const,
-  title: '', outline: '', promptText: '', promptBaseline: [], promptAspectRatio: '3:4',
+  title: '', subtitle: '', outline: '', promptText: '', promptBaseline: [], promptAspectRatio: '3:4',
   scriptRevision: 0, scriptConfirmedAt: now, analysisId: analysis.id,
   productNameSnapshot: '云朵床', sellingPointsSnapshot: ['卧室放松体验'],
   runId: run.id, projectId: 'proj-1', ordinal: 1, createdAt: now, updatedAt: now,

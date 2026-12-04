@@ -70,11 +70,74 @@ export function splitTimedSubtitle(cue: TextCue, timestamps?: Array<{ at: number
   });
 }
 
+type FilmCoverTitleDraft = {
+  title: string;
+  options: {
+    coverText?: { subtitle?: string };
+    coverTextMode?: 'auto' | 'manual';
+  };
+};
+
+function splitAtSeparator(clean: string, index: number, width: number, minTitle: number) {
+  const title = clean.slice(0, index).trim().replace(/[：:｜|，,；;！!？?—\s]+$/u, '');
+  const subtitle = clean.slice(index + width).trim().replace(/^[：:｜|，,；;！!？?—\s]+/u, '');
+  if (Array.from(title).length < minTitle || !subtitle) return null;
+  return { title, subtitle };
+}
+
+/** 旧稿只有单标题时，按常用分隔符与语义停顿拆成封面主副标题。 */
 export function splitFilmCoverTitle(text: string): { title: string; subtitle: string } {
   const clean = text.trim();
-  const separator = clean.search(/[：:\n]/u);
-  return separator <= 0 ? { title: clean, subtitle: '' }
-    : { title: clean.slice(0, separator).trim(), subtitle: clean.slice(separator + 1).trim() };
+  if (!clean) return { title: '', subtitle: '' };
+  const groups: Array<{ pattern: RegExp; minTitle: number }> = [
+    { pattern: /[：:\n｜|]/gu, minTitle: 1 },
+    { pattern: /——|—/gu, minTitle: 1 },
+    { pattern: /[，,；;！!？?]/gu, minTitle: 3 },
+  ];
+  for (const { pattern, minTitle } of groups) {
+    for (const match of clean.matchAll(pattern)) {
+      if (match.index === undefined) continue;
+      const split = splitAtSeparator(clean, match.index, match[0].length, minTitle);
+      if (split) return split;
+    }
+  }
+  if (Array.from(clean).length > 10) {
+    for (const match of clean.matchAll(/\s+/gu)) {
+      if (match.index === undefined) continue;
+      const split = splitAtSeparator(clean, match.index, match[0].length, 3);
+      if (split) return split;
+    }
+  }
+  return { title: clean, subtitle: '' };
+}
+
+export function isManualFilmCoverTitleDraft(
+  entry: { code?: string; title: string },
+  draft: FilmCoverTitleDraft,
+): boolean {
+  if (draft.options.coverTextMode === 'manual') return true;
+  if (draft.options.coverTextMode === 'auto') return false;
+  const expected = splitFilmCoverTitle(entry.title || entry.code || '');
+  const savedTitle = draft.title.trim();
+  if (savedTitle && savedTitle !== entry.title.trim() && savedTitle !== expected.title) return true;
+  const coverText = draft.options.coverText;
+  return Boolean(coverText && Object.hasOwn(coverText, 'subtitle') && coverText.subtitle !== expected.subtitle);
+}
+
+/** 新脚本双字段优先；旧单字段仅在草稿未手改时按标点拆分。 */
+export function resolveFilmCoverTitleParts(
+  entry: { code?: string; title: string; subtitle?: string },
+  existingDraft?: FilmCoverTitleDraft,
+): { title: string; subtitle: string } {
+  if (existingDraft && isManualFilmCoverTitleDraft(entry, existingDraft)) {
+    return {
+      title: existingDraft.title.trim(),
+      subtitle: existingDraft.options.coverText?.subtitle ?? '',
+    };
+  }
+  const title = entry.title.trim() || entry.code?.trim() || '';
+  const subtitle = entry.subtitle?.trim() ?? '';
+  return subtitle ? { title, subtitle } : splitFilmCoverTitle(title);
 }
 
 export const isUneditedFilmPointSticker = (sticker: PackagingStickerInstance) =>

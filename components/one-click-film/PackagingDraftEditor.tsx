@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '@/lib/media-core/render-contract';
-import { clamp, filmCaptionSvg, isUneditedFilmPointSticker, resolveFilmSubtitleStyle, splitFilmCoverTitle, syncFilmPointStickers, STICKERS, type Position } from '@/lib/one-click-film/packaging-edit';
+import { clamp, filmCaptionSvg, isUneditedFilmPointSticker, resolveFilmCoverTitleParts, resolveFilmSubtitleStyle, syncFilmPointStickers, STICKERS, type Position } from '@/lib/one-click-film/packaging-edit';
 import { applyPackagingStickerEdit, createManualPackagingSticker, MAX_STICKER_INSTANCES, planStickerFramesAtPlayhead, STICKER_MIN_DURATION_FRAMES, type PackagingStickerEditPatch } from '@/lib/media-core/packaging-stickers';
 import type { PackagingOptions, PackagingRecord, TextCue } from '@/lib/one-click-film/packaging';
 import { fallbackFilmCover, resolveFilmCoverMedia, type FilmCoverMedia } from '@/lib/one-click-film/cover-media';
@@ -565,16 +565,34 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             <input ref={coverInput} className="input-field" aria-label={`${draft.entryCode} 标题`} maxLength={60}
               value={coverField === 'title' ? draft.title : draft.options.coverText?.[coverField as 'subtitle' | 'point1' | 'point2' | 'point3'] ?? ''}
               onChange={(event) => {
-                if (coverField === 'title') onChange({ ...draft, title: event.target.value });
-                else updateOptions({ coverText: { ...draft.options.coverText, [coverField]: event.target.value } });
+                if (coverField === 'title') {
+                  onChange({ ...draft, title: event.target.value, options: { ...draft.options, coverTextMode: 'manual' } });
+                } else if (coverField === 'subtitle') {
+                  updateOptions({
+                    coverText: { ...draft.options.coverText, subtitle: event.target.value },
+                    coverTextMode: 'manual',
+                  });
+                } else updateOptions({ coverText: { ...draft.options.coverText, [coverField]: event.target.value } });
               }} />
           </label>}
         <div className={styles.inlineActions}>
           <button type="button" className="cap" disabled={!offset} onClick={() => { setSelected('cover'); seek(0); }}>跳到封面</button>
           <button type="button" className="cap" onClick={() => updateOptions({ layouts: { ...draft.options.layouts, [draft.template]: {} } })}>恢复默认版式</button>
           <button type="button" className="cap" onClick={() => {
-            const title = splitFilmCoverTitle(draft.options.titleMode === 'shared' ? draft.options.title || entry.title : entry.title);
-            onChange({ ...draft, title: title.title, options: { ...draft.options, coverText: { subtitle: title.subtitle } } });
+            const title = resolveFilmCoverTitleParts(
+              draft.options.titleMode === 'shared' && draft.options.title.trim()
+                ? { ...entry, title: draft.options.title }
+                : entry,
+            );
+            onChange({
+              ...draft,
+              title: title.title,
+              options: {
+                ...draft.options,
+                coverText: { ...draft.options.coverText, subtitle: title.subtitle },
+                coverTextMode: 'auto',
+              },
+            });
           }}>恢复默认文案</button>
           <button type="button" className="cap" disabled={busy} onClick={() => void extractPoints()}>重新提取卖点</button>
         </div>

@@ -49,6 +49,7 @@ export interface FilmEntry {
   modelSource: ModelSource;
   status: 'pending' | 'draft' | 'confirmed';
   title: string;
+  subtitle: string;
   outline: string;
   narration: string;
   promptText: string;

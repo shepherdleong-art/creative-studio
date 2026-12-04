@@ -11,7 +11,16 @@ import { automaticFilmCoverForDraft, filmCoverChoiceToReconcile, readFilmAutoCov
 import { validateFilmCoverSelection } from './cover-source.ts';
 import { videoJobFileUrl } from './generation.ts';
 import { cleanSellingPoint, parsePackagingConfig, sanitizePackagingLayouts, type FinalEditPackagingConfig, type PackagingLayouts, type PackagingVars } from '../media-core/packaging-vars.ts';
-import { parsePosition, STICKERS, splitFilmCoverTitle, splitSubtitleCues, stickersForFilmPoints, type Position, type StickerCue } from './packaging-edit.ts';
+import {
+  isManualFilmCoverTitleDraft,
+  parsePosition,
+  resolveFilmCoverTitleParts,
+  STICKERS,
+  splitSubtitleCues,
+  stickersForFilmPoints,
+  type Position,
+  type StickerCue,
+} from './packaging-edit.ts';
 import { buildLocalPointCues, dedupeCandidates, type WordTiming } from '../media-core/packaging-cues.ts';
 import { validatePackagingStickers, type PackagingStickerInstance, type PackagingStickerDefaults } from '../media-core/packaging-stickers.ts';
 import {
@@ -46,6 +55,7 @@ export interface PackagingOptions extends Pick<FinalEditPackagingConfig, 'titleF
   subtitlePosition?: Position;
   layouts?: PackagingLayouts;
   coverText?: Partial<Pick<PackagingVars, 'subtitle' | 'point1' | 'point2' | 'point3'>>;
+  coverTextMode?: 'auto' | 'manual';
   stickers?: StickerCue[];
   assetStickers?: PackagingStickerInstance[];
   stickerDefaults?: PackagingStickerDefaults;
@@ -139,6 +149,7 @@ export function parsePackagingOptions(value: unknown): PackagingOptions {
     subtitlePosition: parsePosition(raw.subtitlePosition),
     layouts: sanitizePackagingLayouts(raw.layouts),
     coverText,
+    coverTextMode: raw.coverTextMode === 'manual' ? 'manual' : raw.coverTextMode === 'auto' ? 'auto' : undefined,
     stickers,
     assetStickers: Array.isArray(raw.assetStickers) ? assetStickers ?? [] : undefined,
     stickerDefaults,
@@ -233,11 +244,12 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
     const subtitleCues = splitSubtitleCues(parseCues(row.subtitleCuesJson));
     let pointCues = parseCues(row.pointCuesJson);
     let title = row.title;
-    if (row.status !== 'ready' && entry && options.titleMode === 'auto' && !Object.hasOwn(options.coverText ?? {}, 'subtitle')
-      && (row.title === entry.title.slice(0, 60) || row.title === row.entryCode)) {
-      const split = splitFilmCoverTitle(entry.title || row.title);
-      title = split.title;
-      options.coverText = { ...options.coverText, subtitle: split.subtitle };
+    if (row.status !== 'ready' && entry && options.titleMode === 'auto'
+      && !isManualFilmCoverTitleDraft(entry, { title: row.title, options })) {
+      const resolved = resolveFilmCoverTitleParts(entry, { title: row.title, options });
+      title = resolved.title;
+      options.coverText = { ...options.coverText, subtitle: resolved.subtitle };
+      options.coverTextMode = 'auto';
     }
     if (row.status !== 'ready' && entry && current && !options.pointCuesEdited
       && isLegacyPointTrack(pointCues, row.title, entry.sellingPointsSnapshot, entry.promptDurationSec)) {
@@ -316,14 +328,18 @@ export function preparePackaging(db: Database.Database, input: {
       results.push({ entryCode: entry.code, ok: false, reason: eligibility.reason });
       continue;
     }
-    const fallbackTitle = splitFilmCoverTitle(options.titleMode === 'shared' && options.title.trim() ? options.title : entry.title || entry.code);
+    const existing = previous.get(entry.code);
+    const titleSource = options.titleMode === 'shared' && options.title.trim()
+      ? { ...entry, title: options.title }
+      : entry;
+    const fallbackTitle = resolveFilmCoverTitleParts(titleSource, existing);
+    const coverTextMode = existing && isManualFilmCoverTitleDraft(titleSource, existing) ? 'manual' : 'auto';
     const body = readFilmBody(db, input.run, entry.code);
     const durationSec = body ? body.frames / FINAL_EDIT_FPS : entry.promptDurationSec;
     const narration = body?.snapshot.narration ?? entry.narration;
     const narrationAudio = body?.snapshot.narrationPath ? db.prepare(`
       SELECT durationUs FROM one_click_film_narrations WHERE entryId = ? AND status = 'ready' AND relativePath = ?
     `).get(entry.id, body.snapshot.narrationPath) as { durationUs: number } | undefined : undefined;
-    const existing = previous.get(entry.code);
     const subtitleCues = existing && (existing.subtitlesPrepared || existing.subtitleCues.length) ? existing.subtitleCues : options.subtitles
       ? buildSubtitleCues({
           narration,
@@ -350,7 +366,8 @@ export function preparePackaging(db: Database.Database, input: {
       JSON.stringify({ ...options, coverMedia: existing?.options.coverMedia,
         titleFont: existing?.options.titleFont, subtitleFont: existing?.options.subtitleFont,
         pointFont: existing?.options.pointFont, subtitleStyle: existing?.options.subtitleStyle, layouts: existing?.options.layouts,
-        coverText: { ...existing?.options.coverText, subtitle: existing?.options.coverText?.subtitle ?? fallbackTitle.subtitle },
+        coverText: { ...existing?.options.coverText, subtitle: fallbackTitle.subtitle },
+        coverTextMode,
         stickers: existing?.options.stickers, subtitlePosition: existing?.options.subtitlePosition,
         pointCuesEdited: existing?.options.pointCuesEdited,
         assetStickers: existing?.options.assetStickers ?? (options.decoration ? stickersForFilmPoints(pointCues, Math.round(durationSec * FINAL_EDIT_FPS)) : undefined),
@@ -379,12 +396,15 @@ export function updatePackagingDraft(db: Database.Database, input: {
   expectedRevision?: number;
 }): PackagingRecord[] {
   const row = db.prepare(`SELECT * FROM one_click_film_packaging WHERE runId = ? AND entryCode = ?`)
-    .get(input.run.id, input.entryCode) as { id: string; optionsJson: string; revision: number; audioSignature: string | null } | undefined;
+    .get(input.run.id, input.entryCode) as {
+      id: string; optionsJson: string; revision: number; audioSignature: string | null; title: string;
+    } | undefined;
   if (!row) throw new OneClickFilmError('not_found', '这条成片还没有包装记录', 404);
   if (input.expectedRevision !== undefined && row.revision !== input.expectedRevision) {
     throw new OneClickFilmError('conflict', '包装草稿已更新，请重新打开后再保存', 409);
   }
   const changes = input.options && typeof input.options === 'object' ? input.options : {};
+  const previousOptions = parsePackagingOptions(row.optionsJson);
   const options = parsePackagingOptions({ ...JSON.parse(row.optionsJson), ...changes });
   if (isOneClickFilmTemplate(input.template)) {
     options.template = input.template;
@@ -393,6 +413,11 @@ export function updatePackagingDraft(db: Database.Database, input: {
     options.bgmVolume = Math.max(0, Math.min(100, Math.round(input.bgmVolume)));
   }
   if (typeof input.bgmId === 'string') options.bgmId = input.bgmId || undefined;
+  if (options.coverTextMode !== 'auto' && options.coverTextMode !== 'manual') {
+    const titleChanged = typeof input.title === 'string' && input.title.slice(0, 60) !== row.title;
+    const subtitleChanged = options.coverText?.subtitle !== previousOptions.coverText?.subtitle;
+    if (titleChanged || subtitleChanged) options.coverTextMode = 'manual';
+  }
   const body = readFilmBody(db, input.run, input.entryCode);
   const previousCover = parseFilmCoverMedia(JSON.parse(row.optionsJson).coverMedia);
   if ('coverMedia' in changes || (options.cover && 'cover' in changes && previousCover)) {
