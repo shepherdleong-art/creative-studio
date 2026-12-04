@@ -361,10 +361,6 @@ export function recordTeamError(db: Database.Database, input: RecordTeamErrorInp
     const existing = db.prepare('SELECT id FROM team_error_records WHERE eventKey = ?').pluck().get(eventKey) as string | undefined;
     if (existing) {
       if (outcome === 'recovered') db.prepare("UPDATE team_error_records SET outcome = 'recovered' WHERE id = ? AND outcome = 'final'").run(existing);
-      // 接口事件按路由去重；再次请求失败时需要重新提醒，不能被过去的处理永久隐藏。
-      if (input.stage === 'server_api' && outcome === 'final') {
-        db.prepare("UPDATE team_error_records SET resolvedAt = NULL, resolvedByUserId = NULL, outcome = 'final' WHERE id = ?").run(existing);
-      }
       return getError(db, existing)!;
     }
   }
@@ -548,6 +544,32 @@ export function resolveTeamError(db: Database.Database, viewer: TeamViewer, erro
   db.prepare(`UPDATE team_error_records SET resolvedAt = ?, resolvedByUserId = ?
     WHERE id = ? AND resolvedAt IS NULL`).run(new Date().toISOString(), viewer.userId, errorId);
   return getError(db, errorId)!;
+}
+
+export function resolveAllTeamErrors(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: { errorId?: string; actorUserId?: string } = {},
+): { resolved: number } {
+  if (viewer.role !== 'admin' && filters.actorUserId && filters.actorUserId !== viewer.userId) {
+    throw new TeamDiagnosticsError(403, 'error_query_forbidden', '只能处理本人的错误。');
+  }
+  const clauses = ['resolvedAt IS NULL'];
+  const values: string[] = [];
+  const actorUserId = viewer.role === 'admin' ? filters.actorUserId : viewer.userId;
+  if (actorUserId) {
+    clauses.push('actorUserId = ?');
+    values.push(actorUserId);
+  }
+  if (filters.errorId) {
+    clauses.push('id = ?');
+    values.push(filters.errorId);
+  }
+  const resolvedAt = new Date().toISOString();
+  const result = db.prepare(`UPDATE team_error_records
+    SET resolvedAt = ?, resolvedByUserId = ?
+    WHERE ${clauses.join(' AND ')}`).run(resolvedAt, viewer.userId, ...values);
+  return { resolved: result.changes };
 }
 
 export function listTeamErrors(

@@ -22,8 +22,76 @@ import { recordTeamError } from './diagnostics.ts';
 import { waitForTeamReadTurn } from './read-turn.ts';
 import { TEAM_SESSION_CONFIG_HEADER, teamSessionConfigMutation } from '../team-session-config.ts';
 import { bumpTeamSessionConfigVersion } from './session-config-version.ts';
+import { getTeamRuntimeState, type TeamRuntimeState } from './runtime/state.ts';
 
 const DIAGNOSTIC_TIMEOUT_MS = 250;
+const READ_ONLY_BACKGROUND_ROUTES = new Set([
+  '/api/team/client-capabilities',
+  '/api/team/console/overview',
+  '/api/team/dashboard',
+  '/api/team/downloads',
+  '/api/team/maintenance/backups',
+  '/api/team/maintenance/jobs',
+  '/api/team/pools',
+  '/api/team/production-control',
+  '/api/team/tasks',
+  '/api/team/tasks/detail',
+  '/api/team/workspace-counts',
+]);
+const TRANSIENT_CONNECTION_CODES = new Set([
+  'ABORT_ERR',
+  'ECONNABORTED',
+  'ECONNCLOSED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+const TRANSIENT_CONNECTION_MESSAGES = [
+  /socket hang up/i,
+  /fetch failed/i,
+  /network ?error/i,
+  /failed to fetch/i,
+  /load failed/i,
+  /other side closed/i,
+  /connection (?:reset|refused|closed)/i,
+  /client network socket disconnected/i,
+];
+
+function isReadOnlyBackgroundRoute(route: string, method: string): boolean {
+  return ['GET', 'HEAD', 'OPTIONS'].includes(method) && READ_ONLY_BACKGROUND_ROUTES.has(route);
+}
+
+function transientConnectionFailure(error: unknown): boolean {
+  let current = error;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const candidate = current as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof candidate.code === 'string' && TRANSIENT_CONNECTION_CODES.has(candidate.code)) return true;
+    if (typeof candidate.message === 'string'
+      && TRANSIENT_CONNECTION_MESSAGES.some((pattern) => pattern.test(candidate.message as string))) return true;
+    current = candidate.cause;
+  }
+  return typeof error === 'string'
+    && TRANSIENT_CONNECTION_MESSAGES.some((pattern) => pattern.test(error));
+}
+
+function shouldSuppressRouteFailure(input: {
+  route: string;
+  method: string;
+  status?: number;
+  error?: unknown;
+  runtimeState?: TeamRuntimeState;
+}): boolean {
+  const state = input.runtimeState ?? getTeamRuntimeState();
+  if (state.phase === 'draining' || state.phase === 'stopped') return true;
+  if (!isReadOnlyBackgroundRoute(input.route, input.method)) return false;
+  return (input.status !== undefined && [502, 503, 504].includes(input.status))
+    || transientConnectionFailure(input.error);
+}
 
 function safeErrorCode(error: unknown): string {
   const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
@@ -474,8 +542,14 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
         return authorizationError(error, true);
       }
       if (!context || route.startsWith('/api/team/errors/')) throw error;
-      const errorId = await captureRouteFailure({
-        actorUserId: context.actor.userId, route, method, scope: diagnosticScope, taskId: diagnosticTaskId, error,
+      const suppressed = shouldSuppressRouteFailure({ route, method, error });
+      const errorId = suppressed ? null : await captureRouteFailure({
+        actorUserId: context.actor.userId,
+        route,
+        method,
+        scope: diagnosticScope,
+        taskId: diagnosticTaskId,
+        error,
       });
       return Response.json({
         error: 'internal_error', message: '服务端处理失败，请稍后重试或凭错误编号联系管理员。',
@@ -488,7 +562,8 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
         const configKind = teamSessionConfigMutation(route);
         if (configKind) response.headers.set(TEAM_SESSION_CONFIG_HEADER, bumpTeamSessionConfigVersion(configKind));
       }
-      if (context && response.status >= 500 && !route.startsWith('/api/team/errors/')) {
+      if (context && response.status >= 500 && !route.startsWith('/api/team/errors/')
+        && !shouldSuppressRouteFailure({ route, method, status: response.status })) {
         let code = 'route_response_failed';
         try {
           const body = await response.clone().json() as { error?: unknown };

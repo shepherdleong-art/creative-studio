@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { atomicJson } from './atomic-json';
+import { diagnosticEventSignature } from './diagnostic-policy';
 
 export type ClientDiagnosticStage = 'client_ui' | 'upload' | 'download' | 'client_update';
 
@@ -69,10 +70,12 @@ export function sanitizeClientDiagnostic(input: ClientDiagnosticInput): ClientDi
 }
 
 export class ClientDiagnosticQueue {
+  private readonly filePath: string;
   private readonly maximum: number;
   private events: ClientDiagnosticEvent[];
 
-  constructor(private readonly filePath: string, options: { maxEvents?: number } = {}) {
+  constructor(filePath: string, options: { maxEvents?: number } = {}) {
+    this.filePath = filePath;
     this.maximum = options.maxEvents ?? 200;
     if (!Number.isSafeInteger(this.maximum) || this.maximum < 1 || this.maximum > 1000) {
       throw new Error('客户端诊断队列容量无效');
@@ -100,10 +103,13 @@ export class ClientDiagnosticQueue {
 
   capture(input: ClientDiagnosticInput): { kind: 'pending' | 'duplicate'; clientEventId: string } {
     const event = sanitizeClientDiagnostic(input);
-    if (this.events.some((candidate) => candidate.clientEventId === event.clientEventId)) {
-      return { kind: 'duplicate', clientEventId: event.clientEventId };
+    const signature = diagnosticEventSignature(event);
+    const existing = this.events.find((candidate) => candidate.clientEventId === event.clientEventId
+      || diagnosticEventSignature(candidate) === signature);
+    if (existing) {
+      return { kind: 'duplicate', clientEventId: existing.clientEventId };
     }
-    this.events = [...this.events.filter((candidate) => candidate.clientEventId !== event.clientEventId
+    this.events = [...this.events.filter((candidate) => diagnosticEventSignature(candidate) !== signature
       && Date.now() - Date.parse(candidate.capturedAt!) <= 7 * 24 * 60 * 60 * 1000), event]
       .filter((candidate) => Date.now() - Date.parse(candidate.capturedAt!) <= 7 * 24 * 60 * 60 * 1000)
       .slice(-this.maximum);

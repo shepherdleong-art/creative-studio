@@ -1,0 +1,318 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import module from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const repoRoot = path.resolve(import.meta.dirname, '..');
+const extensions = ['.ts', '.tsx', '/index.ts', '/index.tsx'];
+interface ResolvedModule { url: string; format?: string | null; shortCircuit?: boolean }
+type NextResolve = (specifier: string, context?: unknown) => ResolvedModule;
+const { registerHooks } = module as unknown as {
+  registerHooks: (hooks: {
+    resolve: (specifier: string, context: unknown, nextResolve: NextResolve) => ResolvedModule;
+  }) => void;
+};
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@/')) {
+      const base = path.join(repoRoot, specifier.slice(2));
+      const candidate = fs.existsSync(base) && fs.statSync(base).isFile()
+        ? base
+        : extensions.map((extension) => `${base}${extension}`).find((file) => fs.existsSync(file));
+      if (candidate) return nextResolve(pathToFileURL(candidate).href, context);
+    }
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ERR_MODULE_NOT_FOUND') {
+        if (specifier.startsWith('.')) return nextResolve(`${specifier}.ts`, context);
+        if (!specifier.startsWith('/')) return nextResolve(`${specifier}.js`, context);
+      }
+      throw error;
+    }
+  },
+});
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-restart-suppression-'));
+const previousEnv = { ...process.env };
+Object.assign(process.env, {
+  CREATIVE_STUDIO_DATA_ROOT: root,
+  CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
+  CREATIVE_STUDIO_PORT: '3300',
+  CREATIVE_STUDIO_DEPLOYMENT_ID: 'deployment-restart-suppression',
+  CREATIVE_STUDIO_TRUSTED_ORIGIN: 'https://studio.example.test',
+  CREATIVE_STUDIO_SERVER_RELEASE_ID: 'server-restart-suppression-v1',
+});
+
+const { ensureServerDeploymentMarker } = await import('../lib/team-service/config.ts');
+const { getDb, closeDb } = await import('../lib/db.ts');
+const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
+const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
+const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
+const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
+const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
+const { sessionCookie } = await import('../lib/team-service/auth/request.ts');
+const { withTeamRoute } = await import('../lib/team-service/route-wrapper.ts');
+const {
+  listTeamErrors,
+  recordTeamError,
+  resolveTeamError,
+} = await import('../lib/team-service/diagnostics.ts');
+const {
+  resetTeamRuntimeStateForTests,
+  setTeamRuntimePhase,
+} = await import('../lib/team-service/runtime/state.ts');
+const {
+  diagnosticEventSignature,
+  isTransientClientDiagnostic,
+} = await import('../lib/team-service/client-diagnostics-policy.ts');
+const {
+  isTransientClientDiagnostic: isTransientDesktopDiagnostic,
+} = await import('../desktop/client/diagnostic-policy.ts');
+const { ClientDiagnosticQueue } = await import('../desktop/client/client-diagnostics.ts');
+const {
+  CLIENT_UI_DIAGNOSTICS_SCRIPT,
+  installClientUiDiagnostics,
+} = await import('../desktop/client/ui-diagnostics.ts');
+const resolveAllRoute = await import('../app/api/team/errors/resolve-all/route.ts');
+
+ensureServerDeploymentMarker({
+  mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3300,
+  deploymentId: 'deployment-restart-suppression', trustedOrigin: 'https://studio.example.test',
+});
+const db = getDb();
+assert.equal(
+  (await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available,
+  true,
+);
+const kdf = new BoundedKdfScheduler({ maxConcurrent: 1, maxQueue: 8 });
+const passwordParams = { N: 1024, r: 8, p: 1 };
+const initialized = await initializeFirstAdministrator({
+  db, employeeId: '0000', displayName: '管理员', kdf, passwordParams,
+});
+const service = createTeamAuthService({ db, kdf, passwordParams });
+setTeamAuthServiceForTests(service);
+const adminLogin = await service.login({ employeeId: '0000', password: initialized.credential });
+await service.changeOwnPassword(adminLogin.principal, initialized.credential, 'admin-restart-password');
+const adminSession = await service.login({ employeeId: '0000', password: 'admin-restart-password' });
+
+async function account(employeeId: string) {
+  const created = await service.createUser(adminSession.principal, {
+    employeeId, displayName: `成员${employeeId}`, role: 'employee',
+  });
+  const login = await service.login({ employeeId, password: created.credential });
+  await service.changeOwnPassword(login.principal, created.credential, `${employeeId}-restart-password`);
+  const authenticated = await service.login({ employeeId, password: `${employeeId}-restart-password` });
+  return {
+    principal: authenticated.principal,
+    cookie: sessionCookie(authenticated.token).split(';', 1)[0],
+  };
+}
+
+const alice = await account('0001');
+const bob = await account('0002');
+const request = (pathname: string) => new Request(`https://studio.example.test${pathname}`, {
+  headers: { Cookie: alice.cookie, 'x-creative-studio-client-version': '0.8.0' },
+});
+const aliceErrors = () => listTeamErrors(db, { userId: alice.principal.userId, role: 'employee' }).items;
+
+try {
+  setTeamRuntimePhase('ready', { ready: true, maintenance: false });
+
+  const polling503 = withTeamRoute('/api/team/dashboard', 'GET', async () => Response.json(
+    { error: 'restarting', message: '服务正在重启。' },
+    { status: 503, headers: { 'Cache-Control': 'no-store' } },
+  ));
+  const pollingResponse = await polling503(request('/api/team/dashboard'));
+  assert.equal(pollingResponse.status, 503);
+  assert.deepEqual(aliceErrors(), [], '只读轮询接口在重启时返回 503，不得写入系统错误');
+
+  const foreground503 = withTeamRoute('/api/team/usage', 'GET', async () => Response.json(
+    { error: 'usage_failed', message: '用量读取失败。' },
+    { status: 503, headers: { 'Cache-Control': 'no-store' } },
+  ));
+  const foregroundResponse = await foreground503(request('/api/team/usage'));
+  assert.equal(foregroundResponse.status, 503);
+  assert.equal(aliceErrors().length, 1, '前台接口的真实 503 仍必须进入错误中心');
+
+  setTeamRuntimePhase('draining', { ready: false, maintenance: true });
+  const drainingFailure = withTeamRoute('/api/team/usage', 'GET', async () => {
+    throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+  });
+  const drainingResponse = await drainingFailure(request('/api/team/usage'));
+  assert.equal(drainingResponse.status, 500);
+  assert.equal(aliceErrors().length, 1, '受控停机排空期间的瞬时连接中断不得新增错误');
+
+  setTeamRuntimePhase('ready', { ready: true, maintenance: false });
+  const repeated = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'dashboard',
+    stage: 'server_api',
+    origin: 'server_api',
+    code: 'route_handler_failed',
+    eventKey: 'server-api:repeat:alice',
+  });
+  const resolved = resolveTeamError(db, alice.principal, repeated.errorId);
+  assert.ok(resolved.resolvedAt);
+  const replayed = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'dashboard',
+    stage: 'server_api',
+    origin: 'server_api',
+    code: 'route_handler_failed',
+    eventKey: 'server-api:repeat:alice',
+  });
+  assert.equal(replayed.errorId, repeated.errorId);
+  assert.equal(replayed.resolvedAt, resolved.resolvedAt, '已处理的 server_api 记录不得被同事件自动置回未处理');
+
+  const transientReasons: unknown[] = [
+    new TypeError('Failed to fetch'),
+    new TypeError('Load failed'),
+    new Error('NetworkError when attempting to fetch resource.'),
+    new DOMException('The operation was aborted.', 'AbortError'),
+    Object.assign(new Error('Loading chunk 42 failed.'), { name: 'ChunkLoadError' }),
+    new Error('error loading dynamically imported module'),
+    new SyntaxError('Unexpected token \'<\', "<!DOCTYPE html>" is not valid JSON'),
+  ];
+  for (const reason of transientReasons) {
+    assert.equal(isTransientClientDiagnostic(reason), true, `浏览器应过滤：${String(reason)}`);
+    assert.equal(isTransientDesktopDiagnostic(reason), true, `桌面壳应过滤：${String(reason)}`);
+  }
+  const realFailure = new Error('render exploded while reading the timeline');
+  assert.equal(isTransientClientDiagnostic(realFailure), false);
+  assert.equal(isTransientDesktopDiagnostic(realFailure), false);
+  assert.equal(
+    diagnosticEventSignature({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error' }),
+    diagnosticEventSignature({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error' }),
+  );
+  assert.notEqual(
+    diagnosticEventSignature({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error' }),
+    diagnosticEventSignature({ stage: 'client_ui', phase: 'unhandledrejection', code: 'ui_runtime_error' }),
+  );
+
+  const listeners = new Map<string, (event: { reason?: unknown }) => void>();
+  const desktopReports: unknown[] = [];
+  const detach = installClientUiDiagnostics({
+    addEventListener(name, listener) { listeners.set(name, listener as (event: { reason?: unknown }) => void); },
+    removeEventListener(name) { listeners.delete(name); },
+  }, { report(input) { desktopReports.push(input); } });
+  for (const reason of transientReasons) listeners.get('unhandledrejection')?.({ reason });
+  assert.equal(desktopReports.length, 0, '桌面壳不得上报重启/发版瞬态异常');
+  listeners.get('unhandledrejection')?.({ reason: realFailure });
+  assert.equal(desktopReports.length, 1, '真实渲染异常仍必须上报');
+  detach();
+
+  const scriptListeners = new Map<string, (event: { reason?: unknown }) => void>();
+  const scriptReports: unknown[] = [];
+  const fakeWindow = {
+    addEventListener(name: string, listener: (event: { reason?: unknown }) => void) { scriptListeners.set(name, listener); },
+    desktopBridge: { reportClientError(input: unknown) { scriptReports.push(input); } },
+  };
+  new Function('window', 'crypto', CLIENT_UI_DIAGNOSTICS_SCRIPT)(fakeWindow, {
+    randomUUID: () => '00000000-0000-4000-8000-000000000000',
+  });
+  for (const reason of transientReasons) scriptListeners.get('unhandledrejection')?.({ reason });
+  assert.equal(scriptReports.length, 0, '注入脚本必须采用相同的瞬态过滤规则');
+  scriptListeners.get('unhandledrejection')?.({ reason: realFailure });
+  assert.equal(scriptReports.length, 1);
+
+  const queueFile = path.join(root, 'diagnostic-queue.json');
+  const queue = new ClientDiagnosticQueue(queueFile);
+  assert.equal(queue.capture({
+    clientEventId: 'event-a', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+  }).kind, 'pending');
+  const duplicate = queue.capture({
+    clientEventId: 'event-b', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+  });
+  assert.equal(duplicate.kind, 'duplicate', '离线队列必须按稳定同类签名去重');
+  assert.equal(duplicate.clientEventId, 'event-a');
+  assert.equal(queue.pending().length, 1);
+  queue.capture({
+    clientEventId: 'event-c', stage: 'client_ui', phase: 'unhandledrejection', code: 'ui_runtime_error',
+  });
+  assert.equal(queue.pending().length, 2, '不同阶段或错误码不是同类错误');
+
+  const aliceExtra = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'image',
+    stage: 'download',
+    code: 'alice_batch_extra',
+    eventKey: 'alice-batch-extra',
+  });
+  const bobError = recordTeamError(db, {
+    actorUserId: bob.principal.userId,
+    module: 'video',
+    stage: 'download',
+    code: 'bob_batch_pending',
+    eventKey: 'bob-batch-pending',
+  });
+  const write = (body: unknown, cookie = alice.cookie) => new Request(
+    'https://studio.example.test/api/team/errors/resolve-all',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `${cookie}; __Host-team_csrf=restart-csrf`,
+        Origin: 'https://studio.example.test',
+        'x-csrf-token': 'restart-csrf',
+      },
+      body: JSON.stringify(body),
+    },
+  );
+
+  const crossUser = await resolveAllRoute.POST(write({ actorUserId: bob.principal.userId }));
+  assert.equal(crossUser.status, 403, '员工不得借批量处理影响他人记录');
+  const unresolvedBefore = aliceErrors().filter((item) => !item.resolvedAt).length;
+  const employeeBatch = await resolveAllRoute.POST(write({}));
+  assert.equal(employeeBatch.status, 200, await employeeBatch.clone().text());
+  assert.deepEqual(await employeeBatch.json(), { resolved: unresolvedBefore });
+  assert.ok(aliceErrors().every((item) => item.resolvedAt), '员工批量处理应清空本人所有未处理记录');
+  assert.equal(listTeamErrors(db, { userId: bob.principal.userId, role: 'employee' })
+    .items.find((item) => item.errorId === bobError.errorId)?.resolvedAt, null);
+  assert.ok(listTeamErrors(db, { userId: alice.principal.userId, role: 'employee' }, { errorId: aliceExtra.errorId })
+    .items[0]?.resolvedAt);
+
+  const adminCookie = sessionCookie(adminSession.token).split(';', 1)[0];
+  const bobSecond = recordTeamError(db, {
+    actorUserId: bob.principal.userId,
+    module: 'video',
+    stage: 'download',
+    code: 'bob_batch_second',
+    eventKey: 'bob-batch-second',
+  });
+  const adminBatch = await resolveAllRoute.POST(write({ actorUserId: bob.principal.userId }, adminCookie));
+  assert.equal(adminBatch.status, 200, await adminBatch.clone().text());
+  assert.deepEqual(await adminBatch.json(), { resolved: 2 });
+  const bobAfterAdmin = listTeamErrors(db, { userId: bob.principal.userId, role: 'employee' }).items;
+  assert.ok(bobAfterAdmin.filter((item) => item.errorId === bobError.errorId || item.errorId === bobSecond.errorId)
+    .every((item) => item.resolvedAt));
+
+  const bobThird = recordTeamError(db, {
+    actorUserId: bob.principal.userId,
+    module: 'video',
+    stage: 'download',
+    code: 'bob_batch_third',
+    eventKey: 'bob-batch-third',
+  });
+  recordTeamError(db, {
+    actorUserId: bob.principal.userId,
+    module: 'video',
+    stage: 'download',
+    code: 'bob_batch_fourth',
+    eventKey: 'bob-batch-fourth',
+  });
+  const filteredBatch = await resolveAllRoute.POST(write({ errorId: bobThird.errorId }, adminCookie));
+  assert.equal(filteredBatch.status, 200, await filteredBatch.clone().text());
+  assert.deepEqual(await filteredBatch.json(), { resolved: 1 }, '管理员按当前错误编号筛选批量处理');
+
+  assert.equal(bob.principal.userId.length > 0, true);
+  console.log('PASS restart diagnostics suppression, client filtering, resolved stability and scoped batch resolution');
+} finally {
+  resetTeamRuntimeStateForTests();
+  setTeamAuthServiceForTests(null);
+  closeDb();
+  process.env = previousEnv;
+  fs.rmSync(root, { recursive: true, force: true });
+}
