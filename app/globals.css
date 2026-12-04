@@ -1266,6 +1266,7 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
  * 颜色全部走设计令牌；深色只补 React Flow 自带的白色底与边框。 */
 @layer components {
   .sc-canvas-node {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -1549,12 +1550,6 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
     user-select: none;
   }
   .sc-canvas-drag-handle:active { cursor: grabbing; }
-  /* 默认手柄只有 6px，放大到 10px 更好点中 */
-  .sc-canvas-node .react-flow__handle {
-    width: 10px; height: 10px;
-    background: var(--color-surface);
-    border: 1.5px solid var(--color-accent);
-  }
 }
 
 /* React Flow 基础样式是「未分层」的：未分层规则天然压过 @layer 里的覆盖，
@@ -1569,6 +1564,123 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
   animation: sc-canvas-edge-dash .5s linear infinite;
 }
 @keyframes sc-canvas-edge-dash { to { stroke-dashoffset: -10; } }
+/* 连接端口必须写在未分层区域：React Flow 的 6px 默认手柄同样未分层，
+ * 放进 @layer 会被压回小黑点。外层 28px 是抓取热区，内层 20px 才是视觉圆点。 */
+.sc-canvas-node .react-flow__handle.sc-canvas-port {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: crosshair;
+  opacity: .28;
+  transition: opacity .15s ease;
+}
+.sc-canvas-port-glyph {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 52%, var(--color-hairline));
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-accent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--color-accent) 14%, transparent);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  pointer-events: none;
+}
+.react-flow__node:hover .sc-canvas-port,
+.react-flow__node.selected .sc-canvas-port,
+.sc-canvas-port.connectingfrom,
+.sc-canvas-port.connectionindicator,
+.react-flow:has(.react-flow__handle.connectingfrom) .sc-canvas-port {
+  opacity: 1;
+}
+.sc-canvas-node .react-flow__handle.sc-canvas-port-hidden {
+  width: 1px;
+  height: 1px;
+  min-width: 1px;
+  min-height: 1px;
+  border: 0;
+  pointer-events: none !important;
+}
+.sc-canvas-node.sc-canvas-connect-valid {
+  border-color: var(--color-accent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--color-accent) 32%, transparent),
+    0 0 0 8px color-mix(in srgb, var(--color-accent) 10%, transparent),
+    0 14px 36px color-mix(in srgb, var(--color-accent) 18%, transparent);
+}
+.sc-canvas-node.sc-canvas-connect-invalid {
+  border-color: color-mix(in srgb, var(--color-fail) 58%, var(--color-hairline));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-fail) 13%, transparent);
+}
+.sc-canvas-connect-badge {
+  position: absolute;
+  z-index: 6;
+  top: -13px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 4px 9px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 34%, var(--color-hairline));
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-accent);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--color-accent) 14%, transparent);
+  font-size: 11px;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.sc-canvas-connect-reject-hint {
+  position: absolute;
+  z-index: 25;
+  max-width: 250px;
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--color-fail) 38%, var(--color-hairline));
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-fail);
+  box-shadow: 0 5px 18px color-mix(in srgb, var(--color-fail) 12%, transparent);
+  font-size: 11px;
+  line-height: 1.35;
+  pointer-events: none;
+}
+.sc-canvas-connection-preview {
+  fill: none;
+  stroke: var(--color-accent);
+  stroke-width: 1.75;
+  stroke-dasharray: 6 4;
+}
+.sc-canvas-connection-preview-invalid {
+  stroke: color-mix(in srgb, var(--color-fail) 70%, var(--color-ink-tertiary));
+}
+.sc-canvas-pending-connection {
+  position: absolute;
+  inset: 0;
+  z-index: 18;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.sc-canvas-pending-connection-path {
+  fill: none;
+  stroke: var(--color-accent);
+  stroke-width: 1.75;
+  stroke-dasharray: 6 4;
+  opacity: .78;
+  filter: drop-shadow(0 2px 5px color-mix(in srgb, var(--color-accent) 22%, transparent));
+}
 html[data-theme='dark'] .react-flow__controls-button {
   background: var(--color-surface); border-bottom-color: var(--color-hairline); color: var(--color-ink);
 }

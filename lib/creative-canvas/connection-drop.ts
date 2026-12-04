@@ -1,0 +1,174 @@
+/**
+ * 整帧落点解析：把 React Flow 的连接拖拽方向、指针位置与节点卡片矩形
+ * 归一成可提交的 source → target 连线。纯函数，不导入 React 或浏览器 API。
+ */
+
+import { checkCanvasConnection } from './graph.ts';
+import { nodeKindSpec, outputKindOf } from './node-kinds.ts';
+import type {
+  CanvasGraph,
+  CanvasNodeKind,
+  CanvasPoint,
+} from './types.ts';
+
+export type CanvasConnectHandleType = 'source' | 'target';
+export type CanvasConnectCardSide = 'left' | 'right';
+
+export interface CanvasConnectCardNode {
+  id: string;
+  type?: string;
+  position: CanvasPoint;
+  width?: number;
+  height?: number;
+  measured?: {
+    width?: number;
+    height?: number;
+  };
+  style?: {
+    width?: number | string;
+    height?: number | string;
+  };
+}
+
+export interface CanvasConnectOrigin {
+  nodeId: string;
+  handleType: CanvasConnectHandleType;
+}
+
+export interface CanvasConnectCardRect extends CanvasPoint {
+  id: string;
+  width: number;
+  height: number;
+}
+
+export type CanvasConnectDropResolution =
+  | {
+    kind: 'connect';
+    sourceId: string;
+    targetId: string;
+    /** 拖拽过程中应高亮的卡片；反向拉线时是来源卡片。 */
+    hoverNodeId: string;
+    /** 松手前展示的接入提示。 */
+    hint: string;
+    /** 预览线吸附点：正向为目标左缘中点，反向为来源右缘中点。 */
+    snapPoint: CanvasPoint;
+  }
+  | {
+    kind: 'reject';
+    hoverNodeId: string;
+    reason: string;
+  }
+  | {
+    kind: 'open-create-menu';
+    fromNodeId: string;
+    anchorFlow: CanvasPoint;
+  };
+
+const FALLBACK_HEIGHT: Record<CanvasNodeKind, number> = {
+  material: 200,
+  prompt: 170,
+  'image-generation': 420,
+  'video-generation': 440,
+};
+
+const DEFAULT_CARD_SIZE = { width: 280, height: 260 };
+
+function positiveNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function kindOf(card: CanvasConnectCardNode): CanvasNodeKind | null {
+  return card.type === 'material'
+    || card.type === 'prompt'
+    || card.type === 'image-generation'
+    || card.type === 'video-generation'
+    ? card.type
+    : null;
+}
+
+export function cardBounds(card: CanvasConnectCardNode): CanvasConnectCardRect {
+  const kind = kindOf(card);
+  const fallbackWidth = kind ? nodeKindSpec(kind).defaultWidth : DEFAULT_CARD_SIZE.width;
+  const fallbackHeight = kind ? FALLBACK_HEIGHT[kind] : DEFAULT_CARD_SIZE.height;
+  const width = positiveNumber(card.measured?.width)
+    ?? positiveNumber(card.width)
+    ?? positiveNumber(card.style?.width)
+    ?? fallbackWidth;
+  const height = positiveNumber(card.measured?.height)
+    ?? positiveNumber(card.height)
+    ?? positiveNumber(card.style?.height)
+    ?? fallbackHeight;
+  return { id: card.id, x: card.position.x, y: card.position.y, width, height };
+}
+
+export function cardAnchor(card: CanvasConnectCardNode, side: CanvasConnectCardSide): CanvasPoint {
+  const bounds = cardBounds(card);
+  return {
+    x: bounds.x + (side === 'right' ? bounds.width : 0),
+    y: bounds.y + bounds.height / 2,
+  };
+}
+
+function cardAtPoint(
+  cards: readonly CanvasConnectCardNode[],
+  point: CanvasPoint,
+): CanvasConnectCardNode | null {
+  for (let index = cards.length - 1; index >= 0; index -= 1) {
+    const card = cards[index];
+    const bounds = cardBounds(card);
+    if (
+      point.x >= bounds.x
+      && point.x <= bounds.x + bounds.width
+      && point.y >= bounds.y
+      && point.y <= bounds.y + bounds.height
+    ) {
+      return card;
+    }
+  }
+  return null;
+}
+
+function connectHint(graph: CanvasGraph, sourceId: string, targetId: string): string {
+  const source = graph.nodes.find((node) => node.id === sourceId);
+  const target = graph.nodes.find((node) => node.id === targetId);
+  if (!source || !target) return '松手接入';
+  if (target.kind === 'material') return '松手关联素材';
+  if (outputKindOf(source) === 'text') return '松手关联提示词';
+  return `松手接入 · @参考${(target.data.references?.length ?? 0) + 1}`;
+}
+
+export function resolveCanvasConnectDrop(params: {
+  graph: CanvasGraph;
+  cards: readonly CanvasConnectCardNode[];
+  origin: CanvasConnectOrigin;
+  pointer: CanvasPoint;
+}): CanvasConnectDropResolution | null {
+  const { graph, cards, origin, pointer } = params;
+  const hit = cardAtPoint(cards, pointer);
+  if (!hit) {
+    return origin.handleType === 'source'
+      ? { kind: 'open-create-menu', fromNodeId: origin.nodeId, anchorFlow: pointer }
+      : null;
+  }
+
+  const sourceId = origin.handleType === 'source' ? origin.nodeId : hit.id;
+  const targetId = origin.handleType === 'source' ? hit.id : origin.nodeId;
+  const check = checkCanvasConnection(graph, {
+    id: '__canvas_connect_preview__',
+    source: sourceId,
+    target: targetId,
+  });
+  if (!check.ok) {
+    return { kind: 'reject', hoverNodeId: hit.id, reason: check.message };
+  }
+
+  const snapPoint = cardAnchor(hit, origin.handleType === 'source' ? 'left' : 'right');
+  return {
+    kind: 'connect',
+    sourceId,
+    targetId,
+    hoverNodeId: hit.id,
+    hint: connectHint(graph, sourceId, targetId),
+    snapPoint,
+  };
+}

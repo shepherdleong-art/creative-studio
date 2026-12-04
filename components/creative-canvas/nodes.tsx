@@ -28,6 +28,10 @@ import { canvasApi, canvasAssetThumbnailUrl, canvasAssetUrl } from './api';
 import type { CanvasFlowNode, CanvasEditorController } from './editor-store';
 import { useNodeRuntime } from './runtime-store';
 import { CanvasNodeContext } from './node-context';
+import {
+  useCanvasConnectionIntentForNode,
+  type CanvasConnectionIntent,
+} from './connection-intent-store';
 import { useNodeTextField } from './use-node-text-field';
 import { DraftActions } from './DraftActions';
 import { AssetLightbox } from './AssetLightbox';
@@ -44,6 +48,69 @@ function useController(): CanvasEditorController {
   const context = useContext(CanvasNodeContext);
   if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
   return context.controller;
+}
+
+function useConnectionIntent(nodeId: string): CanvasConnectionIntent | null {
+  const context = useContext(CanvasNodeContext);
+  if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
+  return useCanvasConnectionIntentForNode(context.connectionIntent, nodeId);
+}
+
+function ConnectPort({
+  nodeId,
+  type,
+  position,
+}: {
+  nodeId: string;
+  type: 'source' | 'target';
+  position: Position;
+}) {
+  const context = useContext(CanvasNodeContext);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pointerMovedRef = useRef(false);
+  return (
+    <Handle
+      type={type}
+      position={position}
+      className={`sc-canvas-port sc-canvas-port-${type}`}
+      data-connect-port={type}
+      data-testid={`connection-handle-${type}`}
+      onPointerDown={(event) => {
+        pointerStartRef.current = { x: event.clientX, y: event.clientY };
+        pointerMovedRef.current = false;
+      }}
+      onPointerMove={(event) => {
+        const start = pointerStartRef.current;
+        if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 6) {
+          pointerMovedRef.current = true;
+        }
+      }}
+      onClickCapture={(event) => {
+        if (type !== 'source' || pointerMovedRef.current) return;
+        event.stopPropagation();
+        event.nativeEvent.stopImmediatePropagation();
+        context?.openCreateMenuFromPort(nodeId, { x: event.clientX, y: event.clientY });
+      }}
+    >
+      <span className="sc-canvas-port-glyph" aria-hidden="true">+</span>
+    </Handle>
+  );
+}
+
+function ConnectionIntentBadge({ intent }: { intent: CanvasConnectionIntent | null }) {
+  if (!intent || intent.status !== 'valid') return null;
+  return (
+    <span className="sc-canvas-connect-badge" data-testid="connect-target-hint">
+      {intent.hint}
+    </span>
+  );
+}
+
+function connectionIntentClasses(intent: CanvasConnectionIntent | null): string[] {
+  return [
+    intent?.status === 'valid' ? 'sc-canvas-connect-valid' : '',
+    intent?.status === 'invalid' ? 'sc-canvas-connect-invalid' : '',
+  ].filter(Boolean);
 }
 
 /**
@@ -384,6 +451,7 @@ function NodeStatus({ nodeId }: { nodeId: string }) {
 
 export const MaterialNode = memo(function MaterialNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }: NodeProps<CanvasFlowNode>) {
   const controller = useController();
+  const connectIntent = useConnectionIntent(id);
   const inputRef = useRef<HTMLInputElement>(null);
   const assetId = data.assetId ?? null;
   const mediaKind = data.mediaKind ?? 'image';
@@ -399,10 +467,17 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
 
   return (
     <div
-      className={`sc-canvas-node w-full ${selected ? 'sc-canvas-node-selected' : ''}`}
+      className={[
+        'sc-canvas-node',
+        'w-full',
+        selected ? 'sc-canvas-node-selected' : '',
+        ...connectionIntentClasses(connectIntent),
+      ].filter(Boolean).join(' ')}
       data-node-kind="material"
       data-node-position={`${Math.round(positionAbsoluteX)},${Math.round(positionAbsoluteY)}`}
+      data-connect-status={connectIntent?.status}
     >
+      <ConnectionIntentBadge intent={connectIntent} />
       <NodeSizeControls kind="material" selected={selected} />
       <div className="sc-canvas-node-body nowheel">
         <div className="flex items-center justify-between gap-2">
@@ -483,10 +558,10 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
           }}
         />
       </div>
-      <Handle type="source" position={Position.Right} />
-      <Handle type="source" id={CANVAS_DRAFT_FINAL_HANDLE} position={Position.Right} isConnectable={false} style={{ opacity: 0, pointerEvents: 'none' }} />
+      <ConnectPort nodeId={id} type="source" position={Position.Right} />
+      <Handle type="source" id={CANVAS_DRAFT_FINAL_HANDLE} position={Position.Right} isConnectable={false} className="sc-canvas-port-hidden" style={{ opacity: 0, pointerEvents: 'none' }} />
       {/* 溯源连线的入口：生成节点物化结果时自动连到这里；素材节点本身不产生参考槽位 */}
-      <Handle type="target" position={Position.Left} />
+      <ConnectPort nodeId={id} type="target" position={Position.Left} />
       {zoomed && assetId ? (
         <AssetLightbox
           assetId={assetId}
@@ -500,12 +575,20 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
 });
 
 export const PromptNode = memo(function PromptNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }: NodeProps<CanvasFlowNode>) {
+  const connectIntent = useConnectionIntent(id);
   return (
     <div
-      className={`sc-canvas-node w-full ${selected ? 'sc-canvas-node-selected' : ''}`}
+      className={[
+        'sc-canvas-node',
+        'w-full',
+        selected ? 'sc-canvas-node-selected' : '',
+        ...connectionIntentClasses(connectIntent),
+      ].filter(Boolean).join(' ')}
       data-node-kind="prompt"
       data-node-position={`${Math.round(positionAbsoluteX)},${Math.round(positionAbsoluteY)}`}
+      data-connect-status={connectIntent?.status}
     >
+      <ConnectionIntentBadge intent={connectIntent} />
       <NodeSizeControls kind="prompt" selected={selected} />
       <div className="sc-canvas-node-body nowheel">
         <div className="flex items-center gap-2">
@@ -515,7 +598,7 @@ export const PromptNode = memo(function PromptNode({ id, data, selected, positio
         </div>
         <CanvasPromptInput nodeId={id} data={data} field="text" />
       </div>
-      <Handle type="source" position={Position.Right} />
+      <ConnectPort nodeId={id} type="source" position={Position.Right} />
     </div>
   );
 });
@@ -788,6 +871,7 @@ export const GenerationNode = memo(function GenerationNode({
   const context = useContext(CanvasNodeContext);
   if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
   const { controller, capabilities, graph, resolveSourceAssetId } = context;
+  const connectIntent = useConnectionIntent(id);
   // 媒体类型由节点种类决定，不能由当前模式推断（否则切模式会换掉整个能力列表）
   const mediaKind = type === 'video-generation' ? 'video' : 'image';
   const available = capabilities.filter((capability) => capability.mediaKind === mediaKind);
@@ -828,13 +912,16 @@ export const GenerationNode = memo(function GenerationNode({
         'sc-canvas-node w-full',
         selected ? 'sc-canvas-node-selected' : '',
         activePhase ? 'sc-canvas-node-running' : '',
+        ...connectionIntentClasses(connectIntent),
       ].filter(Boolean).join(' ')}
       data-node-kind={mediaKind === 'video' ? 'video-generation' : 'image-generation'}
       data-node-position={`${Math.round(positionAbsoluteX)},${Math.round(positionAbsoluteY)}`}
+      data-connect-status={connectIntent?.status}
       {...(runtime?.currentAssetId ? { 'data-canvas-result': runtime.currentAssetId } : {})}
     >
+      <ConnectionIntentBadge intent={connectIntent} />
       <NodeSizeControls kind={mediaKind === 'video' ? 'video-generation' : 'image-generation'} selected={selected} />
-      <Handle type="target" position={Position.Left} />
+      <ConnectPort nodeId={id} type="target" position={Position.Left} />
       <div className="sc-canvas-node-body nowheel">
         <div className="flex items-center gap-2">
           <DragHandle />
@@ -1124,7 +1211,7 @@ export const GenerationNode = memo(function GenerationNode({
 
         <NodeStatus nodeId={id} />
       </div>
-      <Handle type="source" position={Position.Right} />
+      <ConnectPort nodeId={id} type="source" position={Position.Right} />
     </div>
   );
 });

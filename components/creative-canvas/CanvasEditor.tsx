@@ -30,12 +30,20 @@ import {
   type XYPosition,
 } from '@xyflow/react';
 import { canvasDraftBindingEdges } from '@/lib/creative-canvas/draft-binding-edges';
+import {
+  cardAnchor,
+  resolveCanvasConnectDrop,
+  type CanvasConnectDropResolution,
+  type CanvasConnectHandleType,
+} from '@/lib/creative-canvas/connection-drop';
 import { parseCanvasGraph } from '@/lib/creative-canvas/graph';
 import { CANVAS_NODE_KIND_SPECS, canConnectKindTo } from '@/lib/creative-canvas/node-kinds';
-import type { CanvasGraph, CanvasNodeKind, CanvasViewport } from '@/lib/creative-canvas/types';
+import type { CanvasGraph, CanvasNodeKind, CanvasPoint, CanvasViewport } from '@/lib/creative-canvas/types';
 import { canvasApi } from './api';
 import { CANVAS_EDGE_TYPES } from './CanvasEdge';
+import { CanvasConnectionLine, CanvasPendingConnection } from './CanvasConnectionLine';
 import { CanvasTaskDrawer } from './CanvasTaskDrawer';
+import { CanvasConnectionIntentStore } from './connection-intent-store';
 import { buildCanvasGraph, useCanvasEditor, type CanvasEditorController, type CanvasFlowNode } from './editor-store';
 import { CanvasNodeContext, type CanvasModelCapabilityDto } from './node-context';
 import { GenerationNode, MaterialNode, PromptNode } from './nodes';
@@ -74,6 +82,35 @@ const SAVE_TONES: Record<string, 'ok' | 'warn' | 'fail' | 'run' | 'idle'> = {
   disabled: 'idle',
 };
 
+const CLICK_CONNECT_TOLERANCE = 6;
+
+interface ConnectOrigin {
+  nodeId: string;
+  handleType: CanvasConnectHandleType;
+  startClientX: number;
+  startClientY: number;
+}
+
+interface DropMenuState {
+  fromNodeId: string;
+  /** 屏幕坐标：screenToFlowPosition 需要（旧实现误传相对坐标导致落点偏移）。 */
+  clientX: number;
+  clientY: number;
+  /** 相对 wrapper 的坐标：菜单定位需要。 */
+  localX: number;
+  localY: number;
+  /** 暂挂预览线在 wrapper 内的两端。 */
+  sourceAnchorLocal: CanvasPoint | null;
+  previewTargetLocal: CanvasPoint;
+}
+
+function eventClientPoint(event: MouseEvent | TouchEvent): CanvasPoint {
+  if ('changedTouches' in event) {
+    return { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY };
+  }
+  return { x: event.clientX, y: event.clientY };
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'));
@@ -82,22 +119,17 @@ function isEditableTarget(target: EventTarget | null): boolean {
 function EditorInner({ canvasId }: { canvasId: string }) {
   const controller = useCanvasEditor(canvasId);
   const toasts = useCanvasToasts();
-  const { screenToFlowPosition, fitView, getViewport, setViewport, setCenter } = useReactFlow();
+  const { screenToFlowPosition, flowToScreenPosition, fitView, getViewport, setViewport, setCenter } = useReactFlow();
   const initialViewport = controller.initialViewport;
   const [capabilities, setCapabilities] = useState<CanvasModelCapabilityDto[]>([]);
   const [executor, setExecutor] = useState<string>('disabled');
   const [logTarget, setLogTarget] = useState<{ canvasId: string; jobId?: string } | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [miniMapVisible, setMiniMapVisible] = useState(true);
-  const [dropMenu, setDropMenu] = useState<{
-    fromNodeId: string;
-    /** 屏幕坐标：screenToFlowPosition 需要（旧实现误传相对坐标导致落点偏移）。 */
-    clientX: number;
-    clientY: number;
-    /** 相对 wrapper 的坐标：菜单定位需要。 */
-    localX: number;
-    localY: number;
-  } | null>(null);
+  const [dropMenu, setDropMenu] = useState<DropMenuState | null>(null);
+  const [connectRejectHint, setConnectRejectHint] = useState<{ message: string; x: number; y: number } | null>(null);
+  const connectionIntent = useMemo(() => new CanvasConnectionIntentStore(), []);
+  const connectOriginRef = useRef<ConnectOrigin | null>(null);
   // 右键上下文菜单（pane／node／edge 三态）
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [renamingNodeId, setRenamingNodeId] = useState<string | null>(null);
@@ -181,7 +213,10 @@ function EditorInner({ canvasId }: { canvasId: string }) {
   }, [canvasId, getViewport, toasts]);
 
   const onMoveStart = useCallback(() => {
-    if (!viewportRestoreRef.current) viewportInteractedRef.current = true;
+    if (!viewportRestoreRef.current) {
+      viewportInteractedRef.current = true;
+      setDropMenu(null);
+    }
   }, []);
 
   // 页面离开时把最近一次视口也尽力落盘；服务端视口更新不递增图修订号。
@@ -228,28 +263,153 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     return controller.runtime.get(sourceNodeId)?.currentAssetId ?? null;
   }, [controller.nodes, controller.runtime]);
 
-  const onConnect = useCallback((connection: Connection) => {
-    controllerRef.current.onConnect(connection);
-  }, []);
-
-  const onConnectEnd = useCallback((event: MouseEvent | TouchEvent, state: FinalConnectionState) => {
-    if (state.isValid || state.toNode) return;
-    const fromNodeId = state.fromNode?.id;
-    if (!fromNodeId) return;
-    const point = 'changedTouches' in event
-      ? { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY }
-      : { x: (event as MouseEvent).clientX, y: (event as MouseEvent).clientY };
-    // 菜单挂在 wrapper 内用相对坐标定位；创建节点时另需屏幕坐标换算 flow 坐标
+  /** 菜单挂在 wrapper 内用相对坐标定位；创建节点时另需屏幕坐标换算 flow 坐标。 */
+  const openDropMenu = useCallback((fromNodeId: string, clientPoint: CanvasPoint) => {
     const bounds = wrapperRef.current?.getBoundingClientRect();
+    const source = controllerRef.current.nodes.find((node) => node.id === fromNodeId);
+    let sourceAnchorLocal: CanvasPoint | null = null;
+    if (source) {
+      const anchor = flowToScreenPosition(cardAnchor(source, 'right'));
+      sourceAnchorLocal = {
+        x: anchor.x - (bounds?.left ?? 0),
+        y: anchor.y - (bounds?.top ?? 0),
+      };
+    }
+    const localX = clientPoint.x - (bounds?.left ?? 0) + 12;
+    const localY = clientPoint.y - (bounds?.top ?? 0) + 8;
     setContextMenu(null);
     setDropMenu({
       fromNodeId,
-      clientX: point.x,
-      clientY: point.y,
-      localX: point.x - (bounds?.left ?? 0),
-      localY: point.y - (bounds?.top ?? 0),
+      clientX: clientPoint.x,
+      clientY: clientPoint.y,
+      localX,
+      localY,
+      sourceAnchorLocal,
+      previewTargetLocal: { x: localX, y: localY + 18 },
     });
-  }, []);
+  }, [flowToScreenPosition]);
+
+  const openCreateMenuFromPort = useCallback((nodeId: string, point: CanvasPoint) => {
+    const source = controllerRef.current.nodes.find((node) => node.id === nodeId);
+    const anchor = source ? flowToScreenPosition(cardAnchor(source, 'right')) : point;
+    openDropMenu(nodeId, { x: anchor.x + 18, y: anchor.y });
+  }, [flowToScreenPosition, openDropMenu]);
+
+  const resolveDrop = useCallback((
+    clientPoint: CanvasPoint,
+    origin: Pick<ConnectOrigin, 'nodeId' | 'handleType'>,
+  ): CanvasConnectDropResolution | null => (
+    resolveCanvasConnectDrop({
+      graph,
+      cards: controllerRef.current.nodes,
+      origin: { nodeId: origin.nodeId, handleType: origin.handleType },
+      pointer: screenToFlowPosition(clientPoint),
+    })
+  ), [graph, screenToFlowPosition]);
+
+  const onConnect = useCallback((connection: Connection) => {
+    controllerRef.current.onConnect(connection);
+    connectionIntent.set(null);
+    setConnectRejectHint(null);
+  }, [connectionIntent]);
+
+  const onConnectStart = useCallback((
+    event: MouseEvent | TouchEvent,
+    params: { nodeId: string | null; handleType: 'source' | 'target' | null },
+  ) => {
+    if (!params.nodeId || !params.handleType) return;
+    const point = eventClientPoint(event);
+    connectOriginRef.current = {
+      nodeId: params.nodeId,
+      handleType: params.handleType,
+      startClientX: point.x,
+      startClientY: point.y,
+    };
+    connectionIntent.set(null);
+    setConnectRejectHint(null);
+    setDropMenu(null);
+    setContextMenu(null);
+  }, [connectionIntent]);
+
+  const onCanvasPointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const origin = connectOriginRef.current;
+    if (!origin) return;
+    const point = { x: event.clientX, y: event.clientY };
+    if (Math.hypot(point.x - origin.startClientX, point.y - origin.startClientY) < CLICK_CONNECT_TOLERANCE) {
+      connectionIntent.set(null);
+      setConnectRejectHint(null);
+      return;
+    }
+    const resolution = resolveDrop(point, origin);
+    if (resolution?.kind === 'connect') {
+      connectionIntent.set({
+        targetId: resolution.hoverNodeId,
+        status: 'valid',
+        hint: resolution.hint,
+        originNodeId: origin.nodeId,
+        originHandleType: origin.handleType,
+        snapPoint: resolution.snapPoint,
+      });
+      setConnectRejectHint(null);
+      return;
+    }
+    if (resolution?.kind === 'reject') {
+      connectionIntent.set({
+        targetId: resolution.hoverNodeId,
+        status: 'invalid',
+        hint: resolution.reason,
+        originNodeId: origin.nodeId,
+        originHandleType: origin.handleType,
+        snapPoint: null,
+      });
+      const bounds = wrapperRef.current?.getBoundingClientRect();
+      setConnectRejectHint({
+        message: resolution.reason,
+        x: point.x - (bounds?.left ?? 0) + 14,
+        y: point.y - (bounds?.top ?? 0) + 18,
+      });
+      return;
+    }
+    connectionIntent.set(null);
+    setConnectRejectHint(null);
+  }, [connectionIntent, resolveDrop]);
+
+  const onConnectEnd = useCallback((event: MouseEvent | TouchEvent, state: FinalConnectionState) => {
+    const point = eventClientPoint(event);
+    const origin = connectOriginRef.current;
+    connectOriginRef.current = null;
+    connectionIntent.set(null);
+    setConnectRejectHint(null);
+    if (state.isValid) return;
+
+    const fromNodeId = origin?.nodeId ?? state.fromNode?.id;
+    const handleType = origin?.handleType
+      ?? (state.fromHandle?.type === 'source' || state.fromHandle?.type === 'target' ? state.fromHandle.type : null);
+    if (!fromNodeId || !handleType) return;
+
+    const moved = origin
+      ? Math.hypot(point.x - origin.startClientX, point.y - origin.startClientY) >= CLICK_CONNECT_TOLERANCE
+      : true;
+    if (!moved) return;
+
+    const resolution = resolveDrop(point, { nodeId: fromNodeId, handleType });
+    if (resolution?.kind === 'connect') {
+      controllerRef.current.onConnect({
+        source: resolution.sourceId,
+        target: resolution.targetId,
+        sourceHandle: null,
+        targetHandle: null,
+      });
+      return;
+    }
+    if (resolution?.kind === 'reject') {
+      toasts.push('info', `无法接入：${resolution.reason}`);
+      return;
+    }
+    if (resolution?.kind === 'open-create-menu') {
+      openDropMenu(resolution.fromNodeId, point);
+    }
+  }, [connectionIntent, openDropMenu, resolveDrop, toasts]);
 
   /** 该 mediaKind 下证据等级最高的模型（verified > mapped > candidate）。 */
   const bestModelKey = useCallback((kind: CanvasNodeKind): string | null => {
@@ -278,7 +438,11 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     const menu = dropMenu;
     if (!menu) return;
     setDropMenu(null);
-    const position = screenToFlowPosition({ x: menu.clientX, y: menu.clientY });
+    const position = findOpenPosition(
+      screenToFlowPosition({ x: menu.clientX, y: menu.clientY }),
+      controllerRef.current.nodes,
+      kind,
+    );
     await addNodeWithDefaults(kind, position, { connectFrom: menu.fromNodeId });
   }, [addNodeWithDefaults, dropMenu, screenToFlowPosition]);
 
@@ -332,6 +496,9 @@ function EditorInner({ canvasId }: { canvasId: string }) {
       if (event.key === 'Escape') {
         setDropMenu(null);
         setContextMenu(null);
+        setConnectRejectHint(null);
+        connectOriginRef.current = null;
+        connectionIntent.set(null);
         controllerRef.current.cancelBranchPreview();
         controllerRef.current.onNodesChange(
           controllerRef.current.nodes
@@ -380,7 +547,7 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [logTarget]);
+  }, [connectionIntent, logTarget]);
 
   const onDrop = useCallback(async (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -556,7 +723,18 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     capabilities,
     graph,
     resolveSourceAssetId,
-  }), [capabilities, controller, graph, resolveSourceAssetId, renamingNodeId, finishRenaming]);
+    connectionIntent,
+    openCreateMenuFromPort,
+  }), [
+    capabilities,
+    connectionIntent,
+    controller,
+    graph,
+    openCreateMenuFromPort,
+    resolveSourceAssetId,
+    renamingNodeId,
+    finishRenaming,
+  ]);
 
   return (
     <CanvasNodeContext.Provider value={contextValue}>
@@ -684,6 +862,11 @@ function EditorInner({ canvasId }: { canvasId: string }) {
             className="relative min-h-0 flex-1"
             onDrop={(event) => { void onDrop(event); }}
             onDragOver={(event) => event.preventDefault()}
+            onPointerMove={onCanvasPointerMove}
+            onPointerLeave={() => {
+              connectionIntent.set(null);
+              setConnectRejectHint(null);
+            }}
             data-testid="canvas-surface"
           >
             <ReactFlow
@@ -694,7 +877,10 @@ function EditorInner({ canvasId }: { canvasId: string }) {
               onNodesChange={controller.onNodesChange}
               onEdgesChange={controller.onEdgesChange}
               onConnect={onConnect}
+              onConnectStart={onConnectStart}
               onConnectEnd={onConnectEnd}
+              connectionLineComponent={CanvasConnectionLine}
+              connectionRadius={28}
               onNodeDragStart={controller.onNodeDragStart}
               onSelectionChange={onFlowSelectionChange}
               onNodeClick={onNodeClick}
@@ -755,12 +941,28 @@ function EditorInner({ canvasId }: { canvasId: string }) {
               )}
             </ReactFlow>
 
+            {dropMenu?.sourceAnchorLocal ? (
+              <CanvasPendingConnection
+                source={dropMenu.sourceAnchorLocal}
+                target={dropMenu.previewTargetLocal}
+              />
+            ) : null}
+            {connectRejectHint ? (
+              <div
+                className="sc-canvas-connect-reject-hint"
+                style={{ left: connectRejectHint.x, top: connectRejectHint.y }}
+                data-testid="connect-reject-hint"
+              >
+                {connectRejectHint.message}
+              </div>
+            ) : null}
             {dropMenu ? (
               <div
                 ref={dropMenuRef}
                 className="sc-canvas-menu"
                 style={{ left: dropMenu.localX, top: dropMenu.localY }}
                 data-testid="connection-menu"
+                data-from-node-id={dropMenu.fromNodeId}
               >
                 {CANVAS_NODE_KIND_SPECS.filter((spec) => canConnectKindTo(graph, dropMenu.fromNodeId, spec.kind)).map((spec) => (
                   <button

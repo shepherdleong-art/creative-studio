@@ -301,6 +301,22 @@ async function dragToEmpty(page, sourceId, offset = { x: 240, y: 160 }) {
   await page.waitForTimeout(200);
 }
 
+async function cardPoint(page, nodeId, ratioX = 0.55, ratioY = 0.5) {
+  const box = await nodeBox(page, nodeId);
+  return { x: box.x + box.width * ratioX, y: box.y + box.height * ratioY };
+}
+
+async function dragFromHandleToPoint(page, nodeId, handleType, point, inspect) {
+  const from = await handleBox(page, nodeId, handleType);
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(point.x, point.y, { steps: 14 });
+  await page.waitForTimeout(140);
+  if (inspect) await inspect();
+  await page.mouse.up();
+  await page.waitForTimeout(220);
+}
+
 async function waitSaved(page) {
   // 先让自动保存的防抖窗口过去，再等「已保存」，避免读到还在内存里的草稿
   await page.waitForTimeout(750);
@@ -1027,18 +1043,22 @@ async function editorSuite(page) {
   // 11. 拉线到空白处弹菜单；Esc 取消
   await dragToEmpty(page, materialB);
   await page.waitForSelector('[data-testid="connection-menu"]');
+  await page.waitForSelector('[data-testid="connection-pending-line"]');
   await page.keyboard.press('Escape');
   await page.waitForSelector('[data-testid="connection-menu"]', { state: 'detached' });
+  await page.waitForSelector('[data-testid="connection-pending-line"]', { state: 'detached' });
 
   // 12. 菜单创建并自动连接
   const nodesBefore = await page.locator('.react-flow__node').count();
   await dragToEmpty(page, materialB, { x: 260, y: 220 });
   await page.waitForSelector('[data-testid="connection-menu"]');
+  await page.waitForSelector('[data-testid="connection-pending-line"]');
   await page.click('[data-testid="menu-image-generation"]');
   await page.waitForFunction((count) => document.querySelectorAll('.react-flow__node').length === count + 1, nodesBefore);
   const created = (await nodeIds(page, 'image-generation')).find((id) => id !== imageNodeId);
   assert.ok(created);
   assert.equal(await page.locator(`.react-flow__node[data-id="${created}"] [data-reference]`).count(), 1);
+  assert.equal(await page.locator('[data-testid="connection-pending-line"]').count(), 0);
 
   // 13. 复制粘贴（无结果时也保留设置）
   // 用 DOM 事件选中节点：点节点中心可能落在提示词输入框上，Cmd+C 会变成复制文本
@@ -1182,8 +1202,183 @@ async function editorSuite(page) {
     (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="generation-prompt"]`)?.value === '把 @参考1 放到客厅',
     imageNodeId,
   );
+
+  await connectionDropSuite(page, pngA);
   assert.equal(runPosts.length, 0, '整个编辑流程不应产生生成请求');
   return { canvasId: evidenceCanvasId };
+}
+
+async function connectionDropSuite(page, imagePath) {
+  await createCanvas(page, '整框连线与快捷新建');
+  const materialId = await addMaterialWithImage(page, imagePath);
+  const generationId = await addNode(page, 'image-generation');
+  const promptId = await addNode(page, 'prompt');
+  await selectModel(page, generationId, 'fixture-image-edit');
+  await applyLayout(page, {
+    [materialId]: { x: 60, y: 80 },
+    [promptId]: { x: 60, y: 420 },
+    [generationId]: { x: 560, y: 90 },
+  });
+
+  const surface = await surfaceBox(page);
+  await page.mouse.move(surface.x + 8, surface.y + 8);
+  const sourcePort = page.locator(
+    `.react-flow__node[data-id="${materialId}"] [data-testid="connection-handle-source"]`,
+  );
+  const idlePort = await sourcePort.evaluate((element) => {
+    const glyph = element.querySelector('.sc-canvas-port-glyph');
+    return {
+      width: getComputedStyle(element).width,
+      height: getComputedStyle(element).height,
+      opacity: Number(getComputedStyle(element).opacity),
+      glyphWidth: glyph ? getComputedStyle(glyph).width : null,
+      glyphHeight: glyph ? getComputedStyle(glyph).height : null,
+      glyphText: glyph?.textContent,
+      glyphBackground: glyph ? getComputedStyle(glyph).backgroundColor : null,
+    };
+  });
+  assert.deepEqual(
+    {
+      width: idlePort.width,
+      height: idlePort.height,
+      glyphWidth: idlePort.glyphWidth,
+      glyphHeight: idlePort.glyphHeight,
+      glyphText: idlePort.glyphText,
+    },
+    { width: '28px', height: '28px', glyphWidth: '20px', glyphHeight: '20px', glyphText: '+' },
+    '连接锚点必须是 28px 热区内的 20px + 圆圈',
+  );
+  assert.ok(idlePort.opacity < 1, '未悬停节点时连接锚点应保持低存在感');
+  await page.locator(`.react-flow__node[data-id="${materialId}"]`).hover();
+  await page.waitForTimeout(220);
+  const hoverOpacity = Number(await sourcePort.evaluate((element) => getComputedStyle(element).opacity));
+  assert.equal(hoverOpacity, 1, '悬停节点时连接锚点必须清晰可见');
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  const darkGlyphBackground = await sourcePort.locator('.sc-canvas-port-glyph').evaluate(
+    (element) => getComputedStyle(element).backgroundColor,
+  );
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  assert.notEqual(darkGlyphBackground, idlePort.glyphBackground, '连接锚点必须随深浅主题切换背景令牌');
+  assert.notEqual(darkGlyphBackground, 'rgba(0, 0, 0, 0)', '深色下连接锚点不得变成透明背景');
+
+  const generationCardPoint = await cardPoint(page, generationId, 0.56, 0.46);
+  await dragFromHandleToPoint(page, materialId, 'source', generationCardPoint, async () => {
+    await page.waitForSelector(
+      `.react-flow__node[data-id="${generationId}"] [data-connect-status="valid"]`,
+      { timeout: 5000 },
+    );
+    assert.match(
+      await page.locator(`.react-flow__node[data-id="${generationId}"] [data-testid="connect-target-hint"]`).innerText(),
+      /松手接入 · @参考1/,
+    );
+    assert.equal(
+      await page.locator('[data-testid="connection-preview-line"]').getAttribute('data-connection-status'),
+      'valid',
+    );
+  });
+  await page.waitForFunction(
+    (id) => document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-reference]`).length === 1,
+    generationId,
+  );
+  assert.equal(await page.locator('.react-flow__edge').count(), 1, '整卡命中应只提交一条正式连线');
+
+  const edgeCount = await page.locator('.react-flow__edge').count();
+  await dragFromHandleToPoint(page, materialId, 'source', generationCardPoint, async () => {
+    await page.waitForSelector(
+      `.react-flow__node[data-id="${generationId}"] [data-connect-status="invalid"]`,
+      { timeout: 5000 },
+    );
+    assert.match(await page.locator('[data-testid="connect-reject-hint"]').innerText(), /已经连接/);
+    assert.equal(await page.locator('[data-testid="connection-menu"]').count(), 0);
+  });
+  assert.equal(await page.locator('.react-flow__edge').count(), edgeCount, '重复连接不得落边');
+  assert.equal(await page.locator('[data-testid="connection-menu"]').count(), 0, '无效节点落点不得弹空白菜单');
+  await page.waitForFunction(() => document.querySelector('[data-testid="status-message"]')?.textContent?.includes('无法接入'));
+
+  const promptCardPoint = await cardPoint(page, promptId, 0.54, 0.42);
+  await dragFromHandleToPoint(page, generationId, 'target', promptCardPoint, async () => {
+    await page.waitForSelector(
+      `.react-flow__node[data-id="${promptId}"] [data-connect-status="valid"]`,
+      { timeout: 5000 },
+    );
+    assert.equal(
+      await page.locator(`.react-flow__node[data-id="${promptId}"] [data-testid="connect-target-hint"]`).innerText(),
+      '松手关联提示词',
+    );
+  });
+  await page.waitForFunction(
+    (id) => document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-reference]`).length === 2,
+    generationId,
+  );
+  assert.equal(await page.locator('.react-flow__edge').count(), 2, '反向拉线必须归一为来源 → 生成节点');
+
+  const invalidEdgeCount = await page.locator('.react-flow__edge').count();
+  const materialCardPoint = await cardPoint(page, materialId, 0.5, 0.42);
+  await dragFromHandleToPoint(page, promptId, 'source', materialCardPoint, async () => {
+    await page.waitForSelector(
+      `.react-flow__node[data-id="${materialId}"] [data-connect-status="invalid"]`,
+      { timeout: 5000 },
+    );
+    assert.match(await page.locator('[data-testid="connect-reject-hint"]').innerText(), /只有生成节点接受输入/);
+  });
+  assert.equal(await page.locator('.react-flow__edge').count(), invalidEdgeCount, '非生成目标不得落边');
+  assert.equal(await page.locator('[data-testid="connection-menu"]').count(), 0);
+
+  const generationSource = page.locator(
+    `.react-flow__node[data-id="${generationId}"] [data-testid="connection-handle-source"]`,
+  );
+  await generationSource.click();
+  await page.waitForSelector('[data-testid="connection-menu"]');
+  await page.waitForTimeout(250);
+  assert.equal(await page.locator('[data-testid="connection-menu"]').count(), 1, '单击 + 后菜单不得被合成点击误关');
+  await page.waitForSelector('[data-testid="connection-pending-line"]');
+  assert.deepEqual(
+    await page.locator('[data-testid="connection-menu"] [data-testid^="menu-"]').evaluateAll(
+      (elements) => elements.map((element) => element.getAttribute('data-testid')),
+    ),
+    ['menu-image-generation', 'menu-video-generation'],
+    '下游新建菜单必须按来源端口过滤',
+  );
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('[data-testid="connection-menu"]', { state: 'detached' });
+  await page.waitForSelector('[data-testid="connection-pending-line"]', { state: 'detached' });
+
+  await generationSource.click();
+  await page.waitForSelector('[data-testid="connection-menu"]');
+  await page.mouse.click(surface.x + surface.width / 2, surface.y + surface.height - 30);
+  await page.waitForSelector('[data-testid="connection-menu"]', { state: 'detached' });
+  await page.waitForSelector('[data-testid="connection-pending-line"]', { state: 'detached' });
+
+  await generationSource.click();
+  await page.waitForSelector('[data-testid="connection-menu"]');
+  const before = await nodeIds(page, 'video-generation');
+  const nodesBefore = await page.locator('.react-flow__node').count();
+  const edgesBefore = await page.locator('.react-flow__edge').count();
+  await page.click('[data-testid="menu-video-generation"]');
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__node').length === count + 1, nodesBefore);
+  const createdVideo = (await nodeIds(page, 'video-generation')).find((id) => !before.includes(id));
+  assert.ok(createdVideo, '菜单应创建视频生成节点');
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count + 1, edgesBefore);
+  assert.equal(await page.locator('[data-testid="connection-menu"]').count(), 0);
+  assert.equal(await page.locator('[data-testid="connection-pending-line"]').count(), 0);
+  assert.equal(await page.locator(`.react-flow__node[data-id="${createdVideo}"] [data-reference]`).count(), 1);
+  assert.notEqual(
+    await page.locator(`.react-flow__node[data-id="${createdVideo}"] [data-testid="model-select"]`).inputValue(),
+    '',
+    '新建生成节点必须自动选中默认模型',
+  );
+  const sourcePosition = (await nodePosition(page, generationId)).split(',').map(Number);
+  const createdPosition = (await nodePosition(page, createdVideo)).split(',').map(Number);
+  assert.ok(createdPosition[0] > sourcePosition[0], '快捷新建节点必须落在来源右侧的挂线落点');
+  return {
+    anchors: true,
+    wholeCard: true,
+    reverse: true,
+    rejection: true,
+    clickPlus: true,
+    pendingPreview: true,
+    createdModel: true,
+  };
 }
 
 async function executionSuite(page) {
