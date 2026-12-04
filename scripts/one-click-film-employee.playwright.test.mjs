@@ -1200,6 +1200,15 @@ try {
   const history = page.locator('[class*="exportCard"]');
   await expect(history).toHaveCount(2);
   for (const video of await history.locator('video').all()) await assertPlayable(video);
+  const firstCard = history.first();
+  const playerUrl = await firstCard.locator('video').getAttribute('src');
+  const mp4 = firstCard.getByRole('link', { name: '下载 MP4' });
+  await expect(mp4).toHaveAttribute('href', playerUrl + '?download=1');
+  const attachment = await api.raw(member, await mp4.getAttribute('href'));
+  assert.equal(attachment.status, 200);
+  assert.match(attachment.headers.get('Content-Disposition') ?? '', /attachment/i);
+  assert.match(attachment.headers.get('Cache-Control') ?? '', /no-store/i);
+  await attachment.body?.cancel();
   for (const delivery of deliveries) await page.getByLabel(`选择 ${delivery.filename}`).check();
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载所选 2 条为 ZIP' }).click();
