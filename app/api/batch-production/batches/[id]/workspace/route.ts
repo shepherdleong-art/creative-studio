@@ -4,6 +4,7 @@ import { getBatchWorkspace } from '@/lib/batch-production/batch-workspace';
 import { assertBatchApiReady } from '@/lib/batch-production/runtime-readiness';
 import { ensureBatchSchedulerStarted } from '@/lib/batch-production/bootstrap';
 import { enqueueAutoProxiesForBatchPool } from '@/lib/batch-production/auto-proxy';
+import { scheduleBatchPoolThumbnailWarmup } from '@/lib/batch-production/thumbnail-warmup';
 import {
   BATCH_NO_STORE_HEADERS,
   batchProjectIdFromRequest,
@@ -31,6 +32,7 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
     ensureBatchSchedulerStarted(undefined, { wake: false });
     const db = getDb();
     const workspace = getBatchWorkspace(db, projectId, id);
+    scheduleBatchPoolThumbnailWarmup(db, projectId, id);
     enqueueAutoProxiesForBatchPool(db, projectId, id);
     return NextResponse.json(workspace, {
       headers: BATCH_NO_STORE_HEADERS,
