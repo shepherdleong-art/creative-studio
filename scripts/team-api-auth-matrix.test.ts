@@ -65,6 +65,8 @@ ensureServerDeploymentMarker({
 const db = getDb();
 assert.equal((await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(fixtureRoot) })).available, true);
 assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(fixtureRoot) })).available, true);
+const { upgradeFinalEditSchema } = await import('../lib/final-edit/schema.ts');
+assert.equal((await upgradeFinalEditSchema(db, fixtureRoot)).available, true);
 const kdf = new BoundedKdfScheduler({ maxConcurrent: 1, maxQueue: 8 });
 const passwordParams = { N: 1024, r: 8, p: 1 };
 const initialized = await initializeFirstAdministrator({
@@ -229,8 +231,6 @@ insertUsage.run('usage-b-legacy', 'usage-b-legacy', 'project-b', 'job-b', '');
 
 try {
   // 旧包装成片首次预览：经真实会话、任务授权、补登及 Range 文件响应完整走一遍。
-  const { initFinalEditSchema } = await import('../lib/final-edit/schema.ts');
-  initFinalEditSchema(db);
   const packagedPath = 'projects/project-a/packaged.mp4';
   fs.mkdirSync(path.join(fixtureRoot, 'storage', 'projects', 'project-a'), { recursive: true });
   fs.writeFileSync(path.join(fixtureRoot, 'storage', packagedPath), 'packaged-video-bytes');
