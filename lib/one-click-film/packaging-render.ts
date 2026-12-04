@@ -176,7 +176,7 @@ function assTime(seconds: number): string {
 
 // PNGs use the same single-line SVG as the monitor. One timed image stream also
 // handles gaps without opening a separate FFmpeg input for each subtitle.
-async function burnCaptions(video: string, work: string, cues: TextCue[], style: TextStyle, offsetFrames: number, totalFrames: number) {
+async function burnCaptions(video: string, work: string, cues: TextCue[], style: TextStyle, offsetFrames: number, totalFrames: number, manuallyEdited: boolean) {
   const { width, height } = await probeVideoMedia(video);
   const frameAt = (sec: number) => Math.max(0, Math.min(totalFrames, offsetFrames + Math.ceil(sec * FINAL_EDIT_FPS - 1e-6)));
   const ranges = cues.map(cue => ({ start: frameAt(cue.startSec), end: frameAt(cue.endSec), text: cue.text }));
@@ -189,7 +189,7 @@ async function burnCaptions(video: string, work: string, cues: TextCue[], style:
     let name = files.get(caption);
     if (!name) {
       name = `caption-${files.size}.png`;
-      await sharp(Buffer.from(filmCaptionSvg(style, caption, width, height))).png().toFile(path.join(work, name));
+      await sharp(Buffer.from(filmCaptionSvg(style, caption, width, height, manuallyEdited))).png().toFile(path.join(work, name));
       files.set(caption, name);
     }
     manifest.push(`file '${name}'`, `option framerate ${FINAL_EDIT_FPS}`,
@@ -305,7 +305,8 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
       });
     }
     if (subtitle.length) await burnCaptions(videoPath, work, subtitle,
-      resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames);
+      resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames,
+      !refreshSubtitles && record.options.subtitleCuesEdited === true);
     const result = await probeVideoMedia(videoPath);
     if (await countFilmFrames(videoPath) !== totalFrames || bodyFrame(result.durationUs) !== totalFrames || result.fps !== FINAL_EDIT_FPS || !result.hasAudio) {
       throw new Error('包装产物帧率、长度或音轨校验失败');

@@ -247,8 +247,9 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
     const options = parsePackagingOptions(row.optionsJson);
     const entry = entries.get(row.entryCode);
     const subtitlesPrepared = !!current && row.audioSignature === filmAudioSignature(current);
-    const subtitleCues = splitSubtitleCues(parseCues(row.subtitleCuesJson));
-    let pointCues = parseCues(row.pointCuesJson);
+    const savedSubtitles = parseCues(row.subtitleCuesJson);
+    const subtitleCues = options.subtitleCuesEdited ? savedSubtitles : splitSubtitleCues(savedSubtitles);
+    let pointCues = parseCues(row.pointCuesJson, 60);
     let title = row.title;
     if (row.status !== 'ready' && entry && options.titleMode === 'auto'
       && !isManualFilmCoverTitleDraft(entry, { title: row.title, options })) {
@@ -290,7 +291,7 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
   });
 }
 
-function parseCues(value: string): TextCue[] {
+function parseCues(value: string, maxTextLength?: number): TextCue[] {
   try {
     const parsed: unknown = JSON.parse(value || '[]');
     if (!Array.isArray(parsed)) return [];
@@ -303,7 +304,7 @@ function parseCues(value: string): TextCue[] {
       if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) return [];
       return [{
         id: typeof record.id === 'string' ? record.id : `cue-${startSec}`,
-        text: record.text.slice(0, 60),
+        text: record.text.slice(0, maxTextLength),
         startSec, endSec,
       }];
     });
@@ -487,14 +488,14 @@ export function updatePackagingDraft(db: Database.Database, input: {
   }
   options.stickers = options.stickers?.filter((sticker) => sticker.startSec < durationSec)
     .map((sticker) => ({ ...sticker, endSec: Math.min(durationSec, sticker.endSec) }));
-  const normalize = (cues: TextCue[] | undefined, fallback: string): string => {
+  const normalize = (cues: TextCue[] | undefined, fallback: string, maxTextLength?: number): string => {
     if (!cues) return fallback;
     const cleaned = cues
       .filter((cue) => cue && typeof cue.text === 'string' && cue.text.trim()
         && Number.isFinite(cue.startSec) && Number.isFinite(cue.endSec) && cue.endSec > cue.startSec)
       .map((cue) => ({
         ...cue,
-        text: cue.text.slice(0, 60),
+        text: cue.text.slice(0, maxTextLength),
         startSec: Math.max(0, Math.min(durationSec, cue.startSec)),
         endSec: Math.max(0, Math.min(durationSec, cue.endSec)),
       })).filter((cue) => cue.endSec > cue.startSec);
@@ -502,6 +503,7 @@ export function updatePackagingDraft(db: Database.Database, input: {
   };
   const current = db.prepare(`SELECT subtitleCuesJson, pointCuesJson, title FROM one_click_film_packaging WHERE id = ?`)
     .get(row.id) as { subtitleCuesJson: string; pointCuesJson: string; title: string };
+  if (input.subtitleCues) options.subtitleCuesEdited = true;
   const saved = db.prepare(`
     UPDATE one_click_film_packaging
     SET title = ?, template = ?, optionsJson = ?, subtitleCuesJson = ?, pointCuesJson = ?, audioSignature = ?,
@@ -512,7 +514,7 @@ export function updatePackagingDraft(db: Database.Database, input: {
     typeof input.title === 'string' ? input.title.slice(0, 60) : current.title,
     options.template, JSON.stringify(options),
     normalize(input.subtitleCues, current.subtitleCuesJson),
-    normalize(input.pointCues, current.pointCuesJson),
+    normalize(input.pointCues, current.pointCuesJson, 60),
     input.subtitleCues && body ? filmAudioSignature(body) : row.audioSignature,
     Number(frameChanged), new Date().toISOString(), row.id, row.revision,
   );

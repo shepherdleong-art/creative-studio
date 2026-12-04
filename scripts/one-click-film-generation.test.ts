@@ -173,7 +173,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
       (id, name, type, defaultModel, enabled, baseUrl, accessKey, secretKey)
       VALUES ('recovery-provider', '测试通道', 'kling', 'kling-v3', 1, 'http://fixture.invalid', 'ak', 'sk');
   `);
-  for (const migration of ONE_CLICK_FILM_MIGRATIONS) recoveryDb.exec(migration.sql);
+  for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version < 20)) recoveryDb.exec(migration.sql);
 
   const recoveryRun = getOrCreateRun(recoveryDb, 'proj-recovery');
   const recoveryAnalysis = createAnalysisVersion(recoveryDb, {
@@ -194,6 +194,13 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     plan: { count: 1, plan: { mode: 'auto' }, soundMode: 'native' },
   });
   confirmEntry(recoveryDb, { run: recoveryRun, code: 'F01' });
+
+  // 升级前，失败的重分析覆盖了当前指针；原来确认的 F01 应能直接提交。
+  const failedAnalysis = createAnalysisVersion(recoveryDb, {
+    run: recoveryRun, sourceImageIds: ['product-detail'], status: 'failed',
+  });
+  recoveryDb.prepare('UPDATE one_click_film_runs SET currentAnalysisId=? WHERE id=?').run(failedAnalysis.id, recoveryRun.id);
+  for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version >= 20)) recoveryDb.exec(migration.sql);
 
   const humanPath = path.join(dataRoot, 'recovery-human.png');
   const productPath = path.join(dataRoot, 'recovery-product.png');

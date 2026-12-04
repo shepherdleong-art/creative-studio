@@ -15,9 +15,9 @@ export function resolveFilmSubtitleStyle(value?: unknown, legacyPosition?: Posit
   return normalizeTextStyle(value, defaults);
 }
 
-export function filmCaptionSvg(style: TextStyle, text: string, width: number, height: number) {
+export function filmCaptionSvg(style: TextStyle, text: string, width: number, height: number, manuallyEdited = false) {
   const design = { width: 1080, height: 1080 * height / width };
-  const elements = textStyleToSvgElements(style, normalizeAutomaticSubtitleText(text), design);
+  const elements = textStyleToSvgElements(style, manuallyEdited ? text : normalizeAutomaticSubtitleText(text), design);
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 1080 ${design.height}">${elements}</svg>`;
 }
 

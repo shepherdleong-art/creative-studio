@@ -179,7 +179,7 @@ function errorStatusCode(error: unknown): number | null {
   return null;
 }
 
-function videoBadRequestCode(message: string): string | null {
+export function videoInputRejectionCode(message: string): string | null {
   if (/InputImageSensitiveContentDetected|SensitiveContent|may contain real person|reference image.{0,80}(?:sensitive|real person)|参考图.{0,40}(?:真人|敏感)/i
     .test(message)) {
     return 'provider_reference_image_content_rejected';
@@ -201,7 +201,7 @@ function videoBadRequestCode(message: string): string | null {
 
 function errorIdentity(error: unknown): SafeSubmissionError {
   if (error instanceof ProviderRequestError) {
-    const badRequestCode = videoBadRequestCode(error.message);
+    const badRequestCode = videoInputRejectionCode(error.message);
     return {
       code: (error.httpStatus === 400 || error.category === 'client_rejected') && badRequestCode
         ? badRequestCode
@@ -212,7 +212,7 @@ function errorIdentity(error: unknown): SafeSubmissionError {
   }
   const httpStatus = errorStatusCode(error);
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-  const badRequestCode = videoBadRequestCode(message);
+  const badRequestCode = videoInputRejectionCode(message);
   if (httpStatus !== null) {
     return {
       code: (httpStatus === 400 || httpStatus === 422) && badRequestCode
@@ -254,23 +254,31 @@ function explicitUncertain(error: unknown): boolean {
     && (error as { uncertain?: unknown }).uncertain === true);
 }
 
+const videoInputRejectionHints = new Map([
+  ['provider_reference_image_content_rejected', VIDEO_REFERENCE_CONTENT_FILTER_HINT],
+  ['provider_content_rejected', VIDEO_CONTENT_FILTER_HINT],
+  ['provider_reference_image_unreadable', VIDEO_REFERENCE_UNREADABLE_HINT],
+  ['provider_video_parameter_rejected', VIDEO_PARAMETER_REJECTED_HINT],
+]);
+
+/** Recovery has the saved error code even when the original HTTP response is gone. */
+export function videoInputRejectionHint(error: SafeSubmissionError | null | undefined): string | null {
+  if (!error) return null;
+  return videoInputRejectionHints.get(error.code)
+    ?? (error.httpStatus === 400 || error.httpStatus === 422
+      || error.code === 'provider_http_400' || error.code === 'provider_http_422' ? VIDEO_REQUEST_REJECTED_HINT : null);
+}
+
 export function submissionEmployeeCopy(
   state: SubmissionEvidenceState,
   issue: SubmissionIssue,
   error?: SafeSubmissionError | null,
+  entry?: SubmissionEntry,
 ): SubmissionEmployeeCopy {
+  const videoRejection = entry === 'video' ? videoInputRejectionHint(error) : null;
   if (state === 'confirmed_not_created') {
-    const rejectionDetail = error?.code === 'provider_reference_image_content_rejected'
-      ? VIDEO_REFERENCE_CONTENT_FILTER_HINT
-      : error?.code === 'provider_content_rejected'
-        ? VIDEO_CONTENT_FILTER_HINT
-        : error?.code === 'provider_reference_image_unreadable'
-          ? VIDEO_REFERENCE_UNREADABLE_HINT
-          : error?.code === 'provider_video_parameter_rejected'
-            ? VIDEO_PARAMETER_REJECTED_HINT
-            : (error?.httpStatus === 400 || error?.category === 'client_rejected')
-              ? VIDEO_REQUEST_REJECTED_HINT
-              : null;
+    const rejectionDetail = videoRejection ?? videoInputRejectionHints.get(error?.code ?? '')
+      ?? (error?.httpStatus === 400 || error?.category === 'client_rejected' ? VIDEO_REQUEST_REJECTED_HINT : null);
     return {
       label: '未创建',
       detail: rejectionDetail ?? '供应商未创建任务，可重新提交。',
@@ -287,7 +295,7 @@ export function submissionEmployeeCopy(
   if (state === 'terminal_failed') {
     return {
       label: '生成失败',
-      detail: '供应商已明确生成失败，请查看任务记录后再决定是否重试。',
+      detail: videoRejection ?? '供应商已明确生成失败，请查看任务记录后再决定是否重试。',
       actionLabel: '查看记录',
     };
   }
@@ -341,7 +349,7 @@ function evidence(
     error: input.error ?? null,
     allowedActions: input.allowedActions,
     occupancy: input.occupancy,
-    employee: submissionEmployeeCopy(input.state, input.issue, input.error),
+    employee: submissionEmployeeCopy(input.state, input.issue, input.error, identity.entry),
   };
 }
 

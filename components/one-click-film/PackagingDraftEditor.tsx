@@ -773,7 +773,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             onStickerExit={() => { if (tab === 'sticker') setSelected(''); }} /> : null}
           {caption ? <div className={styles.captionLayer}>
             <div className={styles.captionArt} aria-hidden="true"
-              dangerouslySetInnerHTML={{ __html: filmCaptionSvg(subtitleStyle, caption.text, size.width, size.height) }} />
+              dangerouslySetInnerHTML={{ __html: filmCaptionSvg(subtitleStyle, caption.text, size.width, size.height, draft.options.subtitleCuesEdited) }} />
             <button type="button" className={styles.captionHandle} data-active={selected === `subtitle:${caption.id}`}
               style={{ left: `${positionOfSubtitle.x}%`, top: `${positionOfSubtitle.y}%`,
                 width: `${subtitleStyle.boxWidthPx / 1080 * 100}%`,
@@ -883,7 +883,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           onChange={(event) => updateOptions({ subtitles: event.target.checked })} /></label>
         {draft.options.subtitles && !draft.subtitlesPrepared ? <p className={styles.hint}>时间轴为草稿字幕。识别实际口播后，播放时显示已对时的字幕。</p> : null}
         {selectedText ? <label className={styles.editRow}>当前字幕
-          <textarea ref={captionText} className="input-field" value={selectedText.text} maxLength={60}
+          <textarea ref={captionText} className="input-field" value={selectedText.text}
             onChange={(event) => updateSubtitleText(selectedText, event.target.value)} />
         </label> : <p className={styles.hint}>点选时间轴上的字幕即可改字。</p>}
         <div className={styles.inlineActions}>

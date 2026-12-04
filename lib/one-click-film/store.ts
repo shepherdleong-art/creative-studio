@@ -329,10 +329,12 @@ export function createAnalysisVersion(db: Database.Database, input: {
       (input.suggestedModel ?? '').trim(),
       status, input.providerId ?? '', input.model ?? '', now, now,
     );
-    // 只有成功版本才能推进当前版本。未显式传状态的旧调用保留历史行为。
-    if (input.status === undefined || status === 'succeeded') {
-      db.prepare(`UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ? WHERE id = ?`)
-        .run(id, now, input.run.id);
+    if (status === 'succeeded' || input.status === undefined) {
+      // 旧调用依赖首次排队时可取得当前版本；已有成功分析时保留它。
+      db.prepare(`UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ?
+        WHERE id = ? AND (? = 'succeeded' OR NOT EXISTS (
+          SELECT 1 FROM one_click_film_analyses WHERE id = currentAnalysisId AND status = 'succeeded'
+        ))`).run(id, now, input.run.id, status);
     }
     access.registerInheritedScope({
       resourceType: 'one_click_film_analysis', resourceId: id,

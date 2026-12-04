@@ -66,6 +66,7 @@ import {
   classifyVideoSubmissionFailure,
   ProviderRequestError,
   submissionEmployeeCopy,
+  videoInputRejectionCode,
 } from './media-core/submission-evidence.ts';
 import {
   assertUnifiedKlingSubmissionStillCurrent,
@@ -1178,8 +1179,9 @@ async function runAuthorizedVideoJob(
 
       if (pollResult.status === 'failed') {
         // 供应商明确失败:终态,不补抓、不自动重试(避免无意义的重复提交)。
-        await settleVideoExecution('failed', undefined, 'provider_failed');
         const failureMessage = pollResult.errorMessage || 'unknown';
+        const rejectionCode = unifiedExecution ? videoInputRejectionCode(failureMessage) : null;
+        await settleVideoExecution('failed', undefined, rejectionCode ?? 'provider_failed');
         logError(`Video generation failed: ${failureMessage}`);
         if (unifiedExecution) {
           const operation = db.prepare(`SELECT id, currentAttemptId
@@ -1204,7 +1206,7 @@ async function runAuthorizedVideoJob(
             source: 'provider',
             outcome: 'terminal_failed',
             remoteId: failedAttempt?.remoteId ?? job.providerTaskId ?? taskId,
-            errorCode: pollResult.errorMessage || 'provider_failed',
+            errorCode: rejectionCode ?? (pollResult.errorMessage || 'provider_failed'),
           });
           try {
             const decision = handleUnifiedKlingExplicitFailure(db, job.id, {
@@ -1306,6 +1308,8 @@ async function runAuthorizedVideoJob(
         });
         if (decision.outcome === 'next_channel') {
           logWarn(`可灵 3.0 ${decision.previousChannelKey} 通道明确失败，转入 ${decision.nextChannelKey}。`);
+        } else if (decision.outcome === 'input_rejected') {
+          logError(err.evidence.employee.detail);
         } else if (decision.outcome === 'exhausted') {
           logError('可灵 3.0 没有剩余备用通道，任务已最终失败。');
         }

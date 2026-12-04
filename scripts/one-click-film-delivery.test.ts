@@ -20,6 +20,7 @@ const {
   preparePackaging, updatePackagingDraft, listPackaging,
 } = await import('../lib/one-click-film/packaging.ts');
 const { filmCaptionSvg, resolveFilmSubtitleStyle, splitSubtitleCues, packagingOverlayConfig, splitFilmCoverTitle, stickersForFilmPoints } = await import('../lib/one-click-film/packaging-edit.ts');
+const { mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
 const { exportEligibility, exportEntries, exportZipEntries, listExports, readExportCover } = await import('../lib/one-click-film/exports.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { readFilmBody } = await import('../lib/one-click-film/composition.ts');
@@ -182,12 +183,23 @@ assert.equal(records[0]!.subtitleCues.length, 2);
 assert.equal(records[0]!.ready, false, '保存配置就绪不代表渲染完成');
 assert.equal(records[0]!.options.bgmId, 'bgm-warm', '首次准备包装时必须固化匹配到的具体配乐');
 
-// 只移动花字起点：修订递增，正文时间不变。
+// 编辑器合并的长字幕和标点必须原样进入草稿、重读结果与成片字幕。
+const merged = mergeSubtitleWithNext([
+  { id: 'manual-a', text: '柔软靠背，'.repeat(7), startSec: 1, endSec: 4 },
+  { id: 'manual-b', text: '支撑肩膀。'.repeat(7), startSec: 4, endSec: 8 },
+], 'manual-a').cues;
+assert.equal(merged[0]!.text.length, 71);
 const moved = updatePackagingDraft(db, {
   run, entryCode: 'F01',
+  subtitleCues: merged,
   pointCues: [{ id: 'dec-0', text: '松弛', startSec: 4, endSec: 8 }],
 });
 assert.equal(moved[0]!.revision, 2);
+assert.deepEqual(moved[0]!.subtitleCues, merged);
+const reloaded = listPackaging(db, run)[0]!;
+assert.deepEqual(reloaded.subtitleCues, merged);
+assert.ok(filmCaptionSvg(style, reloaded.subtitleCues[0]!.text, 720, 960, reloaded.options.subtitleCuesEdited)
+  .includes(merged[0]!.text));
 assert.equal(moved[0]!.pointCues[0]!.startSec, 4);
 assert.equal(filmTimeForBodyTime(moved[0]!.pointCues[0]!.startSec, true).frame, 116, '正文 4 秒对应成片第 116 帧');
 assert.equal(moved[0]!.ready, false);

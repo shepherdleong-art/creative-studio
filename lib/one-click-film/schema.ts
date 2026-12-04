@@ -553,6 +553,25 @@ export const ONE_CLICK_FILM_MIGRATIONS: ReadonlyArray<OneClickFilmMigration> = [
       ALTER TABLE one_click_film_exports ADD COLUMN coverChecksum TEXT;
     `,
   },
+  {
+    // 旧版本在重新分析开始时就移动指针，失败后可能留下不可确认的当前版本。
+    version: 20,
+    sql: `
+      UPDATE one_click_film_runs AS r
+      SET currentAnalysisId = (
+        SELECT a.id FROM one_click_film_analyses a
+        WHERE a.runId = r.id AND a.status = 'succeeded'
+        ORDER BY a.versionNumber DESC LIMIT 1
+      )
+      WHERE EXISTS (
+        SELECT 1 FROM one_click_film_analyses a
+        WHERE a.runId = r.id AND a.status = 'succeeded'
+      ) AND NOT EXISTS (
+        SELECT 1 FROM one_click_film_analyses a
+        WHERE a.id = r.currentAnalysisId AND a.runId = r.id AND a.status = 'succeeded'
+      );
+    `,
+  },
 ];
 
 export type OneClickFilmSchemaFailureCode =

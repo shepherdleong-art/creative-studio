@@ -130,7 +130,7 @@ function Clip({ clip, track, duration, active, tool, disabled, overflow, onPick,
     }}>
     {editing ? (
       <input className={styles.draftInlineInput} aria-label={`编辑${track.label}文字`} autoFocus value={editText}
-        maxLength={60}
+        maxLength={track.kind === 'subtitle' ? undefined : 60}
         onPointerDown={(event) => event.stopPropagation()}
         onChange={(event) => setEditText(event.target.value)}
         onBlur={commitEdit}

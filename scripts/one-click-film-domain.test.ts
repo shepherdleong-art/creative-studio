@@ -256,6 +256,13 @@ for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version <=
 legacyDb.exec(`
   INSERT INTO one_click_film_runs (id, projectId, createdAt, updatedAt)
     VALUES ('legacy-run', 'legacy-proj', datetime('now'), datetime('now'));
+  INSERT INTO one_click_film_analyses
+    (id, runId, projectId, versionNumber, sourceFingerprint, status, createdAt, updatedAt)
+    VALUES
+      ('legacy-first', 'legacy-run', 'legacy-proj', 1, 'a', 'succeeded', datetime('now'), datetime('now')),
+      ('legacy-analysis', 'legacy-run', 'legacy-proj', 2, 'b', 'succeeded', datetime('now'), datetime('now')),
+      ('legacy-failed', 'legacy-run', 'legacy-proj', 3, 'c', 'failed', datetime('now'), datetime('now'));
+  UPDATE one_click_film_runs SET currentAnalysisId = 'legacy-failed' WHERE id = 'legacy-run';
   INSERT INTO one_click_film_entries
     (id, runId, projectId, ordinal, code, structure, analysisId, createdAt, updatedAt)
     VALUES
@@ -281,6 +288,12 @@ for (const [id, remoteId, reason, operationId] of [
 }
 const legacyReady = await ensureOneClickFilmSchemaReady({ db: legacyDb, backupRoot });
 assert.equal(legacyReady.state, 'ready');
+assert.ok(legacyReady.appliedVersions.includes(20));
+const repairedRun = getOrCreateRun(legacyDb, 'legacy-proj');
+assert.equal(repairedRun.currentAnalysisId, 'legacy-analysis');
+assert.equal(getLatestFailedAnalysis(legacyDb, repairedRun.id)?.id, 'legacy-failed');
+assert.equal(confirmAnalysis(legacyDb, { analysisId: 'legacy-analysis', productName: '旧版产品', points: [] }).id, 'legacy-analysis');
+assert.ok(listEntries(legacyDb, repairedRun.id).every(entry => entry.analysisId === repairedRun.currentAnalysisId));
 const migratedPackaging = legacyDb.prepare('SELECT status,revision FROM one_click_film_packaging WHERE entryCode=?');
 assert.deepEqual(migratedPackaging.get('F01'), { status: 'pending', revision: 2 });
 assert.deepEqual(migratedPackaging.get('F02'), { status: 'ready', revision: 1 });
@@ -314,6 +327,8 @@ markAnalysisSucceeded(db, {
   providerId: 'vision', model: 'vision-model', raw: {}, points: [],
 });
 assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '分析成功后才推进当前版本');
+createAnalysisVersion(db, { run: versionRun, sourceImageIds: ['img-2'] });
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '旧调用默认创建的排队版本不能取代成功版本');
 
 const analysisV2 = createAnalysisVersion(db, {
   run: versionRun, sourceImageIds: ['img-2'], status: 'running',
