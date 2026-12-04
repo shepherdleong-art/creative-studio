@@ -4,6 +4,7 @@ import { getDb } from '@/lib/db';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import {
+  activateAnalysisVersion,
   confirmAnalysis,
   createAnalysisVersion,
   getAnalysis,
@@ -71,11 +72,23 @@ async function __teamRoutePOST(
     }
 
     const imageIds = Array.isArray(body.imageIds)
-      ? body.imageIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+      ? body.imageIds
+        .filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+        .map((id) => id.trim())
       : [];
     if (imageIds.length === 0) throw new OneClickFilmError('invalid_input', '请先上传至少一份素材再分析');
+    const teamFilter = access.kind === 'team'
+      ? `AND NOT EXISTS (
+          SELECT 1 FROM team_resource_scopes s
+          WHERE s.resourceType = 'image' AND s.resourceId = a.id AND s.deletedAt IS NOT NULL
+        )`
+      : '';
     const owned = db.prepare(`
-      SELECT COUNT(*) AS n FROM image_assets WHERE projectId = ? AND role = 'input' AND id IN (${imageIds.map(() => '?').join(',')})
+      SELECT COUNT(*) AS n FROM image_assets a
+      WHERE a.projectId = ? AND a.role = 'input'
+        AND a.usage IN ('scene_seed', 'detail_page')
+        ${teamFilter}
+        AND a.id IN (${imageIds.map(() => '?').join(',')})
     `).get(projectId, ...imageIds) as { n: number };
     if (owned.n !== new Set(imageIds).size) {
       throw new OneClickFilmError('invalid_input', '存在不属于当前项目的素材图片');
@@ -90,14 +103,13 @@ async function __teamRoutePOST(
       `).get(run.id, JSON.stringify(imageIds)) as { id: string; status: string } | undefined;
       if (!lock || previous?.status === 'succeeded') {
         if (!previous) throw new OneClickFilmError('conflict', '分析正在启动，请稍后刷新', 409);
-        if (lock) db.prepare('UPDATE one_click_film_runs SET currentAnalysisId=? WHERE id=?').run(previous.id, run.id);
+        if (lock) activateAnalysisVersion(db, { runId: run.id, analysisId: previous.id });
         return NextResponse.json({ analysis: { ...getAnalysis(db, previous.id), points: listSellingPoints(db, previous.id) }, reused: true });
       }
       const analysis = previous ? getAnalysis(db, previous.id)! : createAnalysisVersion(db, {
         run, sourceImageIds: imageIds, status: 'running',
         providerId: typeof body.providerId === 'string' ? body.providerId : '',
       });
-      if (previous) db.prepare('UPDATE one_click_film_runs SET currentAnalysisId=? WHERE id=?').run(analysis.id, run.id);
       try {
         const finished = await runOneClickFilmAnalysis({ analysisId: analysis.id, providerId: analysis.providerId || undefined, db });
         return NextResponse.json({ analysis: { ...finished, points: listSellingPoints(db, finished.id) } });

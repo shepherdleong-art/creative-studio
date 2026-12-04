@@ -20,7 +20,8 @@ const { buildPrompt, retimePromptText, replaceVoiceSection, replaceModelLine } =
 const { validateConfirmation } = await import('../lib/one-click-film/selling-points.ts');
 const {
   applyScriptPlan, confirmAnalysis, confirmEntry, createAnalysisVersion, getEntry,
-  getOrCreateRun, listEntries, listScriptRevisions, listSellingPoints, markAnalysisSucceeded, redraftEntry,
+  getCurrentAnalysis, getLatestFailedAnalysis, getOrCreateRun, listEntries, listScriptRevisions, listSellingPoints,
+  markAnalysisFailed, markAnalysisSucceeded, redraftEntry,
   replaceSellingPoints, restoreRetiredScripts, updateEntryDraft,
 } = await import('../lib/one-click-film/store.ts');
 const { resolveFilmCoverTitleParts, splitFilmCoverTitle } = await import('../lib/one-click-film/packaging-edit.ts');
@@ -279,6 +280,39 @@ legacyDb.close();
 
 const run = getOrCreateRun(db, 'proj-1');
 assert.equal(getOrCreateRun(db, 'proj-1').id, run.id, '同一项目复用同一个 run');
+
+// ── 分析版本：运行/失败不顶掉最后成功版本，可选部分素材 ──
+db.prepare("INSERT INTO projects (id, name) VALUES ('proj-versioning', '分析版本测试')").run();
+const versionRun = getOrCreateRun(db, 'proj-versioning');
+const readVersionRun = () => getOrCreateRun(db, 'proj-versioning');
+const analysisV1 = createAnalysisVersion(db, {
+  run: versionRun, sourceImageIds: ['img-1', 'img-2'], status: 'running',
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun()), null, '新分析运行中不得提前成为当前版本');
+markAnalysisSucceeded(db, {
+  analysisId: analysisV1.id, productName: '云朵床', appearance: '卧室', sceneClues: '卧室',
+  providerId: 'vision', model: 'vision-model', raw: {}, points: [],
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '分析成功后才推进当前版本');
+
+const analysisV2 = createAnalysisVersion(db, {
+  run: versionRun, sourceImageIds: ['img-2'], status: 'running',
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '重新分析运行中仍保留上次成功版本');
+markAnalysisFailed(db, { analysisId: analysisV2.id, code: 'analysis_failed', message: '上游内容审核拒绝' });
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '重新分析失败不得顶掉上次成功版本');
+assert.equal(getLatestFailedAnalysis(db, versionRun.id)?.id, analysisV2.id, '保留最近一次失败记录供界面提示');
+assert.deepEqual(analysisV2.sourceImageIds, ['img-2'], '只分析本次勾选的部分素材');
+
+const analysisV3 = createAnalysisVersion(db, {
+  run: versionRun, sourceImageIds: ['img-2'], status: 'running',
+});
+markAnalysisSucceeded(db, {
+  analysisId: analysisV3.id, productName: '云朵床', appearance: '卧室', sceneClues: '卧室',
+  providerId: 'vision', model: 'vision-model', raw: {}, points: [],
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV3.id, '新的成功版本完成后才切换');
+assert.equal(getLatestFailedAnalysis(db, versionRun.id)?.id, analysisV2.id, '成功重试后仍可展示最近失败记录');
 
 const analysis = createAnalysisVersion(db, {
   run, sourceImageIds: ['img-1', 'img-2'], status: 'running',

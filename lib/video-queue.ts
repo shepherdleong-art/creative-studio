@@ -61,8 +61,12 @@ import {
 import type { ExecutionReceipt } from './media-core/execution/context.ts';
 import { parseUsageSnapshot } from './usage-snapshot.ts';
 import { calculateUsageCostMicros } from './usage-pricing.ts';
-import { submissionEmployeeCopy } from './media-core/submission-evidence.ts';
-import { classifySubmissionOutcome } from './media-core/submission-evidence.ts';
+import {
+  classifySubmissionOutcome,
+  classifyVideoSubmissionFailure,
+  ProviderRequestError,
+  submissionEmployeeCopy,
+} from './media-core/submission-evidence.ts';
 import {
   assertUnifiedKlingSubmissionStillCurrent,
   handleUnifiedKlingCapacityDeferral,
@@ -90,6 +94,31 @@ export interface VideoQueueOptions {
   projectId: string;
   concurrency: number;
   timeoutMs: number;
+}
+
+export function videoSubmissionFailureDisposition(
+  error: unknown,
+): { retry: false; message: string } | null {
+  if (error instanceof LegacyMediaNotCreatedError) {
+    const failure = error.evidence.error;
+    if (failure && (failure.httpStatus === 400 || failure.category === 'client_rejected')) {
+      return { retry: false, message: error.message };
+    }
+    return null;
+  }
+  if (error instanceof ProviderRequestError
+    && (error.httpStatus === 400 || error.category === 'client_rejected')) {
+    const evidence = classifyVideoSubmissionFailure({
+      taskId: 'video-submission',
+      businessAttemptNo: 1,
+      adapterId: 'video-adapter',
+      stage: 'submit',
+      source: 'adapter',
+      error,
+    });
+    return { retry: false, message: evidence.employee.detail };
+  }
+  return null;
 }
 
 // Number of video jobs to run concurrently per project. Override with the
@@ -1364,6 +1393,17 @@ async function runAuthorizedVideoJob(
       db.prepare(`UPDATE video_jobs SET status = 'failed', finishedAt = datetime('now'), errorMessage = ?
         WHERE id = ? AND status = 'running'`).run(errorMessage, job.id);
       logError('视频供应商池缺失或映射未核验，已在提交前拒绝');
+      return;
+    }
+
+    const deterministicFailure = videoSubmissionFailureDisposition(err);
+    if (deterministicFailure) {
+      failLegacyMediaOperation({
+        module: 'video', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision),
+      });
+      db.prepare(`UPDATE video_jobs SET status = 'failed', finishedAt = datetime('now'), errorMessage = ?
+        WHERE id = ? AND status = 'running'`).run(deterministicFailure.message, job.id);
+      logError(`视频提交被供应商明确拒绝，已停止自动重试：${deterministicFailure.message}`);
       return;
     }
 
