@@ -214,8 +214,22 @@
   background: var(--color-group);
 }
 .tile figcaption {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
   font-size: var(--text-label);
   color: var(--color-ink-secondary);
+}
+.tileChoice {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  cursor: pointer;
+}
+.tileChoice input { width: 14px; height: 14px; margin: 0; accent-color: var(--color-accent); }
+.tileChoice span { color: var(--color-ink-secondary); white-space: nowrap; }
+.tileName {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -227,6 +241,19 @@
 .hintFail { font-size: var(--text-label); color: var(--color-fail); }
 
 .analysisTop { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px; }
+.analysisNotice {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-warn) 28%, var(--color-hairline));
+  border-radius: var(--radius-tile);
+  background: var(--color-warn-tint);
+  color: var(--color-warn);
+  font-size: var(--text-label);
+}
+.analysisNotice strong { font-size: var(--text-body); }
+.analysisNotice button { justify-self: start; }
 .analysisField { display: flex; flex-direction: column; gap: 4px; min-width: 240px; }
 .analysisField label { font-size: var(--text-label); color: var(--color-ink-secondary); }
 .analysisMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
@@ -357,6 +384,36 @@
 .generationSide > h3 { padding-bottom: 12px; border-bottom: 1px solid var(--color-hairline-soft); }
 .generationFields { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 14px 12px; }
 .generationFields select { width: 100%; min-width: 0; padding-inline: 9px; text-overflow: ellipsis; }
+.referencePicker { grid-column: 1 / -1; }
+.referencePreview {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border: 1px solid var(--color-hairline-soft);
+  border-radius: var(--radius-tile);
+  background: var(--color-surface-subtle);
+}
+.referencePreview img {
+  display: block;
+  width: 58px;
+  height: 46px;
+  object-fit: contain;
+  border-radius: 7px;
+  background: var(--color-media-background);
+}
+.referencePreview span {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  overflow: hidden;
+  color: var(--color-ink-secondary);
+  font-size: var(--text-label);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.referencePreview strong { color: var(--color-ink); font-size: var(--text-label); }
 .generationSound {
   display: grid;
   gap: 5px;
@@ -400,6 +457,15 @@
 .jobHead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .jobHead h4 { margin-inline-end: auto; font-size: var(--text-body); font-weight: 650; }
 .queueJob { display: grid; min-width: 0; gap: 8px; }
+.jobReference {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-label);
+  color: var(--color-ink-secondary);
+}
+.jobReference select { min-width: 0; width: 100%; }
 .queueShots { display: flex; flex-wrap: wrap; gap: 4px; }
 .queueShots button {
   display: grid;

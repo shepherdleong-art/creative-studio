@@ -22,16 +22,26 @@ export function UploadStage({
   state: FilmState;
   busy: boolean;
   onChange: () => Promise<void>;
-  onAnalyze: () => void;
+  onAnalyze: (imageIds: string[]) => void;
   onOpenAnalysis: () => void;
 }) {
   const scene = state.images.filter((image) => image.usage === SCENE_USAGE);
   const detail = state.images.filter((image) => image.usage === DETAIL_USAGE);
   const total = scene.length + detail.length;
-  const rejectionTitle = analysisRejectionTitle(state.analysis);
+  const latestFailure = state.latestFailedAnalysis
+    && (!state.analysis || state.analysis.status !== 'succeeded'
+      || state.latestFailedAnalysis.versionNumber > state.analysis.versionNumber)
+    ? state.latestFailedAnalysis
+    : (state.analysis?.status === 'failed' ? state.analysis : null);
+  const rejectionTitle = analysisRejectionTitle(latestFailure);
   const hasResult = state.analysis?.status === 'succeeded';
   const activeMutation = useRef(false);
   const [updating, setUpdating] = useState(false);
+  const [excludedImageIds, setExcludedImageIds] = useState<Set<string>>(() => new Set());
+  const selectedImageIds = new Set(state.images
+    .filter((image) => !excludedImageIds.has(image.id))
+    .map((image) => image.id));
+  const selectedCount = selectedImageIds.size;
 
   const mutate = async (request: () => Promise<Response>, fallback: string) => {
     if (busy || activeMutation.current) return;
@@ -61,23 +71,36 @@ export function UploadStage({
         <button
           type="button"
           className="cap cap-primary"
-          disabled={total === 0 || busy || updating}
-          onClick={onAnalyze}
+          disabled={selectedCount === 0 || busy || updating}
+          onClick={() => onAnalyze([...selectedImageIds])}
+          aria-label={`分析 ${selectedCount} 份素材（已选）`}
           data-testid="one-click-film-analyze"
         >
           <Icon name="sparkle" size={15} />
-          {busy ? '分析中…' : `分析 ${total} 份素材`}
+          {busy ? '分析中…' : `分析已选的 ${selectedCount} 份素材`}
         </button>
       </div>
     </div>
     {rejectionTitle ? <p className={styles.hintWarn} role="status">
-      {rejectionTitle}。请核对素材后重试。
+      {rejectionTitle}。{latestFailure?.errorMessage || '请核对本次勾选的素材后重试。'}
     </p> : null}
     <div className={styles.materialCards}>
       <MaterialCard title="场景图" usage={SCENE_USAGE} projectId={state.project.id} images={scene}
-        disabled={busy || updating} mutate={mutate} />
+        disabled={busy || updating} mutate={mutate} selectedImageIds={selectedImageIds}
+        onToggleSelected={(imageId) => setExcludedImageIds((current) => {
+          const next = new Set(current);
+          if (next.has(imageId)) next.delete(imageId);
+          else next.add(imageId);
+          return next;
+        })} />
       <MaterialCard title="详情页" usage={DETAIL_USAGE} projectId={state.project.id} images={detail}
-        disabled={busy || updating} mutate={mutate} />
+        disabled={busy || updating} mutate={mutate} selectedImageIds={selectedImageIds}
+        onToggleSelected={(imageId) => setExcludedImageIds((current) => {
+          const next = new Set(current);
+          if (next.has(imageId)) next.delete(imageId);
+          else next.add(imageId);
+          return next;
+        })} />
     </div>
     {total === 0 ? <p className={styles.hint}>上传至少一张图片即可开始分析。</p> : null}
   </div>;
@@ -90,6 +113,8 @@ function MaterialCard({
   images,
   disabled,
   mutate,
+  selectedImageIds,
+  onToggleSelected,
 }: {
   title: string;
   usage: string;
@@ -97,6 +122,8 @@ function MaterialCard({
   images: FilmImage[];
   disabled: boolean;
   mutate: (request: () => Promise<Response>, fallback: string) => Promise<void>;
+  selectedImageIds: Set<string>;
+  onToggleSelected: (imageId: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
@@ -177,7 +204,15 @@ function MaterialCard({
         {images.map((image) => <figure key={image.id} className={styles.tile}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src={image.url} alt={image.filename} loading="lazy" />
-          <figcaption title={image.filename}>{image.filename}</figcaption>
+          <figcaption title={image.filename}>
+            <label className={styles.tileChoice}>
+              <input type="checkbox" checked={selectedImageIds.has(image.id)} disabled={disabled}
+                onChange={() => onToggleSelected(image.id)}
+                aria-label={`${selectedImageIds.has(image.id) ? '取消分析' : '加入分析'} ${image.filename}`} />
+              <span>{selectedImageIds.has(image.id) ? '参与分析' : '不参与'}</span>
+            </label>
+            <span className={styles.tileName}>{image.filename}</span>
+          </figcaption>
           <button type="button" className="icon-btn" disabled={disabled} onClick={() => void remove(image)} aria-label={`移除 ${image.filename}`}>
             <Icon name="trash" size={14} />
           </button>

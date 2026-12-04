@@ -4,6 +4,7 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { getRunForProject, listEntries } from '@/lib/one-click-film/store';
 import {
+  listActiveReferenceImages,
   listVideoJobs,
   submitOneClickFilmGeneration,
   syncGenerationStatus,
@@ -17,6 +18,10 @@ import {
   listVideoModelOptions,
   validateGenerationSettings,
 } from '@/lib/one-click-film/video-models';
+
+function imageAssetUrl(path: string): string {
+  return `/api/images/${path.replace(/^.*storage[\\/]/, '').split(/[\\/]/).map(encodeURIComponent).join('/')}`;
+}
 
 /**
  * 生成视频：列出可用的视频通道与当前队列，并提交整批直出。
@@ -33,7 +38,7 @@ async function __teamRouteGET(
     const access = requireAccessContext();
     if (access.kind === 'team') access.assertAccess('project', projectId, 'read');
     const run = getRunForProject(db, projectId);
-    if (!run) return NextResponse.json({ providers: [], jobs: [], entries: [] });
+    if (!run) return NextResponse.json({ providers: [], jobs: [], entries: [], referenceImages: [] });
 
     await syncGenerationStatus(db, run);
     const providers = listVideoModelOptions(db).map((option) => ({
@@ -48,10 +53,17 @@ async function __teamRouteGET(
         : videoJobFileUrl(job.localVideoPath);
       return { ...job, localVideoPath: undefined, videoUrl };
     }));
+    const referenceImages = listActiveReferenceImages(db, run.projectId).map((image) => ({
+      id: image.id,
+      filename: image.filename,
+      usage: image.usage,
+      url: imageAssetUrl(image.path),
+    }));
     return NextResponse.json({
       providers,
       entries: listEntries(db, run.id),
       jobs,
+      referenceImages,
     });
   } catch (error) {
     return jsonError(error);
@@ -90,6 +102,12 @@ async function __teamRoutePOST(
       aspectRatio,
       mode,
     }));
+    const rawOverrides = body.sourceImageOverrides;
+    const sourceImageOverrides = rawOverrides && typeof rawOverrides === 'object' && !Array.isArray(rawOverrides)
+      ? Object.fromEntries(Object.entries(rawOverrides as Record<string, unknown>)
+        .filter((entry): entry is [string, string] => typeof entry[1] === 'string' && Boolean(entry[1].trim()))
+        .map(([code, sourceImageId]) => [code, sourceImageId.trim()]))
+      : undefined;
 
     const result = await submitOneClickFilmGeneration({
       run,
@@ -98,7 +116,11 @@ async function __teamRoutePOST(
       aspectRatio,
       mode,
       resolution: typeof body.resolution === 'string' ? body.resolution : undefined,
+      sourceImageId: typeof body.sourceImageId === 'string' && body.sourceImageId.trim()
+        ? body.sourceImageId.trim() : undefined,
+      sourceImageOverrides,
       codes,
+      retryJobId: typeof body.retryJobId === 'string' ? body.retryJobId : undefined,
       retryRejectedJobId: typeof body.retryRejectedJobId === 'string' ? body.retryRejectedJobId : undefined,
       db,
     });

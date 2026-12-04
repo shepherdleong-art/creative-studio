@@ -47,6 +47,17 @@ export interface SafeSubmissionError {
   httpStatus: number | null;
 }
 
+export const VIDEO_REFERENCE_CONTENT_FILTER_HINT =
+  '参考图触发视频模型内容限制（可能含真人或敏感画面），请更换不含真人的图片后重试';
+export const VIDEO_CONTENT_FILTER_HINT =
+  '视频内容触发模型限制，请调整提示词或更换素材后重试';
+export const VIDEO_REQUEST_REJECTED_HINT =
+  '视频模型拒绝了本次生成请求，请检查参考图、时长与画幅后重新提交';
+export const VIDEO_REFERENCE_UNREADABLE_HINT =
+  '参考图读取失败或格式、大小不受支持，请更换图片后重试';
+export const VIDEO_PARAMETER_REJECTED_HINT =
+  '视频模型拒绝了部分生成参数，请检查时长、画幅和参考图后重新提交';
+
 export interface SubmissionEvidenceIdentity {
   entry: SubmissionEntry;
   taskId: string;
@@ -168,18 +179,45 @@ function errorStatusCode(error: unknown): number | null {
   return null;
 }
 
+function videoBadRequestCode(message: string): string | null {
+  if (/InputImageSensitiveContentDetected|SensitiveContent|may contain real person|reference image.{0,80}(?:sensitive|real person)|参考图.{0,40}(?:真人|敏感)/i
+    .test(message)) {
+    return 'provider_reference_image_content_rejected';
+  }
+  if (/content[_ ]filter|content[_ ]policy|content management policy|(?:prompt|response|output).{0,40}filtered|敏感内容|内容审核/i
+    .test(message)) {
+    return 'provider_content_rejected';
+  }
+  if (/invalid_image_url|image_parse_error|invalid_image|image_too_large|(?:download|fetch|read).{0,50}image|image.{0,50}(?:download|fetch|read)|图片读取失败/i
+    .test(message)) {
+    return 'provider_reference_image_unreadable';
+  }
+  if (/unsupported[_ ](?:parameter|value)|invalid[_ ](?:parameter|resolution|duration|aspect)|does not support|not supported|参数.{0,20}(?:不支持|无效)/i
+    .test(message)) {
+    return 'provider_video_parameter_rejected';
+  }
+  return null;
+}
+
 function errorIdentity(error: unknown): SafeSubmissionError {
   if (error instanceof ProviderRequestError) {
+    const badRequestCode = videoBadRequestCode(error.message);
     return {
-      code: safeToken(error.code, error.httpStatus === null ? 'provider_request_failed' : `provider_http_${error.httpStatus}`),
+      code: (error.httpStatus === 400 || error.category === 'client_rejected') && badRequestCode
+        ? badRequestCode
+        : safeToken(error.code, error.httpStatus === null ? 'provider_request_failed' : `provider_http_${error.httpStatus}`),
       category: error.category,
       httpStatus: error.httpStatus,
     };
   }
   const httpStatus = errorStatusCode(error);
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const badRequestCode = videoBadRequestCode(message);
   if (httpStatus !== null) {
     return {
-      code: httpStatus === 429 ? 'provider_http_429'
+      code: (httpStatus === 400 || httpStatus === 422) && badRequestCode
+        ? badRequestCode
+        : httpStatus === 429 ? 'provider_http_429'
         : httpStatus >= 500 ? `provider_http_${httpStatus}`
           : `provider_http_${httpStatus}`,
       category: httpStatus === 429 ? 'rate_limited'
@@ -219,11 +257,23 @@ function explicitUncertain(error: unknown): boolean {
 export function submissionEmployeeCopy(
   state: SubmissionEvidenceState,
   issue: SubmissionIssue,
+  error?: SafeSubmissionError | null,
 ): SubmissionEmployeeCopy {
   if (state === 'confirmed_not_created') {
+    const rejectionDetail = error?.code === 'provider_reference_image_content_rejected'
+      ? VIDEO_REFERENCE_CONTENT_FILTER_HINT
+      : error?.code === 'provider_content_rejected'
+        ? VIDEO_CONTENT_FILTER_HINT
+        : error?.code === 'provider_reference_image_unreadable'
+          ? VIDEO_REFERENCE_UNREADABLE_HINT
+          : error?.code === 'provider_video_parameter_rejected'
+            ? VIDEO_PARAMETER_REJECTED_HINT
+            : (error?.httpStatus === 400 || error?.category === 'client_rejected')
+              ? VIDEO_REQUEST_REJECTED_HINT
+              : null;
     return {
       label: '未创建',
-      detail: '供应商未创建任务，可重新提交。',
+      detail: rejectionDetail ?? '供应商未创建任务，可重新提交。',
       actionLabel: '重新提交',
     };
   }
@@ -291,7 +341,7 @@ function evidence(
     error: input.error ?? null,
     allowedActions: input.allowedActions,
     occupancy: input.occupancy,
-    employee: submissionEmployeeCopy(input.state, input.issue),
+    employee: submissionEmployeeCopy(input.state, input.issue, input.error),
   };
 }
 

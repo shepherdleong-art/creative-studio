@@ -9,16 +9,31 @@ const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ocf-generation-'));
 process.env.CREATIVE_STUDIO_DATA_ROOT = dataRoot;
 process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = 'local';
 
-const { ensureOneClickFilmSchemaReady } = await import('../lib/one-click-film/schema.ts');
+const { ONE_CLICK_FILM_MIGRATIONS, ensureOneClickFilmSchemaReady } = await import('../lib/one-click-film/schema.ts');
 const {
   applyScriptPlan, confirmAnalysis, confirmEntry, createAnalysisVersion, getOrCreateRun,
   listEntries, listSellingPoints, markAnalysisSucceeded, updateEntryDraft,
 } = await import('../lib/one-click-film/store.ts');
-const { assertEntriesReadyForGeneration, assertEntriesReadyWithNarration } = await import('../lib/one-click-film/generation.ts');
+const {
+  assertEntriesReadyForGeneration,
+  assertEntriesReadyWithNarration,
+  listActiveReferenceImages,
+  listVideoJobs,
+  submitOneClickFilmGeneration,
+} = await import('../lib/one-click-film/generation.ts');
+const { runningVideoQueues } = await import('../lib/video-queue.ts');
 const { narrationGate, narrationSignature, confirmNarration } = await import('../lib/one-click-film/tts.ts');
 const { splitShot, mergeShots, undoMerge, undoableMergeId, approveReview,
   upsertReviewFromDetection, listReviews, markShotReview } = await import('../lib/one-click-film/review.ts');
 const { validateGenerationSettings } = await import('../lib/one-click-film/video-models.ts');
+const {
+  classifyVideoSubmissionFailure,
+  providerHttpError,
+  VIDEO_REFERENCE_CONTENT_FILTER_HINT,
+} = await import('../lib/media-core/submission-evidence.ts');
+const { providerErrorDiagnostic } = await import('../lib/script-providers/error-diagnostics.ts');
+const { LegacyMediaNotCreatedError } = await import('../lib/legacy-media-execution.ts');
+const { videoSubmissionFailureDisposition } = await import('../lib/video-queue.ts');
 
 const dbPath = path.join(dataRoot, 'workbench.db');
 const db = new Database(dbPath);
@@ -32,8 +47,35 @@ db.exec(`
     editorName TEXT NOT NULL DEFAULT ''
   );
   INSERT INTO projects (id, name) VALUES ('proj-1', '20261120-X店-XQ9A-AI种草-紫菜卷');
+  CREATE TABLE image_assets (
+    id TEXT PRIMARY KEY, projectId TEXT, role TEXT NOT NULL, filename TEXT NOT NULL, path TEXT NOT NULL,
+    createdAt TEXT NOT NULL DEFAULT (datetime('now')), usage TEXT DEFAULT ''
+  );
+  CREATE TABLE team_resource_scopes (
+    resourceType TEXT NOT NULL, resourceId TEXT NOT NULL, deletedAt TEXT
+  );
 `);
 await ensureOneClickFilmSchemaReady({ db, backupRoot: path.join(dataRoot, 'data', 'backups', 'schema-upgrades') });
+
+const activeScenePath = path.join(dataRoot, 'active-scene.png');
+const activeDetailPath = path.join(dataRoot, 'active-detail.png');
+const deletedScenePath = path.join(dataRoot, 'deleted-scene.png');
+fs.writeFileSync(activeScenePath, 'scene');
+fs.writeFileSync(activeDetailPath, 'detail');
+fs.writeFileSync(deletedScenePath, 'deleted');
+db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, createdAt, usage) VALUES
+  ('img-detail', 'proj-1', 'input', 'detail.png', ?, '2026-08-01T00:00:00.000Z', 'detail_page'),
+  ('img-deleted', 'proj-1', 'input', 'deleted.png', ?, '2026-07-01T00:00:00.000Z', 'scene_seed'),
+  ('img-unreadable', 'proj-1', 'input', 'missing.png', ?, '2026-07-02T00:00:00.000Z', 'scene_seed'),
+  ('img-scene', 'proj-1', 'input', 'scene.png', ?, '2026-08-02T00:00:00.000Z', 'scene_seed')`)
+  .run(activeDetailPath, deletedScenePath, path.join(dataRoot, 'missing.png'), activeScenePath);
+db.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedAt)
+  VALUES ('image', 'img-deleted', '2026-08-03T00:00:00.000Z')`).run();
+assert.deepEqual(
+  listActiveReferenceImages(db, 'proj-1').map((image) => image.id),
+  ['img-scene', 'img-detail'],
+  '只返回可读且未软删的参考图，场景图优先并按创建时间排序',
+);
 
 const run = getOrCreateRun(db, 'proj-1');
 const analysis = createAnalysisVersion(db, { run, sourceImageIds: ['img-1'], status: 'running' });
@@ -63,6 +105,147 @@ confirmEntry(db, { run, code: 'F01' });
 assert.throws(() => assertEntriesReadyForGeneration(applied.entries), /F02/);
 confirmEntry(db, { run, code: 'F02' });
 assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id)), '两条都确认后闸门放行');
+
+// ── 删图重生成、本批默认图与单条覆写 ──
+{
+  const recoveryDb = new Database(':memory:');
+  recoveryDb.pragma('foreign_keys = ON');
+  recoveryDb.exec(`
+    CREATE TABLE projects (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, createdAt TEXT NOT NULL DEFAULT (datetime('now')),
+      providerId TEXT NOT NULL DEFAULT 'p', model TEXT NOT NULL DEFAULT 'm', prompt TEXT NOT NULL DEFAULT '',
+      storeCode TEXT NOT NULL DEFAULT '', productCode TEXT NOT NULL DEFAULT '',
+      productSubmodel TEXT NOT NULL DEFAULT '', productionType TEXT NOT NULL DEFAULT '',
+      editorName TEXT NOT NULL DEFAULT '', size TEXT NOT NULL DEFAULT '1024x1024'
+    );
+    CREATE TABLE image_assets (
+      id TEXT PRIMARY KEY, projectId TEXT, role TEXT NOT NULL, filename TEXT NOT NULL, path TEXT NOT NULL,
+      createdAt TEXT NOT NULL DEFAULT (datetime('now')), usage TEXT DEFAULT ''
+    );
+    CREATE TABLE team_resource_scopes (
+      resourceType TEXT NOT NULL, resourceId TEXT NOT NULL, deletedAt TEXT
+    );
+    CREATE TABLE shot_sets (
+      id TEXT PRIMARY KEY, projectId TEXT NOT NULL, name TEXT, productCode TEXT, category TEXT, status TEXT
+    );
+    CREATE TABLE shots (
+      id TEXT PRIMARY KEY, shotSetId TEXT NOT NULL, indexNum INTEGER NOT NULL,
+      sourceImageId TEXT NOT NULL, latestGeneratedImageId TEXT
+    );
+    CREATE TABLE video_providers (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL,
+      baseUrlEnv TEXT DEFAULT '', apiKeyEnv TEXT DEFAULT '', modelEnv TEXT DEFAULT '',
+      defaultModel TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+      baseUrl TEXT DEFAULT '', apiKey TEXT DEFAULT '', accessKey TEXT DEFAULT '', secretKey TEXT DEFAULT ''
+    );
+    CREATE TABLE video_jobs (
+      id TEXT PRIMARY KEY, projectId TEXT NOT NULL, shotSetId TEXT, shotId TEXT, sourceImageId TEXT NOT NULL,
+      tailImageId TEXT, providerId TEXT NOT NULL, model TEXT NOT NULL, templateId TEXT, prompt TEXT NOT NULL,
+      durationSec INTEGER NOT NULL, generationMode TEXT NOT NULL, aspectRatio TEXT, resolution TEXT,
+      multiShot INTEGER, status TEXT NOT NULL DEFAULT 'pending', providerTaskId TEXT, providerStatus TEXT,
+      providerRawResponse TEXT, lastPolledAt TEXT, pollCount INTEGER DEFAULT 0, remoteVideoUrl TEXT,
+      localVideoPath TEXT, filename TEXT, displayName TEXT, attempt INTEGER NOT NULL DEFAULT 0,
+      maxAttempts INTEGER NOT NULL DEFAULT 2, errorMessage TEXT, startedAt TEXT, finishedAt TEXT,
+      createdAt TEXT NOT NULL, openingCode TEXT, unifiedModel TEXT, unifiedRuleVersion TEXT,
+      unifiedTaskId TEXT, unifiedGenerationId TEXT, unifiedRequestJson TEXT, cancelRequestedAt TEXT,
+      filmGenerationStage TEXT, filmDraftSourceJobId TEXT, filmCredentialRef TEXT, filmAccountProviderId TEXT,
+      executionRevision INTEGER NOT NULL DEFAULT 0, rejectedAt TEXT, rejectReason TEXT, usageSnapshotJson TEXT
+    );
+    CREATE TABLE video_job_references (jobId TEXT NOT NULL, orderIndex INTEGER NOT NULL, assetId TEXT NOT NULL);
+    INSERT INTO projects (id, name, providerId, model, prompt)
+      VALUES ('proj-recovery', '恢复测试', 'p', 'm', 'prompt');
+    INSERT INTO video_providers
+      (id, name, type, defaultModel, enabled, baseUrl, accessKey, secretKey)
+      VALUES ('recovery-provider', '测试通道', 'kling', 'kling-v3', 1, 'http://fixture.invalid', 'ak', 'sk');
+  `);
+  for (const migration of ONE_CLICK_FILM_MIGRATIONS) recoveryDb.exec(migration.sql);
+
+  const recoveryRun = getOrCreateRun(recoveryDb, 'proj-recovery');
+  const recoveryAnalysis = createAnalysisVersion(recoveryDb, {
+    run: recoveryRun, sourceImageIds: ['human-scene', 'product-detail'], status: 'running',
+  });
+  markAnalysisSucceeded(recoveryDb, {
+    analysisId: recoveryAnalysis.id, productName: '云朵床', appearance: '卧室', sceneClues: '卧室',
+    providerId: 'vision', model: 'vision-model', raw: {},
+    points: [{
+      text: '卧室放松体验', originalText: '卧室放松体验', sourceImageId: 'human-scene', sourceLabel: '场景图',
+      evidenceRefs: [{ imageId: 'human-scene', label: '场景图' }], kind: 'usage', selected: true,
+    }],
+  });
+  applyScriptPlan(recoveryDb, {
+    run: recoveryRun,
+    analysis: { ...recoveryAnalysis, productName: '云朵床', confirmedProductName: '云朵床' },
+    points: listSellingPoints(recoveryDb, recoveryAnalysis.id),
+    plan: { count: 1, plan: { mode: 'auto' }, soundMode: 'native' },
+  });
+  confirmEntry(recoveryDb, { run: recoveryRun, code: 'F01' });
+
+  const humanPath = path.join(dataRoot, 'recovery-human.png');
+  const productPath = path.join(dataRoot, 'recovery-product.png');
+  const overridePath = path.join(dataRoot, 'recovery-override.png');
+  fs.writeFileSync(humanPath, 'human');
+  fs.writeFileSync(productPath, 'product');
+  fs.writeFileSync(overridePath, 'override');
+  recoveryDb.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, createdAt, usage) VALUES
+    ('human-scene', 'proj-recovery', 'input', 'human.png', ?, '2026-08-01T00:00:00.000Z', 'scene_seed'),
+    ('product-detail', 'proj-recovery', 'input', 'product.png', ?, '2026-08-02T00:00:00.000Z', 'detail_page'),
+    ('product-override', 'proj-recovery', 'input', 'override.png', ?, '2026-08-03T00:00:00.000Z', 'detail_page')`)
+    .run(humanPath, productPath, overridePath);
+
+  const fakeQueue = {
+    abort: new AbortController(), status: 'running' as const,
+    done: Promise.resolve(), finish: () => undefined,
+  };
+  runningVideoQueues.set('proj-recovery', fakeQueue);
+  try {
+    const settings = {
+      run: recoveryRun, providerId: 'recovery-provider', durationSec: 15, aspectRatio: '3:4',
+      codes: ['F01'], db: recoveryDb,
+    };
+    const first = await submitOneClickFilmGeneration(settings);
+    assert.deepEqual(first.submitted, ['F01']);
+    const firstRow = recoveryDb.prepare(`
+      SELECT v.videoJobId, j.sourceImageId, v.requestKey
+      FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
+      WHERE v.runId = ? ORDER BY v.createdAt LIMIT 1
+    `).get(recoveryRun.id) as { videoJobId: string; sourceImageId: string; requestKey: string };
+    assert.equal(firstRow.sourceImageId, 'human-scene', '首批默认使用场景图');
+
+    recoveryDb.prepare("UPDATE video_jobs SET status = 'failed', errorMessage = 'content rejected' WHERE id = ?")
+      .run(firstRow.videoJobId);
+    recoveryDb.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedAt)
+      VALUES ('image', 'human-scene', '2026-08-04T00:00:00.000Z')`).run();
+    const retried = await submitOneClickFilmGeneration({
+      ...settings, sourceImageId: undefined, retryJobId: firstRow.videoJobId,
+    });
+    assert.deepEqual(retried.submitted, ['F01'], '已删图失败任务必须按新参考图重新提交');
+    const retryRow = recoveryDb.prepare(`
+      SELECT v.videoJobId, j.sourceImageId, v.requestKey
+      FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
+      WHERE v.runId = ? ORDER BY v.createdAt DESC LIMIT 1
+    `).get(recoveryRun.id) as { videoJobId: string; sourceImageId: string; requestKey: string };
+    assert.equal(retryRow.sourceImageId, 'product-detail', '原参考图软删后自动切换至当前有效图');
+    assert.notEqual(retryRow.requestKey, firstRow.requestKey, '换图重试必须派生新的请求键');
+
+    const overridden = await submitOneClickFilmGeneration({
+      ...settings, sourceImageOverrides: { F01: 'product-override' },
+    });
+    assert.deepEqual(overridden.submitted, ['F01']);
+    const overrideRow = recoveryDb.prepare(`
+      SELECT v.videoJobId, j.sourceImageId
+      FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
+      WHERE v.runId = ? ORDER BY v.createdAt DESC LIMIT 1
+    `).get(recoveryRun.id) as { videoJobId: string; sourceImageId: string };
+    assert.equal(overrideRow.sourceImageId, 'product-override', '单条参考图覆写优先于本批默认图');
+
+    const listed = listVideoJobs(recoveryDb, recoveryRun);
+    assert.equal(listed.find((job) => job.videoJobId === firstRow.videoJobId)?.sourceImageDeleted, true);
+    assert.equal(listed.find((job) => job.videoJobId === retryRow.videoJobId)?.sourceImageDeleted, false);
+  } finally {
+    runningVideoQueues.delete('proj-recovery');
+    recoveryDb.close();
+  }
+}
 
 // ── TTS 版本绑定 ──
 const ttsEntry = db.prepare(`SELECT * FROM one_click_film_entries WHERE runId = ? AND code = 'F01'`).get(run.id) as {
@@ -168,6 +351,39 @@ assert.match(
   validateGenerationSettings({ option: { ...option, modes: ['direct'] }, durationSec: 15, aspectRatio: '3:4', mode: 'draft' }).message,
   /只能直接生成/,
 );
+
+// ── HTTP 400 内容拒绝：安全提示 + 不自动二次提交 ──
+{
+  const rejection = 'InputImageSensitiveContentDetected.PrivacyInformation: input image content[1] may contain real person';
+  const providerError = providerHttpError(400, rejection);
+  const direct = videoSubmissionFailureDisposition(providerError);
+  assert.equal(direct?.retry, false, 'HTTP 400 必须直接终态失败，不进入第二次自动提交');
+  assert.match(direct?.message ?? '', /参考图触发视频模型内容限制/);
+  assert.match(direct?.message ?? '', /更换不含真人的图片/);
+
+  const evidence = classifyVideoSubmissionFailure({
+    taskId: 'job-400', businessAttemptNo: 1, adapterId: 'openai-video',
+    stage: 'submit', source: 'adapter', error: providerError,
+  });
+  const legacy = new LegacyMediaNotCreatedError({
+    evidence, attemptId: 'attempt-400', operationId: 'operation-400',
+  });
+  const terminal = videoSubmissionFailureDisposition(legacy);
+  assert.equal(terminal?.retry, false);
+  assert.equal(terminal?.message, VIDEO_REFERENCE_CONTENT_FILTER_HINT);
+  assert.equal(JSON.stringify(evidence).includes('content[1]'), false, '安全证据不得保存上游原文');
+
+  const transient = providerHttpError(503, 'temporary unavailable');
+  assert.equal(videoSubmissionFailureDisposition(transient), null, '非确定性的 5xx 仍沿用原重试策略');
+
+  assert.deepEqual(providerErrorDiagnostic(new Error(
+    'The response was filtered due to the prompt triggering Azure OpenAI content management policy.',
+  )), {
+    code: 'provider_prompt_content_policy',
+    category: 'content_policy',
+    direction: 'prompt',
+  }, '分析失败日志只保留固定的拦截方向与类别');
+}
 
 // ── 切点审片 ──
 upsertReviewFromDetection(db, {

@@ -21,10 +21,15 @@ export function AnalysisStage({
   state: FilmState;
   busy: boolean;
   onBack: () => void;
-  onReanalyze: () => void;
+  onReanalyze: (imageIds?: string[]) => void;
   onConfirmed: () => void;
 }) {
   const analysis = state.analysis;
+  const latestFailure = state.latestFailedAnalysis
+    && (!analysis || analysis.status !== 'succeeded'
+      || state.latestFailedAnalysis.versionNumber > analysis.versionNumber)
+    ? state.latestFailedAnalysis
+    : (analysis?.status === 'failed' ? analysis : null);
   // 以分析版本为键保存本地编辑：切换版本时自动回到该版本的原始内容，
   // 不用在 effect 里同步（React 19 禁止渲染期 setState 级联）。
   const [edits, setEdits] = useState<{ key: string; productName: string; points: FilmPoint[] } | null>(null);
@@ -83,8 +88,8 @@ export function AnalysisStage({
       <div className={styles.stageFoot}>
         <div className={styles.footActions}>
           <button type="button" className={rejectionTitle ? 'cap cap-primary' : 'cap'} onClick={onBack}>回到上传素材</button>
-          {rejectionTitle ? null
-            : <button type="button" className="cap cap-primary" disabled={busy} onClick={onReanalyze}>重新分析</button>}
+          <button type="button" className="cap cap-primary" disabled={busy}
+            onClick={() => onReanalyze(analysis.sourceImageIds)}>重新分析</button>
         </div>
       </div>
     </div>;
@@ -94,7 +99,8 @@ export function AnalysisStage({
     return <div className={styles.stage}>
       <div className={styles.stageBody}>
         <EmptyState icon="sparkle" title="正在识别素材…" description="读取产品名称、外观线索与卖点来源，稍等一下。" />
-        <button type="button" className="cap" disabled={busy} onClick={onReanalyze}>检查并继续分析</button>
+        <button type="button" className="cap" disabled={busy}
+          onClick={() => onReanalyze(analysis.sourceImageIds)}>检查并继续分析</button>
       </div>
     </div>;
   }
@@ -142,6 +148,15 @@ export function AnalysisStage({
 
   return <div className={styles.stage}>
     <div className={styles.stageBody}>
+      {latestFailure && latestFailure.id !== analysis.id ? <div className={styles.analysisNotice} role="status">
+        <strong>最近一次重新分析失败</strong>
+        <span>
+          {analysisRejectionTitle(latestFailure) || '未完成分析'}：{latestFailure.errorMessage || '原因未知'}。
+          当前仍显示上次成功的分析 v{analysis.versionNumber}，可以继续确认与生成。
+        </span>
+        <button type="button" className="cap" disabled={busy}
+          onClick={() => onReanalyze(latestFailure.sourceImageIds)}>重试最近一次分析</button>
+      </div> : null}
       <div className={styles.analysisTop}>
         <div className={styles.analysisField}>
           <label htmlFor="ocf-product-name">产品名称</label>
@@ -200,7 +215,7 @@ export function AnalysisStage({
       </p>
       <div className={styles.footActions}>
         <button type="button" className="cap" onClick={onBack}>回到上传素材</button>
-        <button type="button" className="cap" disabled={busy} onClick={onReanalyze}>
+        <button type="button" className="cap" disabled={busy} onClick={() => onReanalyze()}>
           <Icon name="sparkle" size={14} />重新分析
         </button>
         <button type="button" className="cap cap-primary" disabled={!canConfirm || saving} onClick={() => void confirm()} data-testid="one-click-film-confirm">
