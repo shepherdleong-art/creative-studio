@@ -151,3 +151,7 @@
 - 已核对来源八次命令、独立 actualExit 与日志 SHA：source red 1→green 0，真实 LUT browser red 1→最终默认 visible-frame green 0，types／target lint 0；早期 focused-green-01 实际为 fixture 失败 1，保留且不计通过。merger 重跑测试／构建均为 0，仅做 Git、哈希与小读取；证据见 [verification.json](I:/m7-studio/outputs/2026-12-04-phase3-execution/integration-lut-retained-frame/verification.json)。
 - 更正前条历史进度：v4 original 全 200 已 valid complete，strict comparison 实际退出 0；`after-v4/local-after.json` SHA-256 为 `4b5d355a9d27d7f00bb4912d1a7746006d758276f64763f887649aeae6e85e12`，0／200ms 审片切回 p50 为 242.34／253.21ms，两档达标。旧 v4 仍含本 LUT 缺陷，不作为最终闭环；v5 全 200、security 14、UI 16 与 final fresh review 仍 pending，顶层／07 保持 `ready-for-agent`。
 - main 与 07 固定 v5 build source `0f385317b5180d683b1da0669f1378b256bda148` 的 1,639 项运行时 blob 全同，运行时及测试／构建 sourceSnapshot 哈希均匹配；四个 07 自有验收脚本差异单列，未合入。冻结只读 baseline `a316fb…`、collector `47d63f…` 未变，全部失败产物及 nested reparse 保留，未执行清理。
+
+- 2026-12-04：07 固定 source 9ed63da084f0da1af844b1bf6b47ec6fea66531f 以 --no-ff 合入，merge 24e8b74795aa3ed07d359cb9777aead6339c7a81；索引与07保留 ready-for-human。
+- 整棵 merge tree、7文件 source blob、runtime/test/build parity 与 git diff --check 均通过；构建 fd33a22c / BUILD_ID uNOm7jpJXnXWI_9Y4iWjR，source相对build仅3份文档，冻结baseline与collector不变。
+- 本次未重跑build/heavy/test，用户untracked与tree/junction全部保留；FINAL fresh Standards+Spec review pending，由parent接手。证据：outputs/2026-12-04-phase3-execution/integration-ticket07-final/verification.json。
