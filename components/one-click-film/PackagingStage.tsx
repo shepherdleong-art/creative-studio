@@ -518,7 +518,7 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
                 onChange={(event) => setSelectedExports((current) => event.target.checked ? [...current, record.id] : current.filter((id) => id !== record.id))} />
               选入 ZIP
             </label>
-            <div className={styles.exportActions}><a className="cap" href={record.url} download={record.filename}>下载 MP4</a></div>
+            <div className={styles.exportActions}><a className="cap" href={`${record.url}?download=1`} download={record.filename}>下载 MP4</a></div>
           </div>)}
         </div>
         <button type="button" className="cap" disabled={selectedExports.length === 0} onClick={() => void downloadZip()}>

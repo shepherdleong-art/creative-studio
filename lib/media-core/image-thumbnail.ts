@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import { mkdir, open, readFile, readdir, rm, stat, utimes, writeFile, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
 import { authorizeManagedFileRead, requireAccessContext } from './access-context.ts';
@@ -87,23 +87,16 @@ export function previewThumbnailCachePath(storageRoot: string, relativePath: str
   return assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, relativePath));
 }
 
-export async function readPreviewThumbnailCache(
-  file: string,
-  options: { preserveMtime?: boolean } = {},
-): Promise<Buffer | null> {
+export async function readPreviewThumbnailCache(file: string): Promise<Buffer | null> {
   try {
     const [bytes, digest] = await Promise.all([readFile(file), readFile(file + '.sha256', 'utf8')]);
     if (sha256(bytes) !== digest) return null;
     const access = new Date();
-    if (options.preserveMtime) {
-      await writeFile(file + '.access', access.toISOString(), { mode: 0o600 }).catch(() => undefined);
-      // Maintenance can unlink the frame while the access timestamp is being written.
-      if (!fs.existsSync(file)) {
-        await rm(file + '.access', { force: true });
-        return null;
-      }
-    } else {
-      await utimes(file, access, access).catch(() => undefined);
+    await writeFile(file + '.access', access.toISOString(), { mode: 0o600 }).catch(() => undefined);
+    // Maintenance can unlink the preview while the access timestamp is being written.
+    if (!fs.existsSync(file)) {
+      await rm(file + '.access', { force: true });
+      return null;
     }
     return bytes;
   } catch {
@@ -254,7 +247,7 @@ async function verifySource(
   return bytes;
 }
 
-async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize, preserveMtime = false, signal?: AbortSignal, allowLinked = false): Promise<Buffer> {
+async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize, signal?: AbortSignal, allowLinked = false): Promise<Buffer> {
   return runPreviewOperation(previewLifecycle, async (assertActive) => {
     signal?.throwIfAborted();
     if (!FINGERPRINT.test(source.fingerprint)) throw missing();
@@ -285,7 +278,7 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize, prese
         const jobSignal = controller.signal;
         const promise = (async () => {
           try {
-            const cached = await readPreviewThumbnailCache(file, { preserveMtime });
+            const cached = await readPreviewThumbnailCache(file);
             jobSignal.throwIfAborted();
             if (cached) return cached;
             const original = verifiedBytes ?? await handle.readFile();
@@ -364,7 +357,7 @@ async function localThumbnail(file: string, size: ThumbnailSize): Promise<Buffer
 export async function materializeImageThumbnail(source: ThumbnailSource, signal?: AbortSignal): Promise<{ absolutePath: string; relativePath: string }> {
   authorizeManagedFileRead(source.absolutePath);
   signal?.throwIfAborted();
-  await teamThumbnail(source, 480, true, signal, requireAccessContext().kind === 'local');
+  await teamThumbnail(source, 480, signal, requireAccessContext().kind === 'local');
   const absolutePath = cacheFile(source.storageRoot, source.fingerprint, 480);
   return { absolutePath, relativePath: path.relative(source.storageRoot, absolutePath) };
 }

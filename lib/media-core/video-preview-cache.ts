@@ -308,7 +308,7 @@ export async function materializePreviewVideoFrame(input: {
     const relativePath = path.join('.preview-thumbnails', 'video-frames', cacheFileName);
     const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-frames', cacheFileName));
     const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
-    const cached = await readPreviewThumbnailCache(absolutePath, { preserveMtime: true });
+    const cached = await readPreviewThumbnailCache(absolutePath);
     if (cached) {
       assertPreviewSource(sourceAbsolutePath, sourceIdentity);
       throwIfAborted(input.signal);
@@ -422,7 +422,7 @@ export async function materializeVideoScrubStrip(input: {
     const relativePath = path.join('.preview-thumbnails', 'video-strips', name);
     const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-strips', name));
     const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
-    if (await readPreviewThumbnailCache(absolutePath, { preserveMtime: true })) {
+    if (await readPreviewThumbnailCache(absolutePath)) {
       assertActive();
       assertPreviewSource(sourceAbsolutePath, identity);
       throwIfAborted(input.signal);

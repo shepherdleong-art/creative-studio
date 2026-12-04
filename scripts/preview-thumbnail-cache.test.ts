@@ -126,7 +126,21 @@ try {
   assert.deepEqual(Buffer.from(await concurrent.arrayBuffer()), firstBytes);
   assert.equal(renders, 1, 'concurrent GETs share one render');
   assert.deepEqual(fs.readFileSync(cached), firstBytes, 'first team request must publish a disk copy');
+  const { projectAssetMediaResponse } = await import('../lib/media-core/project-asset-media-response.ts');
+  const batchRead = (etag?: string) => projectAssetMediaResponse(new Request('http://localhost/thumbnail', {
+    headers: etag ? { 'If-None-Match': etag } : {},
+  }), cached, 'image/webp', {}, undefined, { cacheControl: 'private, no-cache', etagParts: ['batch-thumbnail', fingerprint, cached] });
+  const batch = batchRead();
+  const batchEtag = batch.headers.get('ETag')!;
+  assert.ok(batchEtag);
+  await batch.arrayBuffer();
+  const cachedIdentity = fs.statSync(cached, { bigint: true });
   const second = await readTeam(source, fingerprint);
+  const afterRead = fs.statSync(cached, { bigint: true });
+  assert.deepEqual([afterRead.mtimeNs, afterRead.ctimeNs], [cachedIdentity.mtimeNs, cachedIdentity.ctimeNs],
+    'normal 480px reads preserve the file identity used by batch conditional downloads');
+  assert.ok(fs.existsSync(cached + '.access'));
+  assert.equal(batchRead(batchEtag).status, 304);
   assert.deepEqual(Buffer.from(await second.arrayBuffer()), firstBytes);
   assert.equal(renders, 1, 'disk hits must skip sharp');
   // Windows can report the original stat tuple after an in-place replacement.
