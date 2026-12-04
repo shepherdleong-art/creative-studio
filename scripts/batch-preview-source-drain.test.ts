@@ -34,7 +34,7 @@ childProcess.spawn = ((command: string) => {
     child.emit('close', 0);
   });
   return child;
-}) as typeof spawn;
+}) as unknown as typeof spawn;
 module.syncBuiltinESMExports();
 const batch = await import('../lib/batch-production/project-asset-media.ts');
 const video = await import('../lib/media-core/video-preview-cache.ts');
