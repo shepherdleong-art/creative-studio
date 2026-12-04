@@ -117,13 +117,16 @@ export default function BatchUnifiedReviewWorkspace({
   const [resizing, setResizing] = useState<'left' | 'right' | 'top' | null>(null);
 
   const workbenchRef = useRef<HTMLDivElement>(null);
-  const [workbenchSize, setWorkbenchSize] = useState({ width: 1000, height: 694 });
-  const [minimumTimelineHeight, setMinimumTimelineHeight] = useState(320);
+  const restoredGeometry = typeof window !== 'undefined' && restored?.geometry.viewportWidth === window.innerWidth
+    && restored.geometry.viewportHeight === window.innerHeight ? restored.geometry : null;
+  const [workbenchSize, setWorkbenchSize] = useState(restoredGeometry?.workbenchSize ?? { width: 1000, height: 694 });
+  const [minimumTimelineHeight, setMinimumTimelineHeight] = useState(restoredGeometry?.minimumTimelineHeight ?? 320);
   useEffect(() => {
     const element = workbenchRef.current;
     if (!element) return;
     const observer = new ResizeObserver(([entry]) => {
-      setWorkbenchSize({ width: entry.borderBoxSize[0].inlineSize, height: entry.borderBoxSize[0].blockSize });
+      const width = entry.borderBoxSize[0].inlineSize, height = entry.borderBoxSize[0].blockSize;
+      setWorkbenchSize(current => current.width === width && current.height === height ? current : { width, height });
     });
     observer.observe(element);
     // 下限包含真实工具栏、标尺和一条完整成片行；窄窗口换行也计入，不能只留 240px。
@@ -220,9 +223,10 @@ export default function BatchUnifiedReviewWorkspace({
   useLayoutEffect(() => {
     memory?.write(!historyPending && arrangementState.revision === arrangementRevision
       ? { key: memoryKey, arrangements, playheadSec, selectedPlanId, selection,
-          eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct }
+          eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct,
+          geometry: { viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, workbenchSize, minimumTimelineHeight } }
       : null);
-  }, [memory, memoryKey, historyPending, arrangementState.revision, arrangementRevision, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct]);
+  }, [memory, memoryKey, historyPending, arrangementState.revision, arrangementRevision, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct, workbenchSize, minimumTimelineHeight]);
   const arrangementTargetsRef = useRef({ revision: '', plans: [] as string[], priority: [] as string[] });
   useEffect(() => {
     const loader = createArrangementLoader<BatchOutputClipEditView>({

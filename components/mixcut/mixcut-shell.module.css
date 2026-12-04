@@ -186,7 +186,7 @@
 .snavBar { position: absolute; top: 10px; bottom: 10px; left: 0; width: 3px; border-radius: 99px; background: var(--blue); opacity: 0; transition: opacity .15s; }
 .snavOn { background: var(--color-card); box-shadow: var(--sh-sm); }
 .snavOn .snavBar { opacity: 1; }
-.snavIco { display: grid; width: 32px; height: 32px; flex-shrink: 0; place-items: center; border: .5px solid var(--line); border-radius: 50%; background: var(--color-card); color: var(--sub); transition: all .15s; }
+.snavIco { display: grid; width: 32px; height: 32px; flex-shrink: 0; place-items: center; border: .5px solid var(--line); border-radius: 50%; background: var(--color-card); color: var(--sub); transition: background .15s, color .15s, border-color .15s; }
 .snavOn .snavIco { border-color: var(--blue); background: var(--blue); color: var(--color-accent-foreground); }
 .snavDone .snavIco { color: var(--green-ink); }
 .snavTx { display: flex; min-width: 0; flex-direction: column; }
