@@ -21,6 +21,7 @@ const {
   listVideoJobs,
   submitOneClickFilmGeneration,
 } = await import('../lib/one-click-film/generation.ts');
+const { oneClickFilmReferenceImageScopeSql } = await import('../lib/one-click-film/reference-image-scope.ts');
 const { runningVideoQueues } = await import('../lib/video-queue.ts');
 const { narrationGate, narrationSignature, confirmNarration } = await import('../lib/one-click-film/tts.ts');
 const { splitShot, mergeShots, undoMerge, undoableMergeId, approveReview,
@@ -60,22 +61,36 @@ await ensureOneClickFilmSchemaReady({ db, backupRoot: path.join(dataRoot, 'data'
 const activeScenePath = path.join(dataRoot, 'active-scene.png');
 const activeDetailPath = path.join(dataRoot, 'active-detail.png');
 const deletedScenePath = path.join(dataRoot, 'deleted-scene.png');
+const unscopedScenePath = path.join(dataRoot, 'unscoped-scene.png');
 fs.writeFileSync(activeScenePath, 'scene');
 fs.writeFileSync(activeDetailPath, 'detail');
 fs.writeFileSync(deletedScenePath, 'deleted');
+fs.writeFileSync(unscopedScenePath, 'unscoped');
 db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, createdAt, usage) VALUES
   ('img-detail', 'proj-1', 'input', 'detail.png', ?, '2026-08-01T00:00:00.000Z', 'detail_page'),
   ('img-deleted', 'proj-1', 'input', 'deleted.png', ?, '2026-07-01T00:00:00.000Z', 'scene_seed'),
   ('img-unreadable', 'proj-1', 'input', 'missing.png', ?, '2026-07-02T00:00:00.000Z', 'scene_seed'),
+  ('img-unscoped', 'proj-1', 'input', 'unscoped.png', ?, '2026-07-03T00:00:00.000Z', 'scene_seed'),
   ('img-scene', 'proj-1', 'input', 'scene.png', ?, '2026-08-02T00:00:00.000Z', 'scene_seed')`)
-  .run(activeDetailPath, deletedScenePath, path.join(dataRoot, 'missing.png'), activeScenePath);
+  .run(activeDetailPath, deletedScenePath, path.join(dataRoot, 'missing.png'), unscopedScenePath, activeScenePath);
 db.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedAt)
-  VALUES ('image', 'img-deleted', '2026-08-03T00:00:00.000Z')`).run();
+  VALUES ('image', 'img-deleted', '2026-08-03T00:00:00.000Z'),
+         ('image', 'img-detail', NULL),
+         ('image', 'img-scene', NULL)`).run();
 assert.deepEqual(
   listActiveReferenceImages(db, 'proj-1').map((image) => image.id),
   ['img-scene', 'img-detail'],
-  '只返回可读且未软删的参考图，场景图优先并按创建时间排序',
+  '只返回有有效 scope、未软删且可读的参考图，场景图优先并按创建时间排序',
 );
+const acceptedCount = (imageId: string) => (db.prepare(`
+  SELECT COUNT(*) FROM image_assets a
+  WHERE a.projectId = ? AND a.role = 'input' AND a.usage IN ('scene_seed', 'detail_page')
+    ${oneClickFilmReferenceImageScopeSql({ team: true })}
+    AND a.id = ?
+`).pluck().get('proj-1', imageId) as number);
+assert.equal(acceptedCount('img-unscoped'), 0, '团队模式下无 scope 的孤儿图必须被拒绝');
+assert.equal(acceptedCount('img-deleted'), 0, '团队模式下软删图必须被拒绝');
+assert.equal(acceptedCount('img-scene'), 1, '有效 scope 的图可以通过');
 
 const run = getOrCreateRun(db, 'proj-1');
 const analysis = createAnalysisVersion(db, { run, sourceImageIds: ['img-1'], status: 'running' });
@@ -191,6 +206,10 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     ('product-detail', 'proj-recovery', 'input', 'product.png', ?, '2026-08-02T00:00:00.000Z', 'detail_page'),
     ('product-override', 'proj-recovery', 'input', 'override.png', ?, '2026-08-03T00:00:00.000Z', 'detail_page')`)
     .run(humanPath, productPath, overridePath);
+  recoveryDb.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedAt)
+    VALUES ('image', 'human-scene', NULL),
+           ('image', 'product-detail', NULL),
+           ('image', 'product-override', NULL)`).run();
 
   const fakeQueue = {
     abort: new AbortController(), status: 'running' as const,
@@ -213,8 +232,8 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
 
     recoveryDb.prepare("UPDATE video_jobs SET status = 'failed', errorMessage = 'content rejected' WHERE id = ?")
       .run(firstRow.videoJobId);
-    recoveryDb.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedAt)
-      VALUES ('image', 'human-scene', '2026-08-04T00:00:00.000Z')`).run();
+    recoveryDb.prepare(`UPDATE team_resource_scopes SET deletedAt = '2026-08-04T00:00:00.000Z'
+      WHERE resourceType = 'image' AND resourceId = 'human-scene'`).run();
     const retried = await submitOneClickFilmGeneration({
       ...settings, sourceImageId: undefined, retryJobId: firstRow.videoJobId,
     });

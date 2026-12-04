@@ -54,7 +54,11 @@ const { initializeFirstAdministrator } = await import('../lib/team-service/auth/
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
 const { sessionCookie } = await import('../lib/team-service/auth/request.ts');
-const { withTeamRoute } = await import('../lib/team-service/route-wrapper.ts');
+const {
+  ROUTE_FAILURE_BUCKET_MS,
+  teamRouteFailureEventKey,
+  withTeamRoute,
+} = await import('../lib/team-service/route-wrapper.ts');
 const {
   listTeamErrors,
   recordTeamError,
@@ -65,10 +69,14 @@ const {
   setTeamRuntimePhase,
 } = await import('../lib/team-service/runtime/state.ts');
 const {
+  diagnosticMessageFingerprint,
+  diagnosticRoute,
   diagnosticEventSignature,
   isTransientClientDiagnostic,
 } = await import('../lib/team-service/client-diagnostics-policy.ts');
 const {
+  diagnosticMessageFingerprint: desktopMessageFingerprint,
+  diagnosticRoute: desktopRoute,
   isTransientClientDiagnostic: isTransientDesktopDiagnostic,
 } = await import('../desktop/client/diagnostic-policy.ts');
 const { ClientDiagnosticQueue } = await import('../desktop/client/client-diagnostics.ts');
@@ -144,6 +152,17 @@ try {
   const drainingResponse = await drainingFailure(request('/api/team/usage'));
   assert.equal(drainingResponse.status, 500);
   assert.equal(aliceErrors().length, 1, '受控停机排空期间的瞬时连接中断不得新增错误');
+  const drainingBusinessFailure = withTeamRoute('/api/team/usage', 'GET', async () => {
+    throw new Error('usage projection failed');
+  });
+  const drainingBusinessResponse = await drainingBusinessFailure(request('/api/team/usage'));
+  assert.equal(drainingBusinessResponse.status, 500);
+  assert.equal(aliceErrors().length, 2, '停机排空期间的真实 500 业务故障仍必须记录');
+  assert.match(
+    aliceErrors().find((item) => item.code === 'route_handler_failed')?.eventKey ?? '',
+    /^server-api:.+:server-restart-suppression-v1:/,
+    '路由异常 eventKey 必须包含 release 与时间桶',
+  );
 
   setTeamRuntimePhase('ready', { ready: true, maintenance: false });
   const repeated = recordTeamError(db, {
@@ -166,6 +185,78 @@ try {
   });
   assert.equal(replayed.errorId, repeated.errorId);
   assert.equal(replayed.resolvedAt, resolved.resolvedAt, '已处理的 server_api 记录不得被同事件自动置回未处理');
+
+  const bucketAnchor = Date.parse('2026-12-04T03:00:00.000Z');
+  const failureKeyInput = {
+    route: '/api/team/usage',
+    method: 'GET',
+    actorUserId: alice.principal.userId,
+    scope: null,
+    taskId: null,
+    code: 'route_handler_failed',
+    serverReleaseId: 'server-restart-suppression-v1',
+  };
+  const sameBucketKey = teamRouteFailureEventKey({ ...failureKeyInput, nowMs: bucketAnchor });
+  const sameBucketLaterKey = teamRouteFailureEventKey({
+    ...failureKeyInput,
+    nowMs: bucketAnchor + ROUTE_FAILURE_BUCKET_MS - 1,
+  });
+  const nextBucketKey = teamRouteFailureEventKey({
+    ...failureKeyInput,
+    nowMs: bucketAnchor + ROUTE_FAILURE_BUCKET_MS,
+  });
+  const newReleaseKey = teamRouteFailureEventKey({
+    ...failureKeyInput,
+    serverReleaseId: 'server-restart-suppression-v2',
+    nowMs: bucketAnchor,
+  });
+  assert.equal(sameBucketLaterKey, sameBucketKey, '同一时间桶内聚合为同一事件');
+  assert.notEqual(nextBucketKey, sameBucketKey, '下一时间桶必须建立新事件');
+  assert.notEqual(newReleaseKey, sameBucketKey, '新 release 必须建立新事件');
+  const bucketed = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'team',
+    stage: 'server_api',
+    origin: 'server_api',
+    code: 'route_handler_failed',
+    eventKey: sameBucketKey,
+    serverReleaseId: failureKeyInput.serverReleaseId,
+  });
+  const bucketedResolved = resolveTeamError(db, alice.principal, bucketed.errorId);
+  const sameBucketReplay = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'team',
+    stage: 'server_api',
+    origin: 'server_api',
+    code: 'route_handler_failed',
+    eventKey: sameBucketLaterKey,
+    serverReleaseId: failureKeyInput.serverReleaseId,
+  });
+  assert.equal(sameBucketReplay.errorId, bucketed.errorId);
+  assert.equal(sameBucketReplay.resolvedAt, bucketedResolved.resolvedAt, '同桶重放不得复活已处理记录');
+  const nextBucketRecord = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'team',
+    stage: 'server_api',
+    origin: 'server_api',
+    code: 'route_handler_failed',
+    eventKey: nextBucketKey,
+    serverReleaseId: failureKeyInput.serverReleaseId,
+  });
+  assert.notEqual(nextBucketRecord.errorId, bucketed.errorId, '下一时间桶必须新建未处理记录');
+  assert.equal(nextBucketRecord.resolvedAt, null);
+  const newReleaseRecord = recordTeamError(db, {
+    actorUserId: alice.principal.userId,
+    module: 'team',
+    stage: 'server_api',
+    origin: 'server_api',
+    code: 'route_handler_failed',
+    eventKey: newReleaseKey,
+    serverReleaseId: 'server-restart-suppression-v2',
+  });
+  assert.notEqual(newReleaseRecord.errorId, bucketed.errorId, '新 release 必须新建未处理记录');
+  assert.equal(listTeamErrors(db, { userId: alice.principal.userId, role: 'employee' }, { errorId: bucketed.errorId })
+    .items[0]?.resolvedAt, bucketedResolved.resolvedAt, '旧已处理记录保持原状态');
 
   const transientReasons: unknown[] = [
     new TypeError('Failed to fetch'),
@@ -190,6 +281,38 @@ try {
   assert.notEqual(
     diagnosticEventSignature({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error' }),
     diagnosticEventSignature({ stage: 'client_ui', phase: 'unhandledrejection', code: 'ui_runtime_error' }),
+  );
+  for (const message of [
+    'render exploded at https://example.test/?signature=secret',
+    'render exploded at https://other.example.test/?signature=secret2 C:\\private\\source.png',
+    'timeline reference is missing',
+  ]) {
+    assert.equal(diagnosticMessageFingerprint(message), desktopMessageFingerprint(message),
+      '浏览器与桌面壳必须生成相同错误指纹');
+  }
+  assert.equal(
+    diagnosticRoute('https://studio.example.test/team/errors?token=secret#detail'),
+    '/team/errors',
+  );
+  assert.equal(desktopRoute('https://studio.example.test/team/errors?token=secret#detail'), '/team/errors');
+  const browserSignature = (message: string, route: string) => diagnosticEventSignature({
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    messageFingerprint: diagnosticMessageFingerprint(message), route,
+  });
+  assert.equal(
+    browserSignature('render exploded at https://example.test/?signature=secret', '/team/errors'),
+    browserSignature('render exploded at https://other.example.test/?signature=secret2', '/team/errors?token=secret'),
+    '相同 kind、规范化 message、route 必须同签名',
+  );
+  assert.notEqual(
+    browserSignature('render exploded', '/team/errors'),
+    browserSignature('timeline missing', '/team/errors'),
+    '不同 message 不得合并',
+  );
+  assert.notEqual(
+    browserSignature('render exploded', '/team/errors'),
+    browserSignature('render exploded', '/team/tasks'),
+    '不同 route 不得合并',
   );
 
   const listeners = new Map<string, (event: { reason?: unknown }) => void>();
@@ -217,6 +340,11 @@ try {
   assert.equal(scriptReports.length, 0, '注入脚本必须采用相同的瞬态过滤规则');
   scriptListeners.get('unhandledrejection')?.({ reason: realFailure });
   assert.equal(scriptReports.length, 1);
+  assert.equal(
+    (scriptReports[0] as { messageFingerprint?: string }).messageFingerprint,
+    desktopMessageFingerprint(realFailure),
+    '注入脚本与桌面策略必须生成相同的安全错误指纹',
+  );
 
   const queueFile = path.join(root, 'diagnostic-queue.json');
   const queue = new ClientDiagnosticQueue(queueFile);
@@ -264,6 +392,20 @@ try {
 
   const crossUser = await resolveAllRoute.POST(write({ actorUserId: bob.principal.userId }));
   assert.equal(crossUser.status, 403, '员工不得借批量处理影响他人记录');
+  const malformedBatch = await resolveAllRoute.POST(new Request(
+    'https://studio.example.test/api/team/errors/resolve-all',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: `${alice.cookie}; __Host-team_csrf=restart-csrf`,
+        Origin: 'https://studio.example.test',
+        'x-csrf-token': 'restart-csrf',
+      },
+      body: '{"actorUserId":',
+    },
+  ));
+  assert.equal(malformedBatch.status, 400, '坏 JSON 必须拒绝而不是按空对象全清');
   const unresolvedBefore = aliceErrors().filter((item) => !item.resolvedAt).length;
   const employeeBatch = await resolveAllRoute.POST(write({}));
   assert.equal(employeeBatch.status, 200, await employeeBatch.clone().text());

@@ -303,6 +303,16 @@ try {
   await confirm.getByRole('button', { name: '覆盖并重新识别' }).click();
   await expect.poll(() => page.evaluate(() => window.recognizeCount ?? 0)).toBe(1);
 
+  const fontSize = page.getByRole('slider', { name: '字号', exact: true });
+  const initialFontSize = await page.evaluate(() => window.draft.options.subtitleStyle?.fontSizePx ?? null);
+  await fontSize.fill('40');
+  await fontSize.fill('41');
+  await fontSize.fill('42');
+  await expect.poll(() => page.evaluate(() => window.draft.options.subtitleStyle?.fontSizePx)).toBe(42);
+  await page.getByText('审片时间轴', { exact: true }).click();
+  await page.keyboard.press('Control+z');
+  await expect.poll(() => page.evaluate(() => window.draft.options.subtitleStyle?.fontSizePx ?? null)).toBe(initialFontSize);
+
   for (const theme of ['light', 'dark']) {
     for (const [width, height] of [[1536, 864], [1280, 800], [1024, 720]]) {
       await page.setViewportSize({ width, height });

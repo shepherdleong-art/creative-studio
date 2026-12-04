@@ -111,8 +111,14 @@ try {
   insertImageScope(db, 'deleted-scene-output', '2026-12-03T00:00:00.000Z');
   insertImageScope(db, 'active-scene-seed');
   db.prepare("INSERT INTO projects (id, workflowType) VALUES ('empty-project', 'one_click_film')").run();
+  db.prepare("INSERT INTO projects (id, workflowType) VALUES ('regular-input-only', 'complex_product')").run();
+  insertImage(db, {
+    id: 'regular-input-only-seed', projectId: 'regular-input-only', role: 'input', usage: 'scene_seed',
+    path: 'inputs/regular-input-only-seed.png', createdAt: '2026-12-01T00:00:00.000Z',
+  });
 
   assert.equal(thumbnailPath(db, 'regular'), 'outputs/regular-scene.png');
+  assert.equal(thumbnailPath(db, 'regular-input-only'), null, '常规项目没有 scene_gen 时不得回退上传图');
   assert.equal(thumbnailPath(db, 'one-click'), 'inputs/one-click-seed.png');
   assert.equal(thumbnailPath(db, 'detail-only'), 'inputs/detail-only-page.png');
   assert.equal(thumbnailPath(db, 'ordered-seeds'), 'inputs/seed-first.png');

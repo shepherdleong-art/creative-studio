@@ -68,6 +68,26 @@ assert.deepEqual(resolveFilmCoverTitleParts(
   { code: 'F01', title: '手改主标题', subtitle: '' },
   { title: '已保存主标题', options: { coverText: { subtitle: '已保存副标题' } } },
 ), { title: '已保存主标题', subtitle: '已保存副标题' });
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '下班后的放松角落：每天十分钟就够', subtitle: '' },
+  { title: '下班后的放松角落', options: { coverText: { subtitle: '' } } },
+), { title: '下班后的放松角落', subtitle: '每天十分钟就够' },
+'旧自动稿的空副标题不得误判为人工清空，仍按标点拆行');
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '主标题：副标题', subtitle: '' },
+  { title: 'F01', options: {} },
+), { title: '主标题', subtitle: '副标题' },
+'代码兜底标题不得误判为人工主标题');
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '新脚本主标题', subtitle: '新脚本副标题' },
+  { title: '人工主标题', options: { coverTextMode: 'manual', coverText: { subtitle: '' } } },
+), { title: '人工主标题', subtitle: '' },
+'显式人工稿保留空副标题，不得自动回填');
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '主标题：自动副标题' },
+  { title: '主标题', options: { coverText: { subtitle: '人工副标题' } } },
+), { title: '主标题', subtitle: '人工副标题' },
+'确实改过副标题的旧稿仍按人工稿保留');
 const { normalizeFilmScriptTitleFields } = await import('../lib/one-click-film/script-generation.ts');
 const { listPackaging } = await import('../lib/one-click-film/packaging.ts');
 assert.deepEqual(

@@ -2,6 +2,8 @@
 
 import { useEffect } from 'react';
 import {
+  diagnosticMessageFingerprint,
+  diagnosticRoute,
   diagnosticEventSignature,
   isTransientClientDiagnostic,
 } from '../../lib/team-service/client-diagnostics-policy';
@@ -12,6 +14,8 @@ type DiagnosticEvent = {
   stage: DiagnosticStage;
   phase: string;
   code: string;
+  route?: string;
+  messageFingerprint?: string;
 };
 type AccountQueue = { userId: string; events: DiagnosticEvent[] };
 type StoredQueue = AccountQueue & { updatedAt: number };
@@ -34,6 +38,10 @@ function normalize(value: unknown): DiagnosticEvent | null {
     clientEventId: candidate.clientEventId,
     stage: candidate.stage as DiagnosticStage,
     phase: token(candidate.phase, 'unknown'), code: token(candidate.code, 'client_error'),
+    ...(diagnosticRoute(candidate.route) ? { route: diagnosticRoute(candidate.route) } : {}),
+    ...(typeof candidate.messageFingerprint === 'string'
+      && /^[a-f0-9]{8,32}$/i.test(candidate.messageFingerprint)
+      ? { messageFingerprint: candidate.messageFingerprint.toLowerCase() } : {}),
   };
 }
 
@@ -153,7 +161,9 @@ export default function ClientDiagnostics() {
         reported.add(key);
       }
       report({ clientEventId: crypto.randomUUID(), stage: 'client_ui', phase,
-        code: phase === 'error' ? 'ui_runtime_error' : 'unhandled_rejection' });
+        code: phase === 'error' ? 'ui_runtime_error' : 'unhandled_rejection',
+        messageFingerprint: diagnosticMessageFingerprint(reason),
+        route: diagnosticRoute(window.location.pathname) });
     };
     const onError = (event: ErrorEvent) => emit(event.error ?? event.message ?? 'unknown_ui_error', 'error');
     const onRejection = (event: PromiseRejectionEvent) => emit(event.reason, 'unhandledrejection');
@@ -167,7 +177,11 @@ export default function ClientDiagnostics() {
       if (!detail || typeof detail !== 'object') return;
       const candidate = detail as Partial<DiagnosticEvent>;
       report({ clientEventId: typeof candidate.clientEventId === 'string' ? candidate.clientEventId : crypto.randomUUID(),
-        stage: 'client_ui', phase: token(candidate.phase, 'error'), code: token(candidate.code, 'ui_runtime_error') });
+        stage: 'client_ui', phase: token(candidate.phase, 'error'), code: token(candidate.code, 'ui_runtime_error'),
+        ...(diagnosticRoute(candidate.route) ? { route: diagnosticRoute(candidate.route) } : {}),
+        ...(typeof candidate.messageFingerprint === 'string'
+          && /^[a-f0-9]{8,32}$/i.test(candidate.messageFingerprint)
+          ? { messageFingerprint: candidate.messageFingerprint.toLowerCase() } : {}) });
     };
     window.addEventListener('creative-studio:client-diagnostic', bridged);
     void synchronize();

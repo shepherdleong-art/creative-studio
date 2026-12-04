@@ -16,8 +16,14 @@ export function projectThumbnailSubquery(options: {
     WHERE projectId = ${options.projectIdExpression}
       AND (
         (role = 'output' AND usage = 'scene_gen')
-        OR (role = 'input' AND usage = 'scene_seed')
-        OR (role = 'input' AND usage = 'detail_page')
+        OR (
+          role = 'input' AND usage IN ('scene_seed', 'detail_page')
+          AND EXISTS (
+            SELECT 1 FROM projects workflow
+            WHERE workflow.id = ${options.projectIdExpression}
+              AND workflow.workflowType = 'one_click_film'
+          )
+        )
       )
       ${teamLifecycle}
     ORDER BY

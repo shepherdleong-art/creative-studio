@@ -17,6 +17,7 @@ import { runOneClickFilmAnalysis } from '@/lib/one-click-film/analysis';
 import { assertOneClickFilmApiReady, jsonError, readJsonBody } from '@/lib/one-click-film/http';
 import { OneClickFilmError } from '@/lib/one-click-film/errors';
 import { validateConfirmation } from '@/lib/one-click-film/selling-points';
+import { oneClickFilmReferenceImageScopeSql } from '@/lib/one-click-film/reference-image-scope';
 
 /**
  * 分析：发起 / 确认。
@@ -77,12 +78,7 @@ async function __teamRoutePOST(
         .map((id) => id.trim())
       : [];
     if (imageIds.length === 0) throw new OneClickFilmError('invalid_input', '请先上传至少一份素材再分析');
-    const teamFilter = access.kind === 'team'
-      ? `AND NOT EXISTS (
-          SELECT 1 FROM team_resource_scopes s
-          WHERE s.resourceType = 'image' AND s.resourceId = a.id AND s.deletedAt IS NOT NULL
-        )`
-      : '';
+    const teamFilter = oneClickFilmReferenceImageScopeSql({ team: access.kind === 'team' });
     const owned = db.prepare(`
       SELECT COUNT(*) AS n FROM image_assets a
       WHERE a.projectId = ? AND a.role = 'input'

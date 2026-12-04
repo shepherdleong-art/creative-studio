@@ -386,6 +386,13 @@ const edge = panCoverFraming(squareCover, { x: 800, y: 80 });
 assert.deepEqual(coverFramingGeometry({ ...squareCover, framing: edge }), { resizedWidth: 200, resizedHeight: 100, left: 0, top: 0 });
 
 // ── ZIP 清单只来自登记记录 ──
+const missingRegisteredCover = readExportCover(db, run, generatedExport.id);
+fs.rmSync(missingRegisteredCover.filePath, { force: true });
+assert.throws(
+  () => exportZipEntries(db, { run, ids: [generatedExport.id] }),
+  /封面文件不存在/,
+  '登记了封面但文件缺失时必须明确失败，不能静默只返回视频',
+);
 db.prepare(`UPDATE one_click_film_exports
   SET coverRelativePath=NULL, coverFilename=NULL, coverChecksum=NULL WHERE id=?`).run(generatedExport.id);
 const legacyExport = listExports(db, run).find((record) => record.id === generatedExport.id)!;

@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { atomicJson } from './atomic-json';
-import { diagnosticEventSignature } from './diagnostic-policy';
+import {
+  diagnosticEventSignature,
+  diagnosticMessageFingerprint,
+  diagnosticRoute,
+} from './diagnostic-policy';
 
 export type ClientDiagnosticStage = 'client_ui' | 'upload' | 'download' | 'client_update';
 
@@ -17,6 +21,8 @@ export interface ClientDiagnosticInput {
   actorUserId?: string;
   resourceType?: string;
   resourceId?: string;
+  route?: string;
+  messageFingerprint?: string;
   // Accepted at the adapter boundary, deliberately never retained or uploaded.
   message?: unknown;
   [key: string]: unknown;
@@ -32,6 +38,8 @@ export interface ClientDiagnosticEvent {
   transferId?: string;
   resourceType?: string;
   resourceId?: string;
+  route?: string;
+  messageFingerprint?: string;
   clientVersion: string;
 }
 
@@ -54,6 +62,11 @@ function safeId(value: unknown): string | undefined {
 
 export function sanitizeClientDiagnostic(input: ClientDiagnosticInput): ClientDiagnosticEvent {
   if (!input || !STAGES.has(input.stage)) throw new Error('客户端诊断阶段无效');
+  const route = diagnosticRoute(input.route);
+  const messageFingerprint = typeof input.messageFingerprint === 'string'
+    && /^[a-f0-9]{8,32}$/i.test(input.messageFingerprint)
+    ? input.messageFingerprint.toLowerCase()
+    : diagnosticMessageFingerprint(input.message);
   return {
     clientEventId: safeId(input.clientEventId) ?? randomUUID(),
     capturedAt: typeof input.capturedAt === 'string' && !Number.isNaN(Date.parse(input.capturedAt))
@@ -65,6 +78,8 @@ export function sanitizeClientDiagnostic(input: ClientDiagnosticInput): ClientDi
     ...(safeId(input.transferId) ? { transferId: input.transferId } : {}),
     ...(safeToken(input.resourceType, '') ? { resourceType: input.resourceType } : {}),
     ...(safeId(input.resourceId) ? { resourceId: input.resourceId } : {}),
+    ...(route ? { route } : {}),
+    ...(messageFingerprint ? { messageFingerprint } : {}),
     clientVersion: safeToken(input.clientVersion, 'unknown'),
   };
 }

@@ -10,7 +10,7 @@ import { NARRATION_GAIN_DB_DEFAULT, NARRATION_GAIN_DB_MAX, NARRATION_GAIN_DB_MIN
 import type { BatchOutputPoolAssetView } from '@/lib/batch-production/output-arrangement';
 import { VideoPlaybackRateControl } from '@/components/mixcut/VideoPlaybackRateControl';
 import { ClipFramingControl } from '@/components/mixcut/ClipFramingControl';
-import { BgmTrackOptions } from '@/components/final-edit/BgmTrackOptions';
+import { BgmTrackOptions } from '@/components/ui/BgmTrackOptions';
 import BatchTextStyleEditor from '../BatchTextStyleEditor';
 import BatchCoverDraftPreview from '../BatchCoverDraftPreview';
 import BatchCoverEditorDrawer, { type BatchCoverEditorDraft } from '../BatchCoverEditorDrawer';
