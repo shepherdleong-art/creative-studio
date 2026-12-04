@@ -1,11 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { EmptyState, GroupHeading, GroupList, GroupRow, Segmented, Tag, ToolbarButton } from '@/components/ui/Appearance';
+import { EmptyState, GroupHeading, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import type { PackagingRecord } from '@/lib/one-click-film/packaging';
-import { ONE_CLICK_FILM_TEMPLATE_IDS, ONE_CLICK_FILM_TEMPLATE_LABELS } from '@/lib/one-click-film/packaging-constants';
 import type { FilmState } from './types';
 import { PackagingDraftEditor, type PackagingMedia } from './PackagingDraftEditor';
 import { useShotThumbnails } from './useShotThumbnails';
@@ -85,20 +84,17 @@ async function readResponse(response: Response): Promise<ResponseBody> {
   return body;
 }
 
-export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmState; focus?: { code: string; shotId?: string }; onAdjustSound: (code: string) => void }) {
+export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
+  state: FilmState;
+  focus?: { code: string; shotId?: string };
+  onClearFocus: () => void;
+  onAdjustSound: (code: string) => void;
+}) {
   const base = `/api/one-click-film/${state.project.id}`;
   const [records, setRecords] = useState<PackagingRecord[]>([]);
   const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
   const [previews, setPreviews] = useState<PreviewSource[]>([]);
-  const [template, setTemplate] = useState<PackagingRecord['template']>('overlay-minimal');
-  const [titleMode, setTitleMode] = useState<'auto' | 'shared'>('auto');
-  const [title, setTitle] = useState('');
-  const [cover, setCover] = useState(true);
-  const [subtitles, setSubtitles] = useState(true);
-  const [decoration, setDecoration] = useState(true);
-  const [bgm, setBgm] = useState(true);
   const [bgmTracks, setBgmTracks] = useState<NonNullable<ResponseBody['bgm']>>([]);
-  const [bgmId, setBgmId] = useState('');
   const [selected, setSelected] = useState<Record<string, number>>({});
   const [selectedExports, setSelectedExports] = useState<string[]>([]);
   const [error, setError] = useState('');
@@ -114,7 +110,7 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
   const closeConfirm = useCallback(() => setConfirm(false), []);
   const closeDiscard = useCallback(() => setDiscard(false), []);
   const exportList = useRef<HTMLDivElement>(null);
-  const defaults = { template, cover, subtitles, decoration, bgm, titleMode, title, bgmId };
+  const focusAbort = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -133,19 +129,6 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
   const post = async (route: 'packaging' | 'exports', body: object) => readResponse(await fetch(`${base}/${route}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }));
-
-  const prepare = async () => {
-    setWorking('prepare');
-    setError('');
-    setNotice('');
-    try {
-      await post('packaging', { action: 'prepare', options: defaults });
-      setSelected({});
-      await load();
-      setNotice('包装设置已应用到草稿。');
-    } catch (cause) { setError(message(cause)); }
-    finally { setWorking(''); }
-  };
 
   const openEditor = useCallback(async (entryCode: string, shotId?: string, signal?: AbortSignal) => {
     setWorking(`open:${entryCode}`);
@@ -166,12 +149,28 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
     finally { if (!signal?.aborted) setWorking(''); }
   }, [base]);
 
+  useEffect(() => () => {
+    focusAbort.current?.abort();
+    focusAbort.current = null;
+  }, []);
   useEffect(() => {
     if (!focus) return;
+    focusAbort.current?.abort();
     const abort = new AbortController();
-    const timer = setTimeout(() => void openEditor(focus.code, focus.shotId, abort.signal), 0);
-    return () => { clearTimeout(timer); abort.abort(); };
-  }, [openEditor, focus]);
+    focusAbort.current = abort;
+    let started = false;
+    const timer = setTimeout(() => {
+      started = true;
+      onClearFocus();
+      void openEditor(focus.code, focus.shotId, abort.signal).finally(() => {
+        if (focusAbort.current === abort) focusAbort.current = null;
+      });
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      if (!started) abort.abort();
+    };
+  }, [onClearFocus, openEditor, focus]);
 
   const canPrepareSubtitles = Boolean(draft && baseline && draft.entryCode === subtitleWaiting?.entryCode && draft.options.subtitles
     && draftValues(draft) === draftValues(baseline));
@@ -319,6 +318,7 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
     setBaseline(null);
     setError('');
     setNotice('');
+    onClearFocus();
     return load();
   };
 
@@ -441,31 +441,6 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
 
   const exportCount = Object.keys(selected).length;
   return <div className={styles.packaging}>
-    <div className={styles.packagingSide}>
-      <GroupHeading>包装设置</GroupHeading>
-      <GroupList>
-        <GroupRow label="模板"><select aria-label="包装模板" className="input-field" value={template}
-          onChange={(event) => setTemplate(event.target.value as PackagingRecord['template'])}>
-          {ONE_CLICK_FILM_TEMPLATE_IDS.map((id) => <option key={id} value={id}>{ONE_CLICK_FILM_TEMPLATE_LABELS[id]}</option>)}
-        </select></GroupRow>
-        <GroupRow label="标题" stacked>
-          <Segmented value={titleMode} label="标题规则" size="small" onChange={setTitleMode}
-            options={[{ value: 'auto', label: '逐条标题' }, { value: 'shared', label: '统一标题' }]} />
-          {titleMode === 'shared' ? <input className="input-field mt-2" value={title} onChange={(event) => setTitle(event.target.value)} aria-label="统一标题" /> : null}
-        </GroupRow>
-        <GroupRow label="封面"><input type="checkbox" checked={cover} onChange={(event) => setCover(event.target.checked)} aria-label="启用封面" /></GroupRow>
-        <GroupRow label="口播字幕"><input type="checkbox" checked={subtitles} onChange={(event) => setSubtitles(event.target.checked)} aria-label="启用口播字幕" /></GroupRow>
-        <GroupRow label="花字"><input type="checkbox" checked={decoration} onChange={(event) => setDecoration(event.target.checked)} aria-label="启用花字" /></GroupRow>
-        <GroupRow label="BGM"><input type="checkbox" checked={bgm} onChange={(event) => setBgm(event.target.checked)} aria-label="启用 BGM" /></GroupRow>
-        {bgm ? <GroupRow label="配乐"><select aria-label="批量配乐" className="input-field" value={bgmId} onChange={(event) => setBgmId(event.target.value)}>
-          <option value="">曲库默认</option>{bgmTracks.map((track) => <option key={track.id} value={track.id}>{track.name}</option>)}
-        </select></GroupRow> : null}
-      </GroupList>
-      <button type="button" className="cap cap-primary" disabled={busy || !previews.length} onClick={() => void prepare()}
-        data-testid="one-click-film-package">{working === 'prepare' ? '应用中…' : '应用设置到全部草稿'}</button>
-      {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
-      {error ? <p className={styles.hintFail} role="alert">{error}</p> : null}
-    </div>
     <div className={styles.packagingMain}>
       <GroupHeading action={<div className={styles.footActions}>
         <ToolbarButton disabled={busy || !records.some((record) => record.canExport)} onClick={() =>
@@ -476,6 +451,8 @@ export function PackagingStage({ state, focus, onAdjustSound }: { state: FilmSta
         data-testid="one-click-film-export" onClick={() => setConfirm(true)}>
         {working === 'export' ? '渲染导出中…' : `渲染并导出所选 ${exportCount} 条`}
       </button></div>}>成片卡片</GroupHeading>
+      {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
+      {error ? <p className={styles.hintFail} role="alert">{error}</p> : null}
       {state.entries.length === 0 ? <EmptyState icon="film" title="还没有成片" /> : <div className={styles.packagingList}>
         {state.entries.map((entry) => {
           const record = records.find((item) => item.entryCode === entry.code);

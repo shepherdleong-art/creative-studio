@@ -429,6 +429,30 @@ async function assertReachable(...buttons) {
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
 }
 
+async function assertPackagingCardsPage() {
+  const heading = page.getByText('成片卡片', { exact: true });
+  const groupHeading = heading.locator('xpath=..');
+  await expect(heading).toBeVisible();
+  await expect(page.getByText('包装设置', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('应用设置到全部草稿', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '返回成片卡片' })).toHaveCount(0);
+  for (const [width, height] of [[1536, 864], [1280, 720], [1024, 720]]) {
+    await page.setViewportSize({ width, height });
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate((name) => { document.documentElement.dataset.theme = name; }, theme);
+      await expect(heading).toBeVisible();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true,
+        `${width}x${height} ${theme} 成片卡片页不得横向溢出`);
+      const main = await groupHeading.locator('xpath=..').boundingBox();
+      const container = await groupHeading.locator('xpath=../..').boundingBox();
+      assert.ok(main && container && main.width / container.width > 0.95,
+        `${width}x${height} ${theme} 成片卡片主区须占满包装页宽度`);
+    }
+  }
+  await page.setViewportSize({ width: 1536, height: 864 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+}
+
 async function assertOtherSoundModes(media) {
   const priorRoot = process.env.CREATIVE_STUDIO_DATA_ROOT;
   process.env.CREATIVE_STUDIO_DATA_ROOT = root;
@@ -648,8 +672,12 @@ try {
   assert.ok([403, 404].includes((await api.raw(stranger, imagePath)).status), '素材读取必须拒绝无权限员工');
   const analysisPost = (response) => response.url().endsWith('/analysis') && response.request().method() === 'POST';
   await dropImage(page.getByRole('region', { name: '详情页', exact: true }), '审核样图.png', await image('#aa9999'));
-  await expect(page.getByRole('region', { name: '场景图', exact: true }).getByRole('checkbox')).toHaveCount(0);
-  await expect(page.getByRole('region', { name: '详情页', exact: true }).getByRole('checkbox')).toHaveCount(0);
+  const sceneChoices = page.getByRole('region', { name: '场景图', exact: true }).getByRole('checkbox');
+  const detailChoices = page.getByRole('region', { name: '详情页', exact: true }).getByRole('checkbox');
+  await expect(sceneChoices).toHaveCount(1);
+  await expect(detailChoices).toHaveCount(2);
+  await expect.poll(() => sceneChoices.evaluateAll((items) => items.every((item) => item.checked))).toBe(true);
+  await expect.poll(() => detailChoices.evaluateAll((items) => items.every((item) => item.checked))).toBe(true);
   expectedAnalysisFailure = `/api/one-click-film/${projectId}/analysis`;
   const refused = page.waitForResponse(analysisPost);
   await page.getByRole('button', { name: '分析 3 份素材' }).click();
@@ -703,8 +731,8 @@ try {
   const workspace = () => api.json(member, `/api/one-click-film/${projectId}`);
   await expect.poll(async () => (await workspace()).entries.length, { timeout: 45_000 }).toBe(2);
   const scriptTitle = '靠垫整理后的舒适一角';
-  await expect(page.getByLabel('成片标题')).toHaveValue(/^F01 /);
-  await page.getByLabel('成片标题').fill(scriptTitle);
+  await expect(page.getByLabel('封面主标题')).toHaveValue(/^F01 /);
+  await page.getByLabel('封面主标题').fill(scriptTitle);
   await page.locator('textarea').first().fill('F01 手编大纲，坐在床边。');
   await page.locator('textarea').nth(1).fill('F01 手编原生画外音，今天在床边歇一会儿。');
   await page.getByRole('button', { name: /查看与编辑/ }).click();
@@ -738,6 +766,16 @@ try {
   });
   await page.getByTestId('one-click-film-generate').click();
   await page.getByRole('button', { name: '审片 F02' }).waitFor({ timeout: 120_000 });
+  const preview = page.locator('video[aria-label$="编辑预览"]');
+  const openPackaging = (code) => page.getByRole('button', { name: `打开 ${code} 预览与编辑` }).click();
+  await page.getByRole('button', { name: '审片 F01' }).click();
+  await expect(preview).toBeVisible();
+  await page.getByRole('button', { name: '返回成片卡片' }).click();
+  await assertPackagingCardsPage();
+  await page.getByRole('tab', { name: /生成视频/ }).click();
+  await page.getByRole('tab', { name: /审片与导出/ }).click();
+  await assertPackagingCardsPage();
+  await page.getByRole('tab', { name: /生成视频/ }).click();
   if (output) {
     await page.getByRole('heading', { name: '整条生成，自动识别镜头' }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(output, 'ui-generation.png') });
@@ -747,8 +785,6 @@ try {
   for (const script of scripts) assert.ok(submitted.some((job) => job.request.draft === true && job.prompt === script.promptText));
   await page.getByRole('article').filter({ has: page.getByRole('heading', { name: /^F02/ }) })
     .getByRole('button', { name: /^镜头 2/ }).click();
-  const preview = page.locator('video[aria-label$="编辑预览"]');
-  const openPackaging = (code) => page.getByRole('button', { name: `打开 ${code} 预览与编辑` }).click();
   await expect(preview).toBeVisible();
   await assertPlayable(preview);
   stage = '自动挑选全景与 451 回退';
@@ -985,6 +1021,13 @@ try {
 
   stage = '真实包装、时间轴编辑和交付';
   await page.getByRole('button', { name: '返回成片卡片' }).click();
+  await assertPackagingCardsPage();
+  await openPackaging('F01');
+  await page.getByRole('tab', { name: '镜头', exact: true }).click();
+  await page.getByRole('button', { name: '调整声音', exact: true }).click();
+  await expect(page.getByRole('tab', { name: /生成脚本/ })).toHaveAttribute('aria-selected', 'true');
+  await page.getByRole('tab', { name: /审片与导出/ }).click();
+  await assertPackagingCardsPage();
   const beforePackaging = page.getByRole('button', { name: '打开 F01 预览与编辑' });
   await expect.poll(() => beforePackaging.locator('img').evaluate((image) => image.naturalWidth)).toBeGreaterThan(0);
   const portrait = await beforePackaging.boundingBox();
@@ -992,7 +1035,6 @@ try {
   await expect(page.locator('article').filter({ has: beforePackaging })).toContainText(scriptTitle);
   await expect(page.locator('article video')).toHaveCount(0);
   if (output) await page.screenshot({ path: path.join(output, 'ui-packaging-cards.png'), animations: 'disabled' });
-  await page.getByTestId('one-click-film-package').click();
   await expect.poll(async () => (await readPackaging()).length).toBe(2);
   assert.equal((await readPackaging()).find((item) => item.entryCode === 'F01').title, scriptTitle);
   assert.ok((await readPackaging()).every((item) => item.status === 'pending' && !item.videoUrl));
