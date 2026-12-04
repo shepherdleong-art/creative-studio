@@ -903,7 +903,7 @@
 .draftClip[data-editable='true'] button { cursor: grab; }
 .draftClip[data-overflow='true'] { border-color: var(--color-fail); }
 .draftClipOverflow { position: absolute; z-index: 3; top: 2px; right: 2px; padding: 0 4px; border-radius: var(--radius-pill);
-  background: var(--color-fail-tint); color: var(--color-fail); font-size: 10px; font-style: normal; line-height: 16px;
+  background: var(--color-fail-tint); color: var(--color-fail); font-size: var(--text-label); font-style: normal; line-height: 16px;
   pointer-events: none; }
 .draftInlineInput { position: absolute; z-index: 5; inset: 1px; width: calc(100% - 2px); min-width: 0; height: calc(100% - 2px);
   padding: 2px 6px; border: 1px solid var(--color-accent); border-radius: 3px; outline: 0;

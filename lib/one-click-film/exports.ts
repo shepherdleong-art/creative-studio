@@ -244,11 +244,15 @@ export function exportZipEntries(db: Database.Database, input: {
   if (rows.length !== new Set(input.ids).size) throw new OneClickFilmError('not_found', '找不到可下载的交付记录', 404);
   return rows.flatMap((row) => {
     const video = { filePath: filmStoragePath(row.relativePath), filename: row.filename };
+    if (!fs.existsSync(video.filePath)) {
+      throw new OneClickFilmError('not_found', `交付视频文件不存在：${row.filename}`, 404);
+    }
     if (!row.coverRelativePath || !row.coverFilename) return [video];
     const coverFile = filmStoragePath(row.coverRelativePath);
-    return fs.existsSync(coverFile)
-      ? [video, { filePath: coverFile, filename: row.coverFilename }]
-      : [video];
+    if (!fs.existsSync(coverFile)) {
+      throw new OneClickFilmError('not_found', `交付封面文件不存在：${row.coverFilename}`, 404);
+    }
+    return [video, { filePath: coverFile, filename: row.coverFilename }];
   });
 }
 

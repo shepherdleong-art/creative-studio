@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
 import type { VariantCommandInput } from '@/components/final-edit/command-types';
-import { BgmTrackOptions } from '@/components/final-edit/BgmTrackOptions';
+import { BgmTrackOptions } from '@/components/ui/BgmTrackOptions';
 import { Icon } from '@/components/ui/Icon';
 import type { FinalEditBgmTrackView, FinalEditVariantView } from '@/lib/final-edit/types';
 import styles from './mixcut-content.module.css';

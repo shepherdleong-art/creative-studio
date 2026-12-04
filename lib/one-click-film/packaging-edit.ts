@@ -117,11 +117,16 @@ export function isManualFilmCoverTitleDraft(
 ): boolean {
   if (draft.options.coverTextMode === 'manual') return true;
   if (draft.options.coverTextMode === 'auto') return false;
-  const expected = splitFilmCoverTitle(entry.title || entry.code || '');
+  const entryTitle = entry.title.trim();
+  const code = entry.code?.trim() ?? '';
+  const expected = splitFilmCoverTitle(entryTitle || code);
   const savedTitle = draft.title.trim();
-  if (savedTitle && savedTitle !== entry.title.trim() && savedTitle !== expected.title) return true;
+  if (savedTitle && savedTitle !== entryTitle && savedTitle !== expected.title && savedTitle !== code) return true;
   const coverText = draft.options.coverText;
-  return Boolean(coverText && Object.hasOwn(coverText, 'subtitle') && coverText.subtitle !== expected.subtitle);
+  const subtitle = coverText?.subtitle;
+  // A missing or empty subtitle is the legacy auto-draft shape. New manual clears
+  // are explicitly marked `coverTextMode: 'manual'`, so this does not refill them.
+  return typeof subtitle === 'string' && subtitle.trim() !== '' && subtitle !== expected.subtitle;
 }
 
 /** 新脚本双字段优先；旧单字段仅在草稿未手改时按标点拆分。 */

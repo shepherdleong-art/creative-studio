@@ -25,6 +25,32 @@ try {
   const persisted = fs.readFileSync(filePath, 'utf8');
   for (const forbidden of ['secret', 'sensitive', 'requestBody', 'cookies', 'signature', 'private']) assert.equal(persisted.includes(forbidden), false, forbidden);
 
+  const signatureFile = path.join(root, 'diagnostic-signatures.json');
+  const signatures = new ClientDiagnosticQueue(signatureFile, { maxEvents: 20 });
+  const signatureInput = {
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    route: '/team/errors?private=secret',
+    message: 'render exploded at https://example.test/?signature=secret C:\\private\\source.png',
+  };
+  assert.equal(signatures.capture({ ...signatureInput, clientEventId: 'signature-a' }).kind, 'pending');
+  assert.equal(signatures.capture({
+    ...signatureInput, clientEventId: 'signature-a-repeat',
+    message: 'render exploded at https://other.example.test/?signature=secret2 D:\\other\\source.png',
+  }).kind, 'duplicate', '相同 kind、规范化 message 与 route 只保留一条');
+  assert.equal(signatures.capture({
+    ...signatureInput, clientEventId: 'signature-message-b', message: 'timeline reference is missing',
+  }).kind, 'pending', '不同 message 不得合并');
+  assert.equal(signatures.capture({
+    ...signatureInput, clientEventId: 'signature-route-b', route: '/team/tasks',
+  }).kind, 'pending', '不同 route 不得合并');
+  assert.equal(signatures.pending().length, 3);
+  const signaturePersisted = fs.readFileSync(signatureFile, 'utf8');
+  for (const forbidden of ['secret', 'source.png', 'other.example', 'private=secret']) {
+    assert.equal(signaturePersisted.includes(forbidden), false, `诊断签名不得持久化 ${forbidden}`);
+  }
+  assert.ok(signatures.pending().every((event) => event.route && !event.route.includes('?')));
+  assert.ok(signatures.pending().every((event) => Object.hasOwn(event, 'message') === false));
+
   queue.capture({ ...input, clientEventId: 'expired-event', capturedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString() });
   assert.equal(queue.pending().some((event) => event.clientEventId === 'expired-event'), false, '过期事件不得继续占用离线队列');
   const restarted = new ClientDiagnosticQueue(filePath, { maxEvents: 2 });

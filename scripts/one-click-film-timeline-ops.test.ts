@@ -18,7 +18,7 @@ import {
   undoDraft,
   type PackagingDraftSnapshot,
 } from '../lib/one-click-film/packaging-timeline-ops.ts';
-import type { PackagingOptions, PackagingRecord, TextCue } from '../lib/one-click-film/packaging.ts';
+import type { PackagingOptions, TextCue } from '../lib/one-click-film/packaging.ts';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const fps = 24;
@@ -170,25 +170,23 @@ const finalEditImports = fs.readdirSync(oneClickFilmDir, { recursive: true })
       .map((line) => `${name}: ${line}`);
   });
 assert.deepEqual(finalEditImports, [], 'lib/one-click-film 不得导入 lib/final-edit');
-
-const record: PackagingRecord = {
-  id: 'record',
-  entryCode: 'F01',
-  status: 'pending',
-  template: 'overlay-minimal',
-  options: options(),
-  title: '标题',
-  subtitleCues: [],
-  pointCues: [],
-  revision: 1,
-  ready: false,
-  reason: null,
-  errorMessage: null,
-  videoUrl: null,
-  coverRelativePath: null,
-  canExport: false,
-  subtitlesPrepared: true,
-};
-assert.ok(record.id);
+const oneClickComponents = path.join(repo, 'components', 'one-click-film');
+const finalEditComponentImports = fs.readdirSync(oneClickComponents, { recursive: true })
+  .filter((name): name is string => typeof name === 'string' && name.endsWith('.tsx'))
+  .flatMap((name) => {
+    const file = path.join(oneClickComponents, name);
+    return fs.readFileSync(file, 'utf8').split(/\r?\n/)
+      .filter((line) => /from\s+['"][^'"]*final-edit/.test(line))
+      .map((line) => `${name}: ${line}`);
+  });
+assert.deepEqual(finalEditComponentImports, [], '一键成片组件不得反向依赖 final-edit');
+assert.ok(fs.existsSync(path.join(repo, 'components', 'ui', 'BgmTrackOptions.tsx')), '通用 BGM 选项组应位于 components/ui');
+for (const relative of [
+  'components/mixcut/BgmCard.tsx',
+  'components/batch-production/review/BatchReviewInspectorDock.tsx',
+  'components/one-click-film/PackagingDraftEditor.tsx',
+]) {
+  assert.match(fs.readFileSync(path.join(repo, relative), 'utf8'), /@\/components\/ui\/BgmTrackOptions/, `${relative} 必须使用通用 BGM 控件`);
+}
 
 console.log('one-click-film timeline ops tests passed');

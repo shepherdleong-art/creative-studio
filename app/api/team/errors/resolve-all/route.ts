@@ -7,7 +7,15 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 async function handlePost(request: Request): Promise<Response> {
   try {
     const access = requireAccessContext();
-    const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+    let body: Record<string, unknown>;
+    try {
+      body = await request.json() as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: 'invalid_json', message: '请求正文不是有效 JSON。' }, {
+        status: 400,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
     return Response.json(resolveAllTeamErrors(getDb(), access.actor, {
       errorId: typeof body.errorId === 'string' ? body.errorId.trim() || undefined : undefined,
       actorUserId: typeof body.actorUserId === 'string' ? body.actorUserId.trim() || undefined : undefined,

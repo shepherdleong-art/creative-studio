@@ -88,7 +88,7 @@ export default function TeamBgmLibrary({ onUploaded }: { onUploaded: () => void 
     onUploaded();
   }
   return <div>
-    <p className="mt-2 text-[13px] leading-6 text-ink-secondary">从电脑选择音乐，上传后自动发布给团队。支持 MP3、WAV、M4A、AAC、FLAC、OGG。</p>
+    <p className="mt-2 text-body leading-6 text-ink-secondary">从电脑选择音乐，上传后自动发布给团队。支持 MP3、WAV、M4A、AAC、FLAC、OGG。</p>
     <form onSubmit={event => void upload(event)} className="mt-4 flex flex-wrap items-end gap-4">
       <label className="min-w-0 flex-1"><span className="label">选择音乐文件（可多选）</span>
         <input aria-label="选择 BGM 音乐" className="input-field" type="file" accept=".mp3,.wav,.m4a,.aac,.flac,.ogg" multiple disabled={busy} onChange={event => selectFiles(event.target.files, 'files')} />
@@ -99,15 +99,15 @@ export default function TeamBgmLibrary({ onUploaded }: { onUploaded: () => void 
       <ToolbarButton type="submit" variant="primary" disabled={busy || !files.length}>{busy ? '正在处理…' : '上传并发布 BGM'}</ToolbarButton>
     </form>
     {files.length > 0 && <fieldset className="mt-4 rounded-[10px] border border-hairline px-4 py-3">
-      <legend className="px-1 text-[12px] text-ink-secondary">分类方式</legend>
+      <legend className="px-1 text-label text-ink-secondary">分类方式</legend>
       {source === 'folder' ? <div className="grid gap-2 md:grid-cols-2">
-        <label className="flex items-start gap-2 text-[13px] text-ink">
+        <label className="flex items-start gap-2 text-body text-ink">
           <input type="radio" name="bgm-category-mode" className="mt-1 accent-[var(--color-accent)]" checked={categoryMode === 'auto'} disabled={busy} onChange={() => setCategoryMode('auto')} />
-          <span><span className="font-medium">按第一层子文件夹自动分类</span><span className="mt-0.5 block text-[12px] leading-5 text-ink-tertiary">适合选择整个共享盘根目录；根目录散曲归入未分类。</span></span>
+          <span><span className="font-medium">按第一层子文件夹自动分类</span><span className="mt-0.5 block text-label leading-5 text-ink-tertiary">适合选择整个共享盘根目录；根目录散曲归入未分类。</span></span>
         </label>
-        <label className="flex items-start gap-2 text-[13px] text-ink">
+        <label className="flex items-start gap-2 text-body text-ink">
           <input type="radio" name="bgm-category-mode" className="mt-1 accent-[var(--color-accent)]" checked={categoryMode === 'uniform'} disabled={busy} onChange={() => setCategoryMode('uniform')} />
-          <span><span className="font-medium">统一归入指定分类</span><span className="mt-0.5 block text-[12px] leading-5 text-ink-tertiary">适合只选一个分类目录，或给散落曲包手动归类。</span></span>
+          <span><span className="font-medium">统一归入指定分类</span><span className="mt-0.5 block text-label leading-5 text-ink-tertiary">适合只选一个分类目录，或给散落曲包手动归类。</span></span>
         </label>
       </div> : null}
       {(source === 'files' || categoryMode === 'uniform') && <label className="mt-3 block">
@@ -115,14 +115,14 @@ export default function TeamBgmLibrary({ onUploaded }: { onUploaded: () => void 
         <input aria-label="BGM 分类名" className="input-field" value={category} maxLength={MAX_BGM_CATEGORY_CHARS} disabled={busy}
           placeholder={rootName ? `默认：${rootName}` : '例如：温馨童趣'} onChange={(event) => setCategory(event.target.value)} />
       </label>}
-      {source === 'folder' && <p className="mt-2 text-[12px] text-ink-tertiary">所选文件夹：{rootName || '未识别到顶层目录名'}</p>}
-      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-ink-secondary" aria-live="polite">
+      {source === 'folder' && <p className="mt-2 text-label text-ink-tertiary">所选文件夹：{rootName || '未识别到顶层目录名'}</p>}
+      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-label text-ink-secondary" aria-live="polite">
         {recognizedCategories.map(([name, count]) => <span key={name || '__uncategorized__'}>{name || '未分类'} <span className="tnum text-ink-tertiary">{count} 首</span></span>)}
       </div>
     </fieldset>}
-    <p className="mt-2 text-[12px] text-ink-tertiary">可直接选择共享盘音乐库文件夹，自动包含子文件夹中的音频。逐首上传，每首不超过 60 MB；非音频自动跳过，相同文件自动复用并补写非空分类。上传期间请保持页面打开。</p>
-    {progress && <p role="status" className="mt-3 flex items-center gap-2 text-[13px] text-ink-secondary"><StatusDot tone="run" />{progress}</p>}
-    {notice && <p role="status" className="mt-3 flex items-center gap-2 text-[13px] text-ok"><StatusDot tone="ok" />{notice}</p>}
-    {error && <p role="alert" className="mt-3 text-[13px] text-fail">{error}</p>}
+    <p className="mt-2 text-label text-ink-tertiary">可直接选择共享盘音乐库文件夹，自动包含子文件夹中的音频。逐首上传，每首不超过 60 MB；非音频自动跳过，相同文件自动复用并补写非空分类。上传期间请保持页面打开。</p>
+    {progress && <p role="status" className="mt-3 flex items-center gap-2 text-body text-ink-secondary"><StatusDot tone="run" />{progress}</p>}
+    {notice && <p role="status" className="mt-3 flex items-center gap-2 text-body text-ok"><StatusDot tone="ok" />{notice}</p>}
+    {error && <p role="alert" className="mt-3 text-body text-fail">{error}</p>}
   </div>;
 }

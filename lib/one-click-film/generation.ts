@@ -22,6 +22,7 @@ import { upsertReviewFromDetection } from './review.ts';
 import { narrationGate, narrationSignature } from './tts.ts';
 import { videoReferenceCapability } from '../video-reference-contract.ts';
 import { QINIU_KLING_4_PROJECT_RESOLUTION, supportsQiniuKling4Modes } from '../company-qiniu-kling-4.ts';
+import { oneClickFilmReferenceImageScopeSql } from './reference-image-scope.ts';
 
 /**
  * 确认稿直出原片（05）。
@@ -75,12 +76,7 @@ export function listActiveReferenceImages(
   const hasTeamScopes = Boolean(db.prepare(`
     SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_resource_scopes'
   `).get());
-  const teamFilter = hasTeamScopes
-    ? `AND NOT EXISTS (
-        SELECT 1 FROM team_resource_scopes s
-        WHERE s.resourceType = 'image' AND s.resourceId = a.id AND s.deletedAt IS NOT NULL
-      )`
-    : '';
+  const teamFilter = oneClickFilmReferenceImageScopeSql({ team: hasTeamScopes });
   const rows = db.prepare(`
     SELECT a.id, a.filename, COALESCE(a.usage, '') AS usage, a.path, a.createdAt
     FROM image_assets a

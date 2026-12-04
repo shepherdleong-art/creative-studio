@@ -32,7 +32,7 @@ import BatchTextStyleEditor from '@/components/batch-production/BatchTextStyleEd
 import { PackagingAppearanceControls } from '@/components/packaging/PackagingAppearanceControls';
 import PackagingOverlay from '@/components/packaging/PackagingOverlay';
 import { StickerPanel, type StickerAssetChoice } from '@/components/mixcut/StickerPanel';
-import { BgmTrackOptions } from '@/components/final-edit/BgmTrackOptions';
+import { BgmTrackOptions } from '@/components/ui/BgmTrackOptions';
 import { Segmented, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { TimelineShortcutsDialog, type TimelineShortcut } from '@/components/timeline/TimelineShortcutsDialog';

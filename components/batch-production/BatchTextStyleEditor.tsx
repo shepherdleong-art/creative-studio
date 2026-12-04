@@ -10,7 +10,7 @@ interface BatchTextStyleEditorProps {
   value: TextStyle;
   outputWidth: number;
   disabled?: boolean;
-  onChange: (style: TextStyle) => void;
+  onChange: (style: TextStyle, coalesceKey?: string) => void;
 }
 
 const inputClass = 'h-8 w-full min-w-0 rounded-lg border border-hairline bg-surface px-2 text-xs text-ink';
@@ -86,7 +86,7 @@ export default function BatchTextStyleEditor({
   disabled = false,
   onChange,
 }: BatchTextStyleEditorProps) {
-  const patch = (next: Partial<TextStyle>) => onChange({ ...value, ...next });
+  const patch = (next: Partial<TextStyle>, coalesceKey?: string) => onChange({ ...value, ...next }, coalesceKey);
   // 字体浮层自托管 host：紧跟字体触发器，浮层控件按 DOM 顺序进入所在 dialog 的焦点陷阱，
   // Tab 从浮层出去落到本编辑器的下一个控件（字号），而不是跳过整个样式编辑器。
   const [fontOverlayHost, setFontOverlayHost] = useState<HTMLDivElement | null>(null);
@@ -121,7 +121,7 @@ export default function BatchTextStyleEditor({
           max={180}
           step={1}
           disabled={disabled}
-          onChange={(fontSizePx) => patch({ fontSizePx })}
+          onChange={(fontSizePx) => patch({ fontSizePx }, 'font-size')}
         />
         <RangeField
           label="缩放"
@@ -131,7 +131,7 @@ export default function BatchTextStyleEditor({
           step={0.05}
           suffix="×"
           disabled={disabled}
-          onChange={(scale) => patch({ scale })}
+          onChange={(scale) => patch({ scale }, 'scale')}
         />
         <RangeField
           label="横向位置"
@@ -141,7 +141,7 @@ export default function BatchTextStyleEditor({
           step={0.01}
           suffix=""
           disabled={disabled}
-          onChange={(x) => patch({ x })}
+          onChange={(x) => patch({ x }, 'position-x')}
         />
         <RangeField
           label="纵向位置"
@@ -151,7 +151,7 @@ export default function BatchTextStyleEditor({
           step={0.01}
           suffix=""
           disabled={disabled}
-          onChange={(y) => patch({ y })}
+          onChange={(y) => patch({ y }, 'position-y')}
         />
         <RangeField
           label="文字框宽度"
@@ -161,7 +161,7 @@ export default function BatchTextStyleEditor({
           step={10}
           suffix=" px"
           disabled={disabled}
-          onChange={(boxWidthPx) => patch({ boxWidthPx })}
+          onChange={(boxWidthPx) => patch({ boxWidthPx }, 'box-width')}
         />
       </div>
 
@@ -225,7 +225,7 @@ export default function BatchTextStyleEditor({
             step={0.5}
             suffix=" px"
             disabled={disabled}
-            onChange={(widthPx) => patch({ stroke: { ...value.stroke, widthPx } })}
+            onChange={(widthPx) => patch({ stroke: { ...value.stroke, widthPx } }, 'stroke-width')}
           />
         </div>
       )}
@@ -257,7 +257,7 @@ export default function BatchTextStyleEditor({
             max={1}
             step={0.05}
             disabled={disabled}
-            onChange={(opacity) => patch({ shadow: { ...value.shadow, opacity } })}
+            onChange={(opacity) => patch({ shadow: { ...value.shadow, opacity } }, 'shadow-opacity')}
           />
           <div className="space-y-3">
             <RangeField
@@ -268,7 +268,7 @@ export default function BatchTextStyleEditor({
               step={1}
               suffix=" px"
               disabled={disabled}
-              onChange={(blurPx) => patch({ shadow: { ...value.shadow, blurPx } })}
+              onChange={(blurPx) => patch({ shadow: { ...value.shadow, blurPx } }, 'shadow-blur')}
             />
             <RangeField
               label="距离"
@@ -278,7 +278,7 @@ export default function BatchTextStyleEditor({
               step={1}
               suffix=" px"
               disabled={disabled}
-              onChange={(distancePx) => patch({ shadow: { ...value.shadow, distancePx } })}
+              onChange={(distancePx) => patch({ shadow: { ...value.shadow, distancePx } }, 'shadow-distance')}
             />
             <RangeField
               label="角度"
@@ -288,7 +288,7 @@ export default function BatchTextStyleEditor({
               step={1}
               suffix="°"
               disabled={disabled}
-              onChange={(angleDeg) => patch({ shadow: { ...value.shadow, angleDeg } })}
+              onChange={(angleDeg) => patch({ shadow: { ...value.shadow, angleDeg } }, 'shadow-angle')}
             />
           </div>
         </div>
