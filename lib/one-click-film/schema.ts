@@ -544,6 +544,15 @@ export const ONE_CLICK_FILM_MIGRATIONS: ReadonlyArray<OneClickFilmMigration> = [
       ALTER TABLE one_click_film_script_revisions ADD COLUMN subtitle TEXT NOT NULL DEFAULT '';
     `,
   },
+  {
+    version: 19,
+    sql: `
+      ALTER TABLE one_click_film_packaging ADD COLUMN coverRelativePath TEXT;
+      ALTER TABLE one_click_film_exports ADD COLUMN coverRelativePath TEXT;
+      ALTER TABLE one_click_film_exports ADD COLUMN coverFilename TEXT;
+      ALTER TABLE one_click_film_exports ADD COLUMN coverChecksum TEXT;
+    `,
+  },
 ];
 
 export type OneClickFilmSchemaFailureCode =
