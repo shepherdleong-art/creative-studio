@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { ProjectListItem } from './project-list-item';
 import type { ResourceAccessContext } from './media-core/access-context';
+import { projectThumbnailSubquery } from './project-thumbnail-query';
 import { toStorageImageUrl } from './storage-url';
 import { getUsageSchemaReadiness } from './usage-schema';
 import { reconcileUsageLedger } from './usage-ledger';
@@ -31,11 +32,10 @@ export function readProjectsList(db: Database.Database, access: ProjectsListView
         )`,
         params: access.actor.role === 'admin' ? [] : [access.actor.userId],
       };
-  const thumbnailLifecycle = access.kind === 'local' ? '' : `AND EXISTS (
-    SELECT 1 FROM team_resource_scopes scope
-    WHERE scope.resourceType = 'image' AND scope.resourceId = image_assets.id
-      AND scope.deletedAt IS NULL
-  )`;
+  const thumbnail = projectThumbnailSubquery({
+    projectIdExpression: 'p.id',
+    team: access.kind !== 'local',
+  });
   return (db.prepare(`
     SELECT p.*,
       -- 任务计数 = 图片任务 + 视频任务，与下方金额的全口径（usage ledger 含视频/LLM/TTS）保持一致
@@ -46,21 +46,8 @@ export function readProjectsList(db: Database.Database, access: ProjectsListView
       (SELECT COUNT(*) FROM jobs WHERE projectId = p.id AND status = 'failed')
         + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id AND status = 'failed') as failedJobs,
       (SELECT COALESCE(SUM(estimatedCost), 0) FROM jobs WHERE projectId = p.id) as totalCost,
-      thumb.path as thumbnailPath
+      ${thumbnail} as thumbnailPath
     FROM projects p
-    LEFT JOIN (
-      SELECT projectId, path
-      FROM (
-        SELECT
-          projectId,
-          path,
-          ROW_NUMBER() OVER (PARTITION BY projectId ORDER BY createdAt ASC) as rn
-        FROM image_assets
-        WHERE role = 'output' AND usage = 'scene_gen'
-        ${thumbnailLifecycle}
-      )
-      WHERE rn = 1
-    ) thumb ON thumb.projectId = p.id
     ${visibility.sql}
     ORDER BY COALESCE(p.lastOpenedAt, p.createdAt) DESC
   `).all(...visibility.params) as Array<ProjectListItem & Record<string, unknown>>).map((project) => {
