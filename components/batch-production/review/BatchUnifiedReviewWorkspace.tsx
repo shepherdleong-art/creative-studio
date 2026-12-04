@@ -15,6 +15,7 @@ import type { InspectorTab, SelectionTarget, TimelineTool, UnifiedFilmState } fr
 import styles from './batch-unified-review.module.css';
 import { subtitleSplitEdit } from './subtitle-edit';
 import { createArrangementLoader } from './arrangement-loader';
+import { batchReviewRevision, type BatchReviewMemory } from './review-memory';
 import type { StickerAssetChoice } from '@/components/mixcut/StickerPanel';
 import type { BatchStickerPlaybackRequest } from '../BatchPackagingOverlay';
 import BatchStickerCopyDialog, { type BatchStickerCopyDialogTarget } from './BatchStickerCopyDialog';
@@ -57,6 +58,8 @@ function buildRestoreSnapshot(view: BatchOutputClipEditView): Record<string, unk
 }
 
 export interface BatchUnifiedReviewWorkspaceProps {
+  memory?: BatchReviewMemory;
+  onAccessDenied?: () => void;
   active?: boolean;
   projectId: string;
   batchId: string;
@@ -83,6 +86,8 @@ const MIN_UPPER = 200;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 
 export default function BatchUnifiedReviewWorkspace({
+  memory,
+  onAccessDenied,
   active = true,
   projectId,
   batchId,
@@ -99,20 +104,29 @@ export default function BatchUnifiedReviewWorkspace({
   phaseEBusy,
   onOutputChanged,
 }: BatchUnifiedReviewWorkspaceProps) {
+  const arrangementRevision = batchReviewRevision(workspace);
+  const memoryKey = JSON.stringify([projectId, batchId, workspace.batch.currentVersionId, arrangementRevision]);
+  const [restored] = useState(() => memory?.read(memoryKey) ?? null);
+  const initialArrangementSeedRef = useRef(restored ? { revision: arrangementRevision, planIds: Object.keys(restored.arrangements) } : undefined);
+  const accessDeniedRef = useRef(onAccessDenied);
+  useLayoutEffect(() => { accessDeniedRef.current = onAccessDenied; }, [onAccessDenied]);
   // Splitter panel sizes
-  const [leftWidth, setLeftWidth] = useState<number | null>(null);
-  const [rightWidth, setRightWidth] = useState<number | null>(null);
-  const [upperHeightPct, setUpperHeightPct] = useState(DEFAULT_UPPER_PCT);
+  const [leftWidth, setLeftWidth] = useState<number | null>(restored?.leftWidth ?? null);
+  const [rightWidth, setRightWidth] = useState<number | null>(restored?.rightWidth ?? null);
+  const [upperHeightPct, setUpperHeightPct] = useState(restored?.upperHeightPct ?? DEFAULT_UPPER_PCT);
   const [resizing, setResizing] = useState<'left' | 'right' | 'top' | null>(null);
 
   const workbenchRef = useRef<HTMLDivElement>(null);
-  const [workbenchSize, setWorkbenchSize] = useState({ width: 1000, height: 694 });
-  const [minimumTimelineHeight, setMinimumTimelineHeight] = useState(320);
+  const restoredGeometry = typeof window !== 'undefined' && restored?.geometry.viewportWidth === window.innerWidth
+    && restored.geometry.viewportHeight === window.innerHeight ? restored.geometry : null;
+  const [workbenchSize, setWorkbenchSize] = useState(restoredGeometry?.workbenchSize ?? { width: 1000, height: 694 });
+  const [minimumTimelineHeight, setMinimumTimelineHeight] = useState(restoredGeometry?.minimumTimelineHeight ?? 320);
   useEffect(() => {
     const element = workbenchRef.current;
     if (!element) return;
     const observer = new ResizeObserver(([entry]) => {
-      setWorkbenchSize({ width: entry.borderBoxSize[0].inlineSize, height: entry.borderBoxSize[0].blockSize });
+      const width = entry.borderBoxSize[0].inlineSize, height = entry.borderBoxSize[0].blockSize;
+      setWorkbenchSize(current => current.width === width && current.height === height ? current : { width, height });
     });
     observer.observe(element);
     // 下限包含真实工具栏、标尺和一条完整成片行；窄窗口换行也计入，不能只留 240px。
@@ -148,26 +162,33 @@ export default function BatchUnifiedReviewWorkspace({
   const upperHeight = clamp(rowsHeight * upperHeightPct / 100, minUpperHeight, rowsHeight - minTimelineHeight);
 
   // Playhead and playback
-  const [playheadSec, setPlayheadSec] = useState(0);
+  const [playheadSec, setPlayheadSec] = useState(restored?.playheadSec ?? 0);
 
   // Tools & modes
-  const [tool, setTool] = useState<TimelineTool>('select');
-  const [snapEnabled, setSnapEnabled] = useState(true);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('subtitle');
+  const [tool, setTool] = useState<TimelineTool>(restored?.tool ?? 'select');
+  const [snapEnabled, setSnapEnabled] = useState(restored?.snapEnabled ?? true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>(restored?.inspectorTab ?? 'subtitle');
   const [coverEditorOpen, setCoverEditorOpen] = useState(false);
 
   // Selection
-  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(() => workspace.cards[0]?.planId ?? null);
-  const [selection, setSelection] = useState<SelectionTarget | null>(null);
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(() => restored?.selectedPlanId ?? workspace.cards[0]?.planId ?? null);
+  const [selection, setSelection] = useState<SelectionTarget | null>(restored?.selection ?? null);
   const [focusedAssetId, setFocusedAssetId] = useState<string | null>(null);
   const [previewAsset, setPreviewAsset] = useState<BatchOutputPoolAssetView | null>(null);
 
   const [sourceSession, setSourceSession] = useState<SourceMonitorSession | null>(null);
 
   // Arrangements cache: planId -> BatchOutputClipEditView
-  const [arrangements, setArrangements] = useState<Record<string, BatchOutputClipEditView>>({});
+  const [arrangementState, setArrangementState] = useState<{ revision: string; values: Record<string, BatchOutputClipEditView> }>({
+    revision: restored ? arrangementRevision : '', values: restored?.arrangements ?? {},
+  });
+  // An authoritative workspace revision invalidates the active projection in
+  // this render, even if new details are delayed or fail. Inspector keeps its
+  // local unsaved drafts while the matching plan shell remains mounted.
+  const arrangements = useMemo<Record<string, BatchOutputClipEditView>>(() => arrangementState.revision === arrangementRevision
+    ? arrangementState.values : {}, [arrangementState, arrangementRevision]);
   // Eye visibility map: planId -> boolean (default true)
-  const [eyeMap, setEyeMap] = useState<Record<string, boolean>>({});
+  const [eyeMap, setEyeMap] = useState<Record<string, boolean>>(restored?.eyeMap ?? {});
   const reviewPendingRef = useRef(false);
   const [reviewPending, setReviewPending] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
@@ -199,23 +220,32 @@ export default function BatchUnifiedReviewWorkspace({
   }, [active]);
 
   // 详情中的素材使用次数跨成片共享；实际内容变化时整体失效，进度轮询不失效。
-  const arrangementRevision = JSON.stringify([
-    workspace.batch.currentVersionId, workspace.batch.controlState, workspace.exclusions,
-    workspace.cards.map(card => [card.planId, card.versionId, card.arrangementRevision,
-      card.narrationTask?.id, card.narrationTask?.status, card.sourceWarnings, card.sourceConflictAssetIds, card.sourceConflictGroups]),
-  ]);
+  useLayoutEffect(() => {
+    memory?.write(!historyPending && arrangementState.revision === arrangementRevision
+      ? { key: memoryKey, arrangements, playheadSec, selectedPlanId, selection,
+          eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct,
+          geometry: { viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, workbenchSize, minimumTimelineHeight } }
+      : null);
+  }, [memory, memoryKey, historyPending, arrangementState.revision, arrangementRevision, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct, workbenchSize, minimumTimelineHeight]);
   const arrangementTargetsRef = useRef({ revision: '', plans: [] as string[], priority: [] as string[] });
   useEffect(() => {
     const loader = createArrangementLoader<BatchOutputClipEditView>({
+      initial: initialArrangementSeedRef.current,
       load: async (planId, signal) => {
         const response = await fetch(
           `/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(planId)}/arrangement?projectId=${encodeURIComponent(projectId)}`,
           { cache: 'no-store', signal },
         );
-        if (!response.ok) throw new Error('读取成片安排失败');
+        if (!response.ok) {
+          if ([401, 403, 404].includes(response.status) && !signal.aborted) accessDeniedRef.current?.();
+          throw new Error('读取成片安排失败');
+        }
         return response.json() as Promise<BatchOutputClipEditView>;
       },
-      apply: (planId, data) => setArrangements(current => ({ ...current, [planId]: data })),
+      apply: (planId, data) => {
+        const revision = arrangementTargetsRef.current.revision;
+        setArrangementState(current => ({ revision, values: { ...(current.revision === revision ? current.values : {}), [planId]: data } }));
+      },
     });
     arrangementLoaderRef.current = loader;
     return () => { loader.dispose(); arrangementLoaderRef.current = null; };
@@ -238,7 +268,9 @@ export default function BatchUnifiedReviewWorkspace({
 
   const refreshFilmArrangement = useCallback(async (planId: string) => {
     const data = await arrangementLoaderRef.current?.refresh(planId) ?? null;
-    if (data) onOutputChanged?.();
+    // A successful edit can settle after this substep has unmounted. The outer
+    // batch must still revalidate its revision rather than keep the old view.
+    onOutputChanged?.();
     return data;
   }, [onOutputChanged]);
 
@@ -265,6 +297,7 @@ export default function BatchUnifiedReviewWorkspace({
         );
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
+          if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
           throw new Error(data.message || '编辑失败');
         }
         if (beforeView) advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
@@ -321,7 +354,10 @@ export default function BatchUnifiedReviewWorkspace({
       }
     );
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.message || '自动布局失败');
+    if (!response.ok) {
+      if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
+      throw new Error(data.message || '自动布局失败');
+    }
     if (data.status !== 'resolved') return data as BatchAutoLayoutCommandResult;
     advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
       beforeEditRevision: beforeView.editRevision, afterEditRevision: data.editRevision }]);
@@ -362,6 +398,7 @@ export default function BatchUnifiedReviewWorkspace({
         );
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
+          if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
           if (data.code === 'conflict') return 'conflict';
           throw new Error(data.message || '撤销/重做失败');
         }
@@ -390,6 +427,7 @@ export default function BatchUnifiedReviewWorkspace({
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
+        if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
         await Promise.allSettled([source, ...targets].map(item => refreshFilmArrangement(item.planId)));
         throw new Error(data.message || '跨片贴纸复制失败');
       }
@@ -433,6 +471,7 @@ export default function BatchUnifiedReviewWorkspace({
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
+        if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
         if (data.code === 'conflict' || data.error === 'conflict') return { status: 'conflict' };
         throw new Error(data.message || '跨片贴纸撤销/重做失败');
       }

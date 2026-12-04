@@ -9,12 +9,15 @@ import { resolveSourceFilePath } from './media-catalog.ts';
 import { authorizeManagedFileRead, registerManagedFile } from '../media-core/access-context.ts';
 import {
   acquireProxyWriteLease,
+  evictProxyCacheToBudget,
   resolveControlledProxyPath,
   type BatchProxyCacheItemRow,
   type BatchProxyRequestRow,
 } from './proxy-cache.ts';
 import type { BatchTaskExecutor } from './executors.ts';
 import { withMediaResource } from '../media-core/media-resource-gate.ts';
+import { describeAutoProxyMedia, shouldSkipAutoProxyForMedia } from './proxy-media.ts';
+export { shouldSkipAutoProxyForMedia } from './proxy-media.ts';
 
 /**
  * 首个代理规格(profile 版本 proxy-v1,与 §5.4 要求对应)。参数不是永远不变的产品合同,
@@ -242,10 +245,6 @@ export const proxyGenerateExecutor: BatchTaskExecutor = {
           `).run(nowIso(), liveCache.id);
         }
 
-        context.reportProgress({ phase: 'preflight', description: '检查磁盘空间', percent: null });
-        assertNotAborted(signal);
-        await assertEnoughDiskSpaceForProxy(dataRoot());
-
         // 纯低清滤镜链(共识 13):只缩放与像素格式归一,不应用任何色彩/LUT filter。
         const vf = 'scale=-2:min(720\\,ih),format=yuv420p';
 
@@ -258,6 +257,33 @@ export const proxyGenerateExecutor: BatchTaskExecutor = {
         }
 
         const originalFileId = authorizeManagedFileRead(verifiedSourcePath)?.fileId ?? null;
+
+        // 历史素材可能没有技术缓存：完整原片哈希和探测通过后再决定是否省略
+        // 自动转码。读取当前来源标记，手动点击可在探测期间提升同一请求的意图。
+        const automaticOnly = db.prepare(`
+          SELECT 1 FROM batch_proxy_requests r WHERE r.id = ? AND r.automatic = 1
+            AND NOT EXISTS (SELECT 1 FROM batch_proxy_requests manual
+              WHERE manual.currentCacheItemId = r.currentCacheItemId AND manual.automatic = 0 AND manual.status <> 'cancelled')
+        `).get(request.id);
+        const autoMedia = describeAutoProxyMedia(verifiedSourcePath, probe);
+        if (automaticOnly && shouldSkipAutoProxyForMedia(autoMedia)) {
+          assertRequestPublishable(db, request.id, cacheItem.id, signal);
+          db.transaction(() => {
+            db.prepare(`UPDATE batch_assets SET mediaJson = json_set(mediaJson, '$.autoProxyMedia', json(?)) WHERE id = ?`)
+              .run(JSON.stringify(autoMedia), cacheItem.assetId);
+            db.prepare(`UPDATE batch_proxy_requests SET status = 'cancelled', updatedAt = ? WHERE currentCacheItemId = ? AND automatic = 1`)
+              .run(nowIso(), cacheItem.id);
+            db.prepare(`UPDATE batch_proxy_cache_items SET pendingDeleteAt = ? WHERE id = ?`).run(nowIso(), cacheItem.id);
+          })();
+          // finally 释放写租约后删除空缓存；稳定请求保留跳过凭据，轮询不重排。
+          context.reportProgress({ phase: 'ready', description: '轻量原片无需代理', percent: 1 });
+          return { resultJson: { requestId: request.id, skipped: 'lightweight_original' } };
+        }
+
+        context.reportProgress({ phase: 'preflight', description: '检查磁盘空间', percent: null });
+        assertNotAborted(signal);
+        evictProxyCacheToBudget(db, { protectCacheItemIds: [cacheItem.id] });
+        await assertEnoughDiskSpaceForProxy(dataRoot());
 
         // 进入写租约保护段:临时文件准备从这一刻开始
         const finalAbsolutePath = resolveControlledProxyPath(cacheItem.relativePath);
@@ -309,6 +335,7 @@ export const proxyGenerateExecutor: BatchTaskExecutor = {
         // 否则清理过的文件又会被正式落盘。
         const fileSizeBytes = fs.statSync(tempAbsolutePath).size;
         const checksum = await computeFingerprintFromFile(tempAbsolutePath);
+        evictProxyCacheToBudget(db, { protectCacheItemIds: [cacheItem.id], incomingBytes: fileSizeBytes });
 
         // checksum 是异步 IO，清理/取消可能在此期间发生；因此必须在它完成后、
         // 紧贴 rename 再检查一次信号、请求与 cache，不能依赖哈希前的陈旧检查。
@@ -341,6 +368,8 @@ export const proxyGenerateExecutor: BatchTaskExecutor = {
           SET status = 'ready', updatedAt = ?
           WHERE currentCacheItemId = ? AND status <> 'cancelled'
         `).run(nowIso(), cacheItem.id);
+
+        evictProxyCacheToBudget(db, { protectCacheItemIds: [cacheItem.id] });
 
         context.reportProgress({ phase: 'ready', description: '代理已就绪', percent: 1 });
         return {

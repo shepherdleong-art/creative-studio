@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { describeAutoProxyMedia } from './proxy-media.ts';
+import { scheduleAssetThumbnailWarmup } from './thumbnail-warmup.ts';
 import type Database from 'better-sqlite3';
 import { dataRoot } from '../data-root.ts';
 import {
@@ -283,6 +285,7 @@ export function createAnalyzeAssetExecutor(options: AnalyzeAssetExecutorOptions 
     }
     context.reportProgress({ phase: 'verified', description: '媒体核验完成，正在发布', percent: null });
     return {
+      afterSucceeded: () => scheduleAssetThumbnailWarmup(db, projectId, claim.task.targetId, signal),
       commit: () => {
         assertNotAborted(signal);
         const assetState = db.prepare(`
@@ -292,6 +295,9 @@ export function createAnalyzeAssetExecutor(options: AnalyzeAssetExecutorOptions 
           throw new Error('素材已离线或归档,不能发布分析结果');
         }
         assertProjectAssetFileIdentity(verified.filePath, verified.fileIdentity);
+        // 老素材在真实分析完成后补齐技术信息，workspace 不额外探测或读原片。
+        db.prepare(`UPDATE batch_assets SET mediaJson = json_set(mediaJson, '$.autoProxyMedia', json(?)) WHERE id = ?`)
+          .run(JSON.stringify(describeAutoProxyMedia(verified.filePath, probe)), claim.task.targetId);
         // 分析版本、current 指针与任务成功由 runner 的同一事务发布。
         const analysisId = createAnalysisVersionAndSetCurrent(db, {
           assetId: claim.task.targetId,

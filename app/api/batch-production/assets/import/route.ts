@@ -146,6 +146,7 @@ async function __teamRoutePOST(request: NextRequest) {
             sourcePath: temporaryPath,
             displayName: filename,
             role,
+            warmupSignal: request.signal,
           });
           if (!assetIds.includes(assetId)) assetIds.push(assetId);
         } catch (error) {

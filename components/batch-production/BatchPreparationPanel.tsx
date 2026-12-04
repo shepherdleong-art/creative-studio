@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Icon } from '@/components/ui/Icon';
+import { useTeamViewCache } from '@/components/team/TeamViewContext';
 import { createRefreshCoordinator, type WorkspaceRefreshRequest } from './workspace-refresh';
 import { Tag, Segmented } from '@/components/ui/Appearance';
 import { requestPackagingExport } from '@/components/packaging/request-packaging-export';
@@ -37,6 +38,7 @@ import BatchStepScripts, {
 } from './BatchStepScripts';
 import { defaultTextStyle, normalizeTextStyle } from '@/lib/media-core/cover-domain';
 import BatchStepReview, { type CardFilter } from './BatchStepReview';
+import { BatchReviewMemory } from './review/review-memory';
 import BatchStepExport from './BatchStepExport';
 import { LutVideoPlayer } from './LutVideoPlayer';
 import { ProxyPlaybackToggle } from './ProxyPlaybackToggle';
@@ -109,9 +111,13 @@ async function readJson<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message = typeof body.message === 'string' ? body.message : `HTTP ${response.status}`;
-    throw new Error(message);
+    throw Object.assign(new Error(message), { status: response.status });
   }
   return body as T;
+}
+
+function accessDenied(error: unknown): boolean {
+  return error instanceof Error && 'status' in error && [401, 403, 404].includes(Number(error.status));
 }
 
 const BATCH_STATUS_LABELS: Record<BatchProductionStatus, string> = {
@@ -171,6 +177,14 @@ function serverPageVisibilitySnapshot(): boolean {
 }
 
 export default function BatchPreparationPanel({ projectId, active = true }: BatchPreparationPanelProps) {
+  const cache = useTeamViewCache();
+  if (cache && (!cache.isBound() || cache.isRemoved(projectId))) return null;
+  // A session generation owns all preparation and review projections and all
+  // in-flight reads. Remounting revokes the old account synchronously.
+  return <BatchPreparationSession key={`${projectId}:${cache?.generation() ?? 0}`} projectId={projectId} active={active} />;
+}
+
+function BatchPreparationSession({ projectId, active = true }: BatchPreparationPanelProps) {
   const [preparation, setPreparation] = useState<BatchPreparationResult | null>(null);
   const [batches, setBatches] = useState<BatchSidebarItem[]>([]);
   const [selectedBatchId, setSelectedBatchId] = useState('');
@@ -276,17 +290,19 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     return () => { panelMountedRef.current = false; };
   }, []);
   /** 轮询循环是异步长跑,组件每次渲染都会重建闭包,读当前播放器状态要走 ref */
-  const previewAssetRef = useRef<PreviewAsset | null>(null);
-  useEffect(() => { previewAssetRef.current = previewAsset; }, [previewAsset]);
   /** 代理/原片切换后恢复播放位置与播放/暂停状态 */
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewVideoStateRef = useRef<{ time: number; paused: boolean }>({ time: 0, paused: false });
   const { proxyPlayback } = useProxyPlaybackPreference();
   /** 轮询长跑闭包里读最新开关值 */
-  const proxyPlaybackRef = useRef(proxyPlayback);
-  useEffect(() => { proxyPlaybackRef.current = proxyPlayback; }, [proxyPlayback]);
   const [outputPreset, setOutputPreset] = useState<OutputPreset>('3:4');
   const [workspace, setWorkspace] = useState<BatchWorkspaceView | null>(null);
+  const reviewMemory = useMemo(() => new BatchReviewMemory(selectedBatchId), [selectedBatchId]);
+  const rejectReview = useCallback(() => {
+    selectedBatchEpochRef.current += 1;
+    reviewMemory.clear();
+    setWorkspace(null);
+  }, [reviewMemory]);
   // 页面可见性:隐藏时暂停 3 秒轮询,恢复可见时立即刷新一次,避免后台标签页空转。
   const pageVisible = useSyncExternalStore(
     subscribePageVisibility,
@@ -451,6 +467,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
       setInputConfirmed(true);
     } catch (detailError) {
       if (signal?.aborted || selectedBatchIdRef.current !== batchId) return;
+      if (accessDenied(detailError)) rejectReview();
       setOutputPlans([]);
       setInputConfirmed(false);
       setFeedback({
@@ -458,7 +475,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
         message: detailError instanceof Error ? detailError.message : '批次详情读取失败',
       });
     }
-  }, [batches, projectId]);
+  }, [batches, projectId, rejectReview]);
 
   const loadLuts = useCallback(async () => {
     try {
@@ -517,10 +534,11 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
           attempts: task.attempts,
         })));
       setBatchTasks(view.tasks);
-    } catch {
+    } catch (error) {
+      if (request.isCurrent() && accessDenied(error)) rejectReview();
       // 任务状态轮询失败不阻塞其他操作，下一轮轮询会自动重试。
     }
-  }, [projectId]);
+  }, [projectId, rejectReview]);
   const loadTasksWorkerRef = useRef(loadTasksWorker);
   useEffect(() => { loadTasksWorkerRef.current = loadTasksWorker; }, [loadTasksWorker]);
   // 同类请求最多一个在途;轮询与编辑后的立即刷新共用同一个协调器。
@@ -584,9 +602,9 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
         });
       }
     } catch {
-      if (request.isCurrent()) setWorkspace(null);
+      if (request.isCurrent()) rejectReview();
     }
-  }, [projectId]);
+  }, [projectId, rejectReview]);
   const loadWorkspaceWorkerRef = useRef(loadWorkspaceWorker);
   useEffect(() => { loadWorkspaceWorkerRef.current = loadWorkspaceWorker; }, [loadWorkspaceWorker]);
   const workspaceRefresher = useMemo(
@@ -772,7 +790,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     if (!active || !selectedBatchId) return;
     const timer = window.setTimeout(() => void loadWorkspace(selectedBatchId), 0);
     return () => window.clearTimeout(timer);
-  }, [active, selectedBatchId, loadWorkspace]);
+  }, [active, activeStep, selectedBatchId, loadWorkspace]);
 
   useEffect(() => {
     if (!active || !selectedBatchId || !shouldPollBatch || !pageVisible) return;
@@ -1455,7 +1473,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     }
   }
 
-  /** 强制预览媒体换源:同一 URL 的内容会随代理就绪切换,追加 cache-bust 参数让 video 重新拉取。 */
+  /** 用户显式切换代理开关时才强制换源；后台代理完成不调用。 */
   function bustPreviewUrl(url: string): string {
     const separator = url.includes('?') ? '&' : '?';
     return `${url}${separator}v=${Date.now()}`;
@@ -1495,7 +1513,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     }
   }
 
-  /** 素材级代理任务轮询:终态刷新 previewInfo,成功时把打开中的播放器切到代理。 */
+  /** 终态只刷新来源徽标；当前解码器保留，下次加载由新 ETag 选择代理。 */
   const pendingProxyTasks = Object.entries(assetProxyStates).filter(([, task]) =>
     task.status === 'queued' || task.status === 'running');
   const hasPendingProxyTasks = pendingProxyTasks.length > 0;
@@ -1512,17 +1530,9 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     }
     if (signal.aborted) return;
     if (task.status === 'succeeded') {
-      // info 以服务器为准(含原片离线标注);只有确认解析到代理才重建解析路由 URL,
-      // 否则保持当前源——绝不把原片/直连源硬编码成"代理已就绪"。
-      // 总开关关闭时保持当前源(关=全局播原片),只更新 info。
-      const info = await refreshProxyPreviewInfo(assetId, signal);
+      await refreshProxyPreviewInfo(assetId, signal);
       if (signal.aborted) return;
-      if (previewAssetRef.current?.id === assetId && info?.kind === 'proxy' && proxyPlaybackRef.current) {
-        setPreviewAsset((current) => (
-          current ? { ...current, info, url: bustPreviewUrl(current.watchUrl || watchPreviewUrl(assetId)) } : current
-        ));
-      }
-      setFeedback({ kind: 'success', message: '低清代理已生成，预览将使用代理。' });
+      setFeedback({ kind: 'success', message: '低清代理已生成，下次加载预览时使用。' });
     } else if (task.status === 'failed' || task.status === 'cancelled') {
       setFeedback({
         kind: 'error',
@@ -2085,6 +2095,9 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
   }
 
   const selectBatch = (batchId: string) => {
+    setActiveStep(0);
+    // 同批次只返回准备步骤；清空后 ID 未变，不会重新加载详情，只能等轮询恢复。
+    if (batchId === selectedBatchId) return;
     setSelectedBatchId(batchId);
     setProxyTasks([]);
     setAssetPrepareTasks([]);
@@ -2097,7 +2110,6 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
     setBatchStatus(batches.find(({ id }) => id === batchId)?.status ?? 'draft');
     setInputConfirmed(false);
     setFeedback(null);
-    setActiveStep(0);
   };
 
   const frozen = batchInputState === 'frozen';
@@ -2532,7 +2544,9 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
           }
           return commonMain(
             <BatchStepReview
-              active={active}
+              memory={reviewMemory}
+              onAccessDenied={rejectReview}
+              active={active && pageVisible}
               workspace={workspace}
               cardFilter={cardFilter}
               onCardFilterChange={setCardFilter}
@@ -2644,7 +2658,7 @@ export default function BatchPreparationPanel({ projectId, active = true }: Batc
               const assetLutId = selectedAssets[previewAsset.id]?.lutId ?? null;
               return (
                 <LutVideoPlayer
-                  active={active}
+                  active={active && pageVisible}
                   key={previewAsset.url}
                   src={previewAsset.url}
                   ariaLabel={`素材预览：${previewAsset.title}`}

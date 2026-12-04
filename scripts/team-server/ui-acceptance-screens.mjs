@@ -514,6 +514,29 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.waitForTimeout(1500);
     }],
   }),
+  base('phase3-batch-prepare', '批量生产 · 真实视频素材准备', '07', {
+    href: ({ project }) => `/projects/${project.id}?tab=final-edit`,
+    skipUnless: ['batchScripts', 'batchStickerStates'],
+    ready: async page => {
+      await page.getByText('当前素材组').first().waitFor({ timeout: 60_000 });
+      await page.getByRole('tab', { name: '批量生产', exact: true }).click();
+      const batch = page.getByRole('button', { name: /^脚本布局验收批次/, includeHidden: true });
+      await batch.waitFor({ state: 'attached' });
+      if (!await batch.isVisible()) await page.getByRole('button', { name: '批次概览', exact: true }).click();
+      await batch.click();
+      await page.getByRole('button', { name: '准备素材', exact: true }).click();
+      await page.getByRole('region', { name: '素材区', exact: true }).waitFor({ timeout: 60_000 });
+      const thumbnail = page.getByRole('img', { name: '贴纸验收视频 缩略图', exact: true }).first();
+      await thumbnail.waitFor({ state: 'visible', timeout: 60_000 });
+      await thumbnail.scrollIntoViewIfNeeded();
+      await page.waitForFunction(() => [...document.images].some(image =>
+        image.alt === '贴纸验收视频 缩略图' && image.complete && image.naturalWidth > 0), null, { timeout: 60_000 });
+      await thumbnail.evaluate(image => image.decode());
+      if (!await thumbnail.evaluate(image => image.naturalWidth > 0 && image.naturalHeight > 0)) {
+        throw new Error('准备素材必须显示实际受管视频的非空缩略图');
+      }
+    },
+  }),
   base('mixcut-batch-scripts', '批量生产 · 多脚本与字幕设置', 'ui-10', {
     href: ({ project }) => `/projects/${project.id}?tab=final-edit`,
     skipUnless: 'batchScripts',
@@ -631,6 +654,17 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       if (await stickerTab.getAttribute('aria-selected') !== 'true') await stickerTab.click();
       await page.locator('#batch-packaging-stickers-panel').getByRole('button', { name: /^添加贴纸 / }).first().waitFor({ timeout: 30_000 });
       await page.locator('[data-sticker-clip-id]').first().waitFor({ timeout: 30_000 });
+      const player = page.locator('div[aria-label="成片实时预览"]').first();
+      await player.getByRole('button', { name: '封面', exact: true }).click();
+      const cover = player.getByRole('img', { name: '片头封面', exact: true });
+      await cover.waitFor({ state: 'visible', timeout: 60_000 });
+      await cover.evaluate(image => image.decode());
+      if (!await cover.evaluate(image => image.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+        && new URL(image.currentSrc).pathname.includes('/outputs/') && new URL(image.currentSrc).pathname.endsWith('/media'))) {
+        throw new Error('暂停封面必须显示实际受管成片封面候选图片');
+      }
+      await player.getByRole('button', { name: '播放', exact: true }).waitFor({ state: 'visible' });
+      await player.locator('[data-media-frame]').waitFor({ state: 'visible' });
     },
   }),
   // 贴纸接入票：动效浮窗六卡。这一屏单独量，因为浮窗是绝对定位弹层。

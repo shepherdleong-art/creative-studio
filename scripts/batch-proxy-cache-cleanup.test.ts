@@ -35,11 +35,13 @@ function createLegacyDatabase(root: string, name: string): Database.Database {
 }
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-proxy-cache-db-'));
+let testDb: Database.Database | undefined;
 
 try {
   const dbRoot = path.join(root, 'db');
   fs.mkdirSync(dbRoot, { recursive: true });
   const db = createLegacyDatabase(dbRoot, 'workbench.db');
+  testDb = db;
 
   const migrated = await schemaModule.ensureBatchSchemaReady({
     db,
@@ -184,12 +186,21 @@ try {
   assert.equal(usageProject2.totalBytes, 4096);
 
   // --- 场景 5:符号链接必须被真实拒绝,不能借符号链接删除受控目录之外的文件 ---
-  const symlinkVictim = path.join(os.tmpdir(), 'creative-studio-proxy-cache-symlink-victim.mp4');
+  const victimRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-proxy-cache-victim-'));
+  const symlinkVictim = path.join(victimRoot, 'victim.mp4');
   fs.writeFileSync(symlinkVictim, Buffer.alloc(256, 3));
-  const symlinkRelative = path.join('storage', 'cache', 'proxies', 'project-1', assetP1, 'symlinked.mp4');
+  const symlinkDir = path.join('storage', 'cache', 'proxies', 'project-1', assetP1, 'symlink-dir');
+  const symlinkRelative = process.platform === 'win32' ? path.join(symlinkDir, 'victim.mp4') : path.join('storage', 'cache', 'proxies', 'project-1', assetP1, 'symlinked.mp4');
   const symlinkAbsolute = path.join(externalDataRoot, symlinkRelative);
-  fs.mkdirSync(path.dirname(symlinkAbsolute), { recursive: true });
-  fs.symlinkSync(symlinkVictim, symlinkAbsolute);
+  if (process.platform === 'win32') {
+    // Windows 普通用户可创建 junction；仍真实验证父目录链接越界，不跳过安全断言。
+    const junction = path.join(externalDataRoot, symlinkDir);
+    fs.mkdirSync(path.dirname(junction), { recursive: true });
+    fs.symlinkSync(victimRoot, junction, 'junction');
+  } else {
+    fs.mkdirSync(path.dirname(symlinkAbsolute), { recursive: true });
+    fs.symlinkSync(symlinkVictim, symlinkAbsolute);
+  }
   db.prepare(`
     INSERT INTO batch_proxy_cache_items
       (id, proxyKey, projectId, assetId, profileVersion, colorJson, relativePath, status, mediaJson, fileSizeBytes, checksum, pendingDeleteAt, createdAt, updatedAt)
@@ -201,11 +212,13 @@ try {
   assert.ok(fs.existsSync(symlinkVictim), '绝不能通过符号链接删除受控代理根之外的真实文件');
   assert.equal(fs.readFileSync(symlinkVictim).length, 256, '符号链接指向的外部文件内容不能被清理动作影响');
   fs.rmSync(symlinkVictim, { force: true });
+  fs.rmdirSync(victimRoot);
 
   void proxiesRoot;
   db.close();
   console.log('batch-proxy-cache-cleanup tests passed');
 } finally {
+  if (testDb?.open) testDb.close();
   fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(externalDataRoot, { recursive: true, force: true });
 }

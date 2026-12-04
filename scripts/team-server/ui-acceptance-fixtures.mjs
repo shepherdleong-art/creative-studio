@@ -508,6 +508,12 @@ export const FIXTURE_HOOKS = {
       '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-y', mediaAbsolute],
     { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
     assert.equal(encoded.status, 0, `贴纸夹具视频编码失败：${encoded.stderr}`);
+    const coverRelativePath = 'batch-media/ui-sticker-cover.jpg';
+    const coverAbsolute = path.join(ctx.dataRoot, 'storage', coverRelativePath);
+    const coverEncoded = spawnSync(ffmpeg, ['-i', mediaAbsolute, '-vf', 'scale=480:640',
+      '-frames:v', '1', '-q:v', '2', '-threads', '1', '-y', coverAbsolute],
+    { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+    assert.equal(coverEncoded.status, 0, `贴纸夹具真实封面截帧失败：${coverEncoded.stderr}`);
     const fingerprint = `sha256:${createHash('sha256').update(fs.readFileSync(mediaAbsolute)).digest('hex')}`;
     const db = await ctx.openIsolatedDatabase();
     try {
@@ -548,6 +554,12 @@ export const FIXTURE_HOOKS = {
       db.prepare(`INSERT INTO team_resource_scopes
         (resourceType,resourceId,ownerUserId,visibility,parentType,parentId,rootType,rootId,createdAt,updatedAt)
         VALUES ('batch_asset',?,?,'private','project',?,'project',?,?,?)`).run(assetId, employee.id, projectId, projectId, now, now);
+      const { registerReadyTeamFile } = await import('../../lib/team-service/files/index.ts');
+      registerReadyTeamFile(db, {
+        storageRoot: path.join(ctx.dataRoot, 'storage'), absolutePath: mediaAbsolute,
+        ownerUserId: employee.id, mimeType: 'video/mp4',
+        references: [{ resourceType: 'batch_asset', resourceId: assetId, role: 'input' }],
+      });
       const analysisId = createAnalysisVersionAndSetCurrent(db, {
         projectId,
         assetId,
@@ -587,7 +599,9 @@ export const FIXTURE_HOOKS = {
           sourceStartUs: 0, sourceEndUs: 8_000_000, timelineStartUs: 0, timelineEndUs: 8_000_000,
           locked: false, playbackRate: 1,
         }],
-        cover: { assetId, timeUs: 0 },
+        // Rendered covers may use the first clip's default frame without an explicit draft asset.
+        // This exercises the real managed image candidate in the paused cover state.
+        cover: { timeUs: 0 },
         narration: { schemaVersion: 'batch-narration-v1', mode: 'local_ready', productionReady: true, durationUs: 8_000_000, gainDb: 0, segments: [] },
         subtitle: { cues: [] }, preserveGaps: true,
         music: { trackId: null, gainDb: -18, fadeInSec: 1, fadeOutSec: 1.5 },
@@ -631,7 +645,20 @@ export const FIXTURE_HOOKS = {
           VALUES (?, ?, ?, 'render', 'output_version_cover', ?, 'succeeded', ?, 'running', '{}', 1, ?, ?)`)
           .run(taskId, projectId, batchId, outputVersionId,
             `cover:${outputVersionId}:${computeCoverContractHash(resolveCoverContract(db, outputVersionId))}`, now, now);
+        db.prepare(`INSERT INTO batch_task_attempts
+          (id,taskId,attemptNumber,status,progressJson,resultJson,startedAt,finishedAt,createdAt)
+          VALUES (?, ?, 1, 'succeeded', '{}', ?, ?, ?, ?)`)
+          .run(randomUUID(), taskId, JSON.stringify({
+            projectId, batchId, batchVersionId, planId, outputVersionId, coverRelativePath,
+          }), now, now, now);
       }
+      registerReadyTeamFile(db, {
+        storageRoot: path.join(ctx.dataRoot, 'storage'), absolutePath: coverAbsolute,
+        ownerUserId: employee.id, mimeType: 'image/jpeg',
+        references: ctx.stickerBatch.plans.map(plan => ({
+          resourceType: 'batch_output_version', resourceId: plan.outputVersionId, role: 'output',
+        })),
+      });
       updateBatchProductionStatus(db, projectId, batchId, 'running');
     } finally {
       db.close();

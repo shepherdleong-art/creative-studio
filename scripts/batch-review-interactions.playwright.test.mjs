@@ -5,7 +5,7 @@
 //   1. 素材拖到片段上 → 替换；
 //   2. 素材拖到片段之间的空位 → 插入；
 //   3. 素材拖到末尾 → 追加；
-//   4. 鼠标在素材缩略图上左右滑 → 播放器逐帧看画面（scrub）；
+//   4. 鼠标在素材缩略图上左右滑 → 静态条带切格与时间反馈（scrub）；
 //   5. 成片属性五页（包装 / 字幕 / 画面 / 封面 / 配音BGM）的「应用」按钮真的提交；
 //   6. 时间轴筛选（全部 / 待检查 / 已确认 / 区间重复）与审核操作（通过 / 返工 / 撤销）。
 //
@@ -70,8 +70,8 @@ const Inspector = load(${inspectorId}).default;
 const PreviewDock = load(${previewId}).default;
 
 const poolAssets = [
-  { assetId: 'asset-a', displayName: '素材 A', durationSec: 6, previewUrl: '/blank.mp4', thumbnailUrl: '/blank.png', role: 'opening', useCountByPlanId: { one: 1 }, coverUsedByPlanIds: [] },
-  { assetId: 'asset-b', displayName: '素材 B', durationSec: 6, previewUrl: '/blank.mp4', thumbnailUrl: '/blank.png', role: 'opening', useCountByPlanId: {}, coverUsedByPlanIds: [] },
+  { assetId: 'asset-a', displayName: '素材 A', durationSec: 6, previewUrl: '/blank.mp4', scrubStripUrl: '/strip.webp', thumbnailUrl: '/blank.png', role: 'opening', useCountByPlanId: { one: 1 }, coverUsedByPlanIds: [] },
+  { assetId: 'asset-b', displayName: '素材 B', durationSec: 6, previewUrl: '/blank.mp4', scrubStripUrl: '/strip.webp', thumbnailUrl: '/blank.png', role: 'opening', useCountByPlanId: {}, coverUsedByPlanIds: [] },
 ];
 const clip = (id, startUs, endUs, timelineStartUs) => ({
   clipId: id, assetId: 'asset-a', sourceStartUs: startUs, sourceEndUs: endUs,
@@ -295,6 +295,7 @@ try {
   assert.ok(posterBox && posterBox.width > 20, '缩略图必须真的画出来');
   const card = page.locator('[aria-label="素材池"] article').first();
   const scrubTag = card.locator('[class*="poolPosterTimeTag"]');
+  await page.mouse.move(posterBox.x + posterBox.width * 0.8, posterBox.y + posterBox.height / 2);
   await page.evaluate(({ x, y }) => {
     const element = document.elementFromPoint(x, y);
     element?.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: x, clientY: y }));

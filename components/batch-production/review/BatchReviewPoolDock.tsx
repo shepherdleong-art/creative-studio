@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import type { BatchOutputPoolAssetView } from '@/lib/batch-production/output-arrangement';
 import type { MaterialDragItem } from './types';
@@ -15,6 +15,119 @@ export interface BatchReviewPoolDockProps {
   onSelectFocusedAsset: (assetId: string | null) => void;
   onPreviewAsset: (asset: BatchOutputPoolAssetView | null) => void;
   onAssetImported?: () => void;
+}
+
+function PoolScrubPoster({ asset }: { asset: BatchOutputPoolAssetView }) {
+  const [hovering, setHovering] = useState(false);
+  const [ratio, setRatio] = useState(0);
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const cached = useRef<{ etag: string; blob: Blob } | null>(null);
+  const entry = useRef(0);
+  const hoveredEntry = useRef<number | null>(null);
+  const displayUrl = useRef<string | null>(null);
+  const active = useRef<{ controller: AbortController; entry: number } | null>(null);
+  const clearDisplay = useCallback(() => {
+    if (displayUrl.current) URL.revokeObjectURL(displayUrl.current);
+    displayUrl.current = null;
+  }, []);
+  const release = useCallback(() => {
+    const previous = active.current;
+    active.current = null;
+    hoveredEntry.current = null;
+    cached.current = null;
+    previous?.controller.abort();
+    clearDisplay();
+  }, [clearDisplay]);
+  useEffect(() => release, [release]);
+
+  const load = (entryId: number) => {
+    const job = { controller: new AbortController(), entry: entryId };
+    active.current = job;
+    void (async () => {
+      try {
+        const response = await fetch(asset.scrubStripUrl!, {
+          cache: 'no-cache', credentials: 'same-origin', signal: job.controller.signal,
+          headers: cached.current ? { 'If-None-Match': cached.current.etag } : undefined,
+        });
+        const previous = cached.current;
+        if (response.status !== 304 && (!response.ok || !response.headers.get('Content-Type')?.startsWith('image/webp'))) throw new Error('strip unavailable');
+        const blob = response.status === 304 ? previous?.blob : await response.blob();
+        if (job.controller.signal.aborted || active.current !== job) return;
+        if (!blob) throw new Error('strip cache unavailable');
+        const etag = response.headers.get('ETag') ?? (response.status === 304 ? previous?.etag : null);
+        cached.current = etag ? { etag, blob } : null;
+        if (hoveredEntry.current !== job.entry) return;
+        const url = URL.createObjectURL(blob);
+        displayUrl.current = url;
+        const image = new Image();
+        image.src = url;
+        try { await image.decode(); } catch {
+          // Leaving may revoke the display URL during decode; keep the completed HTTP cache.
+          if (displayUrl.current === url) clearDisplay();
+          return;
+        }
+        if (!job.controller.signal.aborted && active.current === job && hoveredEntry.current === job.entry && displayUrl.current === url) setImageUrl(url);
+      } catch {
+        if (active.current === job) { cached.current = null; clearDisplay(); setImageUrl(null); }
+      } finally {
+        if (active.current === job) {
+          active.current = null;
+          // A new entry may join the in-flight fetch, but needs its OWN server check before display.
+          if (hoveredEntry.current !== null && hoveredEntry.current !== job.entry) load(hoveredEntry.current);
+        }
+      }
+    })();
+  };
+  const enter = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!asset.scrubStripUrl || event.pointerType === 'touch') return;
+    clearDisplay();
+    setImageUrl(null);
+    setHovering(true);
+    hoveredEntry.current = ++entry.current;
+    // Single fetch per card. A completed cache still revalidates on EVERY new entry.
+    if (!active.current) load(hoveredEntry.current);
+  };
+  const leave = () => {
+    hoveredEntry.current = null;
+    clearDisplay();
+    setImageUrl(null);
+    setHovering(false);
+    setRatio(0);
+  };
+  const index = Math.min(9, Math.max(0, Math.floor(ratio * 10)));
+  const time = (asset.durationSec ?? 0) * ratio;
+  return (
+    <div className={styles.poolPoster} onPointerEnter={enter} onPointerLeave={leave}
+      onPointerMove={event => {
+        if (!asset.scrubStripUrl) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (rect.width > 0) {
+          const nextRatio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+          const nextIndex = Math.min(9, Math.floor(nextRatio * 10));
+          // Continuous pointer events can defer React's commit past the next paint.
+          if (stripRef.current) {
+            stripRef.current.style.backgroundPosition = `${nextIndex * 100 / 9}% 0%`;
+            stripRef.current.dataset.scrubFrame = String(nextIndex);
+          }
+          setRatio(nextRatio);
+        }
+      }}>
+      {asset.thumbnailUrl ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={asset.thumbnailUrl} alt={asset.displayName} loading="lazy" draggable={false} />
+      ) : <div className="flex h-full w-full items-center justify-center text-[10px] text-ink-tertiary">无封面</div>}
+      {hovering && imageUrl && <div ref={stripRef} className={styles.poolPosterStrip} data-scrub-frame={index}
+        style={{ backgroundImage: `url("${imageUrl}")`, backgroundPosition: `${index * 100 / 9}% 0%` }} />}
+      {hovering && <>
+        <div className={styles.poolPosterScrubBar}><div className={styles.poolPosterScrubProgress} style={{ width: `${ratio * 100}%` }} /></div>
+        <span className={styles.poolPosterTimeTag}>{Math.floor(time / 60)}:{(time % 60).toFixed(1).padStart(4, '0')}</span>
+      </>}
+      <span className="absolute top-1.5 left-1.5 rounded bg-media-scrim px-1.5 py-0.5 text-[9px] font-medium text-media-foreground">
+        {asset.durationSec != null ? `${asset.durationSec.toFixed(1)}s` : '未知'}
+      </span>
+    </div>
+  );
 }
 
 export default function BatchReviewPoolDock({
@@ -32,11 +145,6 @@ export default function BatchReviewPoolDock({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // Hover scrub state per card
-  const [scrubbingAssetId, setScrubbingAssetId] = useState<string | null>(null);
-  const [scrubRatio, setScrubRatio] = useState<number>(0);
-  const hoverVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const openingCount = useMemo(() => poolAssets.filter((a) => a.role === 'opening').length, [poolAssets]);
   const bodyCount = useMemo(() => poolAssets.filter((a) => (a.role ?? 'body') === 'body').length, [poolAssets]);
@@ -76,25 +184,6 @@ export default function BatchReviewPoolDock({
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>, asset: BatchOutputPoolAssetView) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    setScrubbingAssetId(asset.assetId);
-    setScrubRatio(ratio);
-    if (hoverVideoRef.current && Number.isFinite(hoverVideoRef.current.duration) && hoverVideoRef.current.duration > 0) {
-      hoverVideoRef.current.currentTime = ratio * hoverVideoRef.current.duration;
-    }
-  };
-
-  const handlePointerLeave = () => {
-    setScrubbingAssetId(null);
-    setScrubRatio(0);
-    if (hoverVideoRef.current) {
-      hoverVideoRef.current.pause();
     }
   };
 
@@ -167,8 +256,6 @@ export default function BatchReviewPoolDock({
           const totalUses = Object.values(asset.useCountByPlanId).reduce((sum, count) => sum + count, 0);
           const filmCount = Object.values(asset.useCountByPlanId).filter((count) => count > 0).length;
           const isCover = selectedPlanId ? asset.coverUsedByPlanIds.includes(selectedPlanId) : false;
-          const isScrubbing = scrubbingAssetId === asset.assetId;
-          const currentTimeSec = (asset.durationSec ?? 0) * scrubRatio;
 
           return (
             <article
@@ -187,49 +274,7 @@ export default function BatchReviewPoolDock({
                 e.dataTransfer.effectAllowed = 'copyMove';
               }}
             >
-              <div
-                className={`${styles.poolPoster} ${isScrubbing ? styles.poolPosterHover : ''}`}
-                onPointerMove={(e) => handlePointerMove(e, asset)}
-                onPointerLeave={handlePointerLeave}
-              >
-                {asset.thumbnailUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img src={asset.thumbnailUrl} alt={asset.displayName} loading="lazy" draggable={false} />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center text-[10px] text-ink-tertiary">
-                    无封面
-                  </div>
-                )}
-
-                {asset.previewUrl && (
-                  <video
-                    ref={isScrubbing ? hoverVideoRef : undefined}
-                    src={asset.previewUrl}
-                    muted
-                    playsInline
-                    preload="metadata"
-                    className={styles.poolPosterVideo}
-                  />
-                )}
-
-                {isScrubbing && (
-                  <>
-                    <div className={styles.poolPosterScrubBar}>
-                      <div
-                        className={styles.poolPosterScrubProgress}
-                        style={{ width: `${scrubRatio * 100}%` }}
-                      />
-                    </div>
-                    <span className={styles.poolPosterTimeTag}>
-                      {Math.floor(currentTimeSec / 60)}:{(currentTimeSec % 60).toFixed(1).padStart(4, '0')}
-                    </span>
-                  </>
-                )}
-
-                <span className="absolute top-1.5 left-1.5 rounded bg-media-scrim px-1.5 py-0.5 text-[9px] font-medium text-media-foreground">
-                  {asset.durationSec != null ? `${asset.durationSec.toFixed(1)}s` : '未知'}
-                </span>
-              </div>
+              <PoolScrubPoster key={`${asset.assetId}:${asset.contentFingerprint}:${asset.scrubStripUrl}`} asset={asset} />
 
               <div className={styles.poolCardBody}>
                 <h4 className="truncate text-xs font-medium text-ink" title={asset.displayName}>

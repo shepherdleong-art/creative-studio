@@ -151,6 +151,20 @@ try {
   const ready = preparation.queueAssetPreparation(db, 'project-1', batchId, [assetId]);
   assert.equal(ready.items[0]?.ready, true);
   assert.equal(ready.items[0]?.analysisLevel, 'technical');
+  const previewDirectory = path.join(dataRoot, 'storage', '.preview-thumbnails', 'video-frames');
+  const warmedAfterAnalysis = () => fs.existsSync(previewDirectory)
+    && fs.readdirSync(previewDirectory).some(name => name.startsWith(fingerprint.slice(0, 40)) && name.endsWith('.webp'));
+  const warmupDeadline = performance.now() + 5000;
+  while (!warmedAfterAnalysis() && performance.now() < warmupDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.ok(warmedAfterAnalysis(), 'asset_prepare 成功后无需预览 GET 即自动预热 WebP');
+  const stripDirectory = path.join(dataRoot, 'storage', '.preview-thumbnails', 'video-strips');
+  const stripReady = () => fs.existsSync(stripDirectory) && fs.readdirSync(stripDirectory)
+    .some(name => name.startsWith(fingerprint.slice(0, 40)) && name.endsWith('.webp'));
+  const stripDeadline = performance.now() + 5000;
+  while (!stripReady() && performance.now() < stripDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(stripReady(), 'asset_prepare 成功后无需划屏 GET 即自动预热十格 WebP');
 
   db.prepare(`
     INSERT INTO script_providers (id, enabled, supportsVision, model, baseUrl, apiKey, executionScope)
@@ -395,10 +409,10 @@ try {
 
   const thumbnail = await media.materializeProjectAssetThumbnail(db, 'project-1', assetId);
   assert.ok(fs.statSync(thumbnail.absolutePath).size > 0, '缩略图必须真实生成');
-  const thumbnailMetadata = await sharp(thumbnail.absolutePath).metadata();
-  assert.equal(thumbnailMetadata.format, 'jpeg', '缩略图必须是 JPEG');
-  assert.equal(thumbnailMetadata.width, 960, '缩略图宽度必须稳定为 960');
-  assert.equal(thumbnailMetadata.height, 540, '缩略图高度必须稳定为 540');
+  const thumbnailMetadata = await sharp(fs.readFileSync(thumbnail.absolutePath)).metadata();
+  assert.equal(thumbnailMetadata.format, 'webp', '缩略图必须是 WebP');
+  assert.equal(thumbnailMetadata.width, 64, '小于 480px 的原片不放大');
+  assert.equal(thumbnailMetadata.height, 64, '缩略图保持原片比例');
   const thumbnailAgain = await media.materializeProjectAssetThumbnail(db, 'project-1', assetId);
   assert.equal(thumbnailAgain.absolutePath, thumbnail.absolutePath, '缓存命中必须复用同一确定性缩略图');
   assert.equal(thumbnailAgain.fingerprint, thumbnail.fingerprint, '缓存命中必须复用同一内容指纹');
@@ -478,11 +492,11 @@ try {
   const managedMedia = await media.resolveVerifiedProjectAssetMedia(db, 'project-1', managedAsset);
   assert.equal(managedMedia.source.sourceKind, 'managed', '托管副本来源必须可安全解析');
   const managedThumbnail = await media.materializeProjectAssetThumbnail(db, 'project-1', managedAsset);
-  const managedThumbnailMetadata = await sharp(managedThumbnail.absolutePath).metadata();
+  const managedThumbnailMetadata = await sharp(fs.readFileSync(managedThumbnail.absolutePath)).metadata();
   assert.deepEqual(
     { format: managedThumbnailMetadata.format, width: managedThumbnailMetadata.width, height: managedThumbnailMetadata.height },
-    { format: 'jpeg', width: 960, height: 540 },
-    '托管来源必须生成真实 960×540 JPEG 缩略图',
+    { format: 'webp', width: 64, height: 64 },
+    '托管来源必须复用最大边 480px、不放大原片的 WebP 缩略图',
   );
 
   const legacyRangeAnalysis = assets.createAnalysisVersion(db, {
@@ -521,11 +535,11 @@ try {
   const module4Media = await media.resolveVerifiedProjectAssetMedia(db, 'project-1', module4Asset.assetId);
   assert.equal(module4Media.source.sourceKind, 'module4', '模块 4 来源必须可安全解析');
   const module4Thumbnail = await media.materializeProjectAssetThumbnail(db, 'project-1', module4Asset.assetId);
-  const module4ThumbnailMetadata = await sharp(module4Thumbnail.absolutePath).metadata();
+  const module4ThumbnailMetadata = await sharp(fs.readFileSync(module4Thumbnail.absolutePath)).metadata();
   assert.deepEqual(
     { format: module4ThumbnailMetadata.format, width: module4ThumbnailMetadata.width, height: module4ThumbnailMetadata.height },
-    { format: 'jpeg', width: 960, height: 540 },
-    '模块 4 来源必须生成真实 960×540 JPEG 缩略图',
+    { format: 'webp', width: 64, height: 64 },
+    '模块 4 来源必须生成最大边 480px、不放大原片的 WebP 缩略图',
   );
 
   fs.appendFileSync(sourcePath, 'changed');
@@ -662,6 +676,8 @@ try {
 
   console.log('batch asset preparation tests passed');
 } finally {
+  const { stopAssetThumbnailWarmup } = await import('../lib/batch-production/asset-preparation.ts');
+  await stopAssetThumbnailWarmup();
   db.close();
   // 用例经 CREATIVE_STUDIO_DATA_ROOT 间接打开的共享连接（provider 门禁等
   // 内部 getDb()）也必须归还，否则 Windows 上 rmSync 会因句柄占用 EBUSY。

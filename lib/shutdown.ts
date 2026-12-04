@@ -34,6 +34,8 @@ import { stopFilmAutoCover } from './one-click-film/cover-auto.ts';
 import { stopFilmCoverGeneration } from './one-click-film/cover-generation-worker.ts';
 import { stopMaintenancePreviews } from './team-service/maintenance/preview.ts';
 import { stopPreviewThumbnailWarmup } from './media-core/image-thumbnail.ts';
+import { stopAssetThumbnailWarmup } from './batch-production/thumbnail-warmup.ts';
+import { stopVideoPreviewJobs } from './media-core/video-preview-cache.ts';
 
 export interface GracefulShutdownResult {
   stopped: boolean;
@@ -142,7 +144,7 @@ async function performGracefulShutdown(
   const deadline = Date.now() + Math.max(0, Math.floor(timeoutMs));
   const remainingBudget = (): number => Math.max(0, deadline - Date.now());
   let pendingTasks = 0;
-  const thumbnailStop = stopPreviewThumbnailWarmup();
+  const thumbnailStop = Promise.all([stopPreviewThumbnailWarmup(), stopAssetThumbnailWarmup(), stopVideoPreviewJobs()]).then(() => undefined);
   const coverStop = Promise.all([stopFilmAutoCover(), stopFilmCoverGeneration()]).then(() => undefined);
   await waitForStep(stopMaintenancePreviews(), Math.min(5000, remainingBudget()));
 

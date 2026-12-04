@@ -237,13 +237,16 @@ db.prepare(`INSERT INTO batch_asset_sources (id, assetId, sourceKind, locationJs
   VALUES ('batch-source-row', ?, 'managed', ?, 'healthy', ?)`)
   .run(batchAssetId, JSON.stringify({ kind: 'managed', relativePath: 'storage/videos/batch-source.mp4' }),
     '2026-12-01T00:00:00.000Z');
-registerReadyTeamFile(db, {
+const batchManagedFile = registerReadyTeamFile(db, {
   storageRoot, absolutePath: batchVideoPath, mimeType: 'video/mp4', ownerUserId: userA.principal.userId,
   references: [{ resourceType: 'batch_asset', resourceId: batchAssetId, role: 'input' }],
 });
 
 const { TEAM_ROUTE_POLICIES } = await import('../lib/team-service/route-policy.ts');
 const expectedRevalidate = new Set([
+  '/api/batch-production/preview/[assetId] GET',
+  '/api/batch-production/assets/[assetId]/preview GET',
+  '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
@@ -251,6 +254,7 @@ const expectedRevalidate = new Set([
   '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail GET',
   '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
   '/api/batch-production/assets/[assetId]/thumbnail GET',
+  '/api/batch-production/assets/[assetId]/scrub-strip GET',
   '/api/packaging/templates/[...path] GET',
   '/api/packaging/stickers/[...path] GET',
   '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',
@@ -393,7 +397,12 @@ try {
     }),
     { params: Promise.resolve({ assetId: batchAssetId }) },
   );
-  await assertConditionalRoute('batch asset thumbnail', batchThumbnailRead);
+  const batchThumbnailEtag = await assertConditionalRoute('batch asset thumbnail', batchThumbnailRead);
+  const batchWebp = await batchThumbnailRead(userA.cookie);
+  assert.equal(batchWebp.headers.get('Content-Type'), 'image/webp');
+  assert.equal((await sharp(Buffer.from(await batchWebp.arrayBuffer())).metadata()).format, 'webp');
+  assert.equal(db.prepare("SELECT COUNT(*) FROM team_files WHERE relativePath LIKE '.preview-thumbnails/%'").pluck().get(), 0,
+    'batch cache copies must also remain outside the team file inventory');
 
   const templateRead = (cookie?: string, headers: Record<string, string> = {}) => templatesRoute.GET(
     get('/api/packaging/templates/overlay-journal/gsap.min.js', cookie, headers),
@@ -416,9 +425,25 @@ try {
   assert.equal(privateFont.status, 404);
   assert.equal(privateFont.headers.get('Cache-Control'), 'no-store');
 
-  const stickerRead = (cookie?: string, headers: Record<string, string> = {}) => stickersRoute.GET(
-    get('/api/packaging/stickers/catalog.json', cookie, headers),
+  const catalog = await stickersRoute.GET(
+    get('/api/packaging/stickers/catalog.json', userA.cookie, { 'If-None-Match': '*' }),
     { params: Promise.resolve({ path: ['catalog.json'] }) },
+  );
+  assert.equal(catalog.status, 200, 'JSON catalog must not return a cached 304');
+  assert.match(catalog.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(catalog.headers.get('ETag'), null);
+  assert.ok(await catalog.json());
+  const templateJson = await templatesRoute.GET(
+    get('/api/packaging/templates/overlay-poster/palette.json', userA.cookie, { 'If-None-Match': '*' }),
+    { params: Promise.resolve({ path: ['overlay-poster', 'palette.json'] }) },
+  );
+  assert.equal(templateJson.status, 200, 'template JSON must not return an empty conditional response');
+  assert.match(templateJson.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(templateJson.headers.get('ETag'), null);
+  assert.ok(await templateJson.json());
+  const stickerRead = (cookie?: string, headers: Record<string, string> = {}) => stickersRoute.GET(
+    get('/api/packaging/stickers/show/home_love.png', cookie, headers),
+    { params: Promise.resolve({ path: ['show', 'home_love.png'] }) },
   );
   const stickerFirst = await stickerRead(userA.cookie);
   assert.equal(stickerFirst.status, 200);
@@ -516,7 +541,19 @@ try {
   assert.equal(changedThumbnail.status, 200);
   assert.notEqual(assertPrivateRevalidate(changedThumbnail, 'changed thumbnail'), thumbnailEtag);
 
+  db.prepare('UPDATE team_file_references SET releasedAt = ? WHERE fileId = ?').run('2026-12-04', batchManagedFile.id);
+  const revokedBatch = await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag });
+  assert.equal(revokedBatch.status, 404, 'cached batch thumbnail must still authorize the original');
+  assert.match(revokedBatch.headers.get('Cache-Control') ?? '', /no-store/);
+  db.prepare('UPDATE team_file_references SET releasedAt = NULL WHERE fileId = ?').run(batchManagedFile.id);
+  fs.appendFileSync(batchVideoPath, 'changed outside the application');
+  const changedBatch = await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag });
+  assert.equal(changedBatch.status, 409, 'changed original must never return its old conditional thumbnail');
+  assert.match(changedBatch.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(changedBatch.headers.get('ETag'), null);
+
   softDeleteResource(db, userA.principal, projectRef);
+  assert.equal((await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag })).status, 404);
   const deleted = await imageRead(userA.cookie, { 'If-None-Match': changedEtag });
   assert.equal(deleted.status, 404);
   assert.equal(deleted.headers.get('Cache-Control'), 'no-store');
@@ -524,6 +561,8 @@ try {
 
   console.log('PASS: team media conditional caching, scoped ETags and authorization-before-304');
 } finally {
+  const { stopAssetThumbnailWarmup } = await import('../lib/batch-production/asset-preparation.ts');
+  await stopAssetThumbnailWarmup();
   const { stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
   await stopPreviewThumbnailWarmup();
   setTeamAuthServiceForTests(null);

@@ -83,6 +83,13 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
   const contentType = MIME_BY_EXTENSION[extension];
   if (!contentType) return NextResponse.json({ error: 'unsupported_type', message: '不支持的模板资源类型' }, { status: 415 });
   const buffer = fs.readFileSync(file);
+  if (extension === '.json') {
+    return new Response(new Uint8Array(buffer), { headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    } });
+  }
   const isUserFont = segments[1] === 'fonts' && segments[2] === 'user';
   const actorUserId = currentTeamActorUserId();
   if (!isUserFont && actorUserId) {

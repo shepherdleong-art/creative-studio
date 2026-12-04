@@ -3,6 +3,8 @@ import { getDb } from '@/lib/db';
 import { getBatchWorkspace } from '@/lib/batch-production/batch-workspace';
 import { assertBatchApiReady } from '@/lib/batch-production/runtime-readiness';
 import { ensureBatchSchedulerStarted } from '@/lib/batch-production/bootstrap';
+import { enqueueAutoProxiesForBatchPool } from '@/lib/batch-production/auto-proxy';
+import { scheduleBatchPoolThumbnailWarmup } from '@/lib/batch-production/thumbnail-warmup';
 import {
   BATCH_NO_STORE_HEADERS,
   batchProjectIdFromRequest,
@@ -26,9 +28,13 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
   }
   try {
     await assertBatchApiReady();
-    // 只读 GET:只保证调度器已启动,不唤醒空闲执行位。
+    // 轮询本身不唤醒执行位；只有下面真正新增自动代理时才温和唤醒。
     ensureBatchSchedulerStarted(undefined, { wake: false });
-    return NextResponse.json(getBatchWorkspace(getDb(), projectId, id), {
+    const db = getDb();
+    const workspace = getBatchWorkspace(db, projectId, id);
+    scheduleBatchPoolThumbnailWarmup(db, projectId, id);
+    enqueueAutoProxiesForBatchPool(db, projectId, id);
+    return NextResponse.json(workspace, {
       headers: BATCH_NO_STORE_HEADERS,
     });
   } catch (error) {

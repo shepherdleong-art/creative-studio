@@ -6,9 +6,9 @@ import { resolvePreviewSource } from '@/lib/batch-production/preview';
 import { PROXY_PROFILE_VERSION } from '@/lib/batch-production/proxy-executor';
 import { acquireProxyReadLease, resolveControlledProxyPath } from '@/lib/batch-production/proxy-cache';
 import { projectAssetMimeType } from '@/lib/batch-production/project-asset-media';
-import { buildMediaEtag, projectAssetMediaResponse } from '@/lib/batch-production/project-asset-media-response';
+import { projectAssetMediaResponse } from '@/lib/batch-production/project-asset-media-response';
 import { BrowserPreviewPendingError, ensureBrowserPreview } from '@/lib/video-browser-preview';
-import { BATCH_NO_STORE_HEADERS, batchProjectIdFromRequest } from '../../batches/response';
+import { BATCH_NO_STORE_HEADERS, batchProjectIdFromRequest, batchRouteErrorResponse } from '../../batches/response';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { authorizeManagedFileRead, registerManagedFile } from '@/lib/media-core/access-context';
 
@@ -26,15 +26,6 @@ export const dynamic = 'force-dynamic';
 
 /** 预览媒体的缓存策略:同一 URL 的内容会随代理就绪从原片切到代理,必须每次条件请求校验。 */
 const PREVIEW_MEDIA_CACHE_CONTROL = 'private, max-age=0, must-revalidate';
-
-/**
- * 强 ETag:内容身份 = 来源种类 + 素材指纹 + 代理规格版本 + 文件 stat。
- * 色彩/LUT 是预览层实时效果(共识 9),不参与视频源内容身份;
- * 代理 ready 的那一刻 source.kind/cacheItemId 变化 → ETag 变化,浏览器自动重新拉取。
- */
-function previewMediaEtag(parts: string[], stat: fs.Stats): string {
-  return buildMediaEtag([...parts, String(stat.size), String(stat.mtimeMs)]);
-}
 
 async function __teamRouteGET(request: NextRequest, context: { params: Promise<{ assetId: string }> }) {
   const { assetId } = await context.params;
@@ -166,12 +157,9 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
       if (originalGrant && served !== source.sourcePath) {
         registerManagedFile({ absolutePath: served, mimeType: 'video/mp4', derivedFromFileId: originalGrant.fileId });
       }
-      const stat = fs.statSync(served);
       const etagParts = [
-        source.kind,
-        contentFingerprint,
-        PROXY_PROFILE_VERSION,
         served === source.sourcePath ? 'original-bytes' : 'h264-preview',
+        contentFingerprint,
       ];
       const extraHeaders: Record<string, string> = { 'X-Preview-Kind': source.kind };
       if (served !== source.sourcePath) extraHeaders['X-Preview-Transcoded'] = 'h264';
@@ -183,7 +171,7 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
         undefined,
         {
           cacheControl: PREVIEW_MEDIA_CACHE_CONTROL,
-          etag: previewMediaEtag(etagParts, stat),
+          etagParts,
         },
       );
     }
@@ -216,7 +204,6 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
           message: '代理文件当前不可读',
         }, { status: 404, headers: BATCH_NO_STORE_HEADERS });
       }
-      const stat = fs.statSync(absolutePath);
       const response = projectAssetMediaResponse(
         request,
         absolutePath,
@@ -228,14 +215,10 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
         undefined,
         {
           cacheControl: PREVIEW_MEDIA_CACHE_CONTROL,
-          etag: buildMediaEtag([
-            source.kind,
+          etagParts: [
+            `proxy:${PROXY_PROFILE_VERSION}:${source.cacheItemId}`,
             contentFingerprint,
-            PROXY_PROFILE_VERSION,
-            source.cacheItemId,
-            String(stat.size),
-            String(stat.mtimeMs),
-          ]),
+          ],
           onClose: releaseOnce,
         },
       );
@@ -251,10 +234,7 @@ async function __teamRouteGET(request: NextRequest, context: { params: Promise<{
     if (error instanceof BrowserPreviewPendingError) {
       return NextResponse.json({ error: 'preview_pending', retryAfterMs: error.retryAfterMs }, { status: 202, headers: BATCH_NO_STORE_HEADERS });
     }
-    return NextResponse.json({
-      error: 'preview_failed',
-      message: '预览解析失败',
-    }, { status: 500, headers: BATCH_NO_STORE_HEADERS });
+    return batchRouteErrorResponse(error, 'preview_failed', '预览解析失败');
   }
 }
 export const GET = withTeamRoute('/api/batch-production/preview/[assetId]', 'GET', __teamRouteGET);

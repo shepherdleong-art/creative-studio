@@ -133,13 +133,16 @@ try {
   assert.equal(range.status, 206);
   assert.equal(range.headers.get('Content-Range'), `bytes 1-4/${bytes.byteLength}`);
   assert.equal(range.headers.get('Cache-Control'), 'private, no-store');
-  assert.match(range.headers.get('ETag') ?? '', /^"[a-f0-9]{64}"$/);
+  assert.equal(range.headers.get('ETag'), null, 'no-store file delivery must not publish a cache validator');
   assert.equal(Buffer.from(await range.arrayBuffer()).toString(), bytes.subarray(1, 5).toString());
-  const etag = range.headers.get('ETag')!;
-  const notModified = teamFileResponse(new Request('https://studio.example.test/api/team/files/x', {
+  const etag = teamFileEtag(fileA);
+  const download = teamFileResponse(new Request('https://studio.example.test/api/team/files/x', {
     headers: { 'If-None-Match': etag },
   }), db, userA, { storageRoot, fileId: fileA.id });
-  assert.equal(notModified.status, 304);
+  assert.equal(download.status, 200, 'delivery with a legacy validator must still return complete bytes');
+  assert.equal(download.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(download.headers.get('ETag'), null);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
 
   // 团队授权 + onClose:零消费只预读固定上界,取消关闭源流并恰好释放一次。
   // teamFileResponse 不暴露 onClose,用同一 fileResponse 契约与 teamFileEtag 验证共享路径。

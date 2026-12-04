@@ -64,6 +64,8 @@ export interface BatchOutputPoolAssetView {
   durationSec: number | null;
   contentFingerprint: string;
   thumbnailUrl: string;
+  /** 仅视频的十格静态划屏图，按需读取。 */
+  scrubStripUrl: string | null;
   /** 代理预览地址(代理解析路由;无匹配代理时回退原片)。 */
   previewUrl: string;
   /** 冻结快照中的素材级 LUT 选择(无/已归档时可能为 null),实时预览叠加用。 */
@@ -218,6 +220,7 @@ interface PlanLineageRow {
 
 interface FrozenPoolAssetRow {
   assetId: string;
+  mediaKind: 'video' | 'image';
   contentFingerprint: string;
   mediaJson: string;
   analysisJson: string | null;
@@ -272,7 +275,7 @@ function readFrozenPoolAsset(
   assetId: string,
 ): FrozenPoolAssetRow | undefined {
   return db.prepare(`
-    SELECT pool.assetId, assets.contentFingerprint, assets.mediaJson,
+    SELECT pool.assetId, assets.contentFingerprint, assets.mediaJson, assets.mediaKind,
            analysis.analysisJson,
            pool.colorJson,
            CASE WHEN e.id IS NULL THEN 0 ELSE 1 END AS excluded
@@ -624,7 +627,7 @@ export function getBatchOutputArrangementView(
   }
 
   const poolRows = db.prepare(`
-    SELECT pool.assetId, assets.contentFingerprint, assets.mediaJson,
+    SELECT pool.assetId, assets.contentFingerprint, assets.mediaJson, assets.mediaKind,
            analysis.analysisJson, pool.colorJson,
            CASE WHEN e.id IS NULL THEN 0 ELSE 1 END AS excluded
     FROM batch_asset_pool_items pool
@@ -652,6 +655,7 @@ export function getBatchOutputArrangementView(
       SELECT assets.id AS assetId,
              assets.contentFingerprint,
              assets.mediaJson,
+             assets.mediaKind,
              analysis.analysisJson,
              '{"lutId":null}' AS colorJson,
              0 AS excluded
@@ -680,6 +684,8 @@ export function getBatchOutputArrangementView(
       durationSec: durationUs !== null ? durationUs / 1_000_000 : mediaDurationSec,
       contentFingerprint: row.contentFingerprint,
       thumbnailUrl: `/api/batch-production/assets/${encodedAssetId}/thumbnail?projectId=${encodedProjectId}&v=${encodeURIComponent(fingerprintVersion(row.contentFingerprint))}`,
+      scrubStripUrl: row.mediaKind === 'video'
+        ? `/api/batch-production/assets/${encodedAssetId}/scrub-strip?projectId=${encodedProjectId}` : null,
       previewUrl: `/api/batch-production/preview/${encodedAssetId}?projectId=${encodedProjectId}&batchId=${encodedBatchId}&batchVersionId=${encodedBatchVersionId}`,
       lutId: (() => {
         const color = asRecord(parseJson(row.colorJson));
