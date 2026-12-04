@@ -2,20 +2,34 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import module, { register } from 'node:module';
 import Database from 'better-sqlite3';
-import { runFfmpeg } from '../lib/ffmpeg.ts';
-import { ensureBatchSchemaReady } from '../lib/batch-production/schema.ts';
-import { createProjectScript } from '../lib/batch-production/scripts.ts';
-import { createAsset, createAnalysisVersion } from '../lib/batch-production/assets.ts';
-import { createBatchProduction } from '../lib/batch-production/versions.ts';
-import { createBatchSnapshot, startBatchProduction } from '../lib/batch-production/batch-flow.ts';
-import { createBatchTask } from '../lib/batch-production/tasks.ts';
-import { claimNextTask, expireStaleLeases } from '../lib/batch-production/scheduler.ts';
-import {
-  gracefulShutdown,
-  resetGracefulShutdownForTests,
-  type GracefulShutdownDependencies,
-} from '../lib/shutdown.ts';
+import type { GracefulShutdownDependencies } from '../lib/shutdown.ts';
+
+register('./typescript-extension-loader.mjs', import.meta.url);
+type NextResolve = (specifier: string, context: object) => unknown;
+const { registerHooks } = module as unknown as {
+  registerHooks(hooks: { resolve: (specifier: string, context: object, nextResolve: NextResolve) => unknown }): void;
+};
+registerHooks({ resolve(specifier, context, nextResolve) {
+  return nextResolve(specifier === 'next/server' ? 'next/server.js' : specifier, context);
+} });
+// data-root is fixed at module load. Standard `node scripts/graceful-shutdown.test.ts`
+// must neither depend on an external loader nor touch the checkout's runtime data.
+const isolatedDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'shutdown-test-data-'));
+const previousDataRoot = process.env.CREATIVE_STUDIO_DATA_ROOT;
+const previousMode = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE;
+process.env.CREATIVE_STUDIO_DATA_ROOT = isolatedDataRoot;
+process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = 'local';
+const { runFfmpeg } = await import('../lib/ffmpeg.ts');
+const { ensureBatchSchemaReady } = await import('../lib/batch-production/schema.ts');
+const { createProjectScript } = await import('../lib/batch-production/scripts.ts');
+const { createAsset, createAnalysisVersion } = await import('../lib/batch-production/assets.ts');
+const { createBatchProduction } = await import('../lib/batch-production/versions.ts');
+const { createBatchSnapshot, startBatchProduction } = await import('../lib/batch-production/batch-flow.ts');
+const { createBatchTask } = await import('../lib/batch-production/tasks.ts');
+const { claimNextTask, expireStaleLeases } = await import('../lib/batch-production/scheduler.ts');
+const { gracefulShutdown, resetGracefulShutdownForTests } = await import('../lib/shutdown.ts');
 
 async function nextTick(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -256,4 +270,11 @@ try {
   console.log('graceful shutdown tests passed');
 } finally {
   await resetGracefulShutdownForTests();
+  const { closeDb } = await import('../lib/db.ts');
+  closeDb();
+  fs.rmSync(isolatedDataRoot, { recursive: true, force: true });
+  if (previousDataRoot === undefined) delete process.env.CREATIVE_STUDIO_DATA_ROOT;
+  else process.env.CREATIVE_STUDIO_DATA_ROOT = previousDataRoot;
+  if (previousMode === undefined) delete process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE;
+  else process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = previousMode;
 }

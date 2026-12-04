@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { describeAutoProxyMedia } from './proxy-media.ts';
+import { scheduleAssetThumbnailWarmup } from './thumbnail-warmup.ts';
 import type Database from 'better-sqlite3';
 import { dataRoot } from '../data-root.ts';
 import {
@@ -284,6 +285,7 @@ export function createAnalyzeAssetExecutor(options: AnalyzeAssetExecutorOptions 
     }
     context.reportProgress({ phase: 'verified', description: '媒体核验完成，正在发布', percent: null });
     return {
+      afterSucceeded: () => scheduleAssetThumbnailWarmup(db, projectId, claim.task.targetId, signal),
       commit: () => {
         assertNotAborted(signal);
         const assetState = db.prepare(`

@@ -237,7 +237,7 @@ db.prepare(`INSERT INTO batch_asset_sources (id, assetId, sourceKind, locationJs
   VALUES ('batch-source-row', ?, 'managed', ?, 'healthy', ?)`)
   .run(batchAssetId, JSON.stringify({ kind: 'managed', relativePath: 'storage/videos/batch-source.mp4' }),
     '2026-12-01T00:00:00.000Z');
-registerReadyTeamFile(db, {
+const batchManagedFile = registerReadyTeamFile(db, {
   storageRoot, absolutePath: batchVideoPath, mimeType: 'video/mp4', ownerUserId: userA.principal.userId,
   references: [{ resourceType: 'batch_asset', resourceId: batchAssetId, role: 'input' }],
 });
@@ -396,7 +396,12 @@ try {
     }),
     { params: Promise.resolve({ assetId: batchAssetId }) },
   );
-  await assertConditionalRoute('batch asset thumbnail', batchThumbnailRead);
+  const batchThumbnailEtag = await assertConditionalRoute('batch asset thumbnail', batchThumbnailRead);
+  const batchWebp = await batchThumbnailRead(userA.cookie);
+  assert.equal(batchWebp.headers.get('Content-Type'), 'image/webp');
+  assert.equal((await sharp(Buffer.from(await batchWebp.arrayBuffer())).metadata()).format, 'webp');
+  assert.equal(db.prepare("SELECT COUNT(*) FROM team_files WHERE relativePath LIKE '.preview-thumbnails/%'").pluck().get(), 0,
+    'batch cache copies must also remain outside the team file inventory');
 
   const templateRead = (cookie?: string, headers: Record<string, string> = {}) => templatesRoute.GET(
     get('/api/packaging/templates/overlay-journal/gsap.min.js', cookie, headers),
@@ -535,7 +540,19 @@ try {
   assert.equal(changedThumbnail.status, 200);
   assert.notEqual(assertPrivateRevalidate(changedThumbnail, 'changed thumbnail'), thumbnailEtag);
 
+  db.prepare('UPDATE team_file_references SET releasedAt = ? WHERE fileId = ?').run('2026-12-04', batchManagedFile.id);
+  const revokedBatch = await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag });
+  assert.equal(revokedBatch.status, 404, 'cached batch thumbnail must still authorize the original');
+  assert.match(revokedBatch.headers.get('Cache-Control') ?? '', /no-store/);
+  db.prepare('UPDATE team_file_references SET releasedAt = NULL WHERE fileId = ?').run(batchManagedFile.id);
+  fs.appendFileSync(batchVideoPath, 'changed outside the application');
+  const changedBatch = await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag });
+  assert.equal(changedBatch.status, 409, 'changed original must never return its old conditional thumbnail');
+  assert.match(changedBatch.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(changedBatch.headers.get('ETag'), null);
+
   softDeleteResource(db, userA.principal, projectRef);
+  assert.equal((await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag })).status, 404);
   const deleted = await imageRead(userA.cookie, { 'If-None-Match': changedEtag });
   assert.equal(deleted.status, 404);
   assert.equal(deleted.headers.get('Cache-Control'), 'no-store');
@@ -543,6 +560,8 @@ try {
 
   console.log('PASS: team media conditional caching, scoped ETags and authorization-before-304');
 } finally {
+  const { stopAssetThumbnailWarmup } = await import('../lib/batch-production/asset-preparation.ts');
+  await stopAssetThumbnailWarmup();
   const { stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
   await stopPreviewThumbnailWarmup();
   setTeamAuthServiceForTests(null);

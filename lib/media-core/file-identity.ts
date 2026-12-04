@@ -196,11 +196,12 @@ export interface VerifiedFileFingerprint {
 }
 
 /** Hash from offset zero without buffering the whole video or changing the caller's fd position. */
-export async function readFileHandleSha256(handle: FileHandle): Promise<string> {
+export async function readFileHandleSha256(handle: FileHandle, signal?: AbortSignal): Promise<string> {
   const hash = createHash('sha256');
   const chunk = Buffer.allocUnsafe(256 * 1024);
   let offset = 0;
   for (;;) {
+    signal?.throwIfAborted();
     const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
     if (!bytesRead) return hash.digest('hex');
     hash.update(chunk.subarray(0, bytesRead));
@@ -219,6 +220,7 @@ export async function verifyFileHandleFingerprint(input: {
   stat: fs.Stats;
   expectedSha256: string;
   identityJson: string | null;
+  signal?: AbortSignal;
 }): Promise<VerifiedFileFingerprint> {
   const witness = await readFileHandleWitness(input.handle, input.stat.size);
   if (input.identityJson && fileIdentityMatches(input.stat, witness, input.identityJson)) {
@@ -228,7 +230,7 @@ export async function verifyFileHandleFingerprint(input: {
       digest: null,
     };
   }
-  const digest = await readFileHandleSha256(input.handle);
+  const digest = await readFileHandleSha256(input.handle, input.signal);
   if (digest !== input.expectedSha256) {
     return { verified: false, identityJson: null, digest };
   }

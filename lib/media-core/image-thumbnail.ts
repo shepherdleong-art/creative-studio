@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { mkdir, open, readFile, readdir, rm, stat, utimes, writeFile, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldToRequests } from 'node:timers/promises';
-import { authorizeManagedFileRead } from './access-context.ts';
+import { authorizeManagedFileRead, requireAccessContext } from './access-context.ts';
 import { assertNoStorageSymlink } from './storage-path.ts';
 import { fileContentWitness, fileIdentityJson, fileIdentityMatches, readFileHandleWitness } from './file-identity.ts';
 import {
@@ -17,7 +17,8 @@ import {
 export const SIZES = [240, 480, 1280] as const;
 export type ThumbnailSize = typeof SIZES[number];
 const CACHE_DIRECTORY = '.preview-thumbnails';
-const CACHE_SUBDIRECTORIES = [...SIZES.map(String), 'video-frames'] as const;
+const VIDEO_CACHE_SUBDIRECTORIES = ['video-frames', 'video-strips'] as const;
+const CACHE_SUBDIRECTORIES = [...SIZES.map(String), ...VIDEO_CACHE_SUBDIRECTORIES] as const;
 const FINGERPRINT = /^[a-f0-9]{64}$/;
 const DEFAULT_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 
@@ -61,11 +62,31 @@ const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex
 const statIdentity = (stat: fs.Stats) => JSON.stringify([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]);
 const missing = () => Object.assign(new Error('图片文件不可用'), { code: 'ENOENT' });
 
-async function renderPreview(bytes: Buffer, size: ThumbnailSize): Promise<Buffer> {
+async function renderPreview(bytes: Buffer, size: ThumbnailSize, signal?: AbortSignal): Promise<Buffer> {
+  signal?.throwIfAborted();
   const { default: sharp } = await import('sharp');
-  return sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
+  signal?.throwIfAborted();
+  const encoding = sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
     fit: 'inside', withoutEnlargement: true,
   }).webp({ quality: size === 1280 ? 82 : 76 }).toBuffer();
+  if (!signal) return encoding;
+  // Only detach the Buffer-only encoder. The owning job still drains all filesystem
+  // reads/writes and its FileHandle finally before reporting cancellation.
+  return new Promise<Buffer>((resolve, reject) => {
+    const abort = () => {
+      signal.removeEventListener('abort', abort);
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    encoding.then(bytes => {
+      signal.removeEventListener('abort', abort);
+      resolve(bytes);
+    }, error => {
+      signal.removeEventListener('abort', abort);
+      reject(error);
+    });
+    if (signal.aborted) abort();
+  });
 }
 
 function cacheFile(storageRoot: string, fingerprint: string, size: ThumbnailSize): string {
@@ -243,31 +264,38 @@ async function verifySource(
   return bytes;
 }
 
-async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Promise<Buffer> {
+async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize, preserveMtime = false, signal?: AbortSignal, allowLinked = false): Promise<Buffer> {
+  signal?.throwIfAborted();
   if (!FINGERPRINT.test(source.fingerprint)) throw missing();
-  assertNoStorageSymlink(source.storageRoot, source.absolutePath, { allowAbsolute: true });
+  if (!allowLinked) {
+    assertNoStorageSymlink(source.storageRoot, source.absolutePath, { allowAbsolute: true });
+  }
   const handle = await open(source.absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const originalStat = await handle.stat();
     if (!originalStat.isFile()) throw missing();
     const originalIdentity = statIdentity(originalStat);
     const verifiedBytes = await verifySource(handle, source, originalStat, originalIdentity);
+    signal?.throwIfAborted();
     schedulePreviewThumbnailCachePrune(source.storageRoot);
     const file = cacheFile(source.storageRoot, source.fingerprint, size);
     let entry = state.inflight.get(file);
     if (!entry) {
       const preview = (async () => {
-        const cached = await readPreviewThumbnailCache(file);
+        const cached = await readPreviewThumbnailCache(file, { preserveMtime });
         if (cached) return cached;
         const original = verifiedBytes ?? await handle.readFile();
         if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
-        const result = await renderPreview(original, size);
+        const result = await renderPreview(original, size, signal);
         await writePreviewThumbnailCache({
           file,
           bytes: result,
           storageRoot: source.storageRoot,
           mayPublish: () => !entry?.invalidated,
-          beforePublish: () => assertOriginal(source, originalIdentity),
+          beforePublish: () => {
+            signal?.throwIfAborted();
+            assertOriginal(source, originalIdentity);
+          },
           afterPublish: () => {
             try {
               assertOriginal(source, originalIdentity);
@@ -278,6 +306,7 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Prom
             }
           },
         }).catch(() => {
+          signal?.throwIfAborted();
           // Cache write failures are recoverable, provided the authorized source still exists.
           assertOriginal(source, originalIdentity);
         });
@@ -288,6 +317,7 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize): Prom
     }
     try {
       const bytes = await entry.preview;
+      signal?.throwIfAborted();
       assertOriginal(source, originalIdentity);
       return bytes;
     } finally {
@@ -322,6 +352,14 @@ async function localThumbnail(file: string, size: ThumbnailSize): Promise<Buffer
 }
 
 /** Authorize the original on every read, including disk cache hits. */
+export async function materializeImageThumbnail(source: ThumbnailSource, signal?: AbortSignal): Promise<{ absolutePath: string; relativePath: string }> {
+  authorizeManagedFileRead(source.absolutePath);
+  signal?.throwIfAborted();
+  await teamThumbnail(source, 480, true, signal, requireAccessContext().kind === 'local');
+  const absolutePath = cacheFile(source.storageRoot, source.fingerprint, 480);
+  return { absolutePath, relativePath: path.relative(source.storageRoot, absolutePath) };
+}
+
 export async function imageThumbnailResponse(
   request: Request,
   file: string,
@@ -394,17 +432,18 @@ export function removePreviewThumbnails(storageRoot: string, fingerprint: string
     fs.rmSync(file + '.sha256', { force: true });
     fs.rmSync(file + '.access', { force: true });
   }
-  const videoFrameDirectory = previewThumbnailCachePath(storageRoot, 'video-frames');
-  let names: string[];
-  try {
-    names = fs.readdirSync(videoFrameDirectory);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw error;
-  }
-  for (const name of names) {
-    if (!name.startsWith(`${fingerprint.slice(0, 40)}-`)) continue;
-    const file = path.join(videoFrameDirectory, name);
-    fs.rmSync(file, { force: true });
+  for (const directory of VIDEO_CACHE_SUBDIRECTORIES) {
+    const videoDirectory = previewThumbnailCachePath(storageRoot, directory);
+    let names: string[];
+    try {
+      names = fs.readdirSync(videoDirectory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    for (const name of names) {
+      if (!name.startsWith(`${fingerprint.slice(0, 40)}-`)) continue;
+      fs.rmSync(path.join(videoDirectory, name), { force: true });
+    }
   }
 }
