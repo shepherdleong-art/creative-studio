@@ -308,8 +308,10 @@ export async function resolveVerifiedProjectAssetPreview(
       result = { asset, source, filePath, fingerprint, media: { ...media },
         fileIdentity: projectAssetFileIdentity(finalStat), grant };
     } catch (error) {
-      cache.delete(key);
       checkPreviewAbort(signal);
+      // A cancelled reader says nothing about source health and must not evict
+      // the valid witness another reader has just published for the same source.
+      cache.delete(key);
       // Access failures must propagate, never become health-cache hits.
       if (error instanceof BatchDomainError && error.code === 'not_found') throw error;
       changed = true;

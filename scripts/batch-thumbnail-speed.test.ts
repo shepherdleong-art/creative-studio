@@ -90,6 +90,40 @@ try {
     assert.ok(hot.every(item => item.absolutePath === firstBatch.absolutePath));
     assert.deepEqual({ fullReads, ffmpeg, ffprobe }, { fullReads: 0, ffmpeg: 0, ffprobe: 0 });
     console.log('METRIC batch_thumbnail_hot', JSON.stringify({ requests: 4, fullFileReads: fullReads, ffmpeg, ffprobe }));
+
+    // Public materialize seam, real fd reads. Hold one bounded witness read so
+    // a later valid reader can finish before the old request is cancelled.
+    const measuredRead = prototype.read;
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let holdNext = true;
+    prototype.read = async function (this: typeof handle, ...args: Parameters<typeof read>) {
+      const shouldHold = holdNext && Buffer.isBuffer(args[0]) && args[0].length <= 64 * 1024;
+      if (shouldHold) holdNext = false;
+      const result = await measuredRead.apply(this, args);
+      if (shouldHold) { held.resolve(); await release.promise; }
+      return result;
+    } as typeof read;
+    const late = new AbortController();
+    const cancelled = assert.rejects(batch.materializeProjectAssetThumbnail(db, 'project', assetId, late.signal),
+      { name: 'AbortError' });
+    try {
+      const { setTimeout: delay } = await import('node:timers/promises');
+      await Promise.race([held.promise, delay(3000).then(() => assert.fail('late reader did not reach real witness I/O'))]);
+      await batch.materializeProjectAssetThumbnail(db, 'project', assetId);
+      late.abort();
+      release.resolve();
+      await cancelled;
+    } finally {
+      release.resolve();
+      prototype.read = measuredRead;
+    }
+    fullReads = ffmpeg = ffprobe = 0;
+    await batch.materializeProjectAssetThumbnail(db, 'project', assetId);
+    console.log('METRIC batch_thumbnail_after_late_cancel', JSON.stringify({ fullFileReads: fullReads, ffmpeg, ffprobe }));
+    assert.deepEqual({ fullReads, ffmpeg, ffprobe }, { fullReads: 0, ffmpeg: 0, ffprobe: 0 },
+      'a late cancelled reader must not evict a valid concurrent source witness');
+
     fs.utimesSync(source, new Date(), new Date('2026-01-01'));
     await batch.materializeProjectAssetThumbnail(db, 'project', assetId);
     assert.ok(fullReads > 0, 'changed identity must fall back to a full fd hash');
