@@ -3,6 +3,7 @@
 import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace';
 import type { OutputPresetId } from '@/lib/final-edit/types';
 import BatchUnifiedReviewWorkspace from './review/BatchUnifiedReviewWorkspace';
+import type { BatchReviewMemory } from './review/review-memory';
 
 export type CardFilter = 'all' | BatchWorkspaceView['cards'][number]['status'];
 
@@ -27,6 +28,8 @@ export function humanizeBatchWarning(warning: string): string {
 }
 
 export interface BatchStepReviewProps {
+  memory?: BatchReviewMemory;
+  onAccessDenied?: () => void;
   active?: boolean;
   workspace: BatchWorkspaceView;
   cardFilter: CardFilter;
@@ -59,8 +62,10 @@ export default function BatchStepReview(props: BatchStepReviewProps) {
   return (
     <div className="flex w-full min-h-0 flex-1" data-testid="batch-unified-review-screen">
       <BatchUnifiedReviewWorkspace
+        memory={props.memory}
+        onAccessDenied={props.onAccessDenied}
         active={props.active}
-        key={props.selectedBatchId}
+        key={`${props.selectedBatchId}:${props.workspace.batch.currentVersionId}`}
         projectId={props.projectId}
         batchId={props.selectedBatchId}
         workspace={props.workspace}

@@ -100,3 +100,15 @@
   background: var(--color-media-control);
 }
 .fullscreenControls input[type='range'] { accent-color: var(--color-media-foreground); }
+.bufferingHint {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 5;
+  pointer-events: none;
+  border-radius: var(--radius-pill);
+  padding: 4px 9px;
+  background: var(--color-media-control);
+  color: var(--color-media-foreground);
+  font-size: var(--text-label);
+}
