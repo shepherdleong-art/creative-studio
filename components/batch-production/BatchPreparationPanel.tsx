@@ -2095,6 +2095,9 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
   }
 
   const selectBatch = (batchId: string) => {
+    setActiveStep(0);
+    // 同批次只返回准备步骤；清空后 ID 未变，不会重新加载详情，只能等轮询恢复。
+    if (batchId === selectedBatchId) return;
     setSelectedBatchId(batchId);
     setProxyTasks([]);
     setAssetPrepareTasks([]);
@@ -2107,7 +2110,6 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
     setBatchStatus(batches.find(({ id }) => id === batchId)?.status ?? 'draft');
     setInputConfirmed(false);
     setFeedback(null);
-    setActiveStep(0);
   };
 
   const frozen = batchInputState === 'frozen';
