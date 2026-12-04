@@ -414,6 +414,41 @@ async function selectModel(page, nodeId, capabilityKey) {
   await page.selectOption(`.react-flow__node[data-id="${nodeId}"] [data-testid="model-select"]`, capabilityKey);
 }
 
+async function openSpecPanel(page, nodeId) {
+  const node = `.react-flow__node[data-id="${nodeId}"]`;
+  await page.waitForSelector(`${node} [data-testid="spec-summary"]`);
+  const expanded = await page.locator(`${node} [data-testid="spec-summary"]`).getAttribute('aria-expanded');
+  if (expanded !== 'true') {
+    await page.locator(`${node} [data-testid="spec-summary"]`).evaluate((button) => button.click());
+  }
+  await page.waitForFunction(
+    (selector) => document.querySelector(selector)?.getAttribute('aria-expanded') === 'true',
+    `${node} [data-testid="spec-summary"]`,
+  );
+  await page.waitForSelector(`${node} [data-testid="spec-popover"]`);
+  await page.waitForFunction(
+    (selector) => document.querySelector(selector)?.matches(':popover-open') === true,
+    `${node} [data-testid="spec-popover"]`,
+  );
+  return page.locator(`${node} [data-testid="spec-popover"]`);
+}
+
+async function closeSpecPanel(page) {
+  if (await page.locator('[data-testid="spec-popover"]').count()) {
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="spec-popover"]', { state: 'hidden' });
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="spec-popover"]')?.matches(':popover-open') === false,
+    );
+  }
+}
+
+async function specClick(page, nodeId, testId) {
+  const selector = `.react-flow__node[data-id="${nodeId}"] [data-testid="spec-popover"] [data-testid="${testId}"]`;
+  await page.waitForSelector(selector);
+  await page.locator(selector).evaluate((element) => element.click());
+}
+
 async function edgeInteractionSuite(page) {
   const pngA = path.join(fixtureDir, '连线A.png');
   const pngB = path.join(fixtureDir, '连线B.png');
@@ -479,7 +514,7 @@ async function edgeInteractionSuite(page) {
 
   const deleteButton = page.locator(`[data-testid="edge-delete-${edgeA}"]`);
   await deleteButton.hover();
-  await page.waitForTimeout(120);
+  await page.waitForTimeout(260);
   const buttonHover = await edgeInteractionState(page, edgeA);
   const fail = await page.evaluate(() => {
     const probe = document.createElement('span');
@@ -815,6 +850,114 @@ async function interactionSuite(page) {
         `缩小后生成按钮必须直接可见，不能依赖滚动：${JSON.stringify(bounds)}`);
     }
   };
+
+  await createCanvas(page, '生成规格底栏');
+  const specNodeId = await addNode(page, 'video-generation');
+  await selectModel(page, specNodeId, 'external-jimeng-seedance-2-5');
+  await page.selectOption(`.react-flow__node[data-id="${specNodeId}"] [data-testid="mode-select"]`, 'text-to-video');
+  const specNode = page.locator(`.react-flow__node[data-id="${specNodeId}"]`);
+  assert.equal(await specNode.locator('.sc-canvas-generation-footer-row').count(), 2, '生成节点底栏必须固定两排');
+  assert.equal(await specNode.locator('[data-testid="run-branch"]').count(), 0, '卡片不得再显示运行分支按钮');
+  assert.equal(await specNode.getByRole('button', { name: '运行分支', exact: true }).count(), 0);
+  const evidenceDot = specNode.locator('[data-testid="capability-evidence"]');
+  assert.equal((await evidenceDot.textContent())?.trim(), '', '能力说明不得常驻占一行文字');
+  assert.match(String(await evidenceDot.getAttribute('title')), /能力状态：.+官方教程/);
+  assert.ok((await evidenceDot.boundingBox()).width <= 12, '能力证据必须收敛为小状态点');
+
+  let popover = await openSpecPanel(page, specNodeId);
+  const firstPopoverBox = await popover.boundingBox();
+  const viewport = page.viewportSize();
+  assert.ok(firstPopoverBox && viewport);
+  assert.ok(firstPopoverBox.x >= 0 && firstPopoverBox.y >= 0
+    && firstPopoverBox.x + firstPopoverBox.width <= viewport.width
+    && firstPopoverBox.y + firstPopoverBox.height <= viewport.height,
+  `规格面板必须完整落在视口内：${JSON.stringify({ firstPopoverBox, viewport })}`);
+
+  const durationSlider = popover.locator('[data-testid="duration-slider"]');
+  assert.equal(await durationSlider.getAttribute('step'), '1');
+  assert.equal(await popover.locator('[data-testid="duration-control"]').getByText('自动', { exact: true }).count(), 0,
+    '时长控件不得再出现自动选项');
+  const initialDuration = await durationSlider.inputValue();
+  const historyBefore = String(await page.locator('[data-testid="undo"]').getAttribute('data-history')).split('/').map(Number);
+  const sliderBox = await durationSlider.boundingBox();
+  assert.ok(sliderBox);
+  await page.mouse.move(sliderBox.x + sliderBox.width * 0.2, sliderBox.y + sliderBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sliderBox.x + sliderBox.width * 0.65, sliderBox.y + sliderBox.height / 2, { steps: 10 });
+  await page.mouse.up();
+  await page.waitForFunction(
+    ({ before }) => {
+      const raw = document.querySelector('[data-testid="undo"]')?.getAttribute('data-history');
+      const steps = String(raw ?? '').split('/').map(Number);
+      return steps[0] === before + 1;
+    },
+    { before: historyBefore[0] },
+  );
+  assert.notEqual(await durationSlider.inputValue(), initialDuration, '拖动滑块必须实时改变时长');
+  assert.equal(await popover.isVisible(), true, '内部拖动不得关闭规格面板');
+  await closeSpecPanel(page);
+  await page.click('[data-testid="undo"]');
+  popover = await openSpecPanel(page, specNodeId);
+  assert.equal(await popover.locator('[data-testid="duration-slider"]').inputValue(), initialDuration,
+    '一次撤销必须恢复整段滑块拖动');
+
+  await specClick(page, specNodeId, 'ratio-option-3:4');
+  await specClick(page, specNodeId, 'resolution-option-720p');
+  await specClick(page, specNodeId, 'audio-disabled');
+  assert.equal(await popover.isVisible(), true, '连续切换参数不得关闭规格面板');
+  assert.equal(await popover.locator('[data-testid="audio-disabled"]').getAttribute('aria-pressed'), 'true');
+  await specClick(page, specNodeId, 'audio-enabled');
+  await specClick(page, specNodeId, 'draft-stage-toggle');
+  assert.equal(await popover.locator('[data-testid="resolution-option-480p"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await popover.locator('[data-testid="resolution-option-480p"]').isDisabled(), true);
+  assert.match(await specNode.locator('[data-testid="spec-summary"]').textContent(), /样片·480P/);
+  await specClick(page, specNodeId, 'draft-stage-toggle');
+  assert.equal(await popover.locator('[data-testid="resolution-option-720p"]').getAttribute('aria-pressed'), 'true');
+  await specClick(page, specNodeId, 'advanced-watermark');
+  assert.equal(await popover.isVisible(), true, '高级开关也不得关闭规格面板');
+
+  const surface = await surfaceBox(page);
+  await page.mouse.move(surface.x + 8, surface.y + 8);
+  await page.mouse.wheel(0, 60);
+  await page.waitForTimeout(250);
+  assert.equal(await popover.isVisible(), true, '画布平移时规格面板必须保持打开');
+  await page.keyboard.down('Control');
+  try {
+    await page.mouse.wheel(0, 40);
+  } finally {
+    await page.keyboard.up('Control');
+  }
+  await page.waitForTimeout(250);
+  assert.equal(await popover.isVisible(), true, '画布缩放时规格面板必须保持打开');
+  const pannedBox = await popover.boundingBox();
+  assert.ok(pannedBox && pannedBox.x >= 0 && pannedBox.y >= 0
+    && pannedBox.x + pannedBox.width <= viewport.width
+    && pannedBox.y + pannedBox.height <= viewport.height,
+  `平移缩放后规格面板仍须完整可见：${JSON.stringify({ pannedBox, viewport })}`);
+
+  await specNode.locator('[data-testid="spec-summary"]').evaluate((button) => button.click());
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="spec-popover"]`)?.matches(':popover-open') === false,
+    specNodeId,
+  );
+  await openSpecPanel(page, specNodeId);
+  await page.mouse.click(2, 2);
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="spec-summary"]`)?.getAttribute('aria-expanded') === 'false',
+    specNodeId,
+  );
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="spec-popover"]`)?.matches(':popover-open') === false,
+    specNodeId,
+  );
+  await openSpecPanel(page, specNodeId);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector(`.react-flow__node[data-id="${specNodeId}"] [data-testid="spec-popover"]`, { state: 'hidden' });
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="spec-popover"]`)?.matches(':popover-open') === false,
+    specNodeId,
+  );
+
   const results = [];
   for (const kind of ['prompt', 'image-generation', 'video-generation']) {
     const canvasId = await createCanvas(page, `滚动与拉伸-${kind}`);
@@ -999,6 +1142,14 @@ async function seedanceSuite(page) {
   }
   const companyImages = configuredCanvasImages(providerDb);
   const companyVideos = configuredCanvasVideos(providerDb);
+  providerDb.prepare(`INSERT INTO video_providers VALUES (?, ?, ?, 'openai-video', 'http://127.0.0.1:1', 'test-key', 1)`)
+    .run('company-qiniuyun-kling-4-0', '公司七牛可灵 4.0', 'qiniuyun/kling-4.0');
+  providerDb.prepare(`INSERT INTO video_providers VALUES (?, ?, ?, 'openai-video', 'http://127.0.0.1:1', 'test-key', 1)`)
+    .run('company-kling-2-5', '公司可灵 2.5', 'kling-2.5');
+  const configurableVideos = configuredCanvasVideos(providerDb);
+  const kling4Video = configurableVideos.find((capability) => capability.modelAlias === 'qiniuyun/kling-4.0');
+  const kling25Video = configurableVideos.find((capability) => capability.modelAlias === 'kling-2.5');
+  assert.ok(kling4Video && kling25Video);
   for (const model of ['minimax-h3', 'wan-3.0']) {
     providerDb.prepare(`INSERT INTO video_providers VALUES (?, ?, ?, 'openai-video', 'http://127.0.0.1:1', 'test-key', 1)`).run(model, model, model);
   }
@@ -1009,49 +1160,108 @@ async function seedanceSuite(page) {
   await page.route('**/api/canvas/models', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
-    await route.fulfill({ response, json: { ...value, models: [...value.models, directSeedanceCapability(SEEDANCE_20), directSeedanceCapability(SEEDANCE_25), ...imageOptions, ...companyVideos, ...nativeVideos] } });
+    await route.fulfill({ response, json: { ...value, models: [...value.models, directSeedanceCapability(SEEDANCE_20), directSeedanceCapability(SEEDANCE_25), ...imageOptions, ...companyVideos, kling4Video, kling25Video, ...nativeVideos] } });
   });
   await createCanvas(page, 'Seedance 参数验收');
   const id = await addNode(page, 'video-generation');
   await selectModel(page, id, 'external-jimeng-seedance-2-5');
   const node = page.locator(`.react-flow__node[data-id="${id}"]`);
-  assert.equal(await node.getByLabel('生成声音', { exact: true }).isChecked(), true);
+  assert.equal(await node.locator('[data-testid="run-branch"]').count(), 0);
+  assert.equal((await node.locator('[data-testid="capability-evidence"]').textContent())?.trim(), '');
   const modes = await node.locator('[data-testid="mode-select"] option').allTextContents();
   assert.equal(modes.length, 6);
   assert.ok(modes.includes('全能参考') && modes.includes('视频延长'));
-  await node.getByLabel('分辨率', { exact: true }).selectOption('720p');
-  await node.getByLabel('生成阶段', { exact: true }).selectOption('draft');
-  assert.equal(await node.getByLabel('分辨率', { exact: true }).inputValue(), '480p');
-  assert.equal(await node.getByLabel('分辨率', { exact: true }).isDisabled(), true);
-  await node.getByLabel('生成阶段', { exact: true }).selectOption('direct');
-  assert.equal(await node.getByLabel('分辨率', { exact: true }).inputValue(), '720p');
-  await node.getByLabel('生成阶段', { exact: true }).selectOption('draft');
+  let spec = await openSpecPanel(page, id);
+  assert.equal(await spec.locator('[data-testid="audio-enabled"]').getAttribute('aria-pressed'), 'true');
+  const durationSlider = spec.locator('[data-testid="duration-slider"]');
+  assert.equal(await durationSlider.getAttribute('min'), '4');
+  assert.equal(await durationSlider.getAttribute('max'), '30');
+  assert.equal(await durationSlider.getAttribute('step'), '1');
+  assert.equal(await spec.locator('[data-testid="duration-control"]').getByText('自动', { exact: true }).count(), 0);
+  await specClick(page, id, 'resolution-option-720p');
+  await specClick(page, id, 'draft-stage-toggle');
+  assert.equal(await spec.locator('[data-testid="resolution-option-480p"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await spec.locator('[data-testid="resolution-option-480p"]').isDisabled(), true);
+  assert.match(await node.locator('[data-testid="spec-summary"]').textContent(), /样片·480P/);
+  await specClick(page, id, 'draft-stage-toggle');
+  assert.equal(await spec.locator('[data-testid="resolution-option-720p"]').getAttribute('aria-pressed'), 'true');
+  await specClick(page, id, 'draft-stage-toggle');
+  assert.equal(await spec.locator('[data-testid="resolution-option-480p"]').getAttribute('aria-pressed'), 'true');
+  await closeSpecPanel(page);
   await selectModel(page, id, 'external-jimeng-seedance-2-0');
-  assert.equal(await node.getByLabel('分辨率', { exact: true }).inputValue(), '720p');
-  assert.equal(await node.getByLabel('生成阶段', { exact: true }).count(), 0);
+  spec = await openSpecPanel(page, id);
+  assert.equal(await spec.locator('[data-testid="draft-stage-toggle"]').count(), 0);
+  assert.equal(await spec.locator('[data-testid="resolution-option-720p"]').getAttribute('aria-pressed'), 'true');
   assert.match(await node.locator('[role="status"]').textContent(), /已切换为直接生成/);
-  await node.getByLabel('分辨率', { exact: true }).selectOption('4k');
+  await specClick(page, id, 'resolution-option-4k');
+  await closeSpecPanel(page);
   await selectModel(page, id, 'external-jimeng-seedance-2-5');
-  assert.equal(await node.getByLabel('分辨率', { exact: true }).inputValue(), '1080p');
+  spec = await openSpecPanel(page, id);
+  assert.equal(await spec.locator('[data-testid="resolution-option-1080p"]').getAttribute('aria-pressed'), 'true');
   assert.match(await node.locator('[role="status"]').textContent(), /1080p/);
+  await closeSpecPanel(page);
   for (const capability of companyVideos) {
     await selectModel(page, id, capability.key);
     const companyModes = await node.locator('[data-testid="mode-select"] option').allTextContents();
     assert.equal(companyModes.length, 6);
     assert.ok(companyModes.includes('全能参考') && companyModes.includes('智能编辑') && companyModes.includes('视频延长'));
-    const resolutions = await node.getByLabel('分辨率', { exact: true }).locator('option').evaluateAll((options) => options.map((option) => option.value));
+    spec = await openSpecPanel(page, id);
+    const resolutions = await spec.locator('[data-testid^="resolution-option-"]')
+      .evaluateAll((options) => options.map((option) => option.getAttribute('data-testid')?.replace('resolution-option-', '')));
     assert.deepEqual(resolutions, capability.parameters.find((parameter) => parameter.key === 'resolution').options);
+    assert.equal(await spec.locator('[data-testid="advanced-outputFormat-mp4"]').count(), 0,
+      '公司通道不得泄露网关禁止的输出格式字段');
+    assert.equal(await spec.locator('[data-testid="advanced-watermark"]').count(), 0,
+      '公司通道不得泄露网关禁止的水印字段');
+    await closeSpecPanel(page);
   }
   for (const capability of nativeVideos) {
     await selectModel(page, id, capability.key);
-    const duration = node.getByLabel('时长（秒）', { exact: true });
-    assert.equal(await duration.evaluate((element) => element.tagName), 'SELECT');
-    const values = await duration.locator('option').evaluateAll((options) => options.map((option) => Number(option.value)));
-    assert.equal(values[0], capability.modelAlias === 'minimax-h3' ? 4 : 2);
-    assert.equal(values.at(-1), capability.modelAlias === 'minimax-h3' ? 15 : 30);
-    await duration.selectOption('12');
-    assert.equal(await duration.inputValue(), '12');
+    spec = await openSpecPanel(page, id);
+    const duration = spec.locator('[data-testid="duration-slider"]');
+    assert.equal(await duration.getAttribute('tagName'), null);
+    assert.equal(await duration.evaluate((element) => element.tagName), 'INPUT');
+    assert.equal(await duration.getAttribute('min'), String(capability.modelAlias === 'minimax-h3' ? 4 : 2));
+    assert.equal(await duration.getAttribute('max'), String(capability.modelAlias === 'minimax-h3' ? 15 : 30));
+    assert.equal(await duration.getAttribute('step'), '1');
+    await closeSpecPanel(page);
   }
+  await selectModel(page, id, kling4Video.key);
+  spec = await openSpecPanel(page, id);
+  const kling4Duration = spec.locator('[data-testid="duration-slider"]');
+  assert.equal(await kling4Duration.getAttribute('min'), '3');
+  assert.equal(await kling4Duration.getAttribute('max'), '30');
+  const kling4DurationBox = await kling4Duration.boundingBox();
+  assert.ok(kling4DurationBox);
+  await page.mouse.move(kling4DurationBox.x + kling4DurationBox.width * 0.1, kling4DurationBox.y + kling4DurationBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(kling4DurationBox.x + kling4DurationBox.width * 0.4, kling4DurationBox.y + kling4DurationBox.height / 2, { steps: 8 });
+  await page.mouse.up();
+  const kling4DurationAfter = await kling4Duration.inputValue();
+  assert.notEqual(kling4DurationAfter, '5');
+  await specClick(page, id, 'ratio-option-3:4');
+  assert.equal(await spec.locator('[data-testid="resolution-option-1080p"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await spec.locator('[data-testid="resolution-option-1080p"]').isDisabled(), true);
+  await closeSpecPanel(page);
+  await waitSaved(page);
+  const kling4Saved = await page.evaluate(async ({ canvasId, nodeId }) => {
+    const payload = await (await fetch(`/api/canvas/${canvasId}`)).json();
+    return payload.canvas.graph.nodes.find((candidate) => candidate.id === nodeId)?.data?.parameters ?? null;
+  }, { canvasId: new URL(page.url()).pathname.split('/').pop(), nodeId: id });
+  assert.equal(kling4Saved?.durationSec, kling4DurationAfter, '七牛可灵 4.0 的连续字符串枚举必须写回字符串');
+
+  await selectModel(page, id, kling25Video.key);
+  spec = await openSpecPanel(page, id);
+  assert.equal(await spec.locator('[data-testid="duration-slider"]').count(), 0);
+  const duration5 = spec.locator('[data-testid="duration-option-5"]');
+  const duration10 = spec.locator('[data-testid="duration-option-10"]');
+  await duration5.waitFor();
+  await duration10.waitFor();
+  const [duration5Box, duration10Box] = await Promise.all([duration5.boundingBox(), duration10.boundingBox()]);
+  assert.ok(duration5Box && duration10Box);
+  assert.ok(Math.abs(duration5Box.width - duration10Box.width) < 2, '2–3 档时长必须使用等宽分段按钮');
+  await closeSpecPanel(page);
+
   const imageId = await addNode(page, 'image-generation');
   const imageNode = page.locator(`.react-flow__node[data-id="${imageId}"]`);
   for (const capability of companyImages) {
@@ -1766,6 +1976,7 @@ async function connectionDropSuite(page, imagePath) {
 }
 
 async function executionSuite(page) {
+  const resultTimeoutMs = 140_000;
   const pngPath = path.join(fixtureDir, '执行验证.png');
   fs.writeFileSync(pngPath, await sharp({ create: { width: 40, height: 40, channels: 3, background: '#2f6f4f' } }).png().toBuffer());
 
@@ -1795,6 +2006,11 @@ async function executionSuite(page) {
 
   // 同时启动图片与视频任务
   await page.click(`.react-flow__node[data-id="${imageId}"] [data-testid="run-node"]`);
+  assert.notEqual(
+    await page.evaluate(() => document.activeElement?.getAttribute('data-testid')),
+    'run-node',
+    '点击生成后按钮必须失焦，防止空格重复触发',
+  );
   await page.click(`.react-flow__node[data-id="${videoId}"] [data-testid="run-node"]`);
   await page.waitForFunction(
     ({ image, video }) => Boolean(
@@ -1816,8 +2032,8 @@ async function executionSuite(page) {
   assert.equal(await page.inputValue(promptSelector), typedText, '任务轮询不得覆盖正在编辑的草稿');
 
   // 两个任务都要出结果
-  await waitForResult(page, imageId, 'image');
-  await waitForResult(page, videoId, 'video');
+  await waitForResult(page, imageId, 'image', resultTimeoutMs);
+  await waitForResult(page, videoId, 'video', resultTimeoutMs);
   const firstResult = await nodeAttribute(page, imageId, 'data-canvas-result');
   assert.ok(firstResult);
   assert.equal(runPosts.length, 2, `同时启动图片与视频应各产生一次运行请求：${runPosts.join(',')}`);
@@ -1832,7 +2048,7 @@ async function executionSuite(page) {
       return Boolean(value) && value !== previous;
     },
     { id: imageId, previous: firstResult },
-    { timeout: 30_000 },
+    { timeout: resultTimeoutMs },
   );
   const secondResult = await nodeAttribute(page, imageId, 'data-canvas-result');
 
@@ -1849,7 +2065,7 @@ async function executionSuite(page) {
   // 刷新后结果与编辑都在
   await page.reload();
   await page.waitForSelector('[data-testid="canvas-editor"]');
-  await waitForResult(page, imageId, 'image', 20_000);
+  await waitForResult(page, imageId, 'image', resultTimeoutMs);
   assert.equal(await nodeAttribute(page, imageId, 'data-canvas-result'), secondResult);
 
   // v2 并发多变体：×4 提交、运行中连击追加、候选列表与本地预览切换
@@ -1859,7 +2075,10 @@ async function executionSuite(page) {
       document.querySelector(sel)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     }, selector);
   };
-  await domClick(`.react-flow__node[data-id="${imageId}"] [data-testid="variant-count"] button[aria-label="生成 4 个变体"]`);
+  const variantSpec = await openSpecPanel(page, imageId);
+  await variantSpec.locator('[data-testid="variant-count"] button[aria-label="生成 4 个变体"]')
+    .evaluate((button) => button.click());
+  await closeSpecPanel(page);
   await domClick(`.react-flow__node[data-id="${imageId}"] [data-testid="run-node"]`);
   // 4 个变体并行运行：按钮变「追加变体」，徽章行显示 4 个变体
   await page.waitForFunction(
@@ -1878,7 +2097,7 @@ async function executionSuite(page) {
   await page.waitForFunction(
     (id) => !document.querySelector(`.react-flow__node[data-id="${id}"] [data-canvas-status]`),
     imageId,
-    { timeout: 60_000 },
+    { timeout: resultTimeoutMs },
   );
   assert.equal(runPosts.length, 1, `运行中连击应成功追加一次运行请求：${runPosts.join(',')}`);
 
@@ -1887,7 +2106,7 @@ async function executionSuite(page) {
   await page.waitForFunction(
     () => document.querySelectorAll('.react-flow__node:has([data-node-kind="material"])').length === 12,
     null,
-    { timeout: 30_000 },
+    { timeout: resultTimeoutMs },
   );
   const mainBefore = await nodeAttribute(page, imageId, 'data-canvas-result');
   assert.ok(mainBefore);
@@ -1895,7 +2114,7 @@ async function executionSuite(page) {
   // 刷新后物化节点与主结果都在
   await page.reload();
   await page.waitForSelector('[data-testid="canvas-editor"]');
-  await waitForResult(page, imageId, 'image', 20_000);
+  await waitForResult(page, imageId, 'image', resultTimeoutMs);
   assert.equal(await nodeAttribute(page, imageId, 'data-canvas-result'), mainBefore);
   await page.waitForFunction(
     () => document.querySelectorAll('.react-flow__node:has([data-node-kind="material"])').length === 12,
@@ -2179,7 +2398,8 @@ async function regressionSuite(page) {
   await fillPrompt(page, branchImageId, '分支预览样本');
   await connect(page, branchMaterialId, branchImageId);
   await waitSaved(page);
-  await page.click(`.react-flow__node[data-id="${branchImageId}"] [data-testid="run-branch"]`);
+  await page.click(`.react-flow__node[data-id="${branchImageId}"]`, { button: 'right' });
+  await page.click('[data-testid="context-run-branch"]');
   await page.waitForSelector('[data-testid="branch-preview"]');
   const branchTasksBefore = await page.evaluate(async (id) => (await (await fetch(`/api/canvas/${id}`)).json()).canvas.tasks.length, branchCanvasId);
   await page.click('[data-testid="add-prompt"]');

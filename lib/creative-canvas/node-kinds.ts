@@ -66,7 +66,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
       references: [],
       referenceLabelCounter: 0,
     }),
-    defaultWidth: 300,
+    defaultWidth: 360,
     iconKey: 'image',
   },
   {
@@ -84,7 +84,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
       references: [],
       referenceLabelCounter: 0,
     }),
-    defaultWidth: 300,
+    defaultWidth: 360,
     iconKey: 'video',
   },
 ];
