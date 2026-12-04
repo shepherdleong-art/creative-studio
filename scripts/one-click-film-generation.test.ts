@@ -386,6 +386,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
       const counts = jobCounts();
       const retry = { ...replacement, retryJobId: sourceJobId };
       const inFlight = submitOneClickFilmGeneration(retry);
+      const other = submitOneClickFilmGeneration(softDelete ? retry : { ...retry, sourceImageId: 'product-detail' });
       if (softDelete) setOverrideDeleted.run('removed-while-reading');
       else fs.unlinkSync(originalOverridePath);
       assert.equal(listVideoJobs(recoveryDb, recoveryRun).find(job => job.videoJobId === overrideRow.videoJobId)?.sourceImageDeleted, true);
@@ -395,7 +396,6 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
       const publicImages = listActiveReferenceImages(recoveryDb, recoveryRun.projectId);
       assert.deepEqual(publicImages.map(image => image.id), ['product-detail']);
       assert.equal('videoPath' in publicImages[0], false);
-      const other = submitOneClickFilmGeneration({ ...retry, sourceImageId: 'product-detail' });
       const results = await Promise.all([inFlight, other]);
       assert.equal(results.flatMap(result => result.submitted).length, 1);
       assert.equal(results.flatMap(result => result.reused).length, 1);
@@ -411,8 +411,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
 
     fs.copyFileSync(overridePath, originalOverridePath);
     const countsBeforeLastImage = jobCounts();
-    recoveryDb.prepare("UPDATE video_jobs SET status='failed' WHERE id=?").run(originalDraft);
-    recoveryDb.prepare("UPDATE video_jobs SET providerTaskId=NULL WHERE id=?").run(originalDraft);
+    recoveryDb.prepare("UPDATE video_jobs SET status='failed', providerTaskId=NULL WHERE id=?").run(originalDraft);
     const lastImage = submitOneClickFilmGeneration({ ...replacement, retryJobId: originalDraft });
     setOverrideDeleted.run('removed-last-image');
     fs.unlinkSync(productPath);

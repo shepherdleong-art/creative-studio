@@ -221,8 +221,8 @@ export interface SubmitGenerationInput {
 }
 
 class FilmReferenceUnavailable extends OneClickFilmError {
-  constructor(code: string) {
-    super('invalid_input', `${code}：所选参考图不存在、已删除或不可读，请重新选择`, 409);
+  constructor(entryCode: string) {
+    super('invalid_input', `${entryCode}：所选参考图不存在、已删除或不可读，请重新选择`, 409);
   }
 }
 
