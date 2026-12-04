@@ -25,7 +25,7 @@ import type { FilmEntry, FilmState } from './types';
 import { NarrationPanel } from './NarrationPanel';
 import styles from './one-click-film.module.css';
 
-type ScriptDraft = Pick<FilmEntry, 'title' | 'outline' | 'narration' | 'promptText' | 'modelPreset' | 'modelCustom'>;
+type ScriptDraft = Pick<FilmEntry, 'title' | 'subtitle' | 'outline' | 'narration' | 'promptText' | 'modelPreset' | 'modelCustom'>;
 
 function savedStructureMode(entries: FilmEntry[]): StructurePlanMode {
   const first = entries[0];
@@ -40,7 +40,7 @@ function savedChoices(entries: FilmEntry[]): Array<StoryStructure | 'auto'> {
 
 function ScriptText({ script }: { script: ScriptDraft }) {
   return <div className={styles.savedScript}>
-    {([['outline', '内容大纲'], ['narration', '口播文案'], ['promptText', '分镜提示词']] as const)
+    {([['title', '封面主标题'], ['subtitle', '封面副标题'], ['outline', '内容大纲'], ['narration', '口播文案'], ['promptText', '分镜提示词']] as const)
       .map(([field, label]) => script[field] ? <section key={field}><b>{label}</b><p>{script[field]}</p></section> : null)}
   </div>;
 }
@@ -126,6 +126,7 @@ export function ScriptStage({
   const draft: ScriptDraft = edits?.key === draftKey
     ? {
         title: edits.title,
+        subtitle: edits.subtitle,
         outline: edits.outline,
         narration: edits.narration,
         promptText: edits.promptText,
@@ -134,6 +135,7 @@ export function ScriptStage({
       }
     : {
         title: active?.title ?? '',
+        subtitle: active?.subtitle ?? '',
         outline: active?.outline ?? '',
         narration: active?.narration ?? '',
         promptText: active?.promptText ?? '',
@@ -466,9 +468,14 @@ export function ScriptStage({
           </p>
         ) : null}
         <label className={styles.field}>
-          <span>成片标题</span>
+          <span>封面主标题</span>
           <input className="input-field" maxLength={SCRIPT_TITLE_LIMIT} value={draft.title}
             onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))} />
+        </label>
+        <label className={styles.field}>
+          <span>封面副标题</span>
+          <input className="input-field" maxLength={SCRIPT_TITLE_LIMIT} value={draft.subtitle}
+            onChange={(event) => setDraft((current) => ({ ...current, subtitle: event.target.value }))} />
         </label>
         <label className={styles.field}>
           <span>内容大纲</span>
@@ -511,7 +518,11 @@ export function ScriptStage({
           </button>
         </div>
         <ScriptHistory key={draftKey} projectId={state.project.id} code={active.code}
-          onUse={record => setDraft(() => ({ ...record, title: record.title || active.title }))} />
+          onUse={record => setDraft(() => ({
+            ...record,
+            title: record.title || active.title,
+            subtitle: record.subtitle ?? active.subtitle,
+          }))} />
       </section>
     </div> : <EmptyState icon="logs" title="还没有脚本" description="应用上方设置后，可逐条编辑大纲、口播和分镜提示词。" />}
     {ttsEntries.length ? <section className={styles.scriptSettings} aria-label="统一旁白">

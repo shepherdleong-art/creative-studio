@@ -15,6 +15,7 @@ import {
   type StoryStructure,
 } from './contract.ts';
 import { OneClickFilmError } from './errors.ts';
+import { splitFilmCoverTitle } from './packaging-edit.ts';
 import type { SellingPointDraft } from './selling-points.ts';
 import { getAnalysis, getEntry, listEntries, redraftEntry, type ApplyScriptPlanInput,
   type OneClickFilmAnalysis, type OneClickFilmRun, type ScriptCopy } from './store.ts';
@@ -75,6 +76,21 @@ const NARRATION_DIRECTION: Record<StoryStructure, string> = {
   problem: '第一句提出一个具体困扰，接着用真实的使用动作回应它。',
 };
 
+export function normalizeFilmScriptTitleFields(
+  titleValue: unknown,
+  subtitleValue: unknown,
+  fallbackSubtitle: string,
+): Pick<ScriptCopy, 'title' | 'subtitle'> {
+  const clean = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+  const rawTitle = clean(titleValue);
+  const explicitSubtitle = clean(subtitleValue);
+  const split = splitFilmCoverTitle(rawTitle);
+  return {
+    title: (explicitSubtitle ? rawTitle.replace(/[\r\n]+/g, ' ') : split.title).slice(0, SCRIPT_TITLE_LIMIT),
+    subtitle: (explicitSubtitle || split.subtitle || clean(fallbackSubtitle)).slice(0, SCRIPT_TITLE_LIMIT),
+  };
+}
+
 function narrationsOverlap(left: string, right: string): boolean {
   const normalize = (value: string) => value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
   const a = normalize(left);
@@ -122,7 +138,8 @@ async function generateCopy(input: {
     siblingNarrations: input.sound === 'none' ? [] : input.siblingNarrations,
     sound: input.sound, duration: input.durationSec,
     aspectRatio: input.aspectRatio, previous: input.previous,
-    output: { title: '成片及封面标题，结合本条主卖点，简明具体', angle: 'string', outline: 'string',
+    output: { title: '封面主标题，4–8 字，抓眼球且只讲一个核心卖点',
+      subtitle: '封面副标题，6–12 字，补充核心利益点或使用场景', angle: 'string', outline: 'string',
       narration: input.sound === 'none' ? '空字符串' : `可直接念的成稿，控制在约 ${Math.floor(input.durationSec * 4)} 字内，句间留停顿`,
       shots: resolvedModel.preset === 'none'
         ? ['景别｜机位和运镜｜产品外观、材质或居家空间细节展示']
@@ -138,7 +155,7 @@ async function generateCopy(input: {
     const userPrompt = JSON.stringify({ ...task, correction });
     const revision = createHash('sha256').update(JSON.stringify([SCRIPT_SYSTEM_PROMPT, userPrompt])).digest('hex');
     const response = await completeJson<{
-      title?: unknown; angle?: unknown; outline?: unknown; narration?: unknown; shots?: unknown;
+      title?: unknown; subtitle?: unknown; angle?: unknown; outline?: unknown; narration?: unknown; shots?: unknown;
     }>({
       providerId: provider.id, systemPrompt: SCRIPT_SYSTEM_PROMPT, userPrompt, maxTokens: 3600,
       retryAfterBadRequest: true,
@@ -146,17 +163,21 @@ async function generateCopy(input: {
       executionContext: { taskId: input.run.id, step: `script-${input.code}`, inputRevision: revision,
         scope: { resourceType: 'project', resourceId: input.run.projectId } },
     });
-    const title = string(response?.title, SCRIPT_TITLE_LIMIT).replace(/[\r\n]+/g, ' ');
+    const { title, subtitle } = normalizeFilmScriptTitleFields(
+      response?.title,
+      response?.subtitle,
+      input.points[0] || `${product}的日常使用感受`,
+    );
     const angle = string(response?.angle, 240);
     const story = string(response?.outline, 1500);
     const narration = input.sound === 'none' ? '' : string(response?.narration, 1700);
     const directions = Array.isArray(response?.shots) ? response.shots.map((shot) => string(shot, 350)).filter(Boolean).slice(0, 12) : [];
-    if (!title || !angle || !story || (input.sound !== 'none' && !narration) || directions.length < 6) {
-      throw new OneClickFilmError('invalid_input', `${input.code} 返回的脚本缺少标题、大纲、口播或完整分镜，请重试`);
+    if (!title || !subtitle || !angle || !story || (input.sound !== 'none' && !narration) || directions.length < 6) {
+      throw new OneClickFilmError('invalid_input', `${input.code} 返回的脚本缺少主副标题、大纲、口播或完整分镜，请重试`);
     }
     if (NARRATION_ATTRIBUTION.test(narration)) issue = '包含素材出处';
     else if (comparedNarrations.some((other) => narrationsOverlap(narration, other))) issue = '与同批文案或本条旧稿过于相似';
-    else return { title, angle, story, narration, directions };
+    else return { title, subtitle, angle, story, narration, directions };
   }
   throw new OneClickFilmError('invalid_input', `${input.code} 口播仍${issue}，请调整选用的卖点或结构后重新生成`);
 }

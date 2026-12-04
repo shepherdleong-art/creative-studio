@@ -537,6 +537,13 @@ export const ONE_CLICK_FILM_MIGRATIONS: ReadonlyArray<OneClickFilmMigration> = [
       WHERE status='failed' AND errorCode='submission_unknown' AND operationId IS NOT NULL;
     `,
   },
+  {
+    version: 18,
+    sql: `
+      ALTER TABLE one_click_film_entries ADD COLUMN subtitle TEXT NOT NULL DEFAULT '';
+      ALTER TABLE one_click_film_script_revisions ADD COLUMN subtitle TEXT NOT NULL DEFAULT '';
+    `,
+  },
 ];
 
 export type OneClickFilmSchemaFailureCode =
