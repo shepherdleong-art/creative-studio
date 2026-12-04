@@ -51,3 +51,4 @@
 
 - 2026-12-03：完成第三期 Q1–Q12 需求与边界对齐，同步更新 `CONTEXT.md` 与 `ADR-0002`，建立第三期功能方案与 7 张任务单，状态置为 `ready-for-agent`。
 - 2026-12-04：01 票已整合至 `codex/batch-preview-speed-phase3`，合并提交 `0d4412fb19e2ab9ffbd818e4eca07221d650e87f`（`--no-ff`；源 tip `95ac8da4eae23281f962573a1d01671e45261c37`，脚本提交 `7ce273be36773e8e8543e2666c3066f2cdae585f`），状态同步为 `ready-for-human`；整合范围仅测速脚本、guard 测试与 01 票，未改生产代码，冻结改前基线保持只读。
+- 2026-12-04：02 票已整合至 codex/batch-preview-speed-phase3，合并提交 a79d1d4ee291d2627a77f5d6853ed5811c2363e4（--no-ff；源 tip 0555c2618318e3f1aa7bf235b7d95245bb10bebc，代码 496db32a5254b54c27999d96d69d83b6db63aa2e），状态 ready-for-human；无冲突，保留来源 etagParts、授权先于 conditional、fd/lease 关闭及 JSON/下载 no-store。整合后 node scripts/team-video-stream-conditional-cache.test.ts 与 node scripts/team-media-conditional-cache.test.ts 均退出 0；退出码与日志见 outputs/2026-12-04-phase3-execution/integration-ticket02-05/pre05-*.json，原票证据见 ticket02/verification.json；冻结基线 SHA-256 核验一致且只读。
