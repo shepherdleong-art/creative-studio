@@ -71,7 +71,7 @@ const globalCss = (await postcss([tailwind()]).process(cssInput, { from: path.jo
 const pixel = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="108" height="144"><rect width="108" height="144" fill="#5e74a8"/><circle cx="54" cy="62" r="24" fill="#cbd6e9"/></svg>');
 const textStyle = { fontFamily: 'Arial', fontSizePx: 48, x: 0.5, y: 0.84, scale: 1, italic: false, color: '#ffffff', align: 'center', boxWidthPx: 800, lineHeight: 1.2, stroke: { enabled: true, color: '#000000', widthPx: 2 }, shadow: { enabled: true, color: '#000000', opacity: 0.4, blurPx: 4, distancePx: 2, angleDeg: 90 } };
 const assets = Array.from({ length: 12 }, (_, index) => ({ assetId: 'asset-' + index, displayName: '产品素材 ' + (index + 1), role: 'body', durationSec: 8, previewUrl: '/media.mp4', thumbnailUrl: pixel, useCountByPlanId: {}, coverUsedByPlanIds: [] }));
-const cards = Array.from({ length: 6 }, (_, index) => ({ planId: 'film-' + index, seq: index + 1, scriptTitle: '产品演示 ' + (index + 1), status: 'reviewable', reviewable: true, approvable: true, approved: false, coverStatus: 'ready', warnings: [], blockers: [], sourceWarnings: [], sourceConflictAssetIds: [], sourceConflictGroups: [], narrationTask: null, coverTask: null, fullRenderTask: null, subtitleOverride: false }));
+const cards = Array.from({ length: 6 }, (_, index) => ({ planId: 'film-' + index, versionId: 'output-film-' + index, seq: index + 1, scriptTitle: '产品演示 ' + (index + 1), status: 'reviewable', reviewable: true, approvable: true, approved: false, coverStatus: 'ready', warnings: [], blockers: [], sourceWarnings: [], sourceConflictAssetIds: [], sourceConflictGroups: [], narrationTask: null, coverTask: null, fullRenderTask: null, subtitleOverride: false }));
 const batch = { id: 'batch', name: '批量审片布局验收', status: 'completed', controlState: 'running', currentVersionId: 'version' };
 const workspace = { batch, cards, counts: { total: 6, reviewable: 6, approvable: 6, approved: 0, processing: 0, needsAttention: 0, failed: 0 }, exclusions: [], allocationReport: null, phase: 'review', exportDirName: '' };
 function arrangement(planId) { return {
@@ -79,7 +79,8 @@ function arrangement(planId) { return {
   clips: [{ clipId: 'clip-' + planId, assetId: 'asset-0', sourceStartUs: 0, sourceEndUs: 8000000, timelineStartUs: 0, timelineEndUs: 8000000, playbackRate: 1, framing: { scale: 1, offsetX: 0, offsetY: 0 } }],
   visualDurationUs: 8000000, poolAssets: assets, coverAssetId: 'asset-0', coverTimeUs: 0, coverFraming: { scale: 1, offsetX: 0, offsetY: 0 }, coverTitle: null, coverTitleOverride: false,
   subtitleCues: [{ id: 'cue-' + planId, startUs: 0, endUs: 8000000, text: '完整字幕与音轨' }], subtitleStyle: textStyle, subtitleStyleOverride: false,
-  narration: { durationUs: 8000000, gainDb: 0 }, music: { trackId: null, gainDb: -12, fadeInSec: 0.5, fadeOutSec: 1 }, packaging: { enabled: true, template: 'overlay-poster', pointCues: [], varsOverrides: {} },
+  // This portrait/layout fixture has no stickers; sticker tracks have their own real-workspace acceptance screen.
+  narration: { durationUs: 8000000, gainDb: 0 }, music: { trackId: null, gainDb: -12, fadeInSec: 0.5, fadeOutSec: 1 }, packaging: { enabled: false, template: 'overlay-poster', pointCues: [], varsOverrides: {} },
   warnings: [], blockers: [], sourceWarnings: [], sourceConflictAssetIds: [], sourceConflictGroups: [],
 }; }
 const script = `
@@ -121,7 +122,7 @@ const server = http.createServer((req, res) => {
   else { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(`<html class="h-full" data-deployment-mode="${url.searchParams.get('deployment') || 'local'}"><head><meta charset="utf-8"><style>${globalCss}\n${compiledCss.join('\n')}*{box-sizing:border-box}body{margin:0}</style></head><body class="min-h-full flex flex-col bg-surface text-ink"><script src="/fixture.js"></script></body></html>`); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const out = path.resolve('outputs/04-测试与验收/2026-11-12-批量审片布局');
+const out = path.resolve(process.env.BATCH_REVIEW_LAYOUT_EVIDENCE_DIR || 'outputs/04-测试与验收/2026-11-12-批量审片布局');
 fs.mkdirSync(out, { recursive: true });
 const media = path.join(out, 'layout-fixture.mp4');
 const generated = spawnSync(require('ffmpeg-static'), ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x586c93:s=108x192:r=24:d=8', '-vf', 'drawgrid=w=27:h=48:t=1:c=white@0.4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', media], { encoding: 'utf8' });

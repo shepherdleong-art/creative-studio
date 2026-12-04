@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { requireAccessContext, runWithAccessContext, type ResourceAccessContext } from '../media-core/access-context.ts';
-import { materializeProjectAssetThumbnail } from './project-asset-media.ts';
+import { materializeProjectAssetThumbnail, materializeProjectAssetScrubStrip } from './project-asset-media.ts';
+import { getAsset } from './assets.ts';
 
 interface Warmup {
   db: Database.Database;
@@ -39,9 +40,18 @@ function pump(): void {
       job.signal?.addEventListener('abort', abort, { once: true });
       const done = runWithAccessContext(job.access, async () => {
         try {
-          await materializeProjectAssetThumbnail(job.db, job.projectId, job.assetId, controller.signal);
+          // Both derivatives share the same <=2 jobs and cancellation/drain contract.
+          const materializers = [materializeProjectAssetThumbnail];
+          if (getAsset(job.db, job.projectId, job.assetId)?.mediaKind === 'video') materializers.push(materializeProjectAssetScrubStrip);
+          for (const materialize of materializers) {
+            if (controller.signal.aborted) break;
+            try { await materialize(job.db, job.projectId, job.assetId, controller.signal); }
+            catch {
+              if (!controller.signal.aborted) console.warn('[batch-thumbnail] 素材预览图预热失败', job.assetId);
+            }
+          }
         } catch {
-          if (!controller.signal.aborted) console.warn('[batch-thumbnail] 素材缩略图预热失败', job.assetId);
+          if (!controller.signal.aborted) console.warn('[batch-thumbnail] 素材预览图预热失败', job.assetId);
         } finally {
           job.signal?.removeEventListener('abort', abort);
           current.active.delete(id);
