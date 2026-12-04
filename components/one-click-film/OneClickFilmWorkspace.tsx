@@ -52,9 +52,9 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
     return () => clearTimeout(timer);
   }, [reload]);
 
-  const analyze = async () => {
+  const analyze = async (selectedImageIds?: string[]) => {
     if (!state || analyzing) return;
-    const imageIds = analysisSourceIds(state);
+    const imageIds = selectedImageIds ?? analysisSourceIds(state);
     if (imageIds.length === 0) return;
     setAnalyzing(true);
     setError('');
@@ -126,7 +126,7 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
       state={state}
       busy={analyzing}
       onChange={reload}
-      onAnalyze={() => void analyze()}
+      onAnalyze={(imageIds) => void analyze(imageIds)}
       onOpenAnalysis={() => setStage('analysis')}
     /> : null}
 
@@ -134,7 +134,7 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
       state={state}
       busy={analyzing}
       onBack={() => setStage('upload')}
-      onReanalyze={() => void analyze()}
+      onReanalyze={(imageIds) => void analyze(imageIds)}
       onConfirmed={() => { void reload(); setStage('scripts'); }}
     /> : null}
 

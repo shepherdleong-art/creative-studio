@@ -254,6 +254,32 @@ export function getCurrentAnalysis(db: Database.Database, run: OneClickFilmRun):
   return getAnalysis(db, run.currentAnalysisId);
 }
 
+export function getLatestFailedAnalysis(
+  db: Database.Database,
+  runId: string,
+): OneClickFilmAnalysis | null {
+  const row = db.prepare(`
+    SELECT * FROM one_click_film_analyses
+    WHERE runId = ? AND status = 'failed'
+    ORDER BY versionNumber DESC LIMIT 1
+  `).get(runId) as AnalysisRow | undefined;
+  return row ? toAnalysis(row) : null;
+}
+
+export function activateAnalysisVersion(
+  db: Database.Database,
+  input: { runId: string; analysisId: string },
+): void {
+  const analysis = db.prepare(`
+    SELECT runId, status FROM one_click_film_analyses WHERE id = ?
+  `).get(input.analysisId) as { runId: string; status: string } | undefined;
+  if (!analysis || analysis.runId !== input.runId || analysis.status !== 'succeeded') {
+    throw new OneClickFilmError('invalid_input', '只有已成功的素材分析才能成为当前版本');
+  }
+  db.prepare(`UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ? WHERE id = ?`)
+    .run(input.analysisId, new Date().toISOString(), input.runId);
+}
+
 export function listSellingPoints(db: Database.Database, analysisId: string): SellingPointDraft[] {
   const rows = db.prepare(`
     SELECT * FROM one_click_film_selling_points WHERE analysisId = ? ORDER BY seq ASC
@@ -287,6 +313,7 @@ export function createAnalysisVersion(db: Database.Database, input: {
   const now = new Date().toISOString();
   const id = uuidv4();
   const access = requireAccessContext();
+  const status = input.status ?? 'queued';
   db.transaction(() => {
     const nextVersion = ((db.prepare(`SELECT MAX(versionNumber) AS v FROM one_click_film_analyses WHERE runId = ?`)
       .get(input.run.id) as { v: number | null }).v ?? 0) + 1;
@@ -300,10 +327,13 @@ export function createAnalysisVersion(db: Database.Database, input: {
       JSON.stringify(input.sourceImageIds), fingerprintImages(input.sourceImageIds),
       (input.productName ?? '').trim(), (input.appearance ?? '').trim(), (input.sceneClues ?? '').trim(),
       (input.suggestedModel ?? '').trim(),
-      input.status ?? 'queued', input.providerId ?? '', input.model ?? '', now, now,
+      status, input.providerId ?? '', input.model ?? '', now, now,
     );
-    db.prepare(`UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ? WHERE id = ?`)
-      .run(id, now, input.run.id);
+    // 只有成功版本才能推进当前版本。未显式传状态的旧调用保留历史行为。
+    if (input.status === undefined || status === 'succeeded') {
+      db.prepare(`UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ? WHERE id = ?`)
+        .run(id, now, input.run.id);
+    }
     access.registerInheritedScope({
       resourceType: 'one_click_film_analysis', resourceId: id,
       parent: { resourceType: 'one_click_film_run', resourceId: input.run.id },
@@ -357,6 +387,10 @@ export function markAnalysisSucceeded(db: Database.Database, input: {
       input.providerId, input.model, JSON.stringify(input.raw ?? {}), now, input.analysisId,
     );
     replaceSellingPoints(db, input.analysisId, input.points);
+    db.prepare(`
+      UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ?
+      WHERE id = (SELECT runId FROM one_click_film_analyses WHERE id = ?)
+    `).run(input.analysisId, now, input.analysisId);
   }).immediate();
 }
 

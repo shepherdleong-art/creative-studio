@@ -2,6 +2,7 @@ import { scheduleFilmAutoCover } from './cover-auto.ts';
 import { readFilmBody } from './composition.ts';
 import { preparePackaging } from './packaging.ts';
 import type Database from 'better-sqlite3';
+import fs from 'node:fs';
 import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import { getDb } from '../db.ts';
 import { countFilmFrames } from './frames.ts';
@@ -31,6 +32,8 @@ export interface OneClickFilmVideoJob {
   id: string;
   entryId: string;
   entryCode: string;
+  sourceImageId: string | null;
+  sourceImageDeleted: boolean;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_check' | 'canceled';
   videoJobId: string | null;
   errorMessage: string | null;
@@ -45,6 +48,46 @@ export interface OneClickFilmVideoJob {
   cuts: { status: string; durationUs: number; fps: number; cuts: number[]; errorMessage: string | null } | null;
 }
 
+export interface OneClickFilmReferenceImage {
+  id: string;
+  filename: string;
+  usage: string;
+  path: string;
+  createdAt: string;
+}
+
+function readableFile(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.R_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function listActiveReferenceImages(
+  db: Database.Database,
+  projectId: string,
+): OneClickFilmReferenceImage[] {
+  const hasTeamScopes = Boolean(db.prepare(`
+    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_resource_scopes'
+  `).get());
+  const teamFilter = hasTeamScopes
+    ? `AND NOT EXISTS (
+        SELECT 1 FROM team_resource_scopes s
+        WHERE s.resourceType = 'image' AND s.resourceId = a.id AND s.deletedAt IS NOT NULL
+      )`
+    : '';
+  const rows = db.prepare(`
+    SELECT a.id, a.filename, COALESCE(a.usage, '') AS usage, a.path, a.createdAt
+    FROM image_assets a
+    WHERE a.projectId = ? AND a.role = 'input' AND a.usage IN ('scene_seed', 'detail_page')
+      ${teamFilter}
+    ORDER BY CASE WHEN a.usage = 'scene_seed' THEN 0 ELSE 1 END, a.createdAt ASC, a.rowid ASC
+  `).all(projectId) as OneClickFilmReferenceImage[];
+  return rows.filter((image) => readableFile(image.path));
+}
+
 function videoPathOf(db: Database.Database, videoJobId: string | null): string | null {
   if (!videoJobId) return null;
   const row = db.prepare(`SELECT localVideoPath FROM video_jobs WHERE id = ?`)
@@ -53,6 +96,7 @@ function videoPathOf(db: Database.Database, videoJobId: string | null): string |
 }
 
 export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneClickFilmVideoJob[] {
+  const activeReferenceIds = new Set(listActiveReferenceImages(db, run.projectId).map((image) => image.id));
   const rows = db.prepare(`
     SELECT v.*, vj.status AS queueStatus, vj.localVideoPath, vj.displayName, vj.rejectedAt, vj.rejectReason
     FROM one_click_film_video_jobs v
@@ -64,6 +108,7 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
     videoJobId: string | null; errorMessage: string | null; model: string; providerId: string;
     aspectRatio: string; durationSec: number; localVideoPath: string | null;
     displayName: string | null; createdAt: string; rejectedAt: string | null; rejectReason: string | null;
+    scriptSnapshotJson: string;
   }>;
   return rows.map((row) => {
     const cuts = db.prepare(`SELECT status, durationUs, fps, cutsJson, errorMessage FROM one_click_film_scene_cuts WHERE videoJobId = ?`)
@@ -73,10 +118,19 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
       const parsed: unknown = JSON.parse(cuts?.cutsJson ?? '[]');
       if (Array.isArray(parsed)) cutsValue = parsed.filter((value): value is number => typeof value === 'number');
     } catch { cutsValue = []; }
+    let sourceImageId: string | null = null;
+    try {
+      const snapshot = JSON.parse(row.scriptSnapshotJson || '{}') as { sourceImageId?: unknown };
+      if (typeof snapshot.sourceImageId === 'string' && snapshot.sourceImageId) sourceImageId = snapshot.sourceImageId;
+    } catch {
+      sourceImageId = null;
+    }
     return {
       id: row.id,
       entryId: row.entryId,
       entryCode: row.entryCode,
+      sourceImageId,
+      sourceImageDeleted: Boolean(sourceImageId && !activeReferenceIds.has(sourceImageId)),
       status: row.rejectedAt ? 'failed' : row.queueStatus === 'needs_check' || row.queueStatus === 'canceled' ? row.queueStatus : row.status,
       videoJobId: row.videoJobId,
       errorMessage: row.rejectedAt ? row.rejectReason || '原片已剔除' : row.errorMessage,
@@ -164,9 +218,16 @@ export interface SubmitGenerationInput {
   durationSec: number;
   aspectRatio: string;
   resolution?: string;
+  /** 本批默认参考图；缺省时使用当前第一张有效场景图。 */
+  sourceImageId?: string;
+  /** 按成片条目代码覆盖参考图。 */
+  sourceImageOverrides?: Record<string, string>;
   /** 样片生成只给支持样片的通道；其余通道只能直出。 */
   mode?: 'draft' | 'direct';
   codes?: string[];
+  /** 已失败的原视频任务；换参考图或重新生成时用于派生新请求键。 */
+  retryJobId?: string;
+  /** @deprecated 使用 retryJobId。 */
   retryRejectedJobId?: string;
   db?: Database.Database;
 }
@@ -185,12 +246,17 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const entries = input.codes?.length
     ? allEntries.filter((entry) => input.codes!.includes(entry.code))
     : allEntries;
-  if (input.retryRejectedJobId) {
-    const rejectedEntryId = db.prepare(`
-      SELECT v.entryId FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
-      WHERE v.runId = ? AND j.id = ? AND j.rejectedAt IS NOT NULL
-    `).pluck().get(input.run.id, input.retryRejectedJobId);
-    if (entries.length !== 1 || entries[0].id !== rejectedEntryId) {
+  const retryJobId = input.retryJobId ?? input.retryRejectedJobId;
+  if (retryJobId) {
+    const retryJob = db.prepare(`
+      SELECT v.entryId, j.status, j.rejectedAt
+      FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
+      WHERE v.runId = ? AND j.id = ?
+    `).get(input.run.id, retryJobId) as { entryId: string; status: string; rejectedAt: string | null } | undefined;
+    if (!retryJob || (retryJob.status !== 'failed' && !retryJob.rejectedAt)) {
+      throw new OneClickFilmError('invalid_input', '只有已失败的原任务可以换图重新提交');
+    }
+    if (entries.length !== 1 || entries[0].id !== retryJob.entryId) {
       throw new OneClickFilmError('invalid_input', '待重新生成的原片与当前条目不匹配');
     }
   }
@@ -212,15 +278,24 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const now = new Date().toISOString();
   const kling4 = supportsQiniuKling4Modes(provider.type, provider.defaultModel);
   const resolution = input.resolution || (kling4 ? QINIU_KLING_4_PROJECT_RESOLUTION : '');
+  const activeReferenceImages = listActiveReferenceImages(db, input.run.projectId);
+  if (activeReferenceImages.length === 0) {
+    throw new OneClickFilmError('invalid_input', '项目还没有可用作首帧的素材图');
+  }
+  const activeReferenceById = new Map(activeReferenceImages.map((image) => [image.id, image]));
 
   for (const entry of entries) {
-    const sourceImageId = db.prepare(`
-      SELECT id FROM image_assets WHERE projectId = ? AND role = 'input'
-      AND usage IN ('scene_seed', 'detail_page')
-      AND id IN (SELECT value FROM json_each((SELECT sourceImageIdsJson FROM one_click_film_analyses WHERE id=?)))
-      ORDER BY CASE WHEN usage = 'scene_seed' THEN 0 ELSE 1 END, createdAt ASC LIMIT 1
-    `).get(input.run.projectId, entry.analysisId) as { id: string } | undefined;
-    if (!sourceImageId) throw new OneClickFilmError('invalid_input', '项目还没有可用作首帧的素材图');
+    const requestedSourceImageId = input.sourceImageOverrides?.[entry.code]?.trim()
+      || input.sourceImageId?.trim() || '';
+    const sourceImage = requestedSourceImageId
+      ? activeReferenceById.get(requestedSourceImageId)
+      : activeReferenceImages[0];
+    if (!sourceImage) {
+      throw new OneClickFilmError(
+        'invalid_input',
+        `${entry.code}：所选参考图不存在、已删除或不可读，请重新选择`,
+      );
+    }
 
     const snapshot = {
       entryCode: entry.code,
@@ -239,7 +314,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
       aspectRatio: input.aspectRatio,
       mode: input.mode ?? 'direct',
       analysisId: entry.analysisId,
-      sourceImageId: sourceImageId.id,
+      sourceImageId: sourceImage.id,
       narrationPath: entry.soundMode === 'tts' ? db.prepare(`
         SELECT relativePath FROM one_click_film_narrations WHERE entryId=? AND signature=? AND confirmedAt IS NOT NULL
       `).pluck().get(entry.id, narrationSignature({
@@ -247,12 +322,12 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
       })) as string | undefined : undefined,
     };
     const keyWithResolution = (tier: string) => JSON.stringify([entry.id, entry.scriptConfirmedAt, entry.scriptRevision, input.providerId,
-      provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImageId.id]);
-    const requestKey = input.retryRejectedJobId
-      ? JSON.stringify([keyWithResolution(resolution), 'retry-rejected', input.retryRejectedJobId])
+      provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImage.id]);
+    const requestKey = retryJobId
+      ? JSON.stringify([keyWithResolution(resolution), 'retry-failed', retryJobId])
       : keyWithResolution(resolution);
     // Older Kling submissions omitted the default tier from their key but already ran at 1080p.
-    const legacyKey = !input.retryRejectedJobId && kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION
+    const legacyKey = !retryJobId && kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION
       ? keyWithResolution('') : requestKey;
     const findExisting = () => db.prepare('SELECT videoJobId FROM one_click_film_video_jobs WHERE runId=? AND requestKey IN (?, ?)')
       .pluck().get(input.run.id, requestKey, legacyKey) as string | undefined;
@@ -261,14 +336,14 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
       continue;
     }
 
-    const container = ensureShotContainer(db, { run: input.run, entry, sourceImageId: sourceImageId.id });
+    const container = ensureShotContainer(db, { run: input.run, entry, sourceImageId: sourceImage.id });
     const reference = videoReferenceCapability(provider.type, provider.defaultModel);
     const generationMode = reference.supported && provider.type !== 'jimeng' ? 'reference-to-video' : 'image-to-video';
     let wasCreated = false;
     const created = await createVideoJobsForShot({
       shotSetId: container.shotSetId,
       shotId: container.shotId,
-      frozenSourceImageId: sourceImageId.id,
+      frozenSourceImageId: sourceImage.id,
       db,
       replayJobIds() {
         const id = findExisting();

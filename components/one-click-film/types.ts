@@ -90,6 +90,7 @@ export interface FilmState {
     createdAt: string;
   }>;
   analysis: FilmAnalysis | null;
+  latestFailedAnalysis?: FilmAnalysis | null;
   entries: FilmEntry[];
   retiredEntries?: FilmEntry[];
 }
@@ -123,7 +124,7 @@ export function analysisSourceIds(state: Pick<FilmState, 'images'>): string[] {
 
 export function analysisRejectionTitle(analysis: FilmAnalysis | null): string | null {
   if (analysis?.status !== 'failed' || !analysis.errorMessage) return null;
-  if (analysis.errorMessage.endsWith(PROVIDER_CONTENT_FILTER_HINT)) return '上游内容审核拒绝了本次分析';
+  if (analysis.errorMessage.includes(PROVIDER_CONTENT_FILTER_HINT)) return '上游内容审核拒绝了本次分析';
   if (analysis.errorMessage.includes('（HTTP 451）')) return '模型服务拒绝了本次分析（HTTP 451）';
   return null;
 }

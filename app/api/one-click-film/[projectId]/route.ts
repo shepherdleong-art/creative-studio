@@ -4,6 +4,7 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import {
   getCurrentAnalysis,
+  getLatestFailedAnalysis,
   findRunForProject,
   listAnalyses,
   listEntries,
@@ -55,17 +56,25 @@ async function __teamRouteGET(
         images,
         analyses: [],
         analysis: null,
+        latestFailedAnalysis: null,
         entries: [],
         retiredEntries: [],
       });
     }
+    const analyses = listAnalyses(db, run.id);
     const current = getCurrentAnalysis(db, run);
+    const lastSucceeded = [...analyses].reverse().find((analysis) => analysis.status === 'succeeded');
+    const lastAttempt = [...analyses].reverse().find((analysis) => analysis.status !== 'succeeded');
+    const effective = current?.status === 'succeeded'
+      ? current
+      : lastSucceeded ?? lastAttempt;
+    const latestFailed = getLatestFailedAnalysis(db, run.id);
 
     return NextResponse.json({
       project,
       run: { id: run.id, currentAnalysisId: run.currentAnalysisId },
       images,
-      analyses: listAnalyses(db, run.id).map((analysis) => ({
+      analyses: analyses.map((analysis) => ({
         id: analysis.id,
         versionNumber: analysis.versionNumber,
         status: analysis.status,
@@ -74,9 +83,13 @@ async function __teamRouteGET(
         errorMessage: analysis.errorMessage,
         createdAt: analysis.createdAt,
       })),
-      analysis: current ? {
-        ...current,
-        points: listSellingPoints(db, current.id),
+      analysis: effective ? {
+        ...effective,
+        points: listSellingPoints(db, effective.id),
+      } : null,
+      latestFailedAnalysis: latestFailed ? {
+        ...latestFailed,
+        points: listSellingPoints(db, latestFailed.id),
       } : null,
       entries: listEntries(db, run.id),
       retiredEntries: listEntries(db, run.id, 'retired'),

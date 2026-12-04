@@ -1,7 +1,9 @@
 import type Database from 'better-sqlite3';
 import { getDb } from '../db.ts';
 import { completeJson, getAvailableProviders } from '../script-providers/index.ts';
+import { providerErrorDiagnostic } from '../script-providers/error-diagnostics.ts';
 import { tileSourceImages } from '../script-studio/tiling.ts';
+import { writeLog } from '../logger.ts';
 import { parseSuggestedModel } from './contract.ts';
 import { normalizeSellingPointDraft, type SellingPointDraft } from './selling-points.ts';
 import {
@@ -189,9 +191,16 @@ export async function runOneClickFilmAnalysis(input: {
     });
     return getAnalysis(db, analysis.id)!;
   } catch (error) {
+    const diagnostic = providerErrorDiagnostic(error);
+    const aborted = error instanceof Error && error.name === 'AbortError';
+    writeLog({
+      projectId: analysis.projectId,
+      level: 'warn',
+      message: `一键成片素材分析未完成（${aborted ? '已取消' : '失败'}；方向=${diagnostic.direction}；类别=${diagnostic.category}；诊断码=${diagnostic.code}）`,
+    });
     markAnalysisFailed(db, {
       analysisId: analysis.id,
-      code: error instanceof Error && error.name === 'AbortError' ? 'aborted' : 'analysis_failed',
+      code: aborted ? 'aborted' : diagnostic.category === 'unknown' ? 'analysis_failed' : diagnostic.code,
       message: error instanceof Error ? error.message : String(error),
     });
     throw error;
