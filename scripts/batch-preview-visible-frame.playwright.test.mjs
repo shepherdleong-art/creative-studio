@@ -40,13 +40,87 @@ const process={env:{NODE_ENV:'production'}};
 const modules={${[...modules.values()].map(m => `${m.id}:[function(require,module,exports){${m.source}\n},${JSON.stringify(m.deps)}]`).join(',')}};
 const cache={};function load(id){if(cache[id])return cache[id].exports;const m=cache[id]={exports:{}};const[fn,deps]=modules[id];fn(r=>load(deps[r]),m,m.exports);return m.exports;}
 const React=load(${reactId}),h=React.createElement,Preview=load(${previewId}).default;
+const lutProps=new URL(location).searchParams.has('lut')?{lutId:'identity',lutUrl:'/identity.cube'}:{};
 function App(){
  const[time,setTime]=React.useState(20/24+.3),[asset,setAsset]=React.useState('a'),[shown,setShown]=React.useState(true);
  const clip={clipId:'one',assetId:asset,sourceStartUs:0,sourceEndUs:3000000,timelineStartUs:0,timelineEndUs:3000000,playbackRate:1,framing:{scale:.75,offsetX:.25,offsetY:-.25}};
- return h(React.Fragment,null,h('button',{onClick:()=>setAsset(a=>a==='a'?'b':'a')},'替换测试素材'),h('button',{onClick:()=>setShown(s=>!s)},'切换测试步骤'),shown&&h(Preview,{clips:[clip],assetsById:{a:{previewUrl:'/a.mp4'},b:{previewUrl:'/b.mp4'}},preserveGaps:true,coverUrl:null,subtitleCues:[],narrationUrl:null,narrationGainDb:0,bgm:null,outputPreset:'3x4',playheadSec:time,onSeek:setTime,compact:true}));
+ return h(React.Fragment,null,h('button',{onClick:()=>setAsset(a=>a==='a'?'b':'a')},'替换测试素材'),h('button',{onClick:()=>setShown(s=>!s)},'切换测试步骤'),shown&&h(Preview,{clips:[clip],assetsById:{a:{previewUrl:'/a.mp4',...lutProps},b:{previewUrl:'/b.mp4',...lutProps}},preserveGaps:true,coverUrl:null,subtitleCues:[],narrationUrl:null,narrationGainDb:0,bgm:null,outputPreset:'3x4',playheadSec:time,onSeek:setTime,compact:true}));
 }load(${domId}).createRoot(document.getElementById('root')).render(h(App));`;
 let browser, server;
 const errors = [];
+let cubeRequests=0;
+async function lutResizeRetention() {
+  const lutBrowser=await chromium.launch({headless:true,args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+  try {
+    const page=await lutBrowser.newPage({viewport:{width:1200,height:800}});
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.addInitScript(()=>{
+      const probe=window.__lutProbe={uploads:0,draws:0,composites:0,glError:null,canvases:new WeakSet()};
+      const upload=WebGL2RenderingContext.prototype.texImage2D;
+      WebGL2RenderingContext.prototype.texImage2D=function(...args){
+        const result=upload.apply(this,args);
+        if(args.at(-1) instanceof HTMLVideoElement){probe.uploads++;probe.canvases.add(this.canvas);}
+        return result;
+      };
+      const draw=WebGL2RenderingContext.prototype.drawArrays;
+      WebGL2RenderingContext.prototype.drawArrays=function(...args){
+        const result=draw.apply(this,args);probe.draws++;probe.glError=this.getError();return result;
+      };
+      const composite=CanvasRenderingContext2D.prototype.drawImage;
+      CanvasRenderingContext2D.prototype.drawImage=function(...args){
+        const result=composite.apply(this,args);
+        if(probe.canvases.has(args[0])&&this.canvas.closest('[aria-label="成片实时预览"]'))probe.composites++;
+        return result;
+      };
+    });
+    const response=await page.goto(`http://127.0.0.1:${server.address().port}/?lut=1`);
+    assert.equal(response.status(),200,'the LUT fixture page must load before checking product behavior');
+    await page.getByRole('button',{name:'播放',exact:true}).click();
+    await page.waitForFunction(()=>window.__lutProbe.uploads>0&&window.__lutProbe.draws>0&&window.__lutProbe.composites>0);
+    await page.getByRole('button',{name:'暂停',exact:true}).click();
+    assert.ok(cubeRequests>0,'real identity .cube must be fetched and parsed');
+    const cdp=await page.context().newCDPSession(page);
+    for(const fault of ['not-ready','seeking'])for(const change of ['css-resize','dpr-change']){
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
+      await page.evaluate(()=>{const s=document.querySelector('[data-media-frame]');s.style.width='384px';s.style.height='512px';});
+      await page.waitForFunction(()=>document.querySelector('[data-media-frame]>canvas').width===384);
+      const before=await page.evaluate(()=>window.__lutProbe.composites);
+      await page.evaluate(()=>document.querySelector('[data-media-frame]>video').dispatchEvent(new Event('seeked')));
+      await page.waitForFunction(before=>window.__lutProbe.composites>before,before);
+      const started=await page.evaluate(fault=>{
+        const c=document.querySelector('[data-media-frame]>canvas'),v=document.querySelector('[data-media-frame]>video');
+        const held=document.createElement('canvas');held.width=c.width;held.height=c.height;held.getContext('2d').drawImage(c,0,0);
+        const pixels=c.getContext('2d').getImageData(0,0,c.width,c.height).data;
+        let colored=0;for(let i=0;i<pixels.length;i+=4)if(pixels[i]+pixels[i+1]+pixels[i+2]>60)colored++;
+        window.__lutHeldVideo=v;
+        Object.defineProperty(v,fault==='not-ready'?'readyState':'seeking',{configurable:true,get:()=>fault==='not-ready'?1:true});
+        v.dispatchEvent(new Event(fault==='not-ready'?'waiting':'seeking'));
+        const oldWidth=c.width,oldHeight=c.height;window.__lutResizeFrames=[];
+        const observe=()=>{
+          if(c.width!==oldWidth||c.height!==oldHeight){
+            const expected=document.createElement('canvas');expected.width=c.width;expected.height=c.height;
+            expected.getContext('2d').drawImage(held,0,0,c.width,c.height);
+            window.__lutResizeFrames.push({equal:c.toDataURL()===expected.toDataURL(),width:c.width,height:c.height});
+          }
+          if(window.__lutResizeFrames.length<3)requestAnimationFrame(observe);
+        };requestAnimationFrame(observe);
+        return {colored,uploads:window.__lutProbe.uploads,glError:window.__lutProbe.glError};
+      },fault);
+      assert.ok(started.colored>1000,'the retained real LUT output must contain decoded colored video pixels');
+      assert.equal(started.glError,0,'the real WebGL2 LUT draw must succeed');
+      if(change==='css-resize')await page.evaluate(()=>{const s=document.querySelector('[data-media-frame]');s.style.width='300px';s.style.height='400px';});
+      else await cdp.send('Emulation.setDeviceMetricsOverride',{width:1000,height:600,deviceScaleFactor:2,mobile:false});
+      await page.waitForFunction(()=>window.__lutResizeFrames.length===3);
+      const observed=await page.evaluate(()=>({frames:window.__lutResizeFrames,uploads:window.__lutProbe.uploads,composites:window.__lutProbe.composites}));
+      assert.deepEqual(observed.frames.map(frame=>frame.equal),[true,true,true],`real LUT ${fault} ${change}: first resized presentation frames must equal the complete retained snapshot`);
+      assert.equal(observed.uploads,started.uploads,'unready/seeking video must not be uploaded to WebGL');
+      await page.evaluate(()=>{delete window.__lutHeldVideo.readyState;delete window.__lutHeldVideo.seeking;window.__lutHeldVideo.dispatchEvent(new Event('seeked'));window.__lutHeldVideo.dispatchEvent(new Event('canplay'));});
+      await page.waitForFunction(before=>window.__lutProbe.composites>before,observed.composites);
+      console.log('PASS real identity-LUT pixel retention:',JSON.stringify({fault,change,started,observed}));
+    }
+    await page.close();
+  } finally {await lutBrowser.close();}
+}
 async function visibleFrame(page, src, since) {
   // Same observation seam as frozen paintedFrame(), with a short local-loop timeout.
   await page.waitForFunction(({ src, since }) => window.__batchDraws.some(d => d.at >= since && d.src.endsWith(src)), { src, since }, { timeout: 3000 }).catch(async error => {
@@ -77,16 +151,18 @@ try {
   const bytes = fs.readFileSync(file);
   server = http.createServer((req, res) => {
     if (req.url === '/fixture.js') { res.setHeader('Content-Type','text/javascript'); res.end(script); return; }
+    if (req.url === '/identity.cube') {cubeRequests++;res.setHeader('Content-Type','text/plain');res.end('LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n');return;}
     if (req.url.endsWith('.mp4')) {
       const match = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? ''), start = match ? Number(match[1]) : 0, end = match?.[2] ? Math.min(Number(match[2]), bytes.length-1) : bytes.length-1;
       res.writeHead(match ? 206 : 200, { 'Content-Type':'video/mp4','Accept-Ranges':'bytes','Cache-Control':'private,max-age=3600','Content-Length':end-start+1,...(match ? {'Content-Range':`bytes ${start}-${end}/${bytes.length}`} : {}) });
       res.end(bytes.subarray(start,end+1)); return;
     }
-    if (req.url !== '/') { res.writeHead(404).end(); return; }
+    if (new URL(req.url,'http://127.0.0.1').pathname !== '/') { res.writeHead(404).end(); return; }
     res.setHeader('Content-Type','text/html;charset=utf-8');
     res.end(`<html><head><style>${styles.join('\n')}[data-media-frame]{position:relative;width:384px;height:512px}[data-media-frame]>canvas{position:absolute;width:100%;height:100%}[data-media-frame]>video{position:absolute;width:1px;height:1px;opacity:0}</style></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  if(!process.env.BATCH_LUT_FRAME_ONLY){
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage();
   page.on('pageerror', error => errors.push(error.message));
@@ -218,6 +294,10 @@ try {
   await visibleFrame(page, '/b.mp4', since);
   assert.deepEqual(errors, [], 'browser rendering failures must not escape the component');
   console.log('PASS public preview: frozen draw observation, full pixels, fault recovery, seek/play, replacement and review return');
+  await browser.close();browser=null;
+  }
+  await lutResizeRetention();
+  assert.deepEqual(errors, [], 'real LUT rendering failures must not escape the component');
 } finally {
   await browser?.close();
   if (server) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });

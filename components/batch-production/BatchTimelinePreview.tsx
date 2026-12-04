@@ -576,7 +576,10 @@ export default function BatchTimelinePreview({
       let drawingFrame = false;
       try {
       if (slotVideo && slotRenderer && slotGlCanvas) {
-        if (slotVideo.readyState < 2 || slotVideo.seeking) return;
+        if (slotVideo.readyState < 2 || slotVideo.seeking) {
+          restoreLastGoodFrame();
+          return;
+        }
         // 当前 slot 启用 LUT:先把当前帧画进离屏 GL canvas,2D 合成管线以 canvas 为帧源
         slotRenderer.drawFrame(slotVideo);
         source = toPaintableSource(slotGlCanvas);
