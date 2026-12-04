@@ -1,7 +1,7 @@
 // 06 号票：员工首页 + 新建项目页的页面级行为验收。
 //
 // 04 的验收矩阵只量尺寸（不横向滚动、控件不被切、画面比例），
-// 而本票的三条验收是行为：五块内容与数据一致、非渲染阶段不显示百分比、
+// 而本票的三条验收是行为：首页生产区块与数据一致、非渲染阶段不显示百分比、
 // 新建项目页无超时/并发/预处理 + 项目名实时预览且打字不丢焦点 + 缺项提示在按钮旁 +
 // 创建后进第 1 步。
 //
@@ -347,10 +347,13 @@ async function runEmployeePages(engineName, { admin, employee, emptyEmployee, pr
       assert.match(home.toolbarTitle ?? '', /好，|夜深了|早上好|中午好|下午好|晚上好/,
         `首页工具栏要显示问候语，实际「${home.toolbarTitle}」`);
       assert.ok(home.hasNewProjectLink, '首页工具栏必须有「新建项目」');
-      // 五块内容与数据一致：出错的任务 / 接着做 / 正在生产 / 新建 / 本月用量。
-      for (const title of ['出错的任务', '接着做', '正在生产', '新建', '本月用量']) {
+      // 首页只保留四个生产区块；错误入口与角标在左侧导航，不占首屏。
+      for (const title of ['接着做', '正在生产', '新建', '本月用量']) {
         assert.ok(home.sectionTitles.includes(title), `首页必须有「${title}」区块，实际 ${home.sectionTitles.join('/')}`);
       }
+      assert.equal(home.sectionTitles.includes('出错的任务'), false, '首页不得再渲染「出错的任务」区块');
+      assert.equal(await page.getByTestId('workspace-nav-item').filter({ hasText: '出错的任务' }).count(), 1,
+        '左侧导航仍保留「出错的任务」入口');
       assert.equal(home.projectCount >= 1, true, '「接着做」必须显示刚才建好的项目');
       await page.getByRole('link', { name: /一键成片 Beta/ }).getByText('Beta', { exact: true }).waitFor();
       const projectCards = page.getByTestId('dashboard-project');
@@ -461,7 +464,7 @@ async function runEmployeePages(engineName, { admin, employee, emptyEmployee, pr
 
       await context.close();
     }
-    if (!firstPaintOnly) phase.assertions.push(`${engineName}：首页五块内容与数据一致、非渲染不显示百分比、新建项目页无四控件、项目名实时预览、打字不丢焦点、缺项提示在按钮旁、创建后进第 1 步`);
+    if (!firstPaintOnly) phase.assertions.push(`${engineName}：首页生产区块与数据一致、非渲染不显示百分比、新建项目页无四控件、项目名实时预览、打字不丢焦点、缺项提示在按钮旁、创建后进第 1 步`);
     result.assertions.push(...phase.assertions);
   } finally {
     await browser.close();

@@ -1,15 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ClientDiagnosticInput } from './client-diagnostics';
+import { isTransientClientDiagnostic } from './diagnostic-policy';
 
 interface UiDiagnosticTarget {
   addEventListener(type: string, listener: (event: unknown) => void): void;
   removeEventListener(type: string, listener: (event: unknown) => void): void;
-}
-
-function aborted(reason: unknown): boolean {
-  return typeof DOMException !== 'undefined' && reason instanceof DOMException && reason.name === 'AbortError'
-    || Boolean(reason && typeof reason === 'object'
-      && ((reason as { name?: unknown }).name === 'AbortError' || (reason as { code?: unknown }).code === 'ABORT_ERR'));
 }
 
 function expectedFormFailure(reason: unknown): boolean {
@@ -23,8 +18,21 @@ export const CLIENT_UI_DIAGNOSTICS_SCRIPT = `(() => {
   window.__creativeStudioDiagnosticsInstalled = true;
   const seen = new WeakSet();
   const reported = new Set();
+  const transient = (reason) => {
+    const text = (() => {
+      try {
+        return String(reason && (reason.name || '') || '') + ' '
+          + String(reason && (reason.message || reason) || '');
+      } catch { return ''; }
+    })();
+    if (reason && reason.name === 'AbortError' || reason && reason.code === 'ABORT_ERR') return true;
+    return /AbortError|the operation was aborted|the user aborted a request/i.test(text)
+      || /ChunkLoadError|Loading (?:CSS )?chunk .*failed|Error loading dynamically imported module|Importing a module script failed|Failed to load (?:script|chunk|css)/i.test(text)
+      || /Failed to fetch|Load failed|Network ?Error|Network request failed|Fetch failed|Socket hang up|Connection (?:reset|refused|closed)|Other side closed/i.test(text)
+      || /Unexpected token ['"]?<|<!DOCTYPE[\\s\\S]*is not valid JSON/i.test(text);
+  };
   const emit = (reason, phase) => {
-    if (reason && reason.name === 'AbortError') return;
+    if (transient(reason)) return;
     if (reason && (typeof reason === 'object' || typeof reason === 'function')) {
       if (seen.has(reason)) return;
       seen.add(reason);
@@ -49,7 +57,7 @@ export function installClientUiDiagnostics(
   const seen = new WeakSet<object>();
   const reported = new Set<string>();
   const emit = (reason: unknown, phase: 'error' | 'unhandledrejection'): void => {
-    if (aborted(reason) || expectedFormFailure(reason)) return;
+    if (isTransientClientDiagnostic(reason) || expectedFormFailure(reason)) return;
     if (reason && (typeof reason === 'object' || typeof reason === 'function')) {
       if (seen.has(reason)) return;
       seen.add(reason);

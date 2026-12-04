@@ -62,6 +62,13 @@ try {
     window.initializations = (window.initializations || 0) + 1;
     window.offline = window.initializations === 1;
     window.failure = new Error('private source https://example.test/?signature=secret');
+    window.secondFailure = new Error('private second source https://example.test/?signature=secret');
+    window.transients = [
+      new TypeError('Failed to fetch'),
+      new TypeError('Load failed'),
+      Object.assign(new Error('Loading chunk 42 failed.'), { name: 'ChunkLoadError' }),
+      new SyntaxError("Unexpected token '<', \"<!DOCTYPE html>\" is not valid JSON"),
+    ];
     window.calls = [];
     window.fetch = async (url, options) => {
       window.calls.push({ url, offline: window.offline });
@@ -86,13 +93,21 @@ try {
     const cancelled = new PromiseRejectionEvent('unhandledrejection', { reason: new DOMException('Aborted', 'AbortError'), promise: Promise.resolve() });
     cancelled.preventDefault();
     window.dispatchEvent(cancelled);
+    for (const reason of window.transients) {
+      const rejection = new PromiseRejectionEvent('unhandledrejection', { reason, promise: Promise.resolve() });
+      rejection.preventDefault();
+      window.dispatchEvent(rejection);
+    }
+    const duplicate = new PromiseRejectionEvent('unhandledrejection', { reason: window.secondFailure, promise: Promise.resolve() });
+    duplicate.preventDefault();
+    window.dispatchEvent(duplicate);
   });
   await page.waitForFunction(() => localStorage.getItem('creative-studio-client-diagnostics-v1') !== null);
   const stored = await page.evaluate(() => localStorage.getItem('creative-studio-client-diagnostics-v1'));
   const state = JSON.parse(stored);
   assert.equal(state.accounts.length, 1);
   assert.equal(state.accounts[0].userId, 'alice');
-  assert.equal(state.accounts[0].events.length, 1, '同一原始异常不得从两个监听器重复上报');
+  assert.equal(state.accounts[0].events.length, 1, '同一原始异常、重启瞬态和同类重复不得写入多条记录');
   assert.equal(state.accounts[0].events[0].stage, 'client_ui');
   assert.equal(stored.includes('secret'), false);
   await page.evaluate(() => { window.offline = false; });

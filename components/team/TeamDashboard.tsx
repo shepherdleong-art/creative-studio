@@ -10,7 +10,6 @@ import { Dialog } from '@/components/ui/Dialog';
 import { teamError } from './client';
 import PageToolbar from './PageToolbar';
 import TeamConsoleOverview from './TeamConsoleOverview';
-import ResolveErrorButton from './ResolveErrorButton';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
 import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 import { workbenchTabForStep } from '@/lib/project-progress';
@@ -35,20 +34,6 @@ function greetingForNow(now = new Date()): string {
   if (hour < 18) return '下午好';
   return '晚上好';
 }
-
-const STAGE_LABELS: Record<string, string> = {
-  upload: '上传素材',
-  remote_submit: '提交给供应商',
-  remote_poll: '查询生成结果',
-  download: '下载结果',
-  local_media: '处理素材',
-  client_update: '客户端更新',
-  client_ui: '客户端界面',
-  server_release: '服务器版本',
-  server_config: '服务器配置',
-  server_api: '服务器接口',
-  storage: '服务器存储',
-};
 
 function stepPips(step: number, empty: boolean) {
   return <span className="flex items-center gap-1" aria-hidden="true">
@@ -99,7 +84,8 @@ export default function TeamDashboard({
 /**
  * 员工首页（06 号票）。
  *
- * 五块内容：出错的任务 → 接着做（左栏）；正在生产 → 新建 → 本月用量（右栏）。
+ * 首屏四块内容：接着做（左栏）；正在生产 → 新建 → 本月用量（右栏）。
+ * 出错的任务只在左侧导航保留入口与角标，不再占用首页首屏。
  * 数据全部来自 `/api/team/dashboard` 这个只读聚合，页面不自己算「第几步」「百分比」：
  * 那两个规则在 `lib/project-progress.ts` 与 `lib/task-progress.ts` 里，
  * 并由接口测试钉住「非渲染阶段不显示百分比」。
@@ -168,37 +154,8 @@ function EmployeeWorkbench({
     {error && <p role="alert" className="text-warn">{error}</p>}
     {dashboard === null && !error ? <p className="text-ink-secondary">正在读取工作台…</p> : null}
     {dashboard && <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_300px]">
-      {/* ── 左栏：出错的任务 → 接着做 ── */}
+      {/* ── 左栏：接着做 ── */}
       <div className="flex min-w-0 flex-col gap-3">
-        <SectionHead
-          title="出错的任务"
-          action={dashboard.errors.length > 0 ? <Link href="/team/errors">全部 →</Link> : undefined}
-        />
-        <GroupList>
-          {dashboard.errors.length === 0
-            ? <div className="px-4 py-5 text-ink-secondary">
-              现在没有出错的任务。<small className="mt-1 block text-ink-tertiary">任务失败时会在这里写清哪一步错了、能怎么办。</small>
-            </div>
-            : dashboard.errors.map((item) => <div key={item.errorId} className="flex flex-wrap items-start gap-3 px-4 py-3">
-              <span className="mt-0.5 grid h-7 w-7 flex-none place-items-center rounded-full bg-fail-tint text-fail"><Icon name="alert" size={15} /></span>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="text-ink">{STAGE_LABELS[item.stage] ?? '这一步'}出错</strong>
-                  {item.scopeName && <span className="text-label text-ink-secondary">{item.scopeName}</span>}
-                </div>
-                <p className="mt-1 text-ink-secondary">{item.safeMessage}</p>
-                <p className="mt-1 text-label leading-5 text-ink-tertiary">能怎么办：{item.actionHint}</p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 self-center">
-                <ResolveErrorButton errorId={item.errorId} onResolved={() => {
-                  setDashboard((current) => current ? { ...current, errors: current.errors.filter((entry) => entry.errorId !== item.errorId) } : current);
-                  void refresh();
-                }} />
-                <Link className="cap" href={item.taskHref ?? `/team/errors?errorId=${encodeURIComponent(item.errorId)}`}>去看看</Link>
-              </div>
-            </div>)}
-        </GroupList>
-
         <SectionHead title="接着做" action={<Link href="/projects">全部项目</Link>} />
         {dashboard.projects.length === 0
           ? <EmptyState
