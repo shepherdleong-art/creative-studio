@@ -108,32 +108,34 @@ export default function BatchReviewInspectorDock({
   const coverAsset = arrangement?.coverAssetId ? (poolAssetsById.get(arrangement.coverAssetId) ?? null) : null;
 
   // Narration Gain Draft
-  const [prevNarrPlanId, setPrevNarrPlanId] = useState<string | null>(null);
-  const [narrationGainDraft, setNarrationGainDraft] = useState(NARRATION_GAIN_DB_DEFAULT);
-  if ((planId ?? null) !== prevNarrPlanId) {
-    setPrevNarrPlanId(planId ?? null);
-    setNarrationGainDraft(arrangement?.narration?.gainDb ?? NARRATION_GAIN_DB_DEFAULT);
+  const savedNarrationGain = arrangement?.narration?.gainDb ?? NARRATION_GAIN_DB_DEFAULT;
+  const [narrationBaseline, setNarrationBaseline] = useState({ planId: planId ?? null, gainDb: savedNarrationGain });
+  const [narrationGainDraft, setNarrationGainDraft] = useState(savedNarrationGain);
+  if ((planId ?? null) !== narrationBaseline.planId || (arrangement && savedNarrationGain !== narrationBaseline.gainDb)) {
+    if ((planId ?? null) !== narrationBaseline.planId || narrationGainDraft === narrationBaseline.gainDb) {
+      setNarrationGainDraft(savedNarrationGain);
+    }
+    setNarrationBaseline({ planId: planId ?? null, gainDb: savedNarrationGain });
   }
   const narrationGainChanged = narrationGainDraft !== (arrangement?.narration?.gainDb ?? NARRATION_GAIN_DB_DEFAULT);
 
   // BGM draft
-  const [prevMusicPlanId, setPrevMusicPlanId] = useState<string | null>(null);
-  const [musicDraft, setMusicDraft] = useState({
-    trackId: null as string | null,
-    gainDb: -18,
-    fadeInSec: 1,
-    fadeOutSec: 1.5,
-  });
-  if ((planId ?? null) !== prevMusicPlanId) {
-    setPrevMusicPlanId(planId ?? null);
-    if (arrangement?.music) {
-      setMusicDraft({
-        trackId: arrangement.music.trackId ?? null,
-        gainDb: arrangement.music.gainDb ?? -18,
-        fadeInSec: arrangement.music.fadeInSec ?? 1,
-        fadeOutSec: arrangement.music.fadeOutSec ?? 1.5,
-      });
+  const savedMusic = {
+    trackId: arrangement?.music?.trackId ?? null,
+    gainDb: arrangement?.music?.gainDb ?? -18,
+    fadeInSec: arrangement?.music?.fadeInSec ?? 1,
+    fadeOutSec: arrangement?.music?.fadeOutSec ?? 1.5,
+  };
+  const savedMusicJson = JSON.stringify(savedMusic);
+  const [musicBaseline, setMusicBaseline] = useState({ planId: planId ?? null, json: savedMusicJson });
+  const [musicDraft, setMusicDraft] = useState(savedMusic);
+  // An arrangement may arrive after the plan shell. Follow its saved values
+  // only while the local form is clean; polling must preserve an edited draft.
+  if ((planId ?? null) !== musicBaseline.planId || (arrangement && savedMusicJson !== musicBaseline.json)) {
+    if ((planId ?? null) !== musicBaseline.planId || JSON.stringify(musicDraft) === musicBaseline.json) {
+      setMusicDraft(savedMusic);
     }
+    setMusicBaseline({ planId: planId ?? null, json: savedMusicJson });
   }
 
   const musicDefaults = arrangement?.batchMusicDefaults ?? { trackId: null, gainDb: -18, fadeInSec: 1, fadeOutSec: 1.5 };

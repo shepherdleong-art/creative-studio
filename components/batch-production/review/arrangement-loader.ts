@@ -3,14 +3,15 @@ export function createArrangementLoader<T>(options: {
   load(planId: string, signal: AbortSignal): Promise<T>;
   apply(planId: string, value: T): void;
   concurrency?: number;
+  initial?: { revision: string; planIds: readonly string[] };
 }) {
   type Entry = { planId: string; epoch: number; controller: AbortController };
   const limit = options.concurrency ?? 3;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid arrangement concurrency');
-  let epoch = 0, revision: string | null = null, disposed = false, paused = false, active = 0;
+  let epoch = 0, revision: string | null = options.initial?.revision ?? null, disposed = false, paused = false, active = 0;
   let plans: readonly string[] = [], queue: Entry[] = [];
   const pending = new Map<string, Entry>();
-  const loaded = new Set<string>();
+  const loaded = new Set<string>(options.initial?.planIds);
   const failedAt = new Map<string, number>();
   // Explicit edits await a fresh view for undo/redo. Keep those waiters across
   // background revision changes; only a current response may complete them.
