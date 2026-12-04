@@ -291,6 +291,45 @@ async function connect(page, sourceId, targetId) {
   await page.waitForTimeout(200);
 }
 
+async function edgePathPoint(page, edgeId, fraction = 0.33) {
+  return page.locator(`.react-flow__edge[data-id="${edgeId}"] .react-flow__edge-path`).evaluate((path, ratio) => {
+    if (!(path instanceof SVGPathElement)) throw new Error('edge path missing');
+    const matrix = path.getScreenCTM();
+    if (!matrix) throw new Error('edge path has no screen matrix');
+    const local = path.getPointAtLength(path.getTotalLength() * ratio);
+    const point = new DOMPoint(local.x, local.y).matrixTransform(matrix);
+    return { x: point.x, y: point.y };
+  }, fraction);
+}
+
+async function edgeInteractionState(page, edgeId) {
+  return page.evaluate((id) => {
+    const path = document.querySelector(`.react-flow__edge[data-id="${id}"] .react-flow__edge-path`);
+    const hitArea = document.querySelector(`.react-flow__edge[data-id="${id}"] .react-flow__edge-interaction`);
+    const button = document.querySelector(`[data-testid="edge-delete-${id}"]`);
+    if (!(path instanceof SVGPathElement) || !(hitArea instanceof SVGPathElement) || !(button instanceof HTMLElement)) {
+      throw new Error(`edge ${id} presentation missing`);
+    }
+    const pathStyle = getComputedStyle(path);
+    const hitStyle = getComputedStyle(hitArea);
+    const buttonStyle = getComputedStyle(button);
+    const buttonBox = button.getBoundingClientRect();
+    return {
+      stroke: pathStyle.stroke,
+      strokeWidth: Number.parseFloat(pathStyle.strokeWidth),
+      hitWidth: Number.parseFloat(hitStyle.strokeWidth),
+      buttonColor: buttonStyle.color,
+      buttonOpacity: Number(buttonStyle.opacity),
+      buttonWidth: buttonBox.width,
+      buttonHeight: buttonBox.height,
+    };
+  }, edgeId);
+}
+
+function controlMetaKey() {
+  return process.platform === 'darwin' ? 'Meta' : 'Control';
+}
+
 /** 从输出端拉线到空白处松手：用于验证落点菜单。 */
 async function dragToEmpty(page, sourceId, offset = { x: 240, y: 160 }) {
   const from = await handleBox(page, sourceId, 'source');
@@ -362,6 +401,212 @@ async function addMaterialWithImage(page, fixturePath) {
 
 async function selectModel(page, nodeId, capabilityKey) {
   await page.selectOption(`.react-flow__node[data-id="${nodeId}"] [data-testid="model-select"]`, capabilityKey);
+}
+
+async function edgeInteractionSuite(page) {
+  const pngA = path.join(fixtureDir, '连线A.png');
+  const pngB = path.join(fixtureDir, '连线B.png');
+  const draftVideo = path.join(fixtureDir, '固定样片.mp4');
+  fs.writeFileSync(pngA, await sharp({ create: { width: 48, height: 32, channels: 3, background: '#8a6f4e' } }).png().toBuffer());
+  fs.writeFileSync(pngB, await sharp({ create: { width: 48, height: 32, channels: 3, background: '#4e6f8a' } }).png().toBuffer());
+  await runFfmpeg([
+    '-y', '-f', 'lavfi', '-i', 'color=c=black:s=16x16:d=0.2', '-an',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', draftVideo,
+  ]);
+  const draftVideoBytes = fs.readFileSync(draftVideo);
+  await page.route('**/api/canvas/assets/missing-draft-asset**', async (route) => {
+    if (new URL(route.request().url()).pathname.endsWith('/draft')) {
+      await route.fulfill({ status: 200, json: { source: null, metadata: null, result: null } });
+    } else {
+      await route.fulfill({ status: 200, contentType: 'video/mp4', body: draftVideoBytes });
+    }
+  });
+
+  const canvasId = await createCanvas(page, '连线悬停与双击裁断');
+  const materialA = await addMaterialWithImage(page, pngA);
+  const materialB = await addMaterialWithImage(page, pngB);
+  const generation = await addNode(page, 'image-generation');
+  await selectModel(page, generation, 'fixture-image-edit');
+  await fillPrompt(page, generation, '保留 @参考2，删除 @参考1');
+  await applyLayout(page, {
+    [materialA]: { x: 0, y: 0 },
+    [materialB]: { x: 0, y: 420 },
+    [generation]: { x: 440, y: 0 },
+  });
+  await connect(page, materialA, generation);
+  await connect(page, materialB, generation);
+  await page.waitForFunction(
+    (id) => document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-reference]`).length === 2,
+    generation,
+  );
+  await waitSaved(page);
+
+  const current = (await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json()).canvas;
+  const edgeA = current.graph.edges.find((edge) => edge.source === materialA && edge.target === generation)?.id;
+  const edgeB = current.graph.edges.find((edge) => edge.source === materialB && edge.target === generation)?.id;
+  assert.ok(edgeA && edgeB, '两条普通参考连线都应已保存');
+
+  await page.mouse.move(4, 4);
+  const pointA = await edgePathPoint(page, edgeA, 0.28);
+  const beforeHover = await edgeInteractionState(page, edgeA);
+  await page.mouse.move(pointA.x, pointA.y);
+  await page.waitForTimeout(120);
+  const lineHover = await edgeInteractionState(page, edgeA);
+  const accent = await page.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--color-accent)';
+    document.body.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  assert.ok(beforeHover.hitWidth >= 32, `连线透明热区应至少 32px，实际 ${beforeHover.hitWidth}px`);
+  assert.equal(lineHover.stroke, accent, '悬停连线任意一段时整条线应变为强调色');
+  assert.ok(lineHover.strokeWidth > beforeHover.strokeWidth, '悬停时连线应同步加粗');
+  assert.ok(lineHover.buttonWidth >= 24 && lineHover.buttonHeight >= 24, '中点 × 应放大到至少 24px');
+  assert.ok(lineHover.buttonOpacity >= 0.9, '悬停时中点 × 应清晰浮现');
+
+  const deleteButton = page.locator(`[data-testid="edge-delete-${edgeA}"]`);
+  await deleteButton.hover();
+  await page.waitForTimeout(120);
+  const buttonHover = await edgeInteractionState(page, edgeA);
+  const fail = await page.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--color-fail)';
+    document.body.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  assert.equal(buttonHover.stroke, accent, '悬停中点 × 时整条线也应保持强调色');
+  assert.equal(buttonHover.buttonColor, fail, '悬停中点 × 时按钮应转为警示红');
+  await page.mouse.move(4, 4);
+
+  // 双击普通参考连线：两端节点与结果保留，参考重排，删除的引用变为失效引用。
+  const edgesBeforeCut = await page.locator('.react-flow__edge').count();
+  await page.mouse.dblclick(pointA.x, pointA.y, { delay: 40 });
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count - 1, edgesBeforeCut);
+  assert.equal(await page.locator('.react-flow__node').count(), 3, '裁断连线不得删除任何节点或结果');
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="generation-prompt"]`)?.value
+      === '保留 @参考1，删除 @失效参考1',
+    generation,
+  );
+  assert.deepEqual(
+    await page.locator(`.react-flow__node[data-id="${generation}"] [data-reference]`).evaluateAll((rows) => rows.map((row) => row.dataset.reference)),
+    ['1'],
+    '双击裁断后剩余参考应从 1 重新连续编号',
+  );
+  await page.locator(`.react-flow__node[data-id="${generation}"] [data-testid="mention-unknown"]`).waitFor();
+
+  await page.keyboard.press(`${controlMetaKey()}+z`);
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count, edgesBeforeCut);
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="generation-prompt"]`)?.value
+      === '保留 @参考2，删除 @参考1',
+    generation,
+  );
+  assert.equal(
+    await page.locator(`.react-flow__node[data-id="${generation}"] [data-reference]`).count(),
+    2,
+    '撤销应恢复连线、参考与提示词编号',
+  );
+
+  // 右键删除与 Delete 仍是既有入口，并共用同一个撤销栈。
+  const pointB = await edgePathPoint(page, edgeB, 0.3);
+  await page.mouse.click(pointB.x, pointB.y, { button: 'right' });
+  await page.waitForSelector('[data-testid="context-delete-edge"]');
+  await page.click('[data-testid="context-delete-edge"]');
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count - 1, edgesBeforeCut);
+  await page.keyboard.press(`${controlMetaKey()}+z`);
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count, edgesBeforeCut);
+
+  const pointBAfterUndo = await edgePathPoint(page, edgeB, 0.3);
+  await page.mouse.click(pointBAfterUndo.x, pointBAfterUndo.y);
+  await page.waitForFunction(
+    (id) => document.querySelector(`.react-flow__edge[data-id="${id}"]`)?.classList.contains('selected') === true,
+    edgeB,
+  );
+  await page.keyboard.press('Delete');
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count - 1, edgesBeforeCut);
+  await page.keyboard.press(`${controlMetaKey()}+z`);
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count, edgesBeforeCut);
+
+  await page.locator(`[data-testid="edge-delete-${edgeB}"]`).click();
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count - 1, edgesBeforeCut);
+  await page.keyboard.press(`${controlMetaKey()}+z`);
+  await page.waitForFunction((count) => document.querySelectorAll('.react-flow__edge').length === count, edgesBeforeCut);
+
+  // 溯源连线与固定样片虚线只读：无双击、右键、Delete 或 × 删除入口。
+  await waitSaved(page);
+  const withProtected = (await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json()).canvas;
+  withProtected.graph.nodes.push(
+    {
+      id: 'protected-result',
+      kind: 'material',
+      position: { x: 840, y: 0 },
+      data: { title: '来源结果', assetId: null, mediaKind: 'image' },
+    },
+    {
+      id: 'protected-draft',
+      kind: 'material',
+      position: { x: 0, y: 820 },
+      data: { title: '固定样片', assetId: 'missing-draft-asset', mediaKind: 'video' },
+    },
+    {
+      id: 'protected-final',
+      kind: 'video-generation',
+      position: { x: 420, y: 820 },
+      data: {
+        title: '固定样片正式版',
+        modelKey: 'external-jimeng-seedance-2-5',
+        generationMode: 'reference-to-video',
+        prompt: '',
+        parameters: { generationStage: 'final-from-draft', draftAssetId: 'missing-draft-asset' },
+        references: [],
+        referenceLabelCounter: 0,
+      },
+    },
+  );
+  withProtected.graph.edges.push({ id: 'provenance-edge', source: generation, target: 'protected-result' });
+  const patched = await page.request.patch(`${baseUrl}/api/canvas/${canvasId}`, {
+    data: { expectedGraphRevision: withProtected.graphRevision, graph: withProtected.graph },
+  });
+  const patchedText = await patched.text();
+  assert.equal(patched.status(), 200, patchedText);
+  await page.reload();
+  await page.waitForSelector('[data-testid="canvas-editor"]');
+  await page.waitForFunction(() => document.querySelectorAll('.react-flow__node').length === 6);
+  await page.waitForFunction(() => document.querySelectorAll('.react-flow__edge').length === 4);
+  await page.click('[data-testid="fit-view"]');
+  await page.waitForTimeout(300);
+  const protectedEdgeIds = ['provenance-edge', 'draft-binding:protected-final'];
+  assert.equal(await page.locator('[data-testid^="edge-delete-"]').count(), 2, '只有两条普通参考连线显示 ×');
+  for (const id of protectedEdgeIds) {
+    assert.equal(await page.locator(`[data-testid="edge-delete-${id}"]`).count(), 0, `${id} 不得出现删除按钮`);
+  }
+  for (const id of protectedEdgeIds) {
+    const point = await edgePathPoint(page, id, 0.4);
+    await page.mouse.dblclick(point.x, point.y, { delay: 40 });
+    await page.mouse.click(point.x, point.y, { button: 'right' });
+    await page.keyboard.press('Delete');
+    await page.waitForTimeout(160);
+    assert.equal(await page.locator('.react-flow__edge').count(), 4, `${id} 必须保持只读`);
+  }
+  assert.equal(await page.locator('[data-testid="context-delete-edge"]').count(), 0, '受保护连线不提供右键删除');
+  await page.unroute('**/api/canvas/assets/missing-draft-asset**');
+
+  await page.click('[data-testid="fit-view"]');
+  await page.waitForTimeout(250);
+  const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', 'edge-cut-interaction.png');
+  await page.screenshot({ path: screenshot });
+  return {
+    hitAreaPx: beforeHover.hitWidth,
+    doubleClickCut: true,
+    protectedEdges: protectedEdgeIds,
+    undoRestored: true,
+    screenshot,
+  };
 }
 
 async function assetsSuite(page) {
@@ -1205,7 +1450,8 @@ async function editorSuite(page) {
 
   await connectionDropSuite(page, pngA);
   assert.equal(runPosts.length, 0, '整个编辑流程不应产生生成请求');
-  return { canvasId: evidenceCanvasId };
+  const edgeInteraction = await edgeInteractionSuite(page);
+  return { canvasId: evidenceCanvasId, edgeInteraction };
 }
 
 async function connectionDropSuite(page, imagePath) {
@@ -1370,6 +1616,8 @@ async function connectionDropSuite(page, imagePath) {
   const sourcePosition = (await nodePosition(page, generationId)).split(',').map(Number);
   const createdPosition = (await nodePosition(page, createdVideo)).split(',').map(Number);
   assert.ok(createdPosition[0] > sourcePosition[0], '快捷新建节点必须落在来源右侧的挂线落点');
+  const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', 'connection-drop.png');
+  await page.screenshot({ path: screenshot });
   return {
     anchors: true,
     wholeCard: true,
@@ -1378,6 +1626,7 @@ async function connectionDropSuite(page, imagePath) {
     clickPlus: true,
     pendingPreview: true,
     createdModel: true,
+    screenshot,
   };
 }
 
