@@ -373,7 +373,10 @@ function applyTeamResponseCachePolicy(response: Response, policy: TeamRoutePolic
   const cachePolicy = policy.cachePolicy ?? 'no-store';
   const cacheableStatus = response.status === 200 || response.status === 206 || response.status === 304;
   const safeRead = request?.method === 'GET' || request?.method === 'HEAD';
-  if (cachePolicy === 'no-store' || !safeRead || !cacheableStatus) {
+  const attachment = /\battachment\b/i.test(response.headers.get('Content-Disposition') ?? '');
+  const contentType = (response.headers.get('Content-Type') ?? '').split(';', 1)[0].trim().toLowerCase();
+  const json = contentType === 'application/json' || contentType.endsWith('+json');
+  if (cachePolicy === 'no-store' || !safeRead || !cacheableStatus || attachment || json) {
     forceNoStore(response, (response.headers.get('Cache-Control') ?? '').toLowerCase().includes('private'));
     return;
   }
@@ -383,7 +386,7 @@ function applyTeamResponseCachePolicy(response: Response, policy: TeamRoutePolic
   const requiredControl = cachePolicy === 'private-revalidate'
     ? cacheControl.includes('private') && cacheControl.includes('no-cache')
     : cacheControl.includes('private') && cacheControl.includes('max-age=31536000') && cacheControl.includes('immutable');
-  if (!etag || !requiredControl) {
+  if (!etag || !/^"[^"\r\n]+"$/.test(etag) || !requiredControl || cacheControl.includes('no-store')) {
     forceNoStore(response, true);
     return;
   }

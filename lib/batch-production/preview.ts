@@ -24,12 +24,12 @@ export interface ResolvePreviewSourceInput {
   profileVersion: string;
 }
 
-function findHealthyOriginalSourcePath(db: Database.Database, assetId: string): string | null {
+function findOriginalSourcePath(db: Database.Database, assetId: string, healthyOnly = true): string | null {
   const source = db.prepare(`
     SELECT locationJson FROM batch_asset_sources
-    WHERE assetId = ? AND health = 'healthy'
+    WHERE assetId = ? AND (? = 0 OR health = 'healthy')
     ORDER BY createdAt, id LIMIT 1
-  `).get(assetId) as { locationJson: string } | undefined;
+  `).get(assetId, healthyOnly ? 1 : 0) as { locationJson: string } | undefined;
   if (!source) return null;
   return resolveSourceFilePath(JSON.parse(source.locationJson));
 }
@@ -50,7 +50,7 @@ export function resolvePreviewSource(
     WHERE proxyKey = ? AND projectId = ? AND status = 'ready' AND pendingDeleteAt IS NULL
   `).get(proxyKey, projectId) as { id: string; relativePath: string } | undefined;
 
-  const originalSourcePath = findHealthyOriginalSourcePath(db, input.assetId);
+  const originalSourcePath = findOriginalSourcePath(db, input.assetId);
 
   if (readyProxy) {
     return {
@@ -58,7 +58,8 @@ export function resolvePreviewSource(
       cacheItemId: readyProxy.id,
       relativePath: readyProxy.relativePath,
       originalOnline: originalSourcePath !== null,
-      originalSourcePath,
+      // 离线只影响播放来源，不撤掉原片的逐次受管授权：登记路径仍可用于权限核验。
+      originalSourcePath: originalSourcePath ?? findOriginalSourcePath(db, input.assetId, false),
     };
   }
   if (originalSourcePath) {

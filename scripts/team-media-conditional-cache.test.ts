@@ -244,6 +244,9 @@ registerReadyTeamFile(db, {
 
 const { TEAM_ROUTE_POLICIES } = await import('../lib/team-service/route-policy.ts');
 const expectedRevalidate = new Set([
+  '/api/batch-production/preview/[assetId] GET',
+  '/api/batch-production/assets/[assetId]/preview GET',
+  '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
@@ -416,9 +419,25 @@ try {
   assert.equal(privateFont.status, 404);
   assert.equal(privateFont.headers.get('Cache-Control'), 'no-store');
 
-  const stickerRead = (cookie?: string, headers: Record<string, string> = {}) => stickersRoute.GET(
-    get('/api/packaging/stickers/catalog.json', cookie, headers),
+  const catalog = await stickersRoute.GET(
+    get('/api/packaging/stickers/catalog.json', userA.cookie, { 'If-None-Match': '*' }),
     { params: Promise.resolve({ path: ['catalog.json'] }) },
+  );
+  assert.equal(catalog.status, 200, 'JSON catalog must not return a cached 304');
+  assert.match(catalog.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(catalog.headers.get('ETag'), null);
+  assert.ok(await catalog.json());
+  const templateJson = await templatesRoute.GET(
+    get('/api/packaging/templates/overlay-poster/palette.json', userA.cookie, { 'If-None-Match': '*' }),
+    { params: Promise.resolve({ path: ['overlay-poster', 'palette.json'] }) },
+  );
+  assert.equal(templateJson.status, 200, 'template JSON must not return an empty conditional response');
+  assert.match(templateJson.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(templateJson.headers.get('ETag'), null);
+  assert.ok(await templateJson.json());
+  const stickerRead = (cookie?: string, headers: Record<string, string> = {}) => stickersRoute.GET(
+    get('/api/packaging/stickers/show/home_love.png', cookie, headers),
+    { params: Promise.resolve({ path: ['show', 'home_love.png'] }) },
   );
   const stickerFirst = await stickerRead(userA.cookie);
   assert.equal(stickerFirst.status, 200);

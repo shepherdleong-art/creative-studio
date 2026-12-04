@@ -53,12 +53,12 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
   }
   const buffer = fs.readFileSync(file);
   const actorUserId = currentTeamActorUserId();
-  if (!actorUserId) {
+  if (!actorUserId || extension === '.json') {
     return new Response(new Uint8Array(buffer), {
       headers: {
         'Content-Type': contentType,
         'Content-Length': String(stat.size),
-        'Cache-Control': extension === '.json' ? 'no-cache' : 'private, max-age=300',
+        'Cache-Control': extension === '.json' ? 'no-store' : 'private, max-age=300',
         'X-Content-Type-Options': 'nosniff',
       },
     });

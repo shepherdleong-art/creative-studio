@@ -35,8 +35,9 @@ async function __teamRouteGET(
     }
 
     let served = resolved;
+    const download = new URL(request.url).searchParams.get('download') === '1';
     if (
-      new URL(request.url).searchParams.get('preview') === '1'
+      !download && new URL(request.url).searchParams.get('preview') === '1'
       && ext === '.mp4'
       && ['videos', 'final-edits', 'outputs'].some(dir => resolved.startsWith(path.join(storageRoot, dir) + path.sep))
     ) {
@@ -54,7 +55,10 @@ async function __teamRouteGET(
     const mimeMap: Record<string, string> = {
       '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
     };
-    return fileResponse(request, served, mimeMap[ext] || 'video/mp4');
+    return fileResponse(request, served, mimeMap[ext] || 'video/mp4', {
+      etagParts: [served === resolved ? 'original-bytes' : 'h264-preview'],
+      downloadName: download ? path.basename(resolved) : undefined,
+    });
   } catch (error) {
     if (error instanceof BrowserPreviewPendingError) {
       return NextResponse.json({ error: 'preview_pending', retryAfterMs: error.retryAfterMs }, { status: 202, headers: { 'Cache-Control': 'no-store', 'Retry-After': '1' } });
