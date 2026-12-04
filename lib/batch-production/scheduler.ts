@@ -65,17 +65,18 @@ export function claimNextTask(
   const exclusionSql = excludedTaskIds.length > 0
     ? 'AND t.id NOT IN (SELECT value FROM json_each(?))'
     : '';
-  const bindings: unknown[] = [options.lane ?? null, options.lane ?? null, options.lane ?? null];
+  const bindings: unknown[] = [];
   if (excludedTaskIds.length > 0) bindings.push(JSON.stringify(excludedTaskIds));
+  bindings.push(options.lane ?? null, options.lane ?? null, options.lane ?? null);
   return db.transaction(() => {
     // 素材级 proxy_generate 任务没有所属批次(batchId 为 NULL),不受批次
     // 控制态约束,只要期望运行即可领取;其余任务仍必须挂到运行中的批次。
     const candidate = db.prepare(`
-      SELECT t.id, t.batchId, t.projectId, t.workType, t.targetKind, t.targetId, t.attemptCount
+      WITH eligible AS (
+      SELECT t.id, t.batchId, t.projectId, t.workType, t.targetKind, t.targetId, t.attemptCount, t.createdAt
       FROM batch_tasks t
       LEFT JOIN batch_productions p ON p.id = t.batchId
       WHERE t.status = 'queued'
-        AND (? IS NULL OR (? = 'analysis' AND t.workType = 'asset_prepare') OR (? = 'general' AND t.workType <> 'asset_prepare'))
         AND t.expectedState = 'running'
         AND (
           (p.controlState = 'running' AND p.deletedAt IS NULL)
@@ -100,7 +101,16 @@ export function claimNextTask(
             AND ov.id = t.targetId
             AND nt.status IN ('queued', 'running', 'failed')
         )
-      ORDER BY t.createdAt, t.id
+      )
+      SELECT t.id, t.batchId, t.projectId, t.workType, t.targetKind, t.targetId, t.attemptCount
+      FROM eligible t
+      WHERE (? IS NULL OR (? = 'analysis' AND t.workType = 'asset_prepare') OR (? = 'general' AND t.workType <> 'asset_prepare'))
+        -- 先在所有 lane 计算可领取主生产，再过滤本执行位；暂停、退避和
+        -- 口播闸门已由 eligible 排除，不能让它们永久饿死代理。
+        AND (t.workType <> 'proxy_generate' OR NOT EXISTS (
+          SELECT 1 FROM eligible main WHERE main.workType <> 'proxy_generate'
+        ))
+      ORDER BY CASE WHEN t.workType = 'proxy_generate' THEN 1 ELSE 0 END, t.createdAt, t.id
       LIMIT 1
     `).get(...bindings) as {
       id: string;

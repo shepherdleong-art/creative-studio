@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { enqueueAutoProxiesForBatchPool } from './auto-proxy.ts';
 import { BatchDomainError } from './errors.ts';
 import { createOutputPlansForSnapshot, listOutputPlans } from './plans.ts';
 import { resolveColorSnapshot, type ColorSnapshotInput } from './lut-catalog.ts';
@@ -659,6 +660,7 @@ export function startBatchProduction(
     freezeBatchExportIdentity(db, projectId, batch.currentVersionId);
     updateBatchProductionStatus(db, projectId, batchId, 'running', now);
   })();
+  enqueueAutoProxiesForBatchPool(db, projectId, batchId);
 }
 
 export interface BatchSnapshotDetail {
