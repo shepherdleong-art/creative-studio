@@ -117,6 +117,12 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   await visibleFrame(page, '/a.mp4', 0);
   assert.ok(await page.locator('[data-media-frame]>canvas').isVisible(), 'pixel assertions must target the displayed canvas');
+  const density=await page.evaluate(()=>{
+    const c=document.querySelector('[data-media-frame]>canvas'),r=c.getBoundingClientRect();
+    return {width:c.width,height:c.height,cssWidth:r.width,cssHeight:r.height,dpr:devicePixelRatio};
+  });
+  assert.ok(density.width>=Math.min(1080,Math.ceil(density.cssWidth*density.dpr))&&density.width<=Math.min(1080,Math.ceil(density.cssWidth*density.dpr)+3),'preview backing must cover visible physical pixels without rendering the full preset in a small viewport');
+  assert.ok(density.height>=Math.min(1440,Math.ceil(density.cssHeight*density.dpr))&&density.height<=Math.min(1440,Math.ceil(density.cssHeight*density.dpr)+4));
 
   // Faults occur only at browser boundaries; no business collaborator is replaced.
   for (const fault of ['not-ready', 'seeking', 'native-draw-throws']) {
@@ -167,6 +173,44 @@ try {
   since = await page.evaluate(() => performance.now());
   await page.getByRole('button', { name:'替换测试素材' }).click();
   await visibleFrame(page, '/b.mp4', since);
+  const cdp=await page.context().newCDPSession(page);
+  since=await page.evaluate(()=>performance.now());
+  await page.evaluate(()=>{
+    const c=document.querySelector('[data-media-frame]>canvas'),held=document.createElement('canvas');
+    held.width=c.width;held.height=c.height;held.getContext('2d').drawImage(c,0,0);window.heldResizeFrame=held;
+    const video=document.querySelector('[data-media-frame]>video');
+    window.resizeFaultVideo=video;Object.defineProperty(video,'readyState',{configurable:true,get:()=>1});
+  });
+  await cdp.send('Emulation.setDeviceMetricsOverride',{width:1000,height:600,deviceScaleFactor:2,mobile:false});
+  await page.waitForFunction(()=>{
+    const c=document.querySelector('[data-media-frame]>canvas'),r=c.getBoundingClientRect();
+    return devicePixelRatio===2&&c.width>=Math.min(1080,Math.ceil(r.width*2))&&c.width<=Math.min(1080,Math.ceil(r.width*2)+3);
+  });
+  const resizeFrames=await page.evaluate(async()=>{
+    const c=document.querySelector('[data-media-frame]>canvas'),expected=document.createElement('canvas');
+    expected.width=c.width;expected.height=c.height;expected.getContext('2d').drawImage(window.heldResizeFrame,0,0,c.width,c.height);
+    const wanted=expected.toDataURL(),frames=[];
+    for(let i=0;i<3;i++)frames.push(await new Promise(resolve=>requestAnimationFrame(()=>resolve(c.toDataURL()===wanted))));
+    delete window.resizeFaultVideo.readyState;window.resizeFaultVideo.dispatchEvent(new Event('seeked'));
+    return frames;
+  });
+  assert.deepEqual(resizeFrames,[true,true,true],'resize during undecoded video must synchronously retain the complete last-good image at the new density');
+  await visibleFrame(page,'/b.mp4',since);
+  const beforeFullscreen=await page.locator('[data-media-frame]>canvas').evaluate(c=>c.width);
+  since=await page.evaluate(()=>performance.now());
+  await page.getByRole('button',{name:'全屏',exact:true}).click();
+  await page.waitForFunction(()=>{
+    const c=document.querySelector('[data-media-frame]>canvas'),r=c.getBoundingClientRect();
+    return document.fullscreenElement&&c.width>=Math.min(1080,Math.ceil(r.width*devicePixelRatio))&&c.width<=1080;
+  });
+  assert.ok(await page.locator('[data-media-frame]>canvas').evaluate((c,before)=>c.width>before||before===1080,beforeFullscreen),'fullscreen must increase backing pixels up to the preset cap');
+  await visibleFrame(page,'/b.mp4',since);
+  await page.getByRole('button',{name:'退出全屏',exact:true}).click();
+  await page.waitForFunction(()=>{
+    const c=document.querySelector('[data-media-frame]>canvas'),r=c.getBoundingClientRect();
+    return !document.fullscreenElement&&c.width>=Math.min(1080,Math.ceil(r.width*devicePixelRatio))&&c.width<=Math.min(1080,Math.ceil(r.width*devicePixelRatio)+3);
+  });
+  console.log('PASS preview density: CSS pixels × DPR, DPR change and fullscreen grow/shrink backing at unchanged output preset');
   since = await page.evaluate(() => performance.now());
   await page.getByRole('button', { name:'切换测试步骤' }).click();
   assert.equal(await page.locator('[data-media-frame]>canvas').count(), 0);

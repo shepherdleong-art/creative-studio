@@ -16,6 +16,7 @@ interface ReviewSnapshot {
     leftWidth: number | null;
     rightWidth: number | null;
     upperHeightPct: number;
+    geometry: { viewportWidth: number; viewportHeight: number; workbenchSize: { width: number; height: number }; minimumTimelineHeight: number };
 }
 
 export class BatchReviewMemory {
