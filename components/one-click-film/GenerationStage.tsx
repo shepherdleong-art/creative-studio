@@ -101,6 +101,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
       setSourceImageOverrides((current) => Object.fromEntries(Object.entries(current)
         .filter(([, imageId]) => nextReferences.some((image) => image.id === imageId))));
       setProviderId((current) => current || body.providers?.find((provider) => provider.hasApiKey)?.id || '');
+      return { jobs: body.jobs ?? [], references: nextReferences };
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -154,8 +155,6 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     const selected = sourceImageOverrides[code] ?? '';
     return referenceImages.some((image) => image.id === selected) ? selected : '';
   };
-  const validSourceOverrides = Object.fromEntries(Object.entries(sourceImageOverrides)
-    .filter(([, imageId]) => referenceImages.some((image) => image.id === imageId)));
 
   const openPrompt = async (entry: FilmEntry) => {
     setError('');
@@ -186,7 +185,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
   };
 
-  const submit = async (rejectedJob?: VideoJob) => {
+  const submit = async (rejectedJob?: VideoJob, images = referenceImages) => {
     setError('');
     if (!providerId) { setError('请选择视频通道。'); return; }
     if (!rejectedJob && !effectiveDefaultSourceImageId) { setError('没有可用参考图，请先回到上传素材页补充图片。'); return; }
@@ -195,15 +194,16 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     if (!modeValid) { setError('该通道不支持所选生成模式'); return; }
     setSubmitting(true);
     try {
-      const submissionOverrides = rejectedJob && overrideFor(rejectedJob.entryCode)
-        ? { ...validSourceOverrides, [rejectedJob.entryCode]: overrideFor(rejectedJob.entryCode) }
-        : validSourceOverrides;
+      const activeIds = new Set(images.map(image => image.id));
+      const submissionOverrides = Object.fromEntries(Object.entries(sourceImageOverrides)
+        .filter(([, id]) => activeIds.has(id)));
+      const sourceImageId = activeIds.has(defaultSourceImageId) ? defaultSourceImageId : images[0]?.id;
       const response = await fetch(`/api/one-click-film/${state.project.id}/generation`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           providerId, durationSec: effectiveDurationSec, aspectRatio: effectiveAspectRatio, mode: effectiveMode,
-          sourceImageId: effectiveDefaultSourceImageId,
+          sourceImageId,
           sourceImageOverrides: submissionOverrides,
           ...(rejectedJob ? {
             codes: [rejectedJob.entryCode],
@@ -222,19 +222,22 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
   };
 
   const retry = async (job: VideoJob) => {
-    if (job.rejected) return submit(job);
     setError('');
     setSubmitting(true);
     try {
-      const response = await fetch(`/api/video-jobs/${job.videoJobId}/retry`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourceImageId: overrideFor(job.entryCode) || effectiveDefaultSourceImageId }),
-      });
-      const result = await response.json() as { message?: string; error?: string; code?: string };
-      if (response.status === 409 && result.code === 'reference_resubmit') {
-        await submit(job);
+      const fresh = await load();
+      if (!fresh) return;
+      const current = fresh.jobs.find(item => item.videoJobId === job.videoJobId);
+      if (!current || current.status !== 'failed') return;
+      const selectedId = [sourceImageOverrides[current.entryCode], defaultSourceImageId]
+        .find(id => fresh.references.some(image => image.id === id)) ?? fresh.references[0]?.id;
+      if (!current.recoverExistingTask && (current.rejected || current.sourceImageDeleted
+        || (selectedId && current.sourceImageId && selectedId !== current.sourceImageId))) {
+        await submit(current, fresh.references);
         return;
       }
+      const response = await fetch(`/api/video-jobs/${current.videoJobId}/retry`, { method: 'POST' });
+      const result = await response.json() as { message?: string; error?: string };
       if (!response.ok) throw new Error(result.message || result.error || '重试失败');
       await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }

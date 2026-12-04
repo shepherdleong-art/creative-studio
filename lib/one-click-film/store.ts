@@ -787,6 +787,7 @@ export function updateEntryDraft(db: Database.Database, input: {
   code: string;
   title?: string;
   subtitle?: string;
+  subtitleEdited?: boolean;
   outline?: string;
   narration?: string;
   promptText?: string;
@@ -821,7 +822,7 @@ export function updateEntryDraft(db: Database.Database, input: {
         status = ?, updatedAt = ?
     WHERE id = ?
   `).run(
-    title, subtitle, Number(input.subtitle !== undefined || entry.subtitleExplicit), input.outline ?? entry.outline,
+    title, subtitle, Number(Boolean(entry.subtitleExplicit) || subtitle !== entry.subtitle || input.subtitleEdited === true), input.outline ?? entry.outline,
     input.narration ?? entry.narration,
     promptText,
     nextModel.preset,
@@ -837,6 +838,7 @@ export function confirmEntry(db: Database.Database, input: {
   code: string;
   title?: string;
   subtitle?: string;
+  subtitleEdited?: boolean;
   outline?: string;
   narration?: string;
   promptText?: string;

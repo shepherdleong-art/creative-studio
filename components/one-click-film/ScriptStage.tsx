@@ -107,7 +107,7 @@ export function ScriptStage({
   const [activeCode, setActiveCode] = useState(focusCode ?? entries[0]?.code ?? '');
   const [error, setError] = useState('');
   const [working, setWorking] = useState('');
-  const [edits, setEdits] = useState<(ScriptDraft & { key: string }) | null>(null);
+  const [edits, setEdits] = useState<(ScriptDraft & { key: string; subtitleEdited: boolean }) | null>(null);
   const [expanded, setExpanded] = useState(false);
 
   const active = entries.find((entry) => entry.code === activeCode) ?? entries[0] ?? null;
@@ -143,8 +143,13 @@ export function ScriptStage({
         modelCustom: active?.modelCustom ?? '',
       };
   const setDraft = (updater: (current: ScriptDraft) => ScriptDraft) => {
-    setEdits({ key: draftKey, ...updater(draft) });
+    const next = updater(draft);
+    setEdits({ key: draftKey, ...next, subtitleEdited: next.subtitle !== draft.subtitle
+      || (edits?.key === draftKey && edits.subtitleEdited) });
   };
+
+  const subtitleEdited = edits?.key === draftKey && edits.subtitleEdited;
+  const scriptPatch = { ...draft, subtitleEdited };
 
   if (!analysis?.confirmedAt) {
     return <div className={styles.stage}>
@@ -233,8 +238,8 @@ export function ScriptStage({
   };
 
   const savePendingEdits = async () => {
-    if (active && edits?.key === draftKey && (Object.keys(draft) as Array<keyof ScriptDraft>).some(key => draft[key] !== active[key])) {
-      await post(`/api/one-click-film/${state.project.id}/scripts/${active.code}`, { action: 'save', ...draft });
+    if (active && edits?.key === draftKey && (subtitleEdited || (Object.keys(draft) as Array<keyof ScriptDraft>).some(key => draft[key] !== active[key]))) {
+      await post(`/api/one-click-film/${state.project.id}/scripts/${active.code}`, { action: 'save', ...scriptPatch });
     }
   };
 
@@ -499,7 +504,7 @@ export function ScriptStage({
           <button type="button" className="cap" disabled={Boolean(working)} onClick={() => setEdits(null)}>
             取消编辑
           </button>
-          <button type="button" className="cap" disabled={Boolean(working)} onClick={() => void entryAction(active, 'save', draft)}>
+          <button type="button" className="cap" disabled={Boolean(working)} onClick={() => void entryAction(active, 'save', scriptPatch)}>
             {working === `save:${active.code}` ? '保存中…' : '保存草稿'}
           </button>
           <button
@@ -513,7 +518,7 @@ export function ScriptStage({
           >
             {working === `redraft:${active.code}` ? '重写中…' : '重新生成本条'}
           </button>
-          <button type="button" className="cap cap-primary" disabled={Boolean(working)} onClick={() => void entryAction(active, 'confirm', draft)}>
+          <button type="button" className="cap cap-primary" disabled={Boolean(working)} onClick={() => void entryAction(active, 'confirm', scriptPatch)}>
             {working === `confirm:${active.code}` ? '确认中…' : '确认本条'}
           </button>
         </div>

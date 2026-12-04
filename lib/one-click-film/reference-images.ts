@@ -46,14 +46,18 @@ export function videoRetryNeedsSubmission(job: {
   );
 }
 
-export function filmRetryNeedsNewReference(
+export function filmRetryReplacement(
   db: Database.Database,
   job: { id: string; projectId: string; sourceImageId: string },
-  selectedImageId?: string,
-): boolean {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='one_click_film_video_jobs'").get()
-    || !db.prepare('SELECT 1 FROM one_click_film_video_jobs WHERE videoJobId=?').get(job.id)) return false;
-  const active = listActiveReferenceImages(db, job.projectId);
-  return !active.some(image => image.id === job.sourceImageId)
-    || Boolean(selectedImageId && selectedImageId !== job.sourceImageId && active.some(image => image.id === selectedImageId));
+) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='one_click_film_video_jobs'").get()) return null;
+  const film = db.prepare(`SELECT entryCode, providerId, durationSec, aspectRatio, resolution, generationMode
+    FROM one_click_film_video_jobs WHERE videoJobId=? AND projectId=?`).get(job.id, job.projectId) as {
+    entryCode: string; providerId: string; durationSec: number; aspectRatio: string; resolution: string; generationMode: string;
+  } | undefined;
+  if (!film || listActiveReferenceImages(db, job.projectId).some(image => image.id === job.sourceImageId)) return null;
+  return {
+    retryJobId: job.id, codes: [film.entryCode], providerId: film.providerId, durationSec: film.durationSec,
+    aspectRatio: film.aspectRatio, resolution: film.resolution, mode: film.generationMode === 'draft' ? 'draft' : 'direct',
+  };
 }

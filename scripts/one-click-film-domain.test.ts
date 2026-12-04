@@ -398,9 +398,12 @@ assert.equal(mappedPackaging.title, '一坐就放松，卧室里的私人角落'
 assert.equal(mappedPackaging.options.coverText?.subtitle, '', '脚本中明确清空的副标题必须保留');
 // A pre-upgrade single-field draft still splits on punctuation.
 db.prepare('UPDATE one_click_film_entries SET subtitleExplicit=0 WHERE id=?').run(applied.entries[0].id);
+updateEntryDraft(db, { run, code: 'F01', subtitle: '', narration: '只改口播，保留旧封面自动拆分。' });
 mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
 assert.equal(mappedPackaging.title, '一坐就放松');
 assert.equal(mappedPackaging.options.coverText?.subtitle, '卧室里的私人角落');
+updateEntryDraft(db, { run, code: 'F01', subtitle: '', subtitleEdited: true });
+assert.equal(listPackaging(db, run)[0]?.options.coverText?.subtitle, '');
 db.prepare('UPDATE one_click_film_packaging SET title=?, optionsJson=? WHERE id=?').run(
   '人工主标题', JSON.stringify({ titleMode: 'auto', coverText: { subtitle: '人工副标题' }, coverTextMode: 'manual' }),
   'pack-cover-map',
