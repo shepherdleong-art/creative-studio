@@ -21,24 +21,29 @@ function PoolScrubPoster({ asset }: { asset: BatchOutputPoolAssetView }) {
   const [hovering, setHovering] = useState(false);
   const [ratio, setRatio] = useState(0);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
   const cached = useRef<{ etag: string; blob: Blob } | null>(null);
-  const active = useRef<{ controller: AbortController; url: string | null } | null>(null);
+  const entry = useRef(0);
+  const hoveredEntry = useRef<number | null>(null);
+  const displayUrl = useRef<string | null>(null);
+  const active = useRef<{ controller: AbortController; entry: number } | null>(null);
+  const clearDisplay = useCallback(() => {
+    if (displayUrl.current) URL.revokeObjectURL(displayUrl.current);
+    displayUrl.current = null;
+  }, []);
   const release = useCallback(() => {
     const previous = active.current;
     active.current = null;
+    hoveredEntry.current = null;
+    cached.current = null;
     previous?.controller.abort();
-    if (previous?.url) URL.revokeObjectURL(previous.url);
-  }, []);
+    clearDisplay();
+  }, [clearDisplay]);
   useEffect(() => release, [release]);
 
-  const enter = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!asset.scrubStripUrl || event.pointerType === 'touch') return;
-    release();
-    setImageUrl(null);
-    setHovering(true);
-    const job = { controller: new AbortController(), url: null as string | null };
+  const load = (entryId: number) => {
+    const job = { controller: new AbortController(), entry: entryId };
     active.current = job;
-    // Explicit revalidation on EVERY entry: Image(src) alone can bypass HTTP in memory.
     void (async () => {
       try {
         const response = await fetch(asset.scrubStripUrl!, {
@@ -52,18 +57,40 @@ function PoolScrubPoster({ asset }: { asset: BatchOutputPoolAssetView }) {
         if (!blob) throw new Error('strip cache unavailable');
         const etag = response.headers.get('ETag') ?? (response.status === 304 ? previous?.etag : null);
         cached.current = etag ? { etag, blob } : null;
-        job.url = URL.createObjectURL(blob);
+        if (hoveredEntry.current !== job.entry) return;
+        const url = URL.createObjectURL(blob);
+        displayUrl.current = url;
         const image = new Image();
-        image.src = job.url;
-        await image.decode();
-        if (!job.controller.signal.aborted && active.current === job) setImageUrl(job.url);
+        image.src = url;
+        try { await image.decode(); } catch {
+          // Leaving may revoke the display URL during decode; keep the completed HTTP cache.
+          if (displayUrl.current === url) clearDisplay();
+          return;
+        }
+        if (!job.controller.signal.aborted && active.current === job && hoveredEntry.current === job.entry && displayUrl.current === url) setImageUrl(url);
       } catch {
-        if (active.current === job) { cached.current = null; release(); setImageUrl(null); }
+        if (active.current === job) { cached.current = null; clearDisplay(); setImageUrl(null); }
+      } finally {
+        if (active.current === job) {
+          active.current = null;
+          // A new entry may join the in-flight fetch, but needs its OWN server check before display.
+          if (hoveredEntry.current !== null && hoveredEntry.current !== job.entry) load(hoveredEntry.current);
+        }
       }
     })();
   };
+  const enter = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!asset.scrubStripUrl || event.pointerType === 'touch') return;
+    clearDisplay();
+    setImageUrl(null);
+    setHovering(true);
+    hoveredEntry.current = ++entry.current;
+    // Single fetch per card. A completed cache still revalidates on EVERY new entry.
+    if (!active.current) load(hoveredEntry.current);
+  };
   const leave = () => {
-    release();
+    hoveredEntry.current = null;
+    clearDisplay();
     setImageUrl(null);
     setHovering(false);
     setRatio(0);
@@ -75,13 +102,22 @@ function PoolScrubPoster({ asset }: { asset: BatchOutputPoolAssetView }) {
       onPointerMove={event => {
         if (!asset.scrubStripUrl) return;
         const rect = event.currentTarget.getBoundingClientRect();
-        if (rect.width > 0) setRatio(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)));
+        if (rect.width > 0) {
+          const nextRatio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+          const nextIndex = Math.min(9, Math.floor(nextRatio * 10));
+          // Continuous pointer events can defer React's commit past the next paint.
+          if (stripRef.current) {
+            stripRef.current.style.backgroundPosition = `${nextIndex * 100 / 9}% 0%`;
+            stripRef.current.dataset.scrubFrame = String(nextIndex);
+          }
+          setRatio(nextRatio);
+        }
       }}>
       {asset.thumbnailUrl ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img src={asset.thumbnailUrl} alt={asset.displayName} loading="lazy" draggable={false} />
       ) : <div className="flex h-full w-full items-center justify-center text-[10px] text-ink-tertiary">无封面</div>}
-      {hovering && imageUrl && <div className={styles.poolPosterStrip} data-scrub-frame={index}
+      {hovering && imageUrl && <div ref={stripRef} className={styles.poolPosterStrip} data-scrub-frame={index}
         style={{ backgroundImage: `url("${imageUrl}")`, backgroundPosition: `${index * 100 / 9}% 0%` }} />}
       {hovering && <>
         <div className={styles.poolPosterScrubBar}><div className={styles.poolPosterScrubProgress} style={{ width: `${ratio * 100}%` }} /></div>

@@ -68,12 +68,23 @@ return h(Pool,{projectId:'p',batchId:'b',selectedPlanId:'film',poolAssets:assets
 onSelectFocusedAsset:id=>document.querySelector('#focused').textContent=id||'',onPreviewAsset:a=>document.querySelector('#preview').textContent=a?.assetId||''})}
 load(${domId}).createRoot(document.querySelector('#pool')).render(h(Harness));`;
 const requests = [], measurements = [];
+// Hold HTTP responses, rather than delaying the UI: the first fetch must outlive hover.
+const held = new Map();
+async function waitUntil(predicate, message) {
+  const deadline = performance.now() + 5000;
+  while (!predicate() && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(predicate(), message);
+}
+const flushPaint = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname === '/fixture.js') { res.setHeader('Content-Type', 'text/javascript'); return res.end(script); }
   if (url.pathname.startsWith('/scrub-strip/')) {
-    const entry = { path: url.pathname, conditional: req.headers['if-none-match'] ?? null, status: 0, bytes: 0 };
+    const entry = { path: url.pathname, conditional: req.headers['if-none-match'] ?? null, status: 0, bytes: 0, finished: false, aborted: false,
+      concurrent: requests.filter(r => r.path === url.pathname && !r.finished && !r.aborted).length + 1 };
     requests.push(entry);
+    res.on('finish', () => { entry.finished = true; });
+    res.on('close', () => { if (!res.writableFinished) entry.aborted = true; held.delete(entry); });
     const serve = () => {
       const etag = '"' + createHash('sha256').update(url.pathname).digest('hex') + '"';
       res.setHeader('Cache-Control', 'private, no-cache'); res.setHeader('Vary', 'Cookie');
@@ -82,7 +93,8 @@ const server = http.createServer((req, res) => {
       if (req.headers['if-none-match'] === etag) { entry.status = 304; res.writeHead(304); return res.end(); }
       entry.status = 200; entry.bytes = strip.length; res.setHeader('Content-Length', strip.length); res.end(strip);
     };
-    if (url.pathname.endsWith('/10.webp')) setTimeout(serve, 250); else serve();
+    if (/\/[123]\.webp$/.test(url.pathname)) held.set(entry, serve);
+    else if (url.pathname.endsWith('/10.webp')) setTimeout(serve, 250); else serve();
     return;
   }
   if (url.pathname.startsWith('/thumbnail/')) { res.setHeader('Content-Type', 'image/webp'); return res.end(thumb); }
@@ -103,9 +115,10 @@ try {
         URL.revokeObjectURL = u => { window.blobAudit.revoked.push(u); revoke(u); };
       });
       const page = await context.newPage(), errors = [];
+      page.setDefaultTimeout(15000);
       page.on('pageerror', e => errors.push(e.message));
       const start = requests.length;
-      await page.goto(`http://127.0.0.1:${server.address().port}`);
+      await page.goto(`http://127.0.0.1:${server.address().port}`, { waitUntil: 'domcontentloaded' });
       await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
       await page.locator('article').last().waitFor();
       assert.equal(await page.locator('article').count(), 13);
@@ -117,9 +130,17 @@ try {
       await poster.locator('[data-scrub-frame]').waitFor();
       await poster.evaluate(el => {
         window.scrubPaintMs = [];
+        window.scrubPaintFrames = [];
+        window.scrubSynchronousFrames = [];
+        window.addEventListener('pointermove', event => {
+          if (el.contains(event.target)) {
+            const cell = el.querySelector('[data-scrub-frame]');
+            window.scrubSynchronousFrames.push({ frame: Number(cell?.dataset.scrubFrame), position: cell ? getComputedStyle(cell).backgroundPositionX : null });
+          }
+        });
         el.addEventListener('pointermove', () => {
           const start = performance.now();
-          requestAnimationFrame(() => { const cell = el.querySelector('[data-scrub-frame]'); if (cell) { const position = getComputedStyle(cell).backgroundPositionX; if (position) window.scrubPaintMs.push(performance.now() - start); } });
+          requestAnimationFrame(() => { const cell = el.querySelector('[data-scrub-frame]'); if (cell) { const position = getComputedStyle(cell).backgroundPositionX; if (position) { window.scrubPaintMs.push(performance.now() - start); window.scrubPaintFrames.push({ frame: Number(cell.dataset.scrubFrame), position }); } } });
         });
       });
       const latencies = [];
@@ -127,22 +148,81 @@ try {
         const x = box.x + box.width * (i === 9 ? .999 : (i + .1) / 10);
         const t = performance.now();
         await page.mouse.move(x, box.y + box.height / 2);
-        await page.waitForFunction(expected => document.querySelector('[data-scrub-frame]')?.dataset.scrubFrame === String(expected), i);
+        await page.waitForFunction(expected => {
+          const cell = document.querySelector('[data-scrub-frame]');
+          const progress = document.querySelector('[class*="poolPosterScrubProgress"]');
+          return cell?.dataset.scrubFrame === String(expected) && Math.abs(parseFloat(progress?.style.width) - (expected === 9 ? 99.9 : expected * 10 + 1)) < 1;
+        }, i);
         latencies.push(performance.now() - t);
         const position = await poster.locator('[data-scrub-frame]').evaluate(el => getComputedStyle(el).backgroundPositionX);
         assert.ok(Math.abs(parseFloat(position) - i * 100 / 9) < .01, `correct cell ${i}`);
       }
       assert.equal(requests.slice(start).filter(r => r.path === '/scrub-strip/0.webp').length, 1);
+      const synchronousFrames = await page.evaluate(() => window.scrubSynchronousFrames);
+      const firstRafFrames = await page.evaluate(() => window.scrubPaintFrames);
+      assert.deepEqual(firstRafFrames.map(s => s.frame), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 'first rAF after each public pointermove already shows the new cell');
+      firstRafFrames.forEach((s, i) => assert.ok(Math.abs(parseFloat(s.position) - i * 100 / 9) < .01, `first rAF computed background cell ${i}`));
       const paintMs = await page.evaluate(() => window.scrubPaintMs);
       assert.ok(paintMs.length >= 10, 'ten real pointer-to-CSS-paint samples');
       const p95Ms = [...paintMs].sort((a, b) => a - b)[Math.ceil(paintMs.length * .95) - 1];
-      assert.ok(p95Ms <= 30, `pointer-to-CSS-paint p95 ${p95Ms}ms exceeds 30ms`);
       await page.mouse.move(900, 700);
       await page.mouse.move(box.x + 1, box.y + box.height / 2);
       await page.waitForFunction(() => !!document.querySelector('[data-scrub-frame]'));
       const revalidation = requests.slice(start).filter(r => r.path === '/scrub-strip/0.webp');
       assert.deepEqual(revalidation.map(r => [r.status, r.bytes]), [[200, strip.length], [304, 0]], 'second entry really reaches HTTP conditional cache');
       assert.ok(revalidation[1].conditional, 'browser sends a real validator');
+      const lifecycle = [];
+      for (const [assetIndex, reenterPending] of [[1, true], [2, false]]) {
+        const card = page.locator('article').nth(assetIndex);
+        await page.mouse.move(900, 700);
+        await card.scrollIntoViewIfNeeded();
+        const target = card.locator('[class*="poolPoster"]').first(), rect = await target.boundingBox();
+        const blobsBefore = await page.evaluate(() => window.blobAudit.created.length);
+        const enter = () => page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        const records = () => requests.slice(start).filter(r => r.path === `/scrub-strip/${assetIndex}.webp`);
+        const releaseResponse = entry => { const serve = held.get(entry); assert.ok(serve, 'HTTP response is still held'); held.delete(entry); serve(); };
+        await enter();
+        await waitUntil(() => records().length === 1, 'first hover reaches the HTTP server');
+        const first = records()[0];
+        await page.mouse.move(900, 700);
+        await flushPaint(page);
+        assert.equal(await target.locator('[data-scrub-frame]').count(), 0, 'leave immediately restores the static thumbnail');
+        assert.ok(await target.locator('img').isVisible());
+        if (reenterPending) { await enter(); await flushPaint(page); }
+        assert.equal(first.aborted, false, 'pointerleave must not abort a slow scrub fetch before it can populate cache');
+        assert.equal(records().length, 1, 'quick reentry joins the single active fetch');
+        releaseResponse(first);
+        await waitUntil(() => first.finished, 'initial WebP response completes');
+        if (reenterPending) {
+          await waitUntil(() => records().length === 2, 'reentry revalidates after joining the first fetch');
+          const joined = records()[1];
+          assert.ok(joined.conditional, 'joined entry sends the completed response validator');
+          await flushPaint(page);
+          assert.equal(await target.locator('[data-scrub-frame]').count(), 0, 'old entry blob cannot display before this entry revalidates');
+          await page.mouse.move(900, 700);
+          const completed = page.waitForResponse(r => r.url().endsWith(`/scrub-strip/${assetIndex}.webp`));
+          releaseResponse(joined);
+          await completed;
+          await waitUntil(() => joined.finished, 'joined entry HTTP revalidation completes');
+        }
+        await flushPaint(page);
+        assert.equal(await target.locator('[data-scrub-frame]').count(), 0, 'completion while not hovering remains static');
+        assert.equal(await page.evaluate(() => window.blobAudit.created.length), blobsBefore, 'off-hover completion never creates a display URL');
+        const count = records().length;
+        await enter();
+        await waitUntil(() => records().length === count + 1, 'next entry always reaches the server');
+        await flushPaint(page);
+        assert.equal(await target.locator('[data-scrub-frame]').count(), 0, 'cached blob stays hidden during revalidation');
+        releaseResponse(records().at(-1));
+        await target.locator('[data-scrub-frame]').waitFor();
+        assert.deepEqual(records().map(r => [r.status, r.bytes]), reenterPending
+          ? [[200, strip.length], [304, 0], [304, 0]] : [[200, strip.length], [304, 0]], 'completed cache gives real HTTP 304 with zero body');
+        assert.ok(records().every(r => !r.aborted && r.finished && r.concurrent === 1), 'at most one fetch per card, with no hover cancellation');
+        await page.mouse.move(900, 700);
+        await flushPaint(page);
+        assert.equal(await target.locator('[data-scrub-frame]').count(), 0);
+        lifecycle.push({ assetIndex, reenterPending, requests: records() });
+      }
       await page.locator('article').first().getByRole('button', { name: '预览', exact: true }).click();
       assert.equal(await page.locator('#preview').textContent(), 'asset-0');
       await page.locator('article').first().getByRole('button', { name: '高亮定位', exact: true }).click();
@@ -160,27 +240,38 @@ try {
       assert.ok(await failed.locator('img').isVisible(), 'failed strip retains the original thumbnail');
       assert.equal(await failed.locator('[data-scrub-frame]').count(), 0);
       const late = page.locator('article').nth(10); await late.scrollIntoViewIfNeeded(); await late.locator('img').hover();
+      await waitUntil(() => requests.slice(start).some(r => r.path === '/scrub-strip/10.webp'), 'old source request reaches HTTP before changing identity');
       assert.ok(await late.locator('img').isVisible());
       assert.equal(await late.locator('[data-scrub-frame]').count(), 0, 'pending strip keeps its thumbnail');
       await page.evaluate(() => window.changeSource());
+      await page.mouse.move(900, 700);
       await late.locator('img').hover();
       await late.locator('[data-scrub-frame]').waitFor();
       const currentBackground = await late.locator('[data-scrub-frame]').evaluate(el => el.style.backgroundImage);
       const lateDeadline = performance.now() + 2000;
       while (requests.slice(start).some(r => r.path === '/scrub-strip/10.webp' && !r.status) && performance.now() < lateDeadline) await new Promise(resolve => setTimeout(resolve, 10));
       assert.equal(await late.locator('[data-scrub-frame]').evaluate(el => el.style.backgroundImage), currentBackground, 'late old response cannot replace a changed source');
+      assert.ok(requests.slice(start).filter(r => r.path === '/scrub-strip/10.webp').every(r => r.aborted), 'source identity change still aborts old HTTP requests');
       assert.equal(requests.slice(start).filter(r => r.path.startsWith('/video/')).length, 0);
       await page.screenshot({ path: path.join(out, `${name}-1024-${theme}.png`) });
       const geometry = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, controls: [...document.querySelectorAll('button')].filter(el => { const r = el.getBoundingClientRect(); return r.width && (r.left < 0 || r.right > innerWidth + 1); }).length }));
       assert.ok(geometry.width <= 1025); assert.equal(geometry.controls, 0);
+      const pending = page.locator('article').nth(3);
+      await pending.scrollIntoViewIfNeeded(); await pending.locator('img').hover();
+      await waitUntil(() => requests.slice(start).some(r => r.path === '/scrub-strip/3.webp'), 'unmount fixture has an active request');
       await page.evaluate(() => window.unmountPool());
+      await waitUntil(() => requests.slice(start).filter(r => r.path === '/scrub-strip/3.webp').every(r => r.aborted), 'unmount aborts the remaining fetch');
       await page.waitForFunction(() => window.blobAudit.created.length === window.blobAudit.revoked.length);
       assert.deepEqual(errors, []);
-      measurements.push({ engine: name, theme, cards: 13, revalidation, pointerRoundTripMs: latencies, pointerToCssPaintMs: paintMs, p95Ms, geometry, requests: requests.slice(start) });
+      measurements.push({ engine: name, theme, cards: 13, revalidation, lifecycle, synchronousFrames, firstRafFrames, pointerRoundTripMs: latencies, pointerToCssPaintMs: paintMs, p95Ms, geometry, requests: requests.slice(start) });
+      console.log(`PASS ${name}/${theme}: slow hover/reentry, actual 304/zero body, source/unmount cleanup; pointer paint p95 ${p95Ms}ms`);
       await context.close();
     } } finally { await browser.close(); }
   }
-  console.log('PASS 13 cards, zero video requests, 10 CSS cells, real HTTP 304/zero body, image/short/failure/source cleanup, Chromium+WebKit 1024 light/dark');
+  for (const { engine, theme, p95Ms } of measurements) {
+    assert.ok(p95Ms <= 30, `${engine}/${theme} pointer-to-CSS-paint p95 ${p95Ms}ms exceeds 30ms`);
+  }
+  console.log('PASS 13 cards, zero video requests, 10 CSS cells, slow hover cache completion, single-fetch reentry with fresh revalidation, real HTTP 304/zero body, image/short/failure/source/unmount cleanup, Chromium+WebKit 1024 light/dark');
 } finally {
   fs.writeFileSync(path.join(out, 'scrub-browser-evidence.json'), JSON.stringify({ measurements, requests }, null, 2));
   await new Promise(resolve => server.close(resolve));
