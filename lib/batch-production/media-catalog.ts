@@ -5,6 +5,7 @@ import type Database from 'better-sqlite3';
 import { dataRoot } from '../data-root.ts';
 import { probeVideoMedia, type VideoMediaProbe } from '../ffmpeg.ts';
 import { describeAutoProxyMedia } from './proxy-media.ts';
+import { scheduleAssetThumbnailWarmup } from './thumbnail-warmup.ts';
 import { isVideoJobRejected } from '../media-core/video-job-rejection.ts';
 import { assertNoStorageSymlink, resolveStoragePath, toStorageRelativePath } from '../media-core/storage-path.ts';
 import { referenceManagedFile, registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
@@ -417,6 +418,7 @@ export async function registerModule4Video(
     format: media.format ?? '',
     role,
   }, createdAt);
+  scheduleAssetThumbnailWarmup(db, row.projectId, assetId);
   // 记录本次核验的文件身份,供后续 prepare 快速路径跳过重复 ffprobe 与哈希。
   try {
     const stat = lstatSync(absolutePath);
@@ -451,7 +453,7 @@ export async function registerLinkedSource(
     kind: 'linked',
     absolutePath: path.resolve(input.filePath),
   };
-  return resolveAssetId(db, projectId, 'linked', location, fingerprint, {
+  const assetId = resolveAssetId(db, projectId, 'linked', location, fingerprint, {
     autoProxyMedia: describeAutoProxyMedia(input.filePath, media),
     displayName: input.displayName ?? path.basename(input.filePath),
     durationSec: media.durationUs / 1_000_000,
@@ -460,6 +462,8 @@ export async function registerLinkedSource(
     format: media.format ?? '',
     ...(input.role ? { role: input.role } : {}),
   }, createdAt);
+  scheduleAssetThumbnailWarmup(db, projectId, assetId);
+  return assetId;
 }
 
 /**
@@ -472,6 +476,7 @@ export async function registerManagedCopy(
   projectId: string,
   input: {
     sourcePath: string;
+    warmupSignal?: AbortSignal;
     /** 供批量素材区展示;不参与素材身份计算。 */
     displayName?: string;
     role?: 'opening' | 'body';
@@ -497,7 +502,7 @@ export async function registerManagedCopy(
   }
   const location: ManagedSourceLocation = { kind: 'managed', relativePath };
   const displayName = input.displayName?.trim() || path.basename(input.sourcePath);
-  return resolveAssetId(db, projectId, 'managed', location, fingerprint, {
+  const assetId = resolveAssetId(db, projectId, 'managed', location, fingerprint, {
     autoProxyMedia: describeAutoProxyMedia(targetPath, media),
     displayName,
     filename: displayName,
@@ -507,6 +512,8 @@ export async function registerManagedCopy(
     format: media.format ?? '',
     ...(input.role ? { role: input.role } : {}),
   }, createdAt);
+  scheduleAssetThumbnailWarmup(db, projectId, assetId, input.warmupSignal);
+  return assetId;
 }
 
 export function listAssetSources(db: Database.Database, assetId: string): BatchAssetSourceView[] {

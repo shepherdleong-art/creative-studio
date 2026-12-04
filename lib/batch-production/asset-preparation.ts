@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+export { scheduleAssetThumbnailWarmup, stopAssetThumbnailWarmup } from './thumbnail-warmup.ts';
 import type Database from 'better-sqlite3';
 import { BatchDomainError } from './errors.ts';
 import {

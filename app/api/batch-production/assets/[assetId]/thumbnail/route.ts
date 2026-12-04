@@ -26,9 +26,11 @@ async function __teamRouteGET(
   }
   try {
     await assertBatchApiReady();
-    const media = await materializeProjectAssetThumbnail(getDb(), projectId, assetId);
-    return projectAssetMediaResponse(request, media.absolutePath, 'image/jpeg', {}, undefined, {
+    const media = await materializeProjectAssetThumbnail(getDb(), projectId, assetId, request.signal);
+    return projectAssetMediaResponse(request, media.absolutePath, media.mimeType, {}, undefined, {
       cacheControl: PROJECT_ASSET_THUMBNAIL_HEADERS['Cache-Control'],
+      grant: media.grant,
+      etagParts: media.etagParts,
     });
   } catch (error) {
     return batchRouteErrorResponse(error, 'asset_thumbnail_failed', '素材缩略图生成失败');

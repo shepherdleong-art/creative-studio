@@ -116,6 +116,15 @@ try {
     derivedFromFileId: fileA.id,
   });
   fs.unlinkSync(legacyFramePath);
+  const stripPreviewPath = `.preview-thumbnails/video-strips/${fileA.sha256.slice(0, 40)}-strip.webp`;
+  const legacyStripPath = media(stripPreviewPath, 'cache-only future strip');
+  const legacyStrip = registerReadyTeamFile(db, {
+    storageRoot, absolutePath: legacyStripPath, mimeType: 'image/webp', ownerUserId: 'admin',
+    derivedFromFileId: fileA.id,
+  });
+  media(stripPreviewPath + '.access', 'cache access witness');
+  media(stripPreviewPath + '.sha256', 'cache checksum');
+  fs.unlinkSync(legacyStripPath);
   let copied = 0;
   const result = await createTeamBackup({
     db, principal: admin, dataRoot, storageRoot, backupRoot, deploymentId: 'deployment-b01', type: 'manual',
@@ -159,7 +168,7 @@ try {
   try {
     assert.deepEqual(
       new Set(backupDb.prepare('SELECT id FROM team_files').pluck().all()),
-      new Set([fileA.id, legacyFrame.id]),
+      new Set([fileA.id, legacyFrame.id, legacyStrip.id]),
       '应保留数据库快照，且即使旧预览登记仍在、缓存文件已淘汰也能完成备份',
     );
   } finally {
