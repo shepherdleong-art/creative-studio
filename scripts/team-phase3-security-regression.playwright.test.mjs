@@ -283,14 +283,19 @@ test('phase-three real-browser security matrix', { timeout: 600_000 }, async t =
         }
       });
     } finally {
-      if (process.env.TEAM_PHASE3_SECURITY_EVIDENCE) {
-        const target = path.resolve(process.env.TEAM_PHASE3_SECURITY_EVIDENCE);
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, JSON.stringify({ buildId: service.buildId, routes: fixture.routes.map(route => route.label),
-          isolatedDataRoot: true, randomLoopback: true, realPaidProviderCalls: 0, routingInterception: false,
-          wire: proxy.entries }, null, 2) + '\n', { flag: 'wx' });
+      try {
+        if (process.env.TEAM_PHASE3_SECURITY_EVIDENCE) {
+          const target = path.resolve(process.env.TEAM_PHASE3_SECURITY_EVIDENCE);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, JSON.stringify({ buildId: service.buildId, routes: fixture.routes.map(route => route.label),
+            isolatedDataRoot: true, randomLoopback: true, realPaidProviderCalls: 0, routingInterception: false,
+            wire: proxy.entries }, null, 2) + '\n', { flag: 'wx' });
+        }
+      } finally {
+        try { await browser.close(); } finally {
+          try { await proxy.close(); } finally { await fixture.close(); }
+        }
       }
-      await browser.close(); await proxy.close(); await fixture.close();
     }
   });
 });

@@ -548,6 +548,12 @@ export const FIXTURE_HOOKS = {
       db.prepare(`INSERT INTO team_resource_scopes
         (resourceType,resourceId,ownerUserId,visibility,parentType,parentId,rootType,rootId,createdAt,updatedAt)
         VALUES ('batch_asset',?,?,'private','project',?,'project',?,?,?)`).run(assetId, employee.id, projectId, projectId, now, now);
+      const { registerReadyTeamFile } = await import('../../lib/team-service/files/index.ts');
+      registerReadyTeamFile(db, {
+        storageRoot: path.join(ctx.dataRoot, 'storage'), absolutePath: mediaAbsolute,
+        ownerUserId: employee.id, mimeType: 'video/mp4',
+        references: [{ resourceType: 'batch_asset', resourceId: assetId, role: 'input' }],
+      });
       const analysisId = createAnalysisVersionAndSetCurrent(db, {
         projectId,
         assetId,

@@ -132,12 +132,12 @@ export async function prepareSecurityFixtures(service) {
     return { projectId: project.id, batchId, batchVersionId, assetId, file, videoPath, fingerprint };
   });
   const query = `projectId=${project.id}`;
-  function readyProxy(assetId = fixture.assetId, large = false, contentFingerprint = fingerprint) {
+  function readyProxy(assetId = fixture.assetId, large = false, contentFingerprint = fingerprint, sourcePath = videoPath) {
     const proxyKey = proxies.computeProxyKey({ assetId, contentFingerprint, profileVersion: PROXY_PROFILE_VERSION });
     const item = proxies.getOrCreatePendingProxyCacheItem(db, project.id, { assetId, proxyKey, profileVersion: PROXY_PROFILE_VERSION });
     const file = path.join(service.root, item.relativePath);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const encoded = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', videoPath,
+    const encoded = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', sourcePath,
       '-vf', 'scale=480:270', '-an', '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast',
       ...(large ? ['-b:v', '128M', '-minrate', '128M', '-maxrate', '128M', '-bufsize', '256M', '-x264-params', 'nal-hrd=cbr:force-cfr=1'] : ['-crf', '30']),
       '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file],
@@ -171,7 +171,7 @@ export async function prepareSecurityFixtures(service) {
       db.prepare("INSERT INTO batch_asset_sources (id,assetId,sourceKind,locationJson,health,createdAt) VALUES (?,?,'managed',?,'healthy',?)")
         .run(randomUUID(), assetId, JSON.stringify(locationJson), new Date().toISOString());
       access.registerFile({ absolutePath: leaseSource, mimeType: 'video/mp4', references: [{ resourceType: 'batch_asset', resourceId: assetId, role: 'input' }] });
-      const media = readyProxy(assetId, true, leaseFingerprint);
+      const media = readyProxy(assetId, true, leaseFingerprint, leaseSource);
       return { ...media, url: `/api/batch-production/preview/${assetId}?${query}` };
     }),
     frozenAutoProxyPool: () => runWithAccessContext(access, () => {

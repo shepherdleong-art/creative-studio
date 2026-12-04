@@ -509,6 +509,29 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.waitForTimeout(1500);
     }],
   }),
+  base('phase3-batch-prepare', '批量生产 · 真实视频素材准备', 'phase3-07', {
+    href: ({ project }) => `/projects/${project.id}?tab=final-edit`,
+    skipUnless: ['batchScripts', 'batchStickerStates'],
+    ready: async page => {
+      await page.getByText('当前素材组').first().waitFor({ timeout: 60_000 });
+      await page.getByRole('tab', { name: '批量生产', exact: true }).click();
+      const batch = page.getByRole('button', { name: /^脚本布局验收批次/, includeHidden: true });
+      await batch.waitFor({ state: 'attached' });
+      if (!await batch.isVisible()) await page.getByRole('button', { name: '批次概览', exact: true }).click();
+      await batch.click();
+      await page.getByRole('button', { name: '准备素材', exact: true }).click();
+      await page.getByRole('region', { name: '素材区', exact: true }).waitFor({ timeout: 60_000 });
+      const thumbnail = page.getByRole('img', { name: '贴纸验收视频 缩略图', exact: true }).first();
+      await thumbnail.waitFor({ state: 'visible', timeout: 60_000 });
+      await thumbnail.scrollIntoViewIfNeeded();
+      await page.waitForFunction(() => [...document.images].some(image =>
+        image.alt === '贴纸验收视频 缩略图' && image.complete && image.naturalWidth > 0), null, { timeout: 60_000 });
+      await thumbnail.evaluate(image => image.decode());
+      if (!await thumbnail.evaluate(image => image.naturalWidth > 0 && image.naturalHeight > 0)) {
+        throw new Error('准备素材必须显示实际受管视频的非空缩略图');
+      }
+    },
+  }),
   base('mixcut-batch-scripts', '批量生产 · 多脚本与字幕设置', 'ui-10', {
     href: ({ project }) => `/projects/${project.id}?tab=final-edit`,
     skipUnless: 'batchScripts',
