@@ -146,7 +146,8 @@ async function recognizeRevisionSubtitles(db: Database.Database, run: OneClickFi
         : latest.options.assetStickers;
       const saved = db.prepare(
         "UPDATE one_click_film_packaging SET subtitleCuesJson=?, pointCuesJson=?, optionsJson=?, title=?, audioSignature=?, coverRelativePath=NULL, status='pending', revision=revision+1, errorMessage=NULL, updatedAt=datetime('now') WHERE id=? AND revision=?",
-      ).run(JSON.stringify(cues), JSON.stringify(points), JSON.stringify({ ...latest.options, assetStickers }), latest.title, filmAudioSignature(body), latest.id, latest.revision);
+      ).run(JSON.stringify(cues), JSON.stringify(points), JSON.stringify({ ...latest.options, assetStickers, subtitleCuesEdited: false }),
+        latest.title, filmAudioSignature(body), latest.id, latest.revision);
       if (!saved.changes) throw new OneClickFilmError('conflict', '包装草稿已更新，请重新打开', 409);
     }).immediate();
   } finally {

@@ -62,6 +62,7 @@ export interface PackagingOptions extends Pick<FinalEditPackagingConfig, 'titleF
   assetStickers?: PackagingStickerInstance[];
   stickerDefaults?: PackagingStickerDefaults;
   pointCuesEdited?: boolean;
+  subtitleCuesEdited?: boolean;
 }
 
 export interface TextCue {
@@ -157,6 +158,7 @@ export function parsePackagingOptions(value: unknown): PackagingOptions {
     assetStickers: Array.isArray(raw.assetStickers) ? assetStickers ?? [] : undefined,
     stickerDefaults,
     pointCuesEdited: raw.pointCuesEdited === true,
+    subtitleCuesEdited: raw.subtitleCuesEdited === true || undefined,
   };
 }
 
@@ -405,6 +407,7 @@ export function preparePackaging(db: Database.Database, input: {
         coverTextMode,
         stickers: existing?.options.stickers, subtitlePosition: existing?.options.subtitlePosition,
         pointCuesEdited: existing?.options.pointCuesEdited,
+        subtitleCuesEdited: existing?.options.subtitleCuesEdited,
         assetStickers: existing?.options.assetStickers ?? (options.decoration ? stickersForFilmPoints(pointCues, Math.round(durationSec * FINAL_EDIT_FPS)) : undefined),
         stickerDefaults: existing?.options.stickerDefaults }),
       fallbackTitle.title, JSON.stringify(subtitleCues), JSON.stringify(pointCues), now, now,
