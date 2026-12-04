@@ -482,7 +482,11 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   }, [commit, toasts]);
 
   const deleteEdgesInternal = useCallback((edgeIds: string[]) => {
-    const removing = new Set(edgeIds);
+    const protectedIds = new Set(
+      edgesRef.current.filter((edge) => edge.deletable === false).map((edge) => edge.id),
+    );
+    const removing = new Set(edgeIds.filter((edgeId) => !protectedIds.has(edgeId)));
+    if (removing.size === 0) return;
     const nextEdges = edgesRef.current.filter((edge) => !removing.has(edge.id));
     // 节点与当前结果保留；生成节点上失去来源的参考槽位随对账移除
     commit(nodesRef.current, nextEdges);
@@ -490,13 +494,15 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
 
   const deleteSelection = useCallback(() => {
     const selectedNodeIds = new Set(nodesRef.current.filter((node) => node.selected).map((node) => node.id));
-    const selectedEdgeIds = edgesRef.current.filter((edge) => edge.selected).map((edge) => edge.id);
+    const selectedEdgeIds = edgesRef.current
+      .filter((edge) => edge.selected && edge.deletable !== false)
+      .map((edge) => edge.id);
     if (selectedNodeIds.size === 0 && selectedEdgeIds.length === 0) return;
-    const nextEdges = edgesRef.current.filter((edge) => (
-      !selectedEdgeIds.includes(edge.id)
-      && !selectedNodeIds.has(edge.source)
-      && !selectedNodeIds.has(edge.target)
-    ));
+    const selectedEdgeSet = new Set(selectedEdgeIds);
+    const nextEdges = edgesRef.current.filter((edge) => {
+      if (selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target)) return false;
+      return !(edge.deletable !== false && selectedEdgeSet.has(edge.id));
+    });
     const nextNodes = nodesRef.current.filter((node) => !selectedNodeIds.has(node.id));
     commit(nextNodes, nextEdges);
   }, [commit]);

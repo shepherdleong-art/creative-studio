@@ -17,7 +17,6 @@ import {
   BackgroundVariant,
   Controls,
   MiniMap,
-  MarkerType,
   Panel,
   ReactFlow,
   ReactFlowProvider,
@@ -29,7 +28,6 @@ import {
   type NodeMouseHandler,
   type XYPosition,
 } from '@xyflow/react';
-import { canvasDraftBindingEdges } from '@/lib/creative-canvas/draft-binding-edges';
 import { parseCanvasGraph } from '@/lib/creative-canvas/graph';
 import { CANVAS_NODE_KIND_SPECS, canConnectKindTo } from '@/lib/creative-canvas/node-kinds';
 import type { CanvasGraph, CanvasNodeKind, CanvasViewport } from '@/lib/creative-canvas/types';
@@ -37,6 +35,7 @@ import { canvasApi } from './api';
 import { CANVAS_EDGE_TYPES } from './CanvasEdge';
 import { CanvasTaskDrawer } from './CanvasTaskDrawer';
 import { buildCanvasGraph, useCanvasEditor, type CanvasEditorController, type CanvasFlowNode } from './editor-store';
+import { canvasDisplayEdges } from './editor/edge-presentation';
 import { CanvasNodeContext, type CanvasModelCapabilityDto } from './node-context';
 import { GenerationNode, MaterialNode, PromptNode } from './nodes';
 import { findOpenPosition } from './placement';
@@ -89,6 +88,7 @@ function EditorInner({ canvasId }: { canvasId: string }) {
   const [logTarget, setLogTarget] = useState<{ canvasId: string; jobId?: string } | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [miniMapVisible, setMiniMapVisible] = useState(true);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [dropMenu, setDropMenu] = useState<{
     fromNodeId: string;
     /** 屏幕坐标：screenToFlowPosition 需要（旧实现误传相对坐标导致落点偏移）。 */
@@ -209,17 +209,10 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     }
   }, [controller.nodes, controller.edges]);
 
-  const displayEdges = useMemo<Edge[]>(() => [
-    ...controller.edges,
-    ...canvasDraftBindingEdges(graph).map((edge) => ({
-      ...edge, type: 'smoothstep', className: 'sc-canvas-draft-binding', label: '固定样片',
-      selectable: false, deletable: false, focusable: false, reconnectable: false,
-      markerEnd: { type: MarkerType.ArrowClosed },
-      style: { stroke: 'var(--color-ink-tertiary)', strokeDasharray: '6 4' },
-      labelStyle: { fill: 'var(--color-ink-secondary)', fontSize: 11 },
-      labelBgStyle: { fill: 'var(--color-surface)' },
-    })),
-  ], [controller.edges, graph]);
+  const displayEdges = useMemo<Edge[]>(
+    () => canvasDisplayEdges(controller.edges, graph, hoveredEdgeId),
+    [controller.edges, graph, hoveredEdgeId],
+  );
 
   const resolveSourceAssetId = useCallback((sourceNodeId: string): string | null => {
     const node = controller.nodes.find((candidate) => candidate.id === sourceNodeId);
@@ -549,6 +542,22 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     });
   }, []);
 
+  /** 双击普通参考连线即裁断；溯源线与固定样片由 deletable=false 保护。 */
+  const onEdgeDoubleClick = useCallback((event: React.MouseEvent, edge: Edge) => {
+    if (edge.deletable === false) return;
+    event.preventDefault();
+    event.stopPropagation();
+    controllerRef.current.deleteEdge(edge.id);
+  }, []);
+
+  const onEdgeMouseEnter = useCallback((_event: React.MouseEvent, edge: Edge) => {
+    setHoveredEdgeId(edge.id);
+  }, []);
+
+  const onEdgeMouseLeave = useCallback((_event: React.MouseEvent, edge: Edge) => {
+    setHoveredEdgeId((current) => current === edge.id ? null : current);
+  }, []);
+
   const contextValue = useMemo(() => ({
     controller,
     renamingNodeId,
@@ -701,6 +710,9 @@ function EditorInner({ canvasId }: { canvasId: string }) {
               onPaneContextMenu={onPaneContextMenu}
               onNodeContextMenu={onNodeContextMenu}
               onEdgeContextMenu={onEdgeContextMenu}
+              onEdgeDoubleClick={onEdgeDoubleClick}
+              onEdgeMouseEnter={onEdgeMouseEnter}
+              onEdgeMouseLeave={onEdgeMouseLeave}
               deleteKeyCode={null}
               multiSelectionKeyCode={['Meta', 'Control', 'Shift']}
               selectionKeyCode={null}

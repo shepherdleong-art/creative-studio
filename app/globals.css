@@ -1447,24 +1447,6 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
     0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 34%, transparent); }
     50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--color-accent) 8%, transparent); }
   }
-  /* 连线删除：× 低调常显（opacity .45），hover 热区或按钮本体时增强 */
-  .sc-canvas-edge-delete-anchor {
-    position: absolute; pointer-events: all;
-    width: 28px; height: 28px;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .sc-canvas-edge-delete {
-    position: relative;
-    width: 16px; height: 16px; border-radius: 50%;
-    background: var(--color-surface); color: var(--color-ink-secondary);
-    border: 1px solid var(--color-hairline);
-    font-size: 11px; line-height: 1; cursor: pointer;
-    opacity: .45;
-    transition: opacity .12s ease;
-  }
-  .sc-canvas-edge-delete:hover,
-  .sc-canvas-edge-delete-anchor:hover .sc-canvas-edge-delete { opacity: 1; }
-  .sc-canvas-edge-delete:hover { color: var(--color-fail); }
   /* 变体数量分段控件（×1/×2/×4） */
   .sc-canvas-variant-option {
     padding: 3px 8px;
@@ -1561,12 +1543,67 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
  * 所以这几个深色覆盖必须写在任何 @layer 之外，否则深色下控件白底白图标。 */
 /* 连线配色同理：.react-flow__edge-path 的基样式未分层，边的颜色/流动动画
  * 也必须写在这里才能生效（浅深两态共用同一组令牌，无需再分主题）。 */
-.sc-canvas-edge { stroke: var(--color-ink-tertiary); stroke-width: 1.5; }
-.sc-canvas-edge-selected { stroke: var(--color-accent); stroke-width: 2; }
+.sc-canvas-edge {
+  stroke: var(--color-ink-tertiary);
+  stroke-width: 1.5;
+  transition: stroke .12s ease, stroke-width .12s ease, filter .12s ease;
+}
+.react-flow__edge .react-flow__edge-path.sc-canvas-edge-selected {
+  stroke: var(--color-accent);
+  stroke-width: 2;
+}
+.react-flow__edge:hover .react-flow__edge-path.sc-canvas-edge,
+.react-flow__edge .react-flow__edge-path.sc-canvas-edge-hovered {
+  stroke: var(--color-accent);
+  stroke-width: 2.5;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--color-accent) 42%, transparent));
+}
 .sc-canvas-edge-flowing {
   stroke: var(--color-accent);
   stroke-dasharray: 6 4;
   animation: sc-canvas-edge-dash .5s linear infinite;
+}
+.react-flow__edge .react-flow__edge-interaction { cursor: pointer; }
+.react-flow__edge:has(.sc-canvas-edge-protected) .react-flow__edge-interaction { cursor: default; }
+/* 连线删除：24px 高对比按钮；整线或按钮悬停时浮现，按钮本体转警示红。 */
+.sc-canvas-edge-delete-anchor {
+  position: absolute;
+  z-index: 2;
+  pointer-events: all;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sc-canvas-edge-delete {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--color-surface);
+  color: var(--color-ink-secondary);
+  border: 1px solid var(--color-hairline);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--color-ink) 16%, transparent);
+  font-family: var(--font-sans);
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  opacity: .72;
+  transition: opacity .12s ease, color .12s ease, background .12s ease, border-color .12s ease, transform .12s ease;
+}
+.sc-canvas-edge-delete-anchor-visible .sc-canvas-edge-delete,
+.sc-canvas-edge-delete-anchor:hover .sc-canvas-edge-delete {
+  opacity: 1;
+}
+.sc-canvas-edge-delete:hover,
+.sc-canvas-edge-delete:focus-visible {
+  color: var(--color-fail);
+  background: var(--color-fail-tint);
+  border-color: var(--color-fail);
+  outline: none;
+  transform: scale(1.08);
 }
 @keyframes sc-canvas-edge-dash { to { stroke-dashoffset: -10; } }
 html[data-theme='dark'] .react-flow__controls-button {
