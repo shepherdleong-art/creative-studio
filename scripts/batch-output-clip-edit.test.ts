@@ -280,6 +280,12 @@ try {
   assert.equal(view.poolAssets.length, 6, '冻结池 6 条素材(未入池素材不得出现)');
   assert.ok(!view.poolAssets.some((asset) => asset.assetId === assetNotInPool));
   const poolById = new Map(view.poolAssets.map((asset) => [asset.assetId, asset]));
+  assert.equal(poolById.get(assetA)?.scrubStripUrl,
+    `/api/batch-production/assets/${assetA}/scrub-strip?projectId=${projectId}`);
+  db.prepare("UPDATE batch_assets SET mediaKind = 'image' WHERE id = ?").run(assetD);
+  assert.equal(getBatchOutputArrangementView(db, projectId, batchId, plans[0]).poolAssets
+    .find(asset => asset.assetId === assetD)?.scrubStripUrl, null, 'image pool assets have no strip URL');
+  db.prepare("UPDATE batch_assets SET mediaKind = 'video' WHERE id = ?").run(assetD);
   assert.equal(poolById.get(assetA)?.displayName, '素材甲');
   assert.equal(poolById.get(assetB)?.displayName, '素材乙.mp4', '无 displayName 时回落 filename');
   assert.equal(poolById.get(assetA)?.durationSec, 8);

@@ -159,6 +159,12 @@ try {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   assert.ok(warmedAfterAnalysis(), 'asset_prepare 成功后无需预览 GET 即自动预热 WebP');
+  const stripDirectory = path.join(dataRoot, 'storage', '.preview-thumbnails', 'video-strips');
+  const stripReady = () => fs.existsSync(stripDirectory) && fs.readdirSync(stripDirectory)
+    .some(name => name.startsWith(fingerprint.slice(0, 40)) && name.endsWith('.webp'));
+  const stripDeadline = performance.now() + 5000;
+  while (!stripReady() && performance.now() < stripDeadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(stripReady(), 'asset_prepare 成功后无需划屏 GET 即自动预热十格 WebP');
 
   db.prepare(`
     INSERT INTO script_providers (id, enabled, supportsVision, model, baseUrl, apiKey, executionScope)

@@ -362,3 +362,83 @@ export async function materializePreviewVideoFrame(input: {
   assertPreviewSource(sourceAbsolutePath, sourceIdentity);
   return result;
 }
+
+/** Preview-only, fixed 4:3 cells. Callers verify the registered source fingerprint. */
+export async function materializeVideoScrubStrip(input: {
+  storageRoot: string;
+  sourcePath: string;
+  sourceFingerprint: string;
+  durationUs: number;
+  signal?: AbortSignal;
+}): Promise<MaterializedPreviewVideoFrame> {
+  throwIfAborted(input.signal);
+  if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
+  if (!Number.isFinite(input.durationUs) || input.durationUs <= 0) throw new Error('视频时长无效');
+  const sourceAbsolutePath = path.isAbsolute(input.sourcePath)
+    ? path.resolve(input.sourcePath) : resolveStoragePath(input.storageRoot, input.sourcePath);
+  const grant = authorizeManagedFileRead(sourceAbsolutePath);
+  const stat = fs.lstatSync(sourceAbsolutePath);
+  if (!stat.isFile()) throw new Error('视频素材不是普通文件');
+  const identity = statIdentity(stat);
+  const scope = grant ? crypto.createHash('sha256').update(grant.fileId).digest('hex').slice(0, 12) : 'unmanaged';
+  const name = `${input.sourceFingerprint.slice(0, 40)}-${scope}-strip-v1-10-240x180.webp`;
+  const relativePath = path.join('.preview-thumbnails', 'video-strips', name);
+  const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-strips', name));
+  const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
+  if (await readPreviewThumbnailCache(absolutePath, { preserveMtime: true })) {
+    assertPreviewSource(sourceAbsolutePath, identity);
+    throwIfAborted(input.signal);
+    return result;
+  }
+  let job = inFlightPreviewFrames.get(absolutePath);
+  const created = !job;
+  if (!job) {
+    job = (async () => {
+      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
+      const temporary = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
+      const untrack = trackPreviewThumbnailStaging(temporary);
+      try {
+        await withFrameExtractSlot(async () => {
+          // tpad before fps also covers a single decoded frame and sub-frame durations.
+          const duration = input.durationUs / 1_000_000;
+          await runFfmpeg(['-i', sourceAbsolutePath, '-an', '-vf',
+            `scale=240:180:force_original_aspect_ratio=increase,crop=240:180,setsar=1,tpad=stop_mode=clone:stop_duration=${duration},fps=${10 / duration}:start_time=0:round=up,trim=end_frame=10,tile=10x1`,
+            '-frames:v', '1', '-q:v', '2', '-threads', '1', '-y', temporary,
+          ], { timeoutMs: 30_000, signal: input.signal });
+        }, input.signal);
+        throwIfAborted(input.signal);
+        const sourceBytes = await readFile(temporary);
+        const { default: sharp } = await import('sharp');
+        let bytes: Buffer = Buffer.alloc(0);
+        for (const quality of [72, 50, 30, 10, 1]) {
+          bytes = await waitForSharedJob(sharp(sourceBytes).webp({ quality }).toBuffer(), input.signal);
+          if (bytes.length <= 100_000) break;
+        }
+        if (bytes.length > 100_000) throw new Error('划屏预览图超出大小限制');
+        await writePreviewThumbnailCache({ file: absolutePath, bytes, storageRoot: input.storageRoot,
+          beforePublish: () => {
+            throwIfAborted(input.signal);
+            assertPreviewSource(sourceAbsolutePath, identity);
+          },
+          afterPublish: () => {
+            try { assertPreviewSource(sourceAbsolutePath, identity); }
+            catch (error) {
+              for (const suffix of ['', '.sha256', '.access']) fs.rmSync(absolutePath + suffix, { force: true });
+              throw error;
+            }
+          },
+        });
+      } finally {
+        try { fs.rmSync(temporary, { force: true }); } finally { untrack(); }
+      }
+    })();
+    inFlightPreviewFrames.set(absolutePath, job);
+    void job.finally(() => {
+      if (inFlightPreviewFrames.get(absolutePath) === job) inFlightPreviewFrames.delete(absolutePath);
+    }).catch(() => undefined);
+  }
+  await (created ? job : waitForSharedJob(job, input.signal));
+  throwIfAborted(input.signal);
+  assertPreviewSource(sourceAbsolutePath, identity);
+  return result;
+}
