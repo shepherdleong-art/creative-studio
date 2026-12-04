@@ -3,14 +3,17 @@ import { readFilmBody } from './composition.ts';
 import { preparePackaging } from './packaging.ts';
 import type Database from 'better-sqlite3';
 import fs from 'node:fs';
+import path from 'node:path';
 import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import { getDb } from '../db.ts';
+import { dataRoot } from '../data-root.ts';
 import { countFilmFrames } from './frames.ts';
 import { detectVideoScenes } from '../media-core/scene-detect.ts';
 import { FINAL_EDIT_FPS } from '../media-core/render-contract.ts';
 import { createVideoJobsForShot } from '../video-job-create.ts';
 import { runVideoQueue, getVideoQueueStatus, DEFAULT_VIDEO_TIMEOUT_MS } from '../video-queue.ts';
 import { requireAccessContext } from '../media-core/access-context.ts';
+import { scanBgmTracks } from '../media-core/bgm-catalog.ts';
 import { readRuntimeConfig } from '../team-service/config.ts';
 import { productionParamsFor } from '../team-service/production-defaults.ts';
 import { OneClickFilmError } from './errors.ts';
@@ -408,14 +411,23 @@ export function startOneClickFilmVideoQueue(db: Database.Database, projectId: st
 /** 把队列里的视频任务状态同步到一键成片侧，并对成功媒体做实际切点识别。 */
 export async function syncGenerationStatus(db: Database.Database, run: OneClickFilmRun): Promise<void> {
   const rows = db.prepare(`
-    SELECT v.id, v.videoJobId, v.entryId, vj.status, vj.localVideoPath, vj.errorMessage, vj.rejectedAt, vj.rejectReason
+    SELECT v.id, v.videoJobId, v.entryId, v.entryCode, vj.status, vj.localVideoPath, vj.errorMessage, vj.rejectedAt, vj.rejectReason
     FROM one_click_film_video_jobs v
     LEFT JOIN video_jobs vj ON vj.id = v.videoJobId
     WHERE v.runId = ?
   `).all(run.id) as Array<{
-    id: string; videoJobId: string | null; entryId: string; status: string | null;
+    id: string; videoJobId: string | null; entryId: string; entryCode: string; status: string | null;
     localVideoPath: string | null; errorMessage: string | null; rejectedAt: string | null; rejectReason: string | null;
   }>;
+  const needsPackaging = rows.some((row) => !row.rejectedAt && row.status === 'succeeded' && row.localVideoPath
+    && !db.prepare('SELECT 1 FROM one_click_film_packaging WHERE runId=? AND entryCode=?').get(run.id, row.entryCode));
+  if (needsPackaging) {
+    try {
+      await scanBgmTracks(db, path.join(dataRoot(), 'storage'));
+    } catch (error) {
+      console.error('[OneClickFilm] BGM catalog scan failed:', error);
+    }
+  }
 
   for (const row of rows) {
     const status = row.rejectedAt ? 'failed' : row.status === 'succeeded' ? 'succeeded'
@@ -495,9 +507,8 @@ export async function syncGenerationStatus(db: Database.Database, run: OneClickF
       }
     }
     // 原片就绪即准备包装。轮询和重试保留已有草稿。
-    const entryCode = db.prepare('SELECT entryCode FROM one_click_film_video_jobs WHERE id=?').pluck().get(row.id) as string;
-    if (!db.prepare('SELECT 1 FROM one_click_film_packaging WHERE runId=? AND entryCode=?').get(run.id, entryCode)) {
-      preparePackaging(db, { run, codes: [entryCode], options: {}, allowPreview: true });
+    if (!db.prepare('SELECT 1 FROM one_click_film_packaging WHERE runId=? AND entryCode=?').get(run.id, row.entryCode)) {
+      preparePackaging(db, { run, codes: [row.entryCode], options: {}, allowPreview: true });
     }
   }
   for (const entry of listEntries(db, run.id)) {

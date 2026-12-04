@@ -17,6 +17,7 @@ import BatchTextStyleEditor from '@/components/batch-production/BatchTextStyleEd
 import { PackagingAppearanceControls } from '@/components/packaging/PackagingAppearanceControls';
 import PackagingOverlay from '@/components/packaging/PackagingOverlay';
 import { StickerPanel, type StickerAssetChoice } from '@/components/mixcut/StickerPanel';
+import { BgmTrackOptions } from '@/components/final-edit/BgmTrackOptions';
 import { Segmented, ToolbarButton } from '@/components/ui/Appearance';
 import { ShotInspector, type FilmReview } from './ReviewStage';
 import type { FilmImage, FilmEntry } from './types';
@@ -622,7 +623,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
         }} /></label>
         <label className={styles.editRow}>配乐<select className="input-field" value={draft.options.bgmId ?? ''} onChange={(event) => {
           seek(time.current); updateOptions({ bgmId: event.target.value });
-        }}><option value="">曲库默认</option>{tracks.map((track) => <option key={track.id} value={track.id}>{track.name}</option>)}</select></label>
+        }}><option value="">曲库默认</option><BgmTrackOptions tracks={tracks} getLabel={(track) => track.name} /></select></label>
         <label className={styles.editRow}>音量 {draft.options.bgmVolume}%<input type="range" min={0} max={100} value={draft.options.bgmVolume}
           onChange={(event) => {
             const bgmVolume = Number(event.target.value);

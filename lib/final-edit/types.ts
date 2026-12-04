@@ -323,6 +323,7 @@ export interface FinalEditBgmTrackView {
   filename: string;
   relativePath: string;
   durationUs: number;
+  category: string;
 }
 
 export interface BgmImportResponse {
