@@ -19,7 +19,7 @@
 | 一 | [04 审片与导出导航修复与移除冗余包装设置](04-审片与导出导航修复与移除冗余包装设置.md) | 问题 4 | 修复切到「审片与导出」误跳单片 Bug；移除左侧冗余「包装设置」栏，成片卡片全宽展示 | 无 | 无 | `ready-for-human` |
 | 一 | [05 封面主副标题拆分与脚本双字段](05-封面主副标题拆分与脚本双字段.md) | 问题 5 | 脚本分开生成/编辑主标题与副标题；封面直填两行；未手改老稿自动按标点拆行 | 无 | `one-click-film` **v18** | `ready-for-human` |
 | 一 | [06 曲库分类与一键成片按风格智能配乐](06-曲库分类与一键成片按风格智能配乐.md) | 问题 6 | 曲库加分类字段；后台支持共享盘文件夹分类导入与批量改分类；下拉框分组；一键成片按风格动态匹配且同批不撞曲 | 建议在 04 后 | `final-edit` **v18** | `ready-for-human` |
-| 一 | [07 一键成片单个导出与ZIP打包配对封面](07-一键成片单个导出与ZIP打包配对封面.md) | 问题 8 | 渲染保留 `cover.jpg`（关片头封面也保留干净底图）；单个导出加「下载封面」；ZIP 成对打包 `.mp4` 与 `-封面.jpg` | 05（迁移顺序） | `one-click-film` **v19** | `ready-for-agent` |
+| 一 | [07 一键成片单个导出与ZIP打包配对封面](07-一键成片单个导出与ZIP打包配对封面.md) | 问题 8 | 渲染保留 `cover.jpg`（关片头封面也保留干净底图）；单个导出加「下载封面」；ZIP 成对打包 `.mp4` 与 `-封面.jpg` | 05（迁移顺序） | `one-click-film` **v19** | `ready-for-human` |
 | 二 | [08 一键成片审片时间轴切割工具与快捷键](08-一键成片审片时间轴切割工具与快捷键.md) | 问题 7 | 工具栏与全局快捷键（`Space/V/B/Ctrl+B/←→/Del/+-/Ctrl+Z`）；`B` 切字幕/花字/镜头；合并与增删字幕花字；双击改字；修点字幕跳开头 | 04、05 | 无 | `ready-for-agent` |
 
 ## 开工入口
@@ -67,3 +67,4 @@
 - 2026-12-04：01 票已无冲突合入集成分支（merge `424fa252d53a0ac48cfdbe05b92847113e6c5f26`）。`npx tsc --noEmit`、六项诊断/授权/外观测试、`npm run build`、`team-workbench-pages`（15 条断言，Chromium + WebKit）与 `team-error-resolution` 全矩阵（24/24，Chromium + WebKit × 1536/1280/1024 × 浅深）均通过；Playwright 同步修复了 1024 图标轨角标隐藏与双工具栏首帧的测试竞态。
 - 2026-12-04：04 票已无冲突合入集成分支（merge `249352f0`，实现 `e4977ebd`）。`npx tsc --noEmit`、`one-click-film-delivery.test.ts`、两项界面令牌/深色契约和 `npm run build` 均通过。完整员工 E2E 已通过导航、审片、包装、高清与导出链路，随后在非归属会话下载 URL 的 404 鉴权检查（脚本第 1255 行）因 `ECONNRESET` 中断；运行期间其他代理启动了构建与 `batch-pool-scrub-strip` 浏览器测试，最终收口需在无并发时重跑完整 E2E。
 - 2026-12-04：06 票已无冲突合入集成分支（merge `be4c9202`，实现 `8e978da4`）。仅追加 `FINAL_EDIT_MIGRATIONS` v18，常规项目选曲算法不变，`lib/one-click-film/` 未导入 `final-edit`；团队 PATCH 为 admin + CSRF，配乐下拉按分类分组，同批避重与英文未分类兜底由单测覆盖。`npx tsc --noEmit`、`bgm-category-and-matching`、`team-api-auth-matrix`、`one-click-film-delivery`、两项 UI 契约全部通过（BGM 扫描需沙箱外启动 FFprobe）；额外 `final-edit-schema-migrations`、`final-edit-bgm-import`、`one-click-film-generation`、`batch-m2-narration-bgm` 通过。
+- 2026-12-04：07 票已无冲突合入集成分支（merge `c1e9bb72`，实现 `b6c07e88`）。仅追加 `ONE_CLICK_FILM_MIGRATIONS` v19，05 的 v18 未改；导出在同一事务内登记 MP4/JPEG 并在失败时清理成对文件，封面下载同时校验项目读权限与受管文件授权，ZIP 按记录成对输出且历史无封面记录仅回退 MP4。`npx tsc --noEmit`、`one-click-film-delivery`、`team-api-auth-matrix`、两项 UI 外观测试全部通过；完整员工 E2E 已在实施分支覆盖开/关封面、单图鉴权、ZIP 配对与历史兼容，最终统一回归再复跑。
