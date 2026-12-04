@@ -4,6 +4,7 @@ import { listTeamTaskRecords } from './tasks.ts';
 import { readTeamMemberSummary } from './usage.ts';
 import { readProjectProgress } from '../project-progress-query.ts';
 import { deriveProjectProgress, type ProjectProgress } from '../project-progress.ts';
+import { projectThumbnailSubquery } from '../project-thumbnail-query.ts';
 import { toStorageImageUrl } from '../storage-url.ts';
 import {
   describeRunningTask,
@@ -100,22 +101,14 @@ function visibleProjectsSql(viewer: TeamViewer): { sql: string; params: string[]
 
 function readProjects(db: Database.Database, viewer: TeamViewer): ProjectRow[] {
   const visibility = visibleProjectsSql(viewer);
-  const thumbnailLifecycle = `AND EXISTS (
-    SELECT 1 FROM team_resource_scopes scope
-    WHERE scope.resourceType = 'image' AND scope.resourceId = image_assets.id
-      AND scope.deletedAt IS NULL
-  )`;
+  const thumbnail = projectThumbnailSubquery({ projectIdExpression: 'p.id', team: true });
   return db.prepare(`
     SELECT p.id, p.name, p.workflowType, p.storeCode, p.productionType, p.productCode, p.lastOpenedAt,
       (SELECT COUNT(*) FROM jobs WHERE projectId = p.id)
         + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id) AS totalJobs,
       (SELECT COUNT(*) FROM jobs WHERE projectId = p.id AND status = 'succeeded')
         + (SELECT COUNT(*) FROM video_jobs WHERE projectId = p.id AND status = 'succeeded') AS completedJobs,
-      (SELECT path FROM (
-        SELECT path, ROW_NUMBER() OVER (ORDER BY createdAt ASC) AS rn
-        FROM image_assets
-        WHERE role = 'output' AND usage = 'scene_gen' AND projectId = p.id ${thumbnailLifecycle}
-      ) WHERE rn = 1) AS thumbnailPath
+      ${thumbnail} AS thumbnailPath
     FROM projects p
     ${visibility.sql}
     ORDER BY COALESCE(p.lastOpenedAt, p.createdAt) DESC
