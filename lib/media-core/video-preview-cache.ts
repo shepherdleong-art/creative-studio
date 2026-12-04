@@ -17,9 +17,17 @@ import { FINAL_EDIT_FPS } from './render-contract.ts';
 // 单帧缩略图提取（-frames:v 1 + -threads 1）属于短耗时轻量操作，使用进程级共享的有界并发槽，
 // 既避免跨 Next.js 路由 chunk 失控拉起过多 ffmpeg 进程，也不被后台重型成片渲染（默认并发 1）阻塞。
 const MAX_CONCURRENT_FRAME_EXTRACTIONS = 3;
+interface SharedScrubStripJob {
+  controller: AbortController;
+  promise: Promise<void>;
+  consumers: number;
+}
 interface VideoFrameGlobalState {
   inFlightFrames: Map<string, Promise<void>>;
   inFlightPreviewFrames?: Map<string, Promise<void>>;
+  inFlightScrubStrips?: Map<string, SharedScrubStripJob>;
+  scrubStripGeneration?: number;
+  drainingScrubStrips?: Promise<void>;
   frameWaiters: Array<() => void>;
   activeFrameExtractions: number;
 }
@@ -37,6 +45,21 @@ function videoFrameState(): VideoFrameGlobalState {
 }
 const inFlightFrames = videoFrameState().inFlightFrames;
 const inFlightPreviewFrames = videoFrameState().inFlightPreviewFrames ??= new Map<string, Promise<void>>();
+const inFlightScrubStrips = videoFrameState().inFlightScrubStrips ??= new Map<string, SharedScrubStripJob>();
+
+/** Process shutdown owns real jobs, even when their original warmup reader left. */
+export function stopVideoScrubStripJobs(): Promise<void> {
+  const state = videoFrameState();
+  if (state.drainingScrubStrips) return state.drainingScrubStrips;
+  state.scrubStripGeneration = (state.scrubStripGeneration ?? 0) + 1;
+  const jobs = [...inFlightScrubStrips.values()];
+  for (const job of jobs) job.controller.abort();
+  const drain = Promise.allSettled(jobs.map(job => job.promise)).then(() => undefined).finally(() => {
+    if (state.drainingScrubStrips === drain) state.drainingScrubStrips = undefined;
+  });
+  state.drainingScrubStrips = drain;
+  return drain;
+}
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
@@ -371,6 +394,13 @@ export async function materializeVideoScrubStrip(input: {
   durationUs: number;
   signal?: AbortSignal;
 }): Promise<MaterializedPreviewVideoFrame> {
+  const state = videoFrameState(), generation = state.scrubStripGeneration ?? 0;
+  const assertActive = () => {
+    if (state.drainingScrubStrips || generation !== (state.scrubStripGeneration ?? 0)) {
+      throw new DOMException('划屏预览任务已停止', 'AbortError');
+    }
+  };
+  assertActive();
   throwIfAborted(input.signal);
   if (!/^[a-f0-9]{64}$/i.test(input.sourceFingerprint)) throw new Error('视频内容指纹无效');
   if (!Number.isFinite(input.durationUs) || input.durationUs <= 0) throw new Error('视频时长无效');
@@ -386,14 +416,25 @@ export async function materializeVideoScrubStrip(input: {
   const absolutePath = previewThumbnailCachePath(input.storageRoot, path.join('video-strips', name));
   const result = { absolutePath, relativePath, sourceAbsolutePath, mimeType: 'image/webp' as const };
   if (await readPreviewThumbnailCache(absolutePath, { preserveMtime: true })) {
+    assertActive();
     assertPreviewSource(sourceAbsolutePath, identity);
     throwIfAborted(input.signal);
     return result;
   }
-  let job = inFlightPreviewFrames.get(absolutePath);
-  const created = !job;
+  let job = inFlightScrubStrips.get(absolutePath);
+  // A new hover may arrive while the last cancelled reader is draining FFmpeg.
+  // Wait for its cleanup, then start fresh instead of sharing its AbortError.
+  while (job?.controller.signal.aborted) {
+    await waitForSharedJob(job.promise.catch(() => undefined), input.signal);
+    job = inFlightScrubStrips.get(absolutePath);
+  }
+  assertActive();
+  throwIfAborted(input.signal);
+  assertPreviewSource(sourceAbsolutePath, identity);
   if (!job) {
-    job = (async () => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const promise = (async () => {
       fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
       const temporary = `${absolutePath}.${crypto.randomUUID()}.tmp.jpg`;
       const untrack = trackPreviewThumbnailStaging(temporary);
@@ -404,20 +445,22 @@ export async function materializeVideoScrubStrip(input: {
           await runFfmpeg(['-i', sourceAbsolutePath, '-an', '-vf',
             `scale=240:180:force_original_aspect_ratio=increase,crop=240:180,setsar=1,tpad=stop_mode=clone:stop_duration=${duration},fps=${10 / duration}:start_time=0:round=up,trim=end_frame=10,tile=10x1`,
             '-frames:v', '1', '-q:v', '2', '-threads', '1', '-y', temporary,
-          ], { timeoutMs: 30_000, signal: input.signal });
-        }, input.signal);
-        throwIfAborted(input.signal);
+          ], { timeoutMs: 30_000, signal });
+        }, signal);
+        throwIfAborted(signal);
         const sourceBytes = await readFile(temporary);
+        throwIfAborted(signal);
         const { default: sharp } = await import('sharp');
         let bytes: Buffer = Buffer.alloc(0);
         for (const quality of [72, 50, 30, 10, 1]) {
-          bytes = await waitForSharedJob(sharp(sourceBytes).webp({ quality }).toBuffer(), input.signal);
+          bytes = await sharp(sourceBytes).webp({ quality }).toBuffer();
+          throwIfAborted(signal);
           if (bytes.length <= 100_000) break;
         }
         if (bytes.length > 100_000) throw new Error('划屏预览图超出大小限制');
         await writePreviewThumbnailCache({ file: absolutePath, bytes, storageRoot: input.storageRoot,
           beforePublish: () => {
-            throwIfAborted(input.signal);
+            throwIfAborted(signal);
             assertPreviewSource(sourceAbsolutePath, identity);
           },
           afterPublish: () => {
@@ -432,12 +475,24 @@ export async function materializeVideoScrubStrip(input: {
         try { fs.rmSync(temporary, { force: true }); } finally { untrack(); }
       }
     })();
-    inFlightPreviewFrames.set(absolutePath, job);
-    void job.finally(() => {
-      if (inFlightPreviewFrames.get(absolutePath) === job) inFlightPreviewFrames.delete(absolutePath);
+    job = { controller, promise, consumers: 0 };
+    inFlightScrubStrips.set(absolutePath, job);
+    const currentJob = job;
+    void promise.finally(() => {
+      if (inFlightScrubStrips.get(absolutePath) === currentJob) inFlightScrubStrips.delete(absolutePath);
     }).catch(() => undefined);
   }
-  await (created ? job : waitForSharedJob(job, input.signal));
+  job.consumers += 1;
+  try {
+    await waitForSharedJob(job.promise, input.signal);
+  } finally {
+    job.consumers -= 1;
+    if (job.consumers === 0 && input.signal?.aborted) {
+      job.controller.abort();
+      // The last reader owns draining the real task and atomic staging cleanup.
+      await job.promise.catch(() => undefined);
+    }
+  }
   throwIfAborted(input.signal);
   assertPreviewSource(sourceAbsolutePath, identity);
   return result;
