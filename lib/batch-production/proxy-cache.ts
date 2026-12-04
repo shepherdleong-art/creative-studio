@@ -33,6 +33,7 @@ export type BatchProxyRequestStatus = 'requested' | 'generating' | 'ready' | 'fa
 
 export interface BatchProxyRequestRow {
   id: string;
+  automatic: 0 | 1;
   projectId: string;
   /** 素材级代理请求不挂批次,为 null */
   batchId: string | null;
@@ -281,6 +282,8 @@ export function requestProxy(
     profileVersion: string;
     /** 代理归属的批次版本;素材级请求不传 */
     batchVersionId?: string;
+    /** 只有团队后台预热传 true；显式调用会把已有自动请求提升为手动意图。 */
+    automatic?: boolean;
     now?: () => Date;
   },
 ): { taskId: string; requestId: string; cacheItemId: string; proxyKey: string } {
@@ -340,6 +343,8 @@ export function requestProxy(
       proxyKey,
       now: input.now,
     });
+    db.prepare(`UPDATE batch_proxy_requests SET automatic = ? WHERE id = ?`)
+      .run(input.automatic ? 1 : 0, request.id);
 
     // 任务幂等键属于稳定请求，而不是全局 cache：两个批次版本可以共享同一份
     // 派生文件，但必须各自拥有可见、可暂停/取消/重试的任务。执行器在取得全局
@@ -458,7 +463,32 @@ export function getProxyCacheUsage(
 // 读租约:预览等读取者持有;写租约:executor 从准备临时文件到原子发布 +
 // ready 数据库更新完成期间持有。最后一个租约释放后,若该 cache 已标记
 // pending-delete,则自动完成真正的删除(文件 + 记录),不需要用户再点一次清理。
-const proxyLeaseRefCounts = new Map<string, { read: number; write: number }>();
+// Next 会把 route 和 executor 编译到不同 chunk；模块局部 Map 无法保护
+// 另一 chunk 正在读取的文件。进程级 Symbol 与 globalThis 同时覆盖重复加载/HMR。
+const runtimeKey = Symbol.for('creative-studio.batch-proxy-runtime.v1');
+const globals = globalThis as Record<PropertyKey, unknown>;
+const proxyRuntime = (globals[runtimeKey] ??= {
+  leases: new Map<string, { read: number; write: number }>(),
+  touched: new Map<string, number>(),
+}) as { leases: Map<string, { read: number; write: number }>; touched: Map<string, number> };
+const proxyLeaseRefCounts = proxyRuntime.leases;
+
+function touchProxyAccess(cacheItemId: string, db: Database.Database): void {
+  const at = Date.now();
+  if (at - (proxyRuntime.touched.get(cacheItemId) ?? 0) < 60_000) return;
+  try {
+    const item = db.prepare(`SELECT relativePath FROM batch_proxy_cache_items WHERE id = ? AND status = 'ready' AND pendingDeleteAt IS NULL`)
+      .get(cacheItemId) as { relativePath: string } | undefined;
+    if (!item) return;
+    const absolute = resolveControlledProxyPath(item.relativePath);
+    if (!fs.lstatSync(absolute).isFile()) return;
+    assertNoStorageSymlink(dataRoot(), `${item.relativePath}.access`);
+    fs.writeFileSync(`${absolute}.access`, String(at));
+    proxyRuntime.touched.delete(cacheItemId);
+    proxyRuntime.touched.set(cacheItemId, at);
+    if (proxyRuntime.touched.size > 4096) proxyRuntime.touched.delete(proxyRuntime.touched.keys().next().value!);
+  } catch { /* 辅助访问记录失败不得阻塞预览，也不触碰 mp4 mtime。 */ }
+}
 
 function proxyLeaseState(cacheItemId: string): { read: number; write: number } {
   return proxyLeaseRefCounts.get(cacheItemId) ?? { read: 0, write: 0 };
@@ -491,6 +521,7 @@ export function acquireProxyReadLease(cacheItemId: string, db?: Database.Databas
   const state = proxyLeaseState(cacheItemId);
   state.read += 1;
   proxyLeaseRefCounts.set(cacheItemId, state);
+  if (db) touchProxyAccess(cacheItemId, db);
   let released = false;
   return () => {
     if (released) return;
@@ -516,9 +547,11 @@ export function acquireProxyWriteLease(cacheItemId: string, db?: Database.Databa
 function deleteControlledCacheFiles(relativePath: string): boolean {
   try {
     const absolute = resolveControlledProxyPath(relativePath);
+    assertNoStorageSymlink(dataRoot(), `${relativePath}.access`);
     if (fs.existsSync(absolute)) {
       fs.unlinkSync(absolute);
     }
+    if (fs.existsSync(`${absolute}.access`)) fs.unlinkSync(`${absolute}.access`);
     // 清理 executor 崩溃/取消可能残留的同前缀临时文件(.tmp-<uuid>)
     const dir = path.dirname(absolute);
     const base = path.basename(absolute);
@@ -552,6 +585,7 @@ export function completePendingProxyDeletion(db: Database.Database, cacheItemId:
   if (!row || !row.pendingDeleteAt) return false;
   if (!deleteControlledCacheFiles(row.relativePath)) return false;
   db.prepare(`DELETE FROM batch_proxy_cache_items WHERE id = ? AND pendingDeleteAt IS NOT NULL`).run(cacheItemId);
+  proxyRuntime.touched.delete(cacheItemId);
   return true;
 }
 
@@ -593,6 +627,63 @@ export interface CleanupProxyCacheResult {
   deletedCount: number;
   freedBytes: number;
   skippedCount: number;
+}
+
+export function proxyCacheMaxBytes(): number {
+  const value = Number(process.env.CREATIVE_STUDIO_PROXY_CACHE_MAX_BYTES);
+  return Number.isSafeInteger(value) && value > 0 ? value : 10 * 1024 * 1024 * 1024;
+}
+
+/** 精确淘汰单个缓存身份，保留稳定请求凭据，轮询不会再次自动创建任务。 */
+function retireProxyCacheItem(db: Database.Database, item: BatchProxyCacheItemRow): boolean {
+  const requests = db.prepare(`SELECT id FROM batch_proxy_requests WHERE currentCacheItemId = ?`)
+    .all(item.id) as Array<{ id: string }>;
+  db.prepare(`UPDATE batch_proxy_requests SET status = 'cancelled', updatedAt = ? WHERE currentCacheItemId = ?`)
+    .run(nowIso(), item.id);
+  cancelProxyTasksForRequests(db, item.projectId, requests.map(({ id }) => id));
+  db.prepare(`UPDATE batch_proxy_cache_items SET pendingDeleteAt = COALESCE(pendingDeleteAt, ?) WHERE id = ?`)
+    .run(nowIso(), item.id);
+  return completePendingProxyDeletion(db, item.id);
+}
+
+/** 全局预算按磁盘实际大小计算。活跃租约和本次发布项只保护、不标记待删；
+ * 若保护项已超预算，返回剩余字节，留待下一次发布重试，不强删播放中的文件。 */
+export function evictProxyCacheToBudget(
+  db: Database.Database,
+  options: { protectCacheItemIds?: readonly string[]; incomingBytes?: number } = {},
+): CleanupProxyCacheResult & { totalBytes: number; maxBytes: number } {
+  const maxBytes = proxyCacheMaxBytes();
+  const protectedIds = new Set(options.protectCacheItemIds);
+  const rows = db.prepare(`SELECT * FROM batch_proxy_cache_items WHERE status = 'ready' AND pendingDeleteAt IS NULL`)
+    .all() as BatchProxyCacheItemRow[];
+  const candidates = rows.map((item) => {
+    let size = item.fileSizeBytes;
+    let accessed = Date.parse(item.updatedAt) || 0;
+    try {
+      const absolute = resolveControlledProxyPath(item.relativePath);
+      const stat = fs.lstatSync(absolute);
+      if (!stat.isFile()) throw new Error('非普通代理文件');
+      size = stat.size;
+      accessed = stat.mtimeMs;
+      assertNoStorageSymlink(dataRoot(), `${item.relativePath}.access`);
+      try { accessed = fs.statSync(`${absolute}.access`).mtimeMs; } catch { /* 首次访问前回退发布 mtime */ }
+    } catch { /* 缺失/不安全路径不越界删除，仍按已登记大小保守计入预算。 */ }
+    return { item, size, accessed };
+  }).sort((a, b) => a.accessed - b.accessed || a.item.createdAt.localeCompare(b.item.createdAt) || a.item.id.localeCompare(b.item.id));
+  let totalBytes = candidates.reduce((sum, { size }) => sum + size, 0);
+  let deletedCount = 0;
+  let freedBytes = 0;
+  let skippedCount = 0;
+  for (const { item, size } of candidates) {
+    if (totalBytes + (options.incomingBytes ?? 0) <= maxBytes) break;
+    if (protectedIds.has(item.id) || isProxyCacheItemInUse(item.id)) { skippedCount++; continue; }
+    if (retireProxyCacheItem(db, item)) {
+      deletedCount++;
+      freedBytes += size;
+      totalBytes -= size;
+    } else { skippedCount++; }
+  }
+  return { deletedCount, freedBytes, skippedCount, totalBytes, maxBytes };
 }
 
 /** 清理时找出引用这些缓存项的请求,并只取消相关的 proxy_generate 任务(不动批次)。 */
@@ -702,4 +793,5 @@ export function cleanupAllProjectsProxyCache(
 /** 测试专用:清空进程内使用锁状态,避免测试之间互相影响。 */
 export function resetProxyLeasesForTests(): void {
   proxyLeaseRefCounts.clear();
+  proxyRuntime.touched.clear();
 }

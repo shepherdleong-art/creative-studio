@@ -1251,6 +1251,12 @@ export const BATCH_SCHEMA_MIGRATIONS: ReadonlyArray<BatchSchemaMigration> = [
       ALTER TABLE batch_script_snapshots ADD COLUMN scriptCode TEXT NOT NULL DEFAULT '';
     `,
   },
+  {
+    version: 28,
+    sql: `
+      ALTER TABLE batch_proxy_requests ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0 CHECK(automatic IN (0, 1));
+    `,
+  },
 ];
 
 export type BatchSchemaFailureCode =
@@ -2567,6 +2573,7 @@ function validateBatchSchema(db: Database.Database): void {
   }
   validateV25BatchBindings(db);
   validateScriptCatalogDeletion(db);
+  validateProxyRequestOrigin(db);
   assertIntegrity(db);
 }
 
@@ -2578,7 +2585,13 @@ function validateBatchSchemaUpTo(db: Database.Database, version: number): void {
     validateV25BatchBindings(db);
   }
   if (version >= 26) validateScriptCatalogDeletion(db);
+  if (version >= 28) validateProxyRequestOrigin(db);
   assertIntegrity(db);
+}
+
+function validateProxyRequestOrigin(db: Database.Database): void {
+  const columns = db.prepare('PRAGMA table_info(batch_proxy_requests)').all() as Array<{ name: string; notnull: number }>;
+  if (columns.find(column => column.name === 'automatic')?.notnull !== 1) throw new Error('代理请求缺少来源标记');
 }
 
 function assertIntegrity(db: Database.Database): void {

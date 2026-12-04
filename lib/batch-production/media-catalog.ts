@@ -4,6 +4,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { dataRoot } from '../data-root.ts';
 import { probeVideoMedia, type VideoMediaProbe } from '../ffmpeg.ts';
+import { describeAutoProxyMedia } from './proxy-media.ts';
 import { isVideoJobRejected } from '../media-core/video-job-rejection.ts';
 import { assertNoStorageSymlink, resolveStoragePath, toStorageRelativePath } from '../media-core/storage-path.ts';
 import { referenceManagedFile, registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
@@ -408,6 +409,7 @@ export async function registerModule4Video(
     }
   })();
   const assetId = resolveAssetId(db, row.projectId, 'module4', location, fingerprint, {
+    autoProxyMedia: describeAutoProxyMedia(absolutePath, media),
     durationSec: media.durationUs / 1_000_000,
     filename: row.filename ?? row.id,
     width: media.width,
@@ -450,6 +452,7 @@ export async function registerLinkedSource(
     absolutePath: path.resolve(input.filePath),
   };
   return resolveAssetId(db, projectId, 'linked', location, fingerprint, {
+    autoProxyMedia: describeAutoProxyMedia(input.filePath, media),
     displayName: input.displayName ?? path.basename(input.filePath),
     durationSec: media.durationUs / 1_000_000,
     width: media.width,
@@ -495,6 +498,7 @@ export async function registerManagedCopy(
   const location: ManagedSourceLocation = { kind: 'managed', relativePath };
   const displayName = input.displayName?.trim() || path.basename(input.sourcePath);
   return resolveAssetId(db, projectId, 'managed', location, fingerprint, {
+    autoProxyMedia: describeAutoProxyMedia(targetPath, media),
     displayName,
     filename: displayName,
     durationSec: media.durationUs / 1_000_000,
