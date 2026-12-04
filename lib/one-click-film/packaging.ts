@@ -85,6 +85,7 @@ export interface PackagingRecord {
   reason: string | null;
   errorMessage: string | null;
   videoUrl: string | null;
+  coverRelativePath: string | null;
   canExport: boolean;
   autoCover?: FilmAutoCoverState;
   autoCoverPublicationPending?: boolean;
@@ -234,7 +235,8 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
     .all(run.id) as Array<{
       id: string; entryCode: string; status: PackagingRecord['status']; template: PackagingTemplateId;
       optionsJson: string; title: string; subtitleCuesJson: string; pointCuesJson: string;
-      revision: number; errorMessage: string | null; sourceSignature: string; relativePath: string; audioSignature: string | null; coverClampSignature: string | null;
+      revision: number; errorMessage: string | null; sourceSignature: string; relativePath: string; coverRelativePath: string | null;
+      audioSignature: string | null; coverClampSignature: string | null;
     }>;
   return rows.map((row) => {
     const eligibility = packagingEligibility(db, run, row.entryCode);
@@ -281,6 +283,7 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
       reason: eligibility.ready ? (ready ? null : row.errorMessage || '待包装') : eligibility.reason,
       errorMessage: row.errorMessage,
       videoUrl: ready ? videoJobFileUrl(row.relativePath) : null,
+      coverRelativePath: row.coverRelativePath,
     };
   });
 }
@@ -390,7 +393,8 @@ export function preparePackaging(db: Database.Database, input: {
       ON CONFLICT(entryId) DO UPDATE SET
         status = 'pending', template = excluded.template, optionsJson = excluded.optionsJson,
         title = excluded.title, subtitleCuesJson = excluded.subtitleCuesJson,
-        pointCuesJson = excluded.pointCuesJson, revision = one_click_film_packaging.revision + 1,
+        pointCuesJson = excluded.pointCuesJson, coverRelativePath = NULL,
+        revision = one_click_film_packaging.revision + 1,
         errorMessage = NULL, updatedAt = excluded.updatedAt
     `).run(
       uuidv4(), input.run.id, entry.id, entry.code, options.template,
@@ -499,7 +503,7 @@ export function updatePackagingDraft(db: Database.Database, input: {
     UPDATE one_click_film_packaging
     SET title = ?, template = ?, optionsJson = ?, subtitleCuesJson = ?, pointCuesJson = ?, audioSignature = ?,
         coverClampSignature=CASE WHEN ? THEN NULL ELSE coverClampSignature END,
-        revision = revision + 1, status = 'pending', errorMessage=NULL, updatedAt = ?
+        coverRelativePath=NULL, revision = revision + 1, status = 'pending', errorMessage=NULL, updatedAt = ?
     WHERE id = ? AND revision = ?
   `).run(
     typeof input.title === 'string' ? input.title.slice(0, 60) : current.title,

@@ -82,7 +82,7 @@ export function reconcileFilmCoverChoice(db: Database.Database, body: FilmBody) 
   db.prepare(`
     UPDATE one_click_film_packaging
     SET optionsJson=json_set(json_remove(optionsJson,'$.renderedCoverMedia'),'$.coverMedia',json(?)),
-      coverClampSignature=?, status='pending', revision=revision+1, errorMessage=NULL, updatedAt=datetime('now')
+      coverClampSignature=?, coverRelativePath=NULL, status='pending', revision=revision+1, errorMessage=NULL, updatedAt=datetime('now')
     WHERE id=? AND revision=?
   `).run(JSON.stringify(next), next.kind === 'video_frame' ? body.signature : null, row.id, row.revision);
 }

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
-import { requireAccessContext } from '@/lib/media-core/access-context';
+import { authorizeManagedFileRead, requireAccessContext } from '@/lib/media-core/access-context';
+import { fileResponse } from '@/lib/media-core/file-response';
 import { getRunForProject } from '@/lib/one-click-film/store';
-import { exportEligibility, exportEntries, listExports } from '@/lib/one-click-film/exports';
+import { exportEligibility, exportEntries, listExports, readExportCover } from '@/lib/one-click-film/exports';
 import { assertOneClickFilmApiReady, jsonError, readJsonBody } from '@/lib/one-click-film/http';
 import { OneClickFilmError } from '@/lib/one-click-film/errors';
 import { listPackaging } from '@/lib/one-click-film/packaging';
@@ -13,7 +14,7 @@ import { renderFilmPackaging } from '@/lib/one-click-film/packaging-render';
 
 /** 已导出成片总览与导出提交。 */
 async function __teamRouteGET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ projectId: string }> },
 ) {
   try {
@@ -23,6 +24,24 @@ async function __teamRouteGET(
     const access = requireAccessContext();
     if (access.kind === 'team') access.assertAccess('project', projectId, 'read');
     const run = getRunForProject(db, projectId);
+    const url = new URL(request.url);
+    if (url.searchParams.get('asset') === 'cover') {
+      if (!run) throw new OneClickFilmError('not_found', '项目还没有一键成片记录', 404);
+      const exportId = url.searchParams.get('exportId');
+      if (!exportId) throw new OneClickFilmError('invalid_input', '缺少要下载的交付记录', 400);
+      const cover = readExportCover(db, run, exportId);
+      let grant;
+      try {
+        grant = authorizeManagedFileRead(cover.filePath);
+      } catch {
+        throw new OneClickFilmError('not_found', '找不到可下载的封面', 404);
+      }
+      return fileResponse(request, cover.filePath, 'image/jpeg', {
+        cacheControl: 'no-store',
+        downloadName: cover.filename,
+        grant: grant ?? undefined,
+      });
+    }
     return NextResponse.json({
       exports: run ? listExports(db, run) : [],
       eligibility: run ? exportEligibility(db, run) : [],

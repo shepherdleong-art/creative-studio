@@ -17,6 +17,9 @@ interface ExportRecord {
   filename: string;
   url: string;
   checksum: string;
+  coverFilename: string | null;
+  coverUrl: string | null;
+  coverChecksum: string | null;
 }
 
 type PreviewSource = { entryCode: string; url: string; startSec: number; signature: string };
@@ -495,7 +498,10 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
                 onChange={(event) => setSelectedExports((current) => event.target.checked ? [...current, record.id] : current.filter((id) => id !== record.id))} />
               选入 ZIP
             </label>
-            <div className={styles.exportActions}><a className="cap" href={record.url} download={record.filename}>下载 MP4</a></div>
+            <div className={styles.exportActions}>
+              <a className="cap" href={record.url} download={record.filename}>下载 MP4</a>
+              {record.coverUrl ? <a className="cap" href={record.coverUrl} download={record.coverFilename ?? undefined}>下载封面</a> : null}
+            </div>
           </div>)}
         </div>
         <button type="button" className="cap" disabled={selectedExports.length === 0} onClick={() => void downloadZip()}>
