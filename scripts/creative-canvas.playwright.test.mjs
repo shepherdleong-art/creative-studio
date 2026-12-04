@@ -330,6 +330,17 @@ function controlMetaKey() {
   return process.platform === 'darwin' ? 'Meta' : 'Control';
 }
 
+async function dragElementTo(page, source, target) {
+  const from = await source.boundingBox();
+  const to = await target.boundingBox();
+  assert.ok(from && to, '拖拽元素必须可见');
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 10 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+}
+
 /** 从输出端拉线到空白处松手：用于验证落点菜单。 */
 async function dragToEmpty(page, sourceId, offset = { x: 240, y: 160 }) {
   const from = await handleBox(page, sourceId, 'source');
@@ -1108,14 +1119,30 @@ async function mentionsSuite(page) {
         { id: 'image', kind: 'material', position: { x: 0, y: 0 }, data: { title: '产品图', assetId: null, mediaKind: 'image' } },
         { id: 'image-b', kind: 'material', position: { x: 0, y: 150 }, data: { title: '场景图', assetId: null, mediaKind: 'image' } },
         { id: 'image-c', kind: 'material', position: { x: 0, y: 300 }, data: { title: '新图', assetId: null, mediaKind: 'image' } },
+        { id: 'image-d', kind: 'material', position: { x: 0, y: 430 }, data: { title: '第四张', assetId: null, mediaKind: 'image' } },
+        { id: 'image-e', kind: 'material', position: { x: 0, y: 520 }, data: { title: '第五张', assetId: null, mediaKind: 'image' } },
+        { id: 'clip', kind: 'material', position: { x: 0, y: 600 }, data: { title: '参考片段', assetId: null, mediaKind: 'video' } },
+        { id: 'voice', kind: 'material', position: { x: 0, y: 750 }, data: { title: '环境声', assetId: null, mediaKind: 'audio' } },
         { id: 'prompt', kind: 'prompt', position: { x: 0, y: 460 }, data: { title: '提示词', text: '' } },
         { id: 'video', kind: 'video-generation', position: { x: 500, y: 0 }, data: {
           title: '视频', modelKey: 'fixture-video', generationMode: 'image-to-video', prompt: '',
           parameters: {}, references: [], referenceLabelCounter: 0,
         } },
+        { id: 'kinds-video', kind: 'video-generation', position: { x: 500, y: 500 }, data: {
+          title: '多模态参考', modelKey: 'fixture-video', generationMode: 'reference-to-video', prompt: '',
+          parameters: {}, references: [], referenceLabelCounter: 0,
+        } },
       ],
-      edges: [{ id: 'image-video', source: 'image', target: 'video' }, { id: 'b-video', source: 'image-b', target: 'video' },
-        { id: 'prompt-video', source: 'prompt', target: 'video' }],
+      edges: [
+        { id: 'prompt-video', source: 'prompt', target: 'video' },
+        { id: 'image-video', source: 'image', target: 'video' },
+        { id: 'b-video', source: 'image-b', target: 'video' },
+        { id: 'clip-kinds', source: 'clip', target: 'kinds-video' },
+        { id: 'voice-kinds', source: 'voice', target: 'kinds-video' },
+        { id: 'image-kinds', source: 'image-c', target: 'kinds-video' },
+        { id: 'image-d-kinds', source: 'image-d', target: 'kinds-video' },
+        { id: 'image-e-kinds', source: 'image-e', target: 'kinds-video' },
+      ],
     };
     return (await fetch(`/api/canvas/${id}`, {
       method: 'PATCH', headers: { 'content-type': 'application/json' },
@@ -1125,6 +1152,57 @@ async function mentionsSuite(page) {
   assert.equal(result, 200);
   await page.reload();
   const prompt = page.locator('.react-flow__node[data-id="prompt"]');
+  const video = page.locator('.react-flow__node[data-id="video"]');
+  await video.locator('[data-testid="reference-strip"]').waitFor();
+  assert.deepEqual(
+    await video.locator('[data-reference]').evaluateAll((cards) => cards.map((card) => ({
+      label: card.getAttribute('data-reference'),
+      source: card.getAttribute('data-source-node'),
+      kind: card.getAttribute('data-reference-kind'),
+      frame: card.getAttribute('data-frame-role'),
+    }))),
+    [
+      { label: '1', source: 'image', kind: 'image', frame: 'first' },
+      { label: '2', source: 'image-b', kind: 'image', frame: 'last' },
+    ],
+    '媒体先编号并显示首尾帧，文本提示词不占方格',
+  );
+  const firstCard = await video.locator('[data-reference="1"]').boundingBox();
+  assert.ok(firstCard && Math.abs(firstCard.width - 56) < 1 && Math.abs(firstCard.height - 56) < 1, '参考卡必须是 56×56');
+  assert.equal(await video.locator('[data-testid="reference-add-slot"]').count(), 1);
+  assert.equal(await video.locator('[data-testid="reference-list"]').count(), 0, '旧纵向参考列表必须移除');
+  assert.equal(await video.locator('input[placeholder="说明（可选）"]').count(), 0, '常驻说明输入框必须移除');
+  assert.equal(await video.locator('[data-testid^="attached-prompt-ref-"]').count(), 1, '提示词节点显示为胶囊');
+  const kinds = page.locator('.react-flow__node[data-id="kinds-video"]');
+  assert.deepEqual(
+    await kinds.locator('[data-reference]').evaluateAll((cards) => cards.map((card) => card.getAttribute('data-reference-kind'))),
+    ['video', 'audio', 'image', 'image', 'image'],
+    '视频、音频、图片参考要有明确视觉种类，且五张能排在同一行',
+  );
+  const rowTops = await kinds.locator('[data-reference]').evaluateAll((cards) => (
+    cards.map((card) => Math.round(card.getBoundingClientRect().top))
+  ));
+  assert.equal(new Set(rowTops).size, 1, '生成节点宽度内应容纳五张参考卡而不换行');
+  await prompt.locator('[data-testid="prompt-text"]').fill('@');
+  await prompt.locator('[data-testid="mention-option-image"]').waitFor();
+  assert.deepEqual(
+    await prompt.locator('[data-testid^="mention-option-"]').evaluateAll((options) => (
+      options.map((option) => option.getAttribute('data-testid'))
+    )),
+    ['mention-option-image', 'mention-option-image-b'],
+    '提示词节点必须继续提供自身继承的媒体 @ 候选',
+  );
+  await prompt.locator('[data-testid="prompt-text"]').fill('');
+  await video.locator('[data-testid="generation-prompt"]').fill('@');
+  await video.locator('[data-testid="mention-option-image"]').waitFor();
+  assert.deepEqual(
+    await video.locator('[data-testid^="mention-option-"]').evaluateAll((options) => (
+      options.map((option) => option.getAttribute('data-testid'))
+    )),
+    ['mention-option-image', 'mention-option-image-b'],
+    '生成节点的 @ 候选只包含媒体，不包含提示词胶囊',
+  );
+  await video.locator('[data-testid="generation-prompt"]').fill('');
   const menuChecks = [];
   const screenshotRoot = path.join(repoRoot, 'outputs', 'canvas-validation', 'reference-fix');
   fs.mkdirSync(screenshotRoot, { recursive: true });
@@ -1146,6 +1224,54 @@ async function mentionsSuite(page) {
   }
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+  const generationPrompt = video.locator('[data-testid="generation-prompt"]');
+  await generationPrompt.fill('主体，场景');
+  await generationPrompt.evaluate((element) => {
+    element.focus();
+    element.setSelectionRange(3, 3);
+  });
+  await video.locator('[data-reference="1"]').click();
+  await page.waitForFunction(() => document.querySelector('.react-flow__node[data-id="video"] [data-testid="generation-prompt"]')?.value === '主体，@参考1 场景');
+  assert.equal(await generationPrompt.inputValue(), '主体，@参考1 场景', '点击参考卡应在当前光标处插入 @参考N');
+  await generationPrompt.fill('');
+
+  const undoPast = async () => Number(
+    ((await page.locator('[data-testid="undo"]').getAttribute('data-history')) ?? '0/0').split('/')[0],
+  );
+  const historyBeforeDrag = await undoPast();
+  await dragElementTo(page, video.locator('[data-reference="2"]'), video.locator('[data-reference="1"]'));
+  await page.waitForFunction(() => (
+    document.querySelector('.react-flow__node[data-id="video"] [data-reference]')?.getAttribute('data-source-node') === 'image-b'
+  ));
+  assert.deepEqual(
+    await video.locator('[data-reference]').evaluateAll((cards) => cards.map((card) => ({
+      source: card.getAttribute('data-source-node'),
+      label: card.getAttribute('data-reference'),
+      frame: card.getAttribute('data-frame-role'),
+    }))),
+    [
+      { source: 'image-b', label: '2', frame: 'first' },
+      { source: 'image', label: '1', frame: 'last' },
+    ],
+    '拖拽调序只改提交顺序，角标和提及指向保持；首尾帧随可视顺序互换',
+  );
+  assert.equal(await undoPast(), historyBeforeDrag + 1, '一次拖拽只增加一条撤销记录');
+  await page.locator('[data-testid="undo"]').click();
+  await page.waitForFunction(() => (
+    document.querySelector('.react-flow__node[data-id="video"] [data-reference]')?.getAttribute('data-source-node') === 'image'
+  ));
+  assert.equal(await undoPast(), historyBeforeDrag, '撤销一次恢复原参考顺序');
+
+  await prompt.locator('[data-testid="prompt-text"]').fill('附带提示词预览');
+  await prompt.locator('[data-testid="prompt-text"]').blur();
+  const promptCapsule = video.locator('[data-testid^="attached-prompt-ref-"]');
+  await page.waitForFunction(() => (
+    document.querySelector('.react-flow__node[data-id="video"] [data-testid^="attached-prompt-ref-"]')?.getAttribute('title') === '附带提示词预览'
+  ));
+  await promptCapsule.getByRole('button', { name: /解除提示词/ }).click();
+  await page.waitForSelector('.react-flow__node[data-id="video"] [data-testid^="attached-prompt-ref-"]', { state: 'detached' });
+  await connect(page, 'prompt', 'video');
+  await video.locator('[data-testid="attached-prompt-ref-3"]').waitFor();
   await prompt.locator('[data-testid="prompt-text"]').fill('@产品');
   await prompt.locator('[data-testid="mention-option-image"]').waitFor();
   await prompt.locator('[data-testid="prompt-text"]').press('Enter');
@@ -1165,7 +1291,6 @@ async function mentionsSuite(page) {
   await waitSaved(page);
   await page.reload();
   assert.equal(await prompt.locator('[data-testid="prompt-text"]').inputValue(), '保留 @参考2，移除 @参考1');
-  const video = page.locator('.react-flow__node[data-id="video"]');
   await video.locator('[data-testid="generation-prompt"]').fill('@场景');
   await video.locator('[data-testid="generation-prompt"]').press('Enter');
   assert.equal(await video.locator('[data-testid="generation-prompt"]').inputValue(), '@参考2 ');
@@ -1174,15 +1299,16 @@ async function mentionsSuite(page) {
   await video.locator('[data-testid="detach-ref-1"]').click();
   await page.waitForFunction(() => document.querySelector('.react-flow__node[data-id="video"] [data-testid="generation-prompt"]')?.value === '保留 @参考1，移除 @失效参考1');
   assert.equal(await prompt.locator('[data-testid="prompt-text"]').inputValue(), '保留 @参考1，移除 @失效参考1');
-  assert.deepEqual(await video.locator('[data-reference]').evaluateAll((rows) => rows.map((row) => row.dataset.reference)), ['1', '2']);
+  assert.deepEqual(await video.locator('[data-reference]').evaluateAll((rows) => rows.map((row) => row.dataset.reference)), ['1']);
   await prompt.locator('[data-testid="mention-unknown"]').waitFor();
   await video.locator('[data-testid="mention-unknown"]').waitFor();
   await connect(page, 'image-c', 'video');
-  await video.locator('[data-reference="3"]').waitFor();
+  await video.locator('[data-reference="2"]').waitFor();
   await waitSaved(page);
   await page.reload();
-  await video.locator('[data-reference="3"]').waitFor();
-  assert.deepEqual(await video.locator('[data-reference]').evaluateAll((rows) => rows.map((row) => row.dataset.reference)), ['1', '2', '3']);
+  await video.locator('[data-reference="2"]').waitFor();
+  assert.deepEqual(await video.locator('[data-reference]').evaluateAll((rows) => rows.map((row) => row.dataset.reference)), ['1', '2']);
+  assert.equal(await video.locator('[data-testid="attached-prompt-ref-3"]').count(), 1);
   // 清空后重连同一来源：新的参考从 1 开始。
   while (await video.locator('[data-reference]').count()) {
     await video.locator('[data-reference]').first().getByRole('button', { name: /^移除/ }).click();
@@ -1230,7 +1356,7 @@ async function editorSuite(page) {
 
   // 4. 连线：素材 → 生成节点
   await connect(page, materialA, imageNodeId);
-  await page.waitForSelector(`.react-flow__node[data-id="${imageNodeId}"] [data-testid="reference-list"]`);
+  await page.waitForSelector(`.react-flow__node[data-id="${imageNodeId}"] [data-testid="reference-strip"]`);
   assert.equal(await page.locator('.react-flow__edge').count(), 1);
   assert.equal(
     await page.locator(`.react-flow__node[data-id="${imageNodeId}"] [data-reference]`).first().getAttribute('data-reference'),
@@ -1256,7 +1382,7 @@ async function editorSuite(page) {
   );
   const firstRow = page.locator(`.react-flow__node[data-id="${imageNodeId}"] [data-reference]`).first();
   assert.equal(await firstRow.getAttribute('data-reference'), '1');
-  await firstRow.getByRole('button', { name: '下移' }).click();
+  await dragElementTo(page, firstRow, page.locator(`.react-flow__node[data-id="${imageNodeId}"] [data-reference="2"]`));
   await page.waitForFunction(
     (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-reference]`)?.getAttribute('data-reference') === '2',
     imageNodeId,
@@ -1264,7 +1390,13 @@ async function editorSuite(page) {
 
   // 7. 断线 → 槽位移除、连续编号 → 提及未知编号给出提示
   await page.locator(`.react-flow__node[data-id="${imageNodeId}"] [data-testid="detach-ref-1"]`).click();
-  await page.waitForSelector(`.react-flow__node[data-id="${imageNodeId}"] [data-reference="2"]`, { state: 'detached' });
+  await page.waitForFunction(
+    (id) => {
+      const cards = document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-reference]`);
+      return cards.length === 1 && cards[0].getAttribute('data-reference') === '1';
+    },
+    imageNodeId,
+  );
   await fillPrompt(page, imageNodeId, '把 @参考9 放到客厅');
   await page.waitForSelector(`.react-flow__node[data-id="${imageNodeId}"] [data-testid="mention-unknown"]`);
   await waitSaved(page);
@@ -1553,7 +1685,10 @@ async function connectionDropSuite(page, imagePath) {
     );
   });
   await page.waitForFunction(
-    (id) => document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-reference]`).length === 2,
+    (id) => (
+      document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-reference]`).length === 1
+      && document.querySelectorAll(`.react-flow__node[data-id="${id}"] [data-testid^="attached-prompt-ref-"]`).length === 1
+    ),
     generationId,
   );
   assert.equal(await page.locator('.react-flow__edge').count(), 2, '反向拉线必须归一为来源 → 生成节点');

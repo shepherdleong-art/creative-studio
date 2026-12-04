@@ -1473,10 +1473,167 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
   .sc-canvas-candidate-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .sc-canvas-candidate-thumb-viewing { outline: 2px solid var(--color-accent); outline-offset: 1px; }
   .sc-canvas-candidate-thumb-main { border-color: var(--color-accent); }
-  .sc-canvas-reference {
-    border-radius: 8px; padding: 6px;
-    background: var(--color-surface-subtle);
+  .sc-canvas-reference-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+    margin: 8px -10px 0;
   }
+  .sc-canvas-reference-card {
+    position: relative;
+    flex: none;
+    width: 56px;
+    height: 56px;
+    border-radius: 10px;
+    touch-action: none;
+    user-select: none;
+  }
+  .sc-canvas-reference-card-dragging { opacity: .45; }
+  .sc-canvas-reference-hit {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    overflow: hidden;
+    border: 1px solid var(--color-hairline);
+    border-radius: 10px;
+    background: var(--color-surface-subtle);
+    color: var(--color-ink-secondary);
+    cursor: pointer;
+  }
+  .sc-canvas-reference-hit img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .sc-canvas-reference-badge {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    z-index: 2;
+    display: inline-flex;
+    min-width: 18px;
+    height: 18px;
+    align-items: center;
+    justify-content: center;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--color-media-scrim);
+    color: var(--color-media-foreground);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+  }
+  .sc-canvas-reference-frame {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    left: 3px;
+    z-index: 2;
+    border-radius: 4px;
+    background: var(--color-media-scrim);
+    color: var(--color-media-foreground);
+    font-size: 9px;
+    line-height: 15px;
+    text-align: center;
+  }
+  .sc-canvas-reference-play {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--color-media-control);
+    color: var(--color-media-foreground);
+    font-size: 15px;
+    pointer-events: none;
+  }
+  .sc-canvas-reference-placeholder,
+  .sc-canvas-reference-audio {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    align-items: center;
+    justify-content: center;
+    background: var(--color-surface-subtle);
+    color: var(--color-ink-tertiary);
+  }
+  .sc-canvas-reference-placeholder { font-size: 10px; }
+  .sc-canvas-reference-audio {
+    flex-direction: column;
+    gap: 1px;
+    padding: 4px 3px;
+    font-size: 9px;
+    line-height: 1.2;
+  }
+  .sc-canvas-reference-remove {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    z-index: 3;
+    display: flex;
+    width: 17px;
+    height: 17px;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--color-hairline);
+    border-radius: 999px;
+    background: var(--color-surface);
+    box-shadow: 0 1px 3px color-mix(in srgb, var(--color-ink) 14%, transparent);
+    color: var(--color-ink-secondary);
+    font-size: 12px;
+    line-height: 1;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .sc-canvas-reference-card:hover .sc-canvas-reference-remove,
+  .sc-canvas-reference-card:focus-within .sc-canvas-reference-remove { opacity: 1; }
+  .sc-canvas-reference-remove:hover { color: var(--color-fail); }
+  .sc-canvas-reference-add {
+    display: flex;
+    width: 56px;
+    height: 56px;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    border: 1px dashed var(--color-hairline);
+    border-radius: 10px;
+    color: var(--color-ink-tertiary);
+    font-size: 18px;
+  }
+  .sc-canvas-attached-prompts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .sc-canvas-attached-prompt {
+    display: inline-flex;
+    max-width: 100%;
+    min-height: 20px;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 4px 2px 7px;
+    border: 1px solid var(--color-hairline-soft);
+    border-radius: 999px;
+    background: var(--color-surface-subtle);
+    color: var(--color-ink-secondary);
+    font-size: 10px;
+  }
+  .sc-canvas-attached-prompt-remove {
+    display: inline-flex;
+    width: 14px;
+    height: 14px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    color: var(--color-ink-tertiary);
+    line-height: 1;
+  }
+  .sc-canvas-attached-prompt-remove:hover { background: var(--color-surface-hover); color: var(--color-fail); }
   .sc-canvas-mention { font-size: 11px; color: var(--color-ink-secondary); white-space: nowrap; }
   /* 任务面板产物缩略图（点击弹预览） */
   .sc-canvas-task-thumb {

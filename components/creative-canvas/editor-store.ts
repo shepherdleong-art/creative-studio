@@ -24,7 +24,12 @@ import {
   type NodeChange,
   type XYPosition,
 } from '@xyflow/react';
-import { CANVAS_DRAFT_FINAL_HANDLE, checkCanvasConnection, reconcileCanvasGraph } from '@/lib/creative-canvas/graph';
+import {
+  CANVAS_DRAFT_FINAL_HANDLE,
+  checkCanvasConnection,
+  reconcileCanvasGraph,
+  reorderCanvasReferenceSlots,
+} from '@/lib/creative-canvas/graph';
 import { nodeKindSpec } from '@/lib/creative-canvas/node-kinds';
 import type {
   CanvasGenerationMode,
@@ -115,6 +120,7 @@ export interface CanvasEditorController {
    */
   connectReference: (targetNodeId: string, sourceNodeId: string) => number | null;
   moveReference: (nodeId: string, refId: string, direction: -1 | 1) => void;
+  reorderReference: (nodeId: string, refId: string, targetIndex: number) => void;
   updateReference: (nodeId: string, refId: string, patch: Partial<Pick<CanvasReferenceSlot, 'role' | 'note'>>) => void;
   copySelection: () => void;
   pasteClipboard: () => Promise<void>;
@@ -570,6 +576,15 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     updateNodeData(nodeId, { references: next });
   }, [updateNodeData]);
 
+  const reorderReference = useCallback((nodeId: string, refId: string, targetIndex: number) => {
+    const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
+    const references = node?.data.references;
+    if (!references) return;
+    const next = reorderCanvasReferenceSlots(references, refId, targetIndex);
+    if (next === references) return;
+    updateNodeData(nodeId, { references: next });
+  }, [updateNodeData]);
+
   const updateReference = useCallback((
     nodeId: string,
     refId: string,
@@ -709,6 +724,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     disconnectReference,
     connectReference,
     moveReference,
+    reorderReference,
     updateReference,
     copySelection,
     pasteClipboard,
