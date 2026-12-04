@@ -80,7 +80,9 @@
 
 **保留的限制与历史失败：** Windows WebKit受Cookie保护的native video请求不带Cookie，仍为平台gap，不称该内核原生鉴权视频播放通过；Chromium最终包实际播放由原collector与buffer/seek覆盖。Windows asset-preparation symlink越界子例因OS权限跳过，不计pass；额外single-layout开发harness在启动阶段受Turbopack junction根与Webpack既有builtin/pure-selector CSS问题阻断，断言未开始，不计pass。详见[已知限制与旧启动失败](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/v4-source-unchanged-checks-map.json)、[WebKit公开差分](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/parent-webkit-auth-differential.json)。原worktree FFmpeg执行路径问题通过同构建全字节一致独立副本验收，未改系统安全/权限、未硬编码生产FFmpeg路径。两份incomplete、单独5-return红、v1–v5对象/全部失败报告均保留；单独return新browser与原基准60/160前序contexts不同，不能据其p50冒充同条件结论或声称暖缓存保证通过。
 
-完整汇总为[final-results.json](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-results.json)。本票实现/验收已齐备，后续 **FINAL fresh Standards + Spec 双轴审查 pending**，由父级fresh merger合入后执行；不是已完成最终独立复审。未做任何tree/output/cache/junction自清理，父级后续统一no-follow inventory/cleanup；UI runner的L3/L4现场/容量签收亦不属于本票的UI16通过声明。
+完整汇总为 [final-results.json](I:/m7-studio/outputs/2026-12-04-phase3-execution/ticket07/final-results.json)。最终独立双轴审查已完成，固定范围为 `44dbd822…d6db11c6`：**Standards 0 项、Spec 0 项待修问题**；两位 fresh reviewer 均核对了最终集成差异和验收证据，详见[完整审查报告](I:/m7-studio/outputs/2026-12-04-phase3-execution/final-review/final-aggregate.md)。此前发现的源操作停机排空、安排修订失效和 LUT 保帧问题均已修复并复核。
+
+剩余 3 个任务工作树已清理，本任务列出的 14 个工作树均不再存在；清理前逐项核对归属、干净状态和已合入状态，解除全部 450 处目录链接后再移除工作树。主仓库依赖指纹、冻结基线、collector、最终 after 与用户并行的 7 个未跟踪文档均保持一致；清理后的 SQLite 内存查询、Sharp WebP 编码及 FFmpeg/ffprobe 版本检查实际退出 0。详见[清理记录](I:/m7-studio/outputs/2026-12-04-phase3-execution/cleanup-final.json)与[清理后完整性核验](I:/m7-studio/outputs/2026-12-04-phase3-execution/post-cleanup-native-integrity.json)。分支与全部测速、诊断、生产副本保留。本次收尾仅更新文档，运行时与实测构建一致；上述环境限制及 UI runner 的 L3/L4 现场、容量签收边界保留。
 
 ## Comments
 
