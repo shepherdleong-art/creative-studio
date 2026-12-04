@@ -36,7 +36,7 @@ try {
   const errors = [];
   const detach = require('../dist-desktop/client/ui-diagnostics.js').installClientUiDiagnostics(target, {
     report: (event) => errors.push(event),
-  });
+  }, '/team/errors?ignored=secret');
   assert.equal(listeners.has('error'), true);
   assert.equal(listeners.has('unhandledrejection'), true);
   const prevented = { reason: new Error('private source URL=https://example.test/?signature=secret'), preventDefault() { this.defaultPrevented = true; } };
@@ -48,12 +48,27 @@ try {
   assert.equal(errors[0].code, 'unhandled_rejection');
   assert.match(errors[0].clientEventId, /^[a-f0-9-]{36}$/);
   assert.equal(JSON.stringify(errors).includes('secret'), false);
+  assert.equal(errors[0].route, '/team/errors');
+  assert.match(errors[0].messageFingerprint, /^[a-f0-9]+$/);
+  listeners.get('unhandledrejection')({ reason: new Error('another render failure') });
+  assert.equal(errors.length, 2, '不同 message 必须形成不同离线诊断');
+  const otherListeners = new Map();
+  const detachAnotherRoute = require('../dist-desktop/client/ui-diagnostics.js').installClientUiDiagnostics({
+    addEventListener(name, listener) { otherListeners.set(name, listener); },
+    removeEventListener(name) { otherListeners.delete(name); },
+  }, {
+    report: (event) => errors.push(event),
+  }, '/team/tasks');
+  otherListeners.get('unhandledrejection')({ reason: new Error('render exploded at https://example.test/?signature=secret') });
+  assert.equal(errors.length, 3, '相同 message 在不同 route 不得合并');
+  detachAnotherRoute();
+  const beforeExpectedFailures = errors.length;
   const cancel = new DOMException('Aborted', 'AbortError');
   listeners.get('unhandledrejection')({ reason: cancel });
   listeners.get('unhandledrejection')({ reason: { response: { status: 400 } } });
-  assert.equal(errors.length, 1, '主动取消和普通表单校验不得误报');
+  assert.equal(errors.length, beforeExpectedFailures, '主动取消和普通表单校验不得误报');
   listeners.get('unhandledrejection')({ reason: 'plain rejection' });
-  assert.equal(errors.length, 2);
+  assert.equal(errors.length, beforeExpectedFailures + 1);
   detach();
   assert.equal(listeners.size, 0);
   console.log('PASS client UI/unhandled rejection capture, dedupe and account ownership');

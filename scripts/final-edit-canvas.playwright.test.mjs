@@ -6,11 +6,20 @@ import ts from 'typescript';
 import { chromium } from '@playwright/test';
 import { coverFramingGeometry } from '../lib/final-edit/cover-framing.ts';
 
+const overflowSource = fs.readFileSync('lib/media-core/subtitle-overflow.ts', 'utf8');
+const overflowTranspiled = ts.transpileModule(overflowSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+}).outputText
+  .replace(/^import .*$/gm, '')
+  .replace(/^export\s*\{[^}]*\};?\s*$/gm, '')
+  .replace(/\bexport\s+/g, '')
+  .replaceAll('measureSubtitleOverflowWidths', 'measureSharedSubtitleOverflowWidths');
 const source = fs.readFileSync('components/final-edit/text-canvas-renderer.ts', 'utf8');
 const transpiled = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 }).outputText
   .replace(/^import .*$/gm, '')
+  .replace(/^export\s*\{[^}]*\};?\s*$/gm, '')
   .replace(/\bexport\s+/g, '')
 const framingSource = fs.readFileSync('lib/media-core/cover-framing.ts', 'utf8');
 const framingTranspiled = ts.transpileModule(framingSource, {
@@ -19,7 +28,7 @@ const framingTranspiled = ts.transpileModule(framingSource, {
 const fontLoader = ts.transpileModule(fs.readFileSync('components/system-fonts.ts', 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 }).outputText.replace(/\bexport\s+/g, '');
-const browserBundle = `${fontLoader}\n${transpiled}\n${framingTranspiled}\nwindow.__finalEditCanvas = { measureSubtitleOverflowWidths, drawText, drawEditorOverlay, createOverlayBundlePayload, measureSingleLineText, fitTextStyleToSingleLine, isTextStyleWithinSafeArea, drawFramedImage, coverSafeAreaRect };`;
+const browserBundle = `${fontLoader}\n${overflowTranspiled}\n${transpiled}\n${framingTranspiled}\nwindow.__finalEditCanvas = { measureSubtitleOverflowWidths, drawText, drawEditorOverlay, createOverlayBundlePayload, measureSingleLineText, fitTextStyleToSingleLine, isTextStyleWithinSafeArea, drawFramedImage, coverSafeAreaRect };`;
 
 const fixedFont = fs.readFileSync('node_modules/next/dist/next-devtools/server/font/geist-latin.woff2').toString('base64');
 const browser = await chromium.launch({ headless: true });

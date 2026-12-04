@@ -84,6 +84,14 @@ for (const name of [
 ]) {
   assert.ok(light.has(name), `缺少新用途令牌 ${name}`);
 }
+for (const relative of [
+  'components/one-click-film/one-click-film.module.css',
+  'components/team/TeamBgmLibrary.tsx',
+]) {
+  const source = fs.readFileSync(path.join(root, relative), 'utf8');
+  assert.doesNotMatch(source, /font-size:\s*(?:10|11)px\b/, `${relative} 不得写死小于 12px 的字号`);
+  assert.doesNotMatch(source, /\btext-\[(?:1[0-3])px\]/, `${relative} 不得用任意值绕过字号令牌`);
+}
 
 // ── 字号与字体栈 ──
 assert.equal(light.get('--text-body'), '13.5px', '正文必须是 13.5px');

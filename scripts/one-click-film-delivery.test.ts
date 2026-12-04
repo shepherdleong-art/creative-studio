@@ -1,8 +1,10 @@
 // 一键成片 13–15：包装资格、24fps/20 帧偏移、导出幂等与 ZIP 清单。
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ManagedFileRegistration, ResourceAccessContext } from '../lib/media-core/access-context.ts';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
 
@@ -18,12 +20,18 @@ const {
   preparePackaging, updatePackagingDraft, listPackaging,
 } = await import('../lib/one-click-film/packaging.ts');
 const { filmCaptionSvg, resolveFilmSubtitleStyle, splitSubtitleCues, packagingOverlayConfig, splitFilmCoverTitle, stickersForFilmPoints } = await import('../lib/one-click-film/packaging-edit.ts');
-const { exportEligibility, exportEntries, exportZipEntries, listExports } = await import('../lib/one-click-film/exports.ts');
+const { mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
+const { exportEligibility, exportEntries, exportZipEntries, listExports, readExportCover } = await import('../lib/one-click-film/exports.ts');
+const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { readFilmBody } = await import('../lib/one-click-film/composition.ts');
 const { composeCoverJpg } = await import('../lib/media-core/cover-compose.ts');
 const { writeFilmCover } = await import('../lib/one-click-film/cover-render.ts');
 const { listFilmCoverCandidates } = await import('../lib/one-click-film/cover-assets.ts');
 const { coverFramingGeometry, panCoverFraming } = await import('../lib/media-core/cover-framing.ts');
+
+function digestFile(filePath: string) {
+  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
 
 // ── 时间基准：正文 0 秒 → 加封面后成片第 20 帧 ──
 assert.deepEqual(filmTimeForBodyTime(0, true), { sec: 0.833, frame: 20 });
@@ -92,6 +100,20 @@ db.exec(`
   INSERT INTO projects (id, name) VALUES ('proj-1', '云朵床项目'), ('proj-2', '另一个项目');
 `);
 db.exec(`CREATE TABLE one_click_film_schema_migrations (version INTEGER PRIMARY KEY, appliedAt TEXT NOT NULL)`);
+db.exec(`
+  CREATE TABLE final_edit_bgm_tracks (
+    id TEXT PRIMARY KEY, relativePath TEXT NOT NULL, fileFingerprint TEXT NOT NULL,
+    ownerKey TEXT NOT NULL DEFAULT 'local', durationUs INTEGER NOT NULL, format TEXT NOT NULL,
+    loudnessJson TEXT NOT NULL DEFAULT '{}', category TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL, errorMessage TEXT, scannedAt TEXT NOT NULL,
+    UNIQUE(ownerKey, fileFingerprint)
+  );
+  INSERT INTO final_edit_bgm_tracks
+    (id, relativePath, fileFingerprint, durationUs, format, category, status, scannedAt)
+  VALUES
+    ('bgm-warm', 'bgm/温馨童趣/云朵.mp3', 'warm', 12000000, 'mp3', '温馨童趣', 'ready', '2026-12-04'),
+    ('bgm-lazy', 'bgm/慵懒情调/客厅.mp3', 'lazy', 12000000, 'mp3', '慵懒情调', 'ready', '2026-12-04');
+`);
 for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(({ version }) => version <= 13)) {
   db.exec(migration.sql);
   db.prepare(`INSERT INTO one_click_film_schema_migrations VALUES (?, '2026-11-25T00:00:00.000Z')`).run(migration.version);
@@ -100,6 +122,13 @@ const upgradedSchema = await ensureOneClickFilmSchemaReady({ db, backupRoot: pat
 assert.equal(upgradedSchema.state, 'ready');
 assert.ok(upgradedSchema.backupDirectory, '新增封面资产表前保留经过验证的备份');
 assert.ok(upgradedSchema.appliedVersions.includes(15));
+assert.ok(upgradedSchema.appliedVersions.includes(19), '本票追加 v19 封面交付字段');
+const packagingColumns = db.prepare('PRAGMA table_info(one_click_film_packaging)').all() as Array<{ name: string }>;
+const exportColumns = db.prepare('PRAGMA table_info(one_click_film_exports)').all() as Array<{ name: string }>;
+assert.ok(packagingColumns.some(({ name }) => name === 'coverRelativePath'));
+for (const name of ['coverRelativePath', 'coverFilename', 'coverChecksum']) {
+  assert.ok(exportColumns.some((column) => column.name === name), `v19 追加 ${name}`);
+}
 const run = getOrCreateRun(db, 'proj-1');
 const now = new Date().toISOString();
 db.prepare(`INSERT INTO one_click_film_entries
@@ -123,10 +152,14 @@ const videoDir = path.join(dataRoot, 'storage', 'videos');
 fs.mkdirSync(videoDir, { recursive: true });
 fs.writeFileSync(path.join(videoDir, 'a.mp4'), Buffer.from('fake-video-a'));
 fs.writeFileSync(path.join(videoDir, 'b.mp4'), Buffer.from('fake-video-b'));
+const packagingCoverPath = path.join(dataRoot, 'storage', 'packaging', 'F01-cover.jpg');
+fs.mkdirSync(path.dirname(packagingCoverPath), { recursive: true });
+await sharp({ create: { width: 8, height: 12, channels: 3, background: 'red' } }).jpeg().toFile(packagingCoverPath);
+const packagingCoverRelativePath = path.relative(path.join(dataRoot, 'storage'), packagingCoverPath).split(path.sep).join('/');
 function settleFixtureRender() {
   const body = readFilmBody(db, run, 'F01')!;
-  db.prepare("UPDATE one_click_film_packaging SET status='ready', relativePath='videos/a.mp4', sourceSignature=? WHERE entryId='e1'")
-    .run(body.signature);
+  db.prepare("UPDATE one_click_film_packaging SET status='ready', relativePath='videos/a.mp4', coverRelativePath=?, sourceSignature=? WHERE entryId='e1'")
+    .run(packagingCoverRelativePath, body.signature);
 }
 
 // ── 包装资格：未审片不能包装 ──
@@ -148,13 +181,25 @@ const records = listPackaging(db, run);
 assert.equal(records[0]!.title, '把松弛感带回家');
 assert.equal(records[0]!.subtitleCues.length, 2);
 assert.equal(records[0]!.ready, false, '保存配置就绪不代表渲染完成');
+assert.equal(records[0]!.options.bgmId, 'bgm-warm', '首次准备包装时必须固化匹配到的具体配乐');
 
-// 只移动花字起点：修订递增，正文时间不变。
+// 编辑器合并的长字幕和标点必须原样进入草稿、重读结果与成片字幕。
+const merged = mergeSubtitleWithNext([
+  { id: 'manual-a', text: '柔软靠背，'.repeat(7), startSec: 1, endSec: 4 },
+  { id: 'manual-b', text: '支撑肩膀。'.repeat(7), startSec: 4, endSec: 8 },
+], 'manual-a').cues;
+assert.equal(merged[0]!.text.length, 71);
 const moved = updatePackagingDraft(db, {
   run, entryCode: 'F01',
+  subtitleCues: merged,
   pointCues: [{ id: 'dec-0', text: '松弛', startSec: 4, endSec: 8 }],
 });
 assert.equal(moved[0]!.revision, 2);
+assert.deepEqual(moved[0]!.subtitleCues, merged);
+const reloaded = listPackaging(db, run)[0]!;
+assert.deepEqual(reloaded.subtitleCues, merged);
+assert.ok(filmCaptionSvg(style, reloaded.subtitleCues[0]!.text, 720, 960, reloaded.options.subtitleCuesEdited)
+  .includes(merged[0]!.text));
 assert.equal(moved[0]!.pointCues[0]!.startSec, 4);
 assert.equal(filmTimeForBodyTime(moved[0]!.pointCues[0]!.startSec, true).frame, 116, '正文 4 秒对应成片第 116 帧');
 assert.equal(moved[0]!.ready, false);
@@ -172,11 +217,18 @@ assert.equal(first.exported[0]!.versions.soundMode, 'native');
 assert.equal(first.exported[0]!.versions.coverMedia?.kind, 'auto_frame');
 assert.equal(first.exported[0]!.versions.coverMedia?.kind === 'auto_frame' && first.exported[0]!.versions.coverMedia.frame, 0);
 const firstChecksum = first.exported[0]!.checksum;
+assert.equal(first.exported[0]!.coverFilename, first.exported[0]!.filename.replace(/\.mp4$/i, '') + '-封面.jpg');
+assert.match(first.exported[0]!.coverChecksum ?? '', /^[a-f0-9]{64}$/);
+assert.match(first.exported[0]!.coverUrl ?? '', new RegExp(`[?&]exportId=${first.exported[0]!.id}[^?]*&asset=cover`));
+const firstPair = exportZipEntries(db, { run, ids: [first.exported[0]!.id] });
+assert.deepEqual(firstPair.map((entry) => entry.filename), [first.exported[0]!.filename, first.exported[0]!.coverFilename]);
+assert.ok(firstPair.every((entry) => fs.existsSync(entry.filePath)));
 
 const repeat = exportEntries(db, { run, codes: ['F01'] });
 assert.deepEqual(repeat.reused, ['F01'], '重复提交找回同一记录');
 assert.equal(repeat.exported[0]!.id, first.exported[0]!.id);
 assert.equal(repeat.exported[0]!.checksum, firstChecksum);
+assert.equal(repeat.exported[0]!.coverChecksum, first.exported[0]!.coverChecksum);
 
 // 选帧、关闭后重新打开、拒绝旧修订，重新导出时旧交付保持原封面。
 const chosen = { kind: 'video_frame', frame: 210, shotId: 'shot-03' } as const;
@@ -272,6 +324,54 @@ const generatedExport = exportEntries(db, { run, codes: ['F01'] }).exported[0]!;
 assert.equal(generatedExport.versions.packagingRevision, 7);
 assert.deepEqual(generatedExport.versions.coverMedia, generatedSelection);
 assert.deepEqual(listExports(db, run).find(record => record.id === second.exported[0]!.id)?.versions, second.exported[0]!.versions);
+assert.equal(digestFile(readExportCover(db, run, generatedExport.id).filePath), generatedExport.coverChecksum);
+assert.throws(() => readExportCover(db, otherRun, generatedExport.id), { status: 404 });
+
+// 封面登记失败时，同一事务内的视频记录与两份新文件都必须回滚。
+updatePackagingDraft(db, { run, entryCode: 'F01', expectedRevision: 7,
+  title: '事务回滚交付',
+});
+settleFixtureRender();
+const exportRoot = path.join(dataRoot, 'storage', 'one-click-film', 'exports', run.id);
+const directoriesBefore = fs.readdirSync(exportRoot).sort();
+const registrations: ManagedFileRegistration[] = [];
+const accessContext: ResourceAccessContext = {
+  kind: 'team' as const,
+  actor: { userId: 'member-1', role: 'employee' as const },
+  assertAccess() {},
+  resolveOwner() { return 'member-1'; },
+  registerRootScope() {},
+  registerInheritedScope() {},
+  registerTaskPrincipal() {},
+  registerFile(input: ManagedFileRegistration) {
+    registrations.push(input);
+    if (input.mimeType === 'image/jpeg') throw new Error('cover registration failed');
+    return `file-${registrations.length}`;
+  },
+  authorizeFileRead() { return { fileId: 'file-1', seriesId: 'series-1', version: 1, sha256: '' }; },
+};
+const failedRegistration = runWithAccessContext(accessContext, () =>
+  exportEntries(db, { run, codes: ['F01'] }));
+assert.equal(failedRegistration.exported.length, 0);
+assert.match(failedRegistration.failed[0]!.reason, /cover registration failed/);
+assert.equal(listExports(db, run).length, 3, '封面登记失败不得留下导出记录');
+assert.deepEqual(fs.readdirSync(exportRoot).sort(), directoriesBefore, '封面登记失败不得留下孤立文件');
+
+registrations.length = 0;
+const transactionContext = {
+  ...accessContext,
+  registerFile(input: ManagedFileRegistration) {
+    registrations.push(input);
+    return `file-${registrations.length}`;
+  },
+};
+const transactionExport = runWithAccessContext(transactionContext, () =>
+  exportEntries(db, { run, codes: ['F01'] })).exported[0]!;
+assert.deepEqual(registrations.map((entry) => entry.mimeType), ['video/mp4', 'image/jpeg']);
+assert.ok(registrations.every((entry) => entry.references?.[0]?.role === 'delivery'
+  && entry.references[0].pinKind === 'export'));
+assert.match(transactionExport.coverUrl ?? '', /asset=cover/);
+assert.equal(digestFile(readExportCover(db, run, transactionExport.id).filePath), transactionExport.coverChecksum);
 
 // EXIF 右转后，原图右侧的蓝色块位于底部；取景移到最下应仅保留蓝色。
 const orientedFile = path.join(imageDir, 'oriented.jpg');
@@ -298,10 +398,37 @@ const edge = panCoverFraming(squareCover, { x: 800, y: 80 });
 assert.deepEqual(coverFramingGeometry({ ...squareCover, framing: edge }), { resizedWidth: 200, resizedHeight: 100, left: 0, top: 0 });
 
 // ── ZIP 清单只来自登记记录 ──
+const missingRegisteredCover = readExportCover(db, run, generatedExport.id);
+fs.rmSync(missingRegisteredCover.filePath, { force: true });
+assert.throws(
+  () => exportZipEntries(db, { run, ids: [generatedExport.id] }),
+  /封面文件不存在/,
+  '登记了封面但文件缺失时必须明确失败，不能静默只返回视频',
+);
+db.prepare(`UPDATE one_click_film_exports
+  SET coverRelativePath=NULL, coverFilename=NULL, coverChecksum=NULL WHERE id=?`).run(generatedExport.id);
+const legacyExport = listExports(db, run).find((record) => record.id === generatedExport.id)!;
+assert.equal(legacyExport.coverFilename, null);
+assert.equal(legacyExport.coverUrl, null);
+assert.equal(legacyExport.coverChecksum, null);
 const zipEntries = exportZipEntries(db, { run, ids: listExports(db, run).map((record) => record.id) });
-assert.equal(zipEntries.length, 3);
+assert.equal(zipEntries.length, 7);
 assert.ok(zipEntries.every((entry) => fs.existsSync(entry.filePath)));
-assert.equal(new Set(zipEntries.map((entry) => entry.filename)).size, 3, 'ZIP 内文件名可区分');
+assert.ok(zipEntries.some((entry) => entry.filename === legacyExport.filename));
+assert.ok(!zipEntries.some((entry) => entry.filename === legacyExport.coverFilename));
+assert.equal(new Set(zipEntries.map((entry) => entry.filename)).size, 7, 'ZIP 内文件名可区分');
+
+// Re-rendering identical video bytes with a JPEG must keep the historical MP4-only record.
+const originalVideoKey = `F01:${transactionExport.versions.packagingRevision}:${transactionExport.checksum}`;
+db.prepare(`UPDATE one_click_film_exports SET requestKey=?, coverRelativePath=NULL, coverFilename=NULL,
+  coverChecksum=NULL WHERE id=?`).run(originalVideoKey, transactionExport.id);
+const paired = exportEntries(db, { run, codes: ['F01'] }).exported[0]!;
+assert.notEqual(paired.id, transactionExport.id);
+assert.equal(paired.coverChecksum, transactionExport.coverChecksum);
+assert.equal(exportEntries(db, { run, codes: ['F01'] }).exported[0]?.id, paired.id);
+const mixedFiles = exportZipEntries(db, { run, ids: [paired.id, transactionExport.id] });
+assert.equal(mixedFiles.length, 3);
+assert.equal(new Set(mixedFiles.map(file => file.filename)).size, 3);
 
 db.close();
 fs.rmSync(dataRoot, { recursive: true, force: true });

@@ -99,11 +99,14 @@ videoProviders.registerTestVideoAdapter('openai-video', {
     }
     if (request.prompt.includes('qiniu-explicit-failure')
       && request.model === 'qiniuyun/kling-3.0') {
-      throw providerHttpError(400, 'single material rejected');
+      throw providerHttpError(403, 'channel credentials denied');
     }
     if (request.prompt.includes('tencent-fails-back-qiniu')
       && request.model === 'kling-3.0') {
-      throw providerHttpError(400, 'tencent rejected');
+      throw providerHttpError(403, 'channel credentials denied');
+    }
+    if (request.prompt === 'reference-content-rejection') {
+      throw providerHttpError(400, 'InputImageSensitiveContentDetected');
     }
     return {
       providerTaskId: `${request.model.includes('qiniuyun') ? 'qiniu' : 'tencent'}-${request.prompt}`,
@@ -111,6 +114,9 @@ videoProviders.registerTestVideoAdapter('openai-video', {
     };
   },
   poll: async (taskId) => {
+    if (taskId.endsWith('poll-reference-rejection')) {
+      return { status: 'failed', errorMessage: 'InputImageSensitiveContentDetected', rawResponse: null };
+    }
     if (taskId.startsWith('qiniu-')
       && taskId.includes('qiniu-poll-terminal-failure')
       && !failedPollTasks.has(taskId)) {
@@ -305,6 +311,9 @@ try {
   });
 
   const pollFailure = insertMemberAndProject(db, 'project-poll-failure');
+  const rejected = insertMemberAndProject(db, 'project-input-rejection');
+  insertUnifiedJob(db, { ...rejected, id: 'job-input-rejection', prompt: 'reference-content-rejection' });
+  insertUnifiedJob(db, { ...rejected, id: 'job-poll-rejection', prompt: 'poll-reference-rejection' });
   insertUnifiedJob(db, {
     id: 'job-poll-failure',
     projectId: pollFailure.projectId,
@@ -425,6 +434,32 @@ try {
   );
   assert.equal(unifiedChannel('job-poll-failure', 'qiniu')?.state, 'failed');
   assert.equal(unifiedChannel('job-poll-failure', 'tencent')?.state, 'succeeded');
+  const rejectedJob = 'job-input-rejection';
+  await videoQueue.runVideoQueue({ projectId: rejected.projectId, concurrency: 1, timeoutMs: 30_000 });
+  assert.equal(videoStatus('job-poll-rejection'), 'failed');
+  assert.equal(unifiedChannel('job-poll-rejection', 'qiniu')?.state, 'failed');
+  assert.equal(unifiedChannel('job-poll-rejection', 'tencent')?.state, 'candidate');
+  assert.equal(submittedFor('poll-reference-rejection').length, 1);
+  assert.equal(videoStatus(rejectedJob), 'failed');
+  assert.equal(unifiedChannel(rejectedJob, 'qiniu')?.state, 'not_created');
+  assert.equal(unifiedChannel(rejectedJob, 'tencent')?.state, 'candidate');
+  const rejectedParent = db.prepare(`SELECT t.status, t.resultJson FROM execution_media_tasks t
+    JOIN video_jobs j ON j.unifiedTaskId = t.id WHERE j.id = ?`).get(rejectedJob) as { status: string; resultJson: string };
+  assert.equal(rejectedParent.status, 'failed');
+  assert.equal(JSON.parse(rejectedParent.resultJson).errorCode, 'provider_reference_image_content_rejected');
+  assert.match(String(db.prepare('SELECT errorMessage FROM video_jobs WHERE id=?').pluck().get(rejectedJob)), /请更换/);
+  assert.deepEqual(submittedFor('reference-content-rejection').map(entry => entry.model), ['qiniuyun/kling-3.0']);
+  // 模拟首次提交已结算、通道决策尚未落库时重启，此时只有持久化诊断码。
+  db.prepare("UPDATE video_jobs SET status='pending', finishedAt=NULL, errorMessage=NULL WHERE id=?").run(rejectedJob);
+  db.prepare(`UPDATE execution_media_channels SET state='selected', evidenceJson=NULL
+    WHERE mediaTaskId=(SELECT unifiedTaskId FROM video_jobs WHERE id=?) AND channelKey='qiniu'`).run(rejectedJob);
+  db.prepare(`UPDATE execution_media_tasks SET status='running', resultJson=NULL
+    WHERE id=(SELECT unifiedTaskId FROM video_jobs WHERE id=?)`).run(rejectedJob);
+  await videoQueue.runVideoQueue({ projectId: rejected.projectId, concurrency: 1, timeoutMs: 30_000 });
+  assert.equal(videoStatus(rejectedJob), 'failed');
+  assert.match(String(db.prepare('SELECT errorMessage FROM video_jobs WHERE id=?').pluck().get(rejectedJob)), /请更换/);
+  assert.equal(submittedFor('reference-content-rejection').length, 1, '重启恢复不能再次提交相同参考图');
+  assert.equal(unifiedChannel(rejectedJob, 'tencent')?.state, 'candidate');
   const fallbackTask = listTeamTasks(db, { userId: 'member', role: 'employee' }).items
     .find((item) => item.taskId === 'job-fallback');
   assert.equal(fallbackTask?.unifiedModel, UNIFIED_KLING3_MODEL_KEY);

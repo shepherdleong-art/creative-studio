@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import type Database from 'better-sqlite3';
+import { hasBgmCategory } from '../media-core/bgm-catalog.ts';
 import { dataRoot } from '../data-root.ts';
 import { resolveStoragePath } from '../media-core/storage-path.ts';
 import type { AuthPrincipal } from './auth/types.ts';
@@ -32,6 +33,7 @@ export interface PublicResourceCandidate {
   entryCount: number | null;
   parseStatus: 'ready' | 'failed';
   settingsHref: string;
+  category?: string;
 }
 
 export const NON_VERSIONED_RESOURCE_TYPES = new Set<NonVersionedResourceType>([
@@ -67,7 +69,7 @@ export function listPublicResourceCandidates(
       template.prompt AS templatePrompt,
       preset.name AS presetName, preset.stylesByPresetJson AS presetStyles,
       ${lutJoin ? 'lut.displayName AS lutName, lut.relativePath AS lutPath, lut.status AS lutStatus,' : 'NULL AS lutName, NULL AS lutPath, NULL AS lutStatus,'}
-      bgm.relativePath AS bgmPath, bgm.status AS bgmStatus
+      bgm.relativePath AS bgmPath, bgm.status AS bgmStatus, ${hasBgmCategory(db) ? 'bgm.category' : "''"} AS bgmCategory
     FROM team_resource_scopes scope
     LEFT JOIN video_prompt_templates template
       ON scope.resourceType = 'video_prompt_template' AND template.id = scope.resourceId
@@ -119,6 +121,7 @@ export function listPublicResourceCandidates(
     return [{
       ...base, typeLabel: 'BGM', name: row.bgmPath.split(/[\\/]/).at(-1) || row.bgmPath,
       preview: '可在公共 BGM 音乐库试听', sourceInfo: '公共 BGM 音乐库',
+      category: String(row.bgmCategory || ''),
       settingsHref: '/team/admin/resources#public-bgm-heading',
     }];
   });

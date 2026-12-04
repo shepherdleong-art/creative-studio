@@ -28,6 +28,8 @@ async function __teamRoutePOST(
     const action = String(body.action ?? 'save');
     const patch = {
       title: typeof body.title === 'string' ? body.title : undefined,
+      subtitleEdited: body.subtitleEdited === true,
+      subtitle: typeof body.subtitle === 'string' ? body.subtitle : undefined,
       outline: typeof body.outline === 'string' ? body.outline : undefined,
       narration: typeof body.narration === 'string' ? body.narration : undefined,
       promptText: typeof body.promptText === 'string' ? body.promptText : undefined,

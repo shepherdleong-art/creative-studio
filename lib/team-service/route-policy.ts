@@ -10,6 +10,7 @@ export type TeamHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD
  * 新增 DELETE 入口必须先在这里分类，`team-delete-coverage.test.ts` 会检查遗漏。
  */
 export const SERVER_SOFT_DELETE_TARGETS: Record<string, { resourceType: string; param?: string }> = {
+  '/api/team/users/[id] DELETE': { resourceType: 'team_user' },
   '/api/projects/[id] DELETE': { resourceType: 'project' },
   '/api/images/[id] DELETE': { resourceType: 'image' },
   '/api/canvas/[id] DELETE': { resourceType: 'canvas' },
@@ -314,6 +315,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/team/downloads/receipts': 'POST',
   '/api/team/errors': 'GET',
   '/api/team/errors/report': 'POST',
+  '/api/team/errors/resolve-all': 'POST',
   '/api/team/errors/[id]/diagnostics': 'GET',
   '/api/team/errors/[id]/task': 'GET',
   '/api/team/errors/[id]/resolve': 'POST',
@@ -331,7 +333,7 @@ const ROUTE_METHODS: Record<string, string> = {
   '/api/team/models': 'GET',
   '/api/team/reconcile': 'GET POST',
   '/api/team/public-resources': 'GET POST',
-  '/api/team/public-resources/bgm': 'GET POST',
+  '/api/team/public-resources/bgm': 'GET POST PATCH',
   '/api/team/production-control': 'GET PATCH',
   '/api/team/pools': 'GET POST',
   '/api/team/channel-health': 'GET POST',
@@ -371,7 +373,7 @@ const AUTHENTICATED = new Set([
   '/api/team/devices GET', '/api/team/devices POST', '/api/team/downloads GET', '/api/team/downloads/receipts POST',
   '/api/team/errors GET', '/api/team/errors/report POST', '/api/team/errors/[id]/diagnostics GET',
   '/api/team/errors/[id]/task GET',
-  '/api/team/errors/[id]/resolve POST',
+  '/api/team/errors/[id]/resolve POST', '/api/team/errors/resolve-all POST',
   '/api/team/members/[id]/policy GET', '/api/team/tasks GET', '/api/team/usage GET',
   '/api/team/tasks/detail GET', '/api/team/tasks/retry POST',
   '/api/team/dashboard GET', '/api/team/workspace-counts GET',
@@ -384,6 +386,7 @@ const ADMIN = new Set([
   '/api/batch-production/recovery GET',
   '/api/team/public-resources GET', '/api/team/public-resources POST',
   '/api/team/public-resources/bgm GET', '/api/team/public-resources/bgm POST',
+  '/api/team/public-resources/bgm PATCH',
   '/api/team/production-control GET', '/api/team/production-control PATCH',
   '/api/team/cleanup POST',
   '/api/team/cleanup/[id] GET', '/api/team/cleanup/[id] POST',

@@ -1,6 +1,14 @@
 import type { FinalEditGroupView, OutputPresetId, SubtitleCue, TextStyle } from '@/lib/final-edit/types';
 import { OUTPUT_PRESETS } from '@/lib/final-edit/types';
 import { ensureServerFontLoaded } from '@/components/system-fonts';
+import {
+  drawText,
+  measureSingleLineText,
+  measureSubtitleOverflowWidths as measureSharedSubtitleOverflowWidths,
+  textStyleFont,
+} from '@/lib/media-core/subtitle-overflow.ts';
+
+export { drawText, measureSingleLineText, textStyleFont };
 
 export type TextOverflowTarget = 'coverPrimary' | 'coverSecondary' | 'subtitle';
 
@@ -29,35 +37,6 @@ export class TextOverflowError extends Error {
   }
 }
 
-export function textStyleFont(style: TextStyle): string {
-  return `${style.italic ? 'italic ' : ''}${style.fontSizePx * style.scale}px ${JSON.stringify(style.fontFamily)}`;
-}
-
-export function drawText(ctx: CanvasRenderingContext2D, text: string, style: TextStyle) {
-  ctx.save();
-  ctx.font = textStyleFont(style);
-  ctx.textAlign = style.align;
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = style.color;
-  const x = style.x * ctx.canvas.width;
-  const y = style.y * ctx.canvas.height;
-  if (style.shadow.enabled) {
-    const radians = style.shadow.angleDeg * Math.PI / 180;
-    ctx.shadowColor = colorWithOpacity(style.shadow.color, style.shadow.opacity);
-    ctx.shadowBlur = style.shadow.blurPx;
-    ctx.shadowOffsetX = Math.cos(radians) * style.shadow.distancePx;
-    ctx.shadowOffsetY = Math.sin(radians) * style.shadow.distancePx;
-  }
-  if (style.stroke.enabled && style.stroke.widthPx > 0) {
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = style.stroke.widthPx * 2;
-    ctx.strokeStyle = style.stroke.color;
-    ctx.strokeText(text, x, y);
-  }
-  ctx.fillText(text, x, y);
-  ctx.restore();
-}
-
 export function drawEditorOverlay(canvas: HTMLCanvasElement, group: FinalEditGroupView, preset: OutputPresetId, cue: SubtitleCue | null, showTitle: boolean) {
   const expected = OUTPUT_PRESETS[preset];
   if (canvas.width !== expected.width) canvas.width = expected.width;
@@ -74,12 +53,8 @@ export function drawEditorOverlay(canvas: HTMLCanvasElement, group: FinalEditGro
   }
 }
 
-function colorWithOpacity(color: string, opacity: number) {
-  if (/^#[0-9a-f]{6}$/i.test(color)) {
-    const alpha = Math.round(Math.max(0, Math.min(1, opacity)) * 255).toString(16).padStart(2, '0');
-    return `${color}${alpha}`;
-  }
-  return color;
+function toBase64(canvas: HTMLCanvasElement): string {
+  return canvas.toDataURL('image/png').split(',')[1] || '';
 }
 
 function canvasFor(preset: OutputPresetId) {
@@ -87,10 +62,6 @@ function canvasFor(preset: OutputPresetId) {
   canvas.width = OUTPUT_PRESETS[preset].width;
   canvas.height = OUTPUT_PRESETS[preset].height;
   return canvas;
-}
-
-function toBase64(canvas: HTMLCanvasElement): string {
-  return canvas.toDataURL('image/png').split(',')[1] || '';
 }
 
 function renderedAlphaWidth(canvas: HTMLCanvasElement): number {
@@ -118,40 +89,8 @@ function renderSingleTextWidth(canvas: HTMLCanvasElement, text: string, style: T
   return renderedAlphaWidth(canvas);
 }
 
-/** 使用与导出 PNG 相同的画布尺寸、字体和 alpha 边界，分批读像素以免阻塞时间轴。 */
 export async function measureSubtitleOverflowWidths(cues: readonly SubtitleCue[], preset: OutputPresetId, style: TextStyle, signal: AbortSignal) {
-  const overflow = new Map<string, number>();
-  if (!cues.length) return overflow;
-  await ensureServerFontLoaded(style.fontFamily);
-  await document.fonts.ready;
-  signal.throwIfAborted();
-  const canvas = canvasFor(preset);
-  let started = performance.now();
-  for (const cue of cues) {
-    signal.throwIfAborted();
-    const width = renderSingleTextWidth(canvas, cue.text, style);
-    if (width > style.boxWidthPx) overflow.set(cue.id, width);
-    if (performance.now() - started >= 12) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      started = performance.now();
-    }
-  }
-  return overflow;
-}
-
-export function measureSingleLineText(ctx: CanvasRenderingContext2D, text: string, style: TextStyle): number {
-  ctx.font = textStyleFont(style);
-  ctx.textAlign = style.align;
-  const metrics = ctx.measureText(text);
-  const inkLeft = Number.isFinite(metrics.actualBoundingBoxLeft) ? Math.max(0, metrics.actualBoundingBoxLeft) : 0;
-  const inkRight = Number.isFinite(metrics.actualBoundingBoxRight) ? Math.max(0, metrics.actualBoundingBoxRight) : 0;
-  const inkWidth = style.align === 'center' ? Math.max(inkLeft, inkRight) * 2 : inkLeft + inkRight;
-  const shadowOffsetX = style.shadow.enabled
-    ? Math.abs(Math.cos(style.shadow.angleDeg * Math.PI / 180) * style.shadow.distancePx)
-    : 0;
-  return Math.max(metrics.width, inkWidth)
-    + (style.stroke.enabled ? style.stroke.widthPx * 2 : 0)
-    + (style.shadow.enabled ? style.shadow.blurPx * 2 + shadowOffsetX : 0);
+  return measureSharedSubtitleOverflowWidths(cues, preset, style, signal, { ensureFont: ensureServerFontLoaded });
 }
 
 export function horizontalTextBounds(canvasWidth: number, measuredWidth: number, style: TextStyle) {

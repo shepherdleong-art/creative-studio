@@ -206,10 +206,10 @@ const {
 } = await import('../lib/final-edit/bgm-import-http.ts');
 
 assert.equal(bgmImportResponseStatus({
-  firstSuccessfulTrackId: 'new', imported: [{ id: 'new', filename: 'test.mp3', relativePath: 'bgm/test.mp3', durationUs: 1_000_000 }], reused: [], errors: [],
+  firstSuccessfulTrackId: 'new', imported: [{ id: 'new', filename: 'test.mp3', relativePath: 'bgm/test.mp3', durationUs: 1_000_000, category: '' }], reused: [], errors: [],
 }), 201);
 assert.equal(bgmImportResponseStatus({
-  firstSuccessfulTrackId: 'reused', imported: [], reused: [{ id: 'reused', filename: 'test.mp3', relativePath: 'bgm/test.mp3', durationUs: 1_000_000 }], errors: [],
+  firstSuccessfulTrackId: 'reused', imported: [], reused: [{ id: 'reused', filename: 'test.mp3', relativePath: 'bgm/test.mp3', durationUs: 1_000_000, category: '' }], errors: [],
 }), 200);
 assert.equal(bgmImportResponseStatus({
   firstSuccessfulTrackId: null, imported: [], reused: [], errors: [{
@@ -262,6 +262,7 @@ const parsed = await importFinalEditBgmFromFormData(
         filename: uploads[0].filename,
         relativePath: `bgm/${uploads[0].filename}`,
         durationUs: 1_000_000,
+        category: uploads[0].category ?? '',
       }],
       reused: [],
       errors: [],

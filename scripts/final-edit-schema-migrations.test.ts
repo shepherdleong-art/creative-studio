@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import { FINAL_EDIT_MIGRATIONS, initFinalEditSchema } from '../lib/final-edit/schema.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { schemaUpgradeRuntimePaths } from '../lib/schema-upgrade/runtime.ts';
+import { FINAL_EDIT_MIGRATIONS, initFinalEditSchema, upgradeFinalEditSchema } from '../lib/final-edit/schema.ts';
 
-const db = new Database(':memory:');
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'final-edit-upgrade-'));
+const db = new Database(path.join(root, 'workbench.db'));
 db.pragma('foreign_keys = ON');
 db.exec(`
   CREATE TABLE final_edit_schema_migrations (
@@ -50,6 +55,24 @@ db.prepare(`
 );
 
 initFinalEditSchema(db);
+const version = () => db.prepare('SELECT max(version) FROM final_edit_schema_migrations').pluck().get();
+assert.equal(version(), 17);
+const paths = schemaUpgradeRuntimePaths(root);
+fs.mkdirSync(path.dirname(paths.backupRoot), { recursive: true });
+fs.writeFileSync(paths.backupRoot, 'blocked backup directory');
+assert.equal((await upgradeFinalEditSchema(db, root)).available, false);
+assert.equal(version(), 17);
+fs.unlinkSync(paths.backupRoot);
+assert.equal((await upgradeFinalEditSchema(db, root)).available, true);
+assert.equal(version(), 18);
+const [backup] = fs.readdirSync(paths.backupRoot);
+const snapshot = new Database(path.join(paths.backupRoot, backup, 'workbench.db'), { readonly: true });
+assert.equal(snapshot.prepare('SELECT max(version) FROM final_edit_schema_migrations').pluck().get(), 17);
+snapshot.close();
+const audit = fs.readFileSync(paths.auditFilePath, 'utf8');
+assert.match(audit, /"scope":"final-edit"/);
+assert.equal((await upgradeFinalEditSchema(db, root)).schemaState, 'current');
+assert.equal(fs.readdirSync(paths.backupRoot).length, 1);
 
 const group = db.prepare(`
   SELECT scriptSnapshotJson, editedNarrationText, scriptSyncState,
@@ -106,4 +129,5 @@ assert.equal(
 );
 
 db.close();
+fs.rmSync(root, { recursive: true });
 console.log('final-edit schema migration tests passed');

@@ -25,6 +25,9 @@ export interface ExportRecord {
   filename: string;
   url: string;
   checksum: string;
+  coverFilename: string | null;
+  coverUrl: string | null;
+  coverChecksum: string | null;
   createdAt: string;
   versions: {
     entryCode: string;
@@ -44,11 +47,19 @@ interface ExportRow {
   relativePath: string;
   filename: string;
   checksum: string;
+  coverRelativePath: string | null;
+  coverFilename: string | null;
+  coverChecksum: string | null;
   versionJson: string;
   createdAt: string;
 }
 
-function toRecord(row: ExportRow): ExportRecord {
+function coverDownloadUrl(projectId: string, exportId: string): string {
+  return `/api/one-click-film/${encodeURIComponent(projectId)}/exports`
+    + `?exportId=${encodeURIComponent(exportId)}&asset=cover`;
+}
+
+function toRecord(row: ExportRow, projectId: string): ExportRecord {
   let versions: ExportRecord['versions'] = {
     entryCode: row.entryCode, promptRevision: 0, packagingRevision: 0, soundMode: '', template: '',
   };
@@ -63,6 +74,9 @@ function toRecord(row: ExportRow): ExportRecord {
     filename: row.filename,
     url: `/api/videos/${row.relativePath.split('/').map(encodeURIComponent).join('/')}`,
     checksum: row.checksum,
+    coverFilename: row.coverFilename ?? null,
+    coverUrl: row.coverFilename && row.coverRelativePath ? coverDownloadUrl(projectId, row.id) : null,
+    coverChecksum: row.coverChecksum ?? null,
     createdAt: row.createdAt,
     versions,
   };
@@ -70,7 +84,7 @@ function toRecord(row: ExportRow): ExportRecord {
 
 export function listExports(db: Database.Database, run: OneClickFilmRun): ExportRecord[] {
   return (db.prepare(`SELECT * FROM one_click_film_exports WHERE runId = ? ORDER BY createdAt DESC`)
-    .all(run.id) as ExportRow[]).map(toRecord);
+    .all(run.id) as ExportRow[]).map((row) => toRecord(row, run.projectId));
 }
 
 export interface ExportEligibility {
@@ -126,29 +140,45 @@ export function exportEntries(db: Database.Database, input: {
     if (!target.eligible) continue;
     const record = packaging.get(target.entryCode)!;
     const body = readFilmBody(db, input.run, target.entryCode);
-    const source = db.prepare(`SELECT relativePath, json_extract(optionsJson, '$.renderedCoverMedia') AS renderedCoverMedia
+    const source = db.prepare(`SELECT relativePath, coverRelativePath,
+        json_extract(optionsJson, '$.renderedCoverMedia') AS renderedCoverMedia
       FROM one_click_film_packaging WHERE id=? AND revision=? AND status='ready'`)
-      .get(record.id, record.revision) as { relativePath: string; renderedCoverMedia: string | null } | undefined;
+      .get(record.id, record.revision) as {
+        relativePath: string; coverRelativePath: string | null; renderedCoverMedia: string | null;
+      } | undefined;
     const absoluteSource = source?.relativePath ? filmStoragePath(source.relativePath) : null;
     if (!body || !absoluteSource || !fs.existsSync(absoluteSource)) {
       failed.push({ entryCode: target.entryCode, reason: '成片文件不存在' });
       continue;
     }
+    const absoluteCoverSource = source?.coverRelativePath ? filmStoragePath(source.coverRelativePath) : null;
+    if (absoluteCoverSource && !fs.existsSync(absoluteCoverSource)) {
+      failed.push({ entryCode: target.entryCode, reason: '成片封面文件不存在' });
+      continue;
+    }
     const checksum = sha256File(absoluteSource);
-    const requestKey = `${target.entryCode}:${record.revision}:${checksum}`;
-    const existing = db.prepare(`SELECT * FROM one_click_film_exports WHERE runId = ? AND requestKey = ?`)
-      .get(input.run.id, requestKey) as ExportRow | undefined;
+    const coverChecksum = absoluteCoverSource ? sha256File(absoluteCoverSource) : null;
+    const videoKey = `${target.entryCode}:${record.revision}:${checksum}`;
+    const requestKey = `${videoKey}:${coverChecksum ?? 'no-cover'}`;
+    const existing = db.prepare(`SELECT * FROM one_click_film_exports
+      WHERE runId=? AND requestKey IN (?, ?) AND coverChecksum IS ?`)
+      .get(input.run.id, requestKey, videoKey, coverChecksum) as ExportRow | undefined;
     if (existing) {
       reused.push(target.entryCode);
-      exported.push(toRecord(existing));
+      exported.push(toRecord(existing, input.run.projectId));
       continue;
     }
 
     const id = uuidv4();
     const filename = `${target.entryCode}-${record.title || record.entryCode}-v${record.revision}.mp4`
       .replace(/[\\/:*?"<>|]/g, '_');
+    const coverFilename = absoluteCoverSource ? filename.replace(/\.mp4$/i, '') + '-封面.jpg' : null;
     const relativePath = path.posix.join('one-click-film', 'exports', input.run.id, id, filename);
+    const coverRelativePath = coverFilename
+      ? path.posix.join('one-click-film', 'exports', input.run.id, id, coverFilename)
+      : null;
     const destination = path.join(dataRoot(), 'storage', relativePath);
+    const coverDestination = coverRelativePath ? path.join(dataRoot(), 'storage', coverRelativePath) : null;
     fs.mkdirSync(path.dirname(destination), { recursive: true });
 
     const versionJson = JSON.stringify({
@@ -167,26 +197,36 @@ export function exportEntries(db: Database.Database, input: {
     const createdAt = new Date().toISOString();
     try {
       fs.copyFileSync(absoluteSource, destination, fs.constants.COPYFILE_EXCL);
+      if (absoluteCoverSource && coverDestination) {
+        fs.copyFileSync(absoluteCoverSource, coverDestination, fs.constants.COPYFILE_EXCL);
+      }
       db.transaction(() => {
         db.prepare(`
       INSERT INTO one_click_film_exports
         (id, runId, projectId, entryId, entryCode, requestKey, title, relativePath, filename, checksum,
-         versionJson, createdAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         coverRelativePath, coverFilename, coverChecksum, versionJson, createdAt)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(id, input.run.id, input.run.projectId, body.entryId, target.entryCode, requestKey,
-          record.title, relativePath, filename, checksum, versionJson, createdAt);
+          record.title, relativePath, filename, checksum, coverRelativePath, coverFilename, coverChecksum,
+          versionJson, createdAt);
         registerManagedFile({ absolutePath: destination, mimeType: 'video/mp4',
           references: [{ resourceType: 'project', resourceId: input.run.projectId, role: 'delivery', pinKind: 'export' }] });
+        if (coverDestination) {
+          registerManagedFile({ absolutePath: coverDestination, mimeType: 'image/jpeg',
+            references: [{ resourceType: 'project', resourceId: input.run.projectId, role: 'delivery', pinKind: 'export' }] });
+        }
       }).immediate();
     } catch (error) {
       fs.rmSync(destination, { force: true });
+      if (coverDestination) fs.rmSync(coverDestination, { force: true });
+      fs.rmSync(path.dirname(destination), { recursive: true, force: true });
       failed.push({ entryCode: target.entryCode, reason: error instanceof Error ? error.message : String(error) });
       continue;
     }
     exported.push(toRecord({
       id, entryCode: target.entryCode, title: record.title, relativePath, filename,
-      checksum, versionJson, createdAt,
-    }));
+      checksum, coverRelativePath, coverFilename, coverChecksum, versionJson, createdAt,
+    }, input.run.projectId));
   }
 
   return { exported, failed, reused };
@@ -199,13 +239,44 @@ export function exportZipEntries(db: Database.Database, input: {
 }): Array<{ filePath: string; filename: string }> {
   if (input.ids.length === 0) throw new OneClickFilmError('invalid_input', '请先选择要下载的交付记录');
   const placeholders = input.ids.map(() => '?').join(',');
-  const rows = db.prepare(`SELECT filename, relativePath FROM one_click_film_exports
+  const rows = db.prepare(`SELECT id, filename, relativePath, coverFilename, coverRelativePath FROM one_click_film_exports
     WHERE runId = ? AND id IN (${placeholders})`).all(input.run.id, ...input.ids) as Array<{
-      filename: string; relativePath: string;
+      id: string; filename: string; relativePath: string; coverFilename: string | null; coverRelativePath: string | null;
     }>;
   if (rows.length !== new Set(input.ids).size) throw new OneClickFilmError('not_found', '找不到可下载的交付记录', 404);
-  return rows.map((row) => ({
-    filePath: filmStoragePath(row.relativePath),
-    filename: row.filename,
-  }));
+  const nameCounts = new Map<string, number>();
+  for (const row of rows) {
+    for (const name of [row.filename, row.coverFilename]) {
+      if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+  }
+  return rows.flatMap((row) => {
+    const prefix = [row.filename, row.coverFilename].some(name => name && nameCounts.get(name)! > 1) ? row.id + '/' : '';
+    const video = { filePath: filmStoragePath(row.relativePath), filename: prefix + row.filename };
+    if (!fs.existsSync(video.filePath)) {
+      throw new OneClickFilmError('not_found', `交付视频文件不存在：${row.filename}`, 404);
+    }
+    if (!row.coverRelativePath || !row.coverFilename) return [video];
+    const coverFile = filmStoragePath(row.coverRelativePath);
+    if (!fs.existsSync(coverFile)) {
+      throw new OneClickFilmError('not_found', `交付封面文件不存在：${row.coverFilename}`, 404);
+    }
+    return [video, { filePath: coverFile, filename: prefix + row.coverFilename }];
+  });
+}
+
+export function readExportCover(db: Database.Database, run: OneClickFilmRun, exportId: string): {
+  filePath: string;
+  filename: string;
+  checksum: string;
+} {
+  const row = db.prepare(`SELECT coverRelativePath, coverFilename, coverChecksum
+    FROM one_click_film_exports WHERE runId = ? AND id = ?`)
+    .get(run.id, exportId) as Pick<ExportRow, 'coverRelativePath' | 'coverFilename' | 'coverChecksum'> | undefined;
+  if (!row?.coverRelativePath || !row.coverFilename || !row.coverChecksum) {
+    throw new OneClickFilmError('not_found', '找不到可下载的封面', 404);
+  }
+  const filePath = filmStoragePath(row.coverRelativePath);
+  if (!fs.existsSync(filePath)) throw new OneClickFilmError('not_found', '找不到可下载的封面', 404);
+  return { filePath, filename: row.coverFilename, checksum: row.coverChecksum };
 }

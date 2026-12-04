@@ -29,32 +29,44 @@ for (const screen of SCREENS.filter(({ id }) => ['home', 'errors'].includes(id))
     await page.waitForLoadState('networkidle');
     const record = await reportError(page);
     records.set(page, record);
-    if (screen.id === 'errors') await page.goto(new URL(`/team/errors?errorId=${record.errorId}`, page.url()).href);
-    else await page.reload();
-    await page.getByRole('button', { name: '标记已处理', exact: true }).waitFor();
+    if (screen.id === 'errors') {
+      await page.goto(new URL(`/team/errors?errorId=${record.errorId}`, page.url()).href);
+      await page.getByRole('button', { name: '全部标记已处理', exact: true }).waitFor();
+    } else {
+      await page.reload();
+      const main = page.locator('main[data-workspace-shell="team"]');
+      await page.getByText('接着做', { exact: true }).first().waitFor();
+      assert.equal(await main.getByText('出错的任务', { exact: true }).count(), 0, '首页不得再显示错误区块');
+      const headings = await main.locator('.group-heading span').allTextContents();
+      assert.equal(headings[0]?.trim(), '接着做', '「接着做」必须是首页第一主区块');
+      const sidebar = page.getByTestId('workspace-sidebar');
+      await page.waitForFunction(() => {
+        const element = document.querySelector('[data-testid="workspace-sidebar"]');
+        return element?.getAttribute('data-badges-ready') === 'true';
+      });
+      const errorsBadge = page.getByTestId('workspace-badge-errors');
+      await errorsBadge.waitFor({ state: 'attached' });
+      assert.ok((await errorsBadge.textContent())?.trim(), '有未处理错误时左侧导航必须显示角标');
+      if ((await sidebar.getAttribute('data-narrow')) !== 'rail') {
+        await errorsBadge.waitFor({ state: 'visible' });
+      }
+    }
   };
-  screen.actions = [async (page) => {
+  screen.actions = screen.id === 'errors' ? [async (page) => {
     const { errorId } = records.get(page);
     await page.locator('[data-testid="workspace-sidebar"][data-badges-ready="true"]').waitFor();
-    const [counts, dashboardRefresh] = await Promise.all([
+    const [counts] = await Promise.all([
       page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/workspace-counts'),
-      screen.id === 'home' ? page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/dashboard') : null,
-      page.getByRole('button', { name: '标记已处理', exact: true }).click(),
+      page.getByRole('button', { name: '全部标记已处理', exact: true }).click(),
     ]);
-    if (screen.id === 'home') await page.getByText('现在没有出错的任务。', { exact: false }).waitFor();
-    else await page.getByText('已处理', { exact: true }).waitFor();
-    assert.equal(counts.status(), 200, '标记处理后立即重新读取侧栏角标');
+    await page.getByText('已处理', { exact: true }).waitFor();
+    assert.equal(counts.status(), 200, '全部标记已处理后立即重新读取侧栏角标');
     assert.equal(await counts.finished(), null);
-    if (dashboardRefresh) {
-      // The optimistic update appears before the read settles. Let it finish before reload.
-      assert.equal(dashboardRefresh.status(), 200);
-      assert.equal(await dashboardRefresh.finished(), null);
-    }
     await page.reload();
-    if (screen.id === 'home') await page.getByText('现在没有出错的任务。', { exact: false }).waitFor();
-    else await page.getByText('已处理', { exact: true }).waitFor();
+    await page.getByText('已处理', { exact: true }).waitFor();
     await page.waitForLoadState('networkidle');
-    assert.equal(await page.getByRole('button', { name: '标记已处理', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: '全部标记已处理', exact: true }).count(), 0,
+      '没有未处理项时不得继续显示批量处理按钮');
     const history = await (await page.request.get(new URL(`/api/team/errors?errorId=${errorId}`, page.url()).href)).json();
     assert.equal(history.items.length, 1);
     assert.ok(history.items[0].resolvedAt);
@@ -63,7 +75,7 @@ for (const screen of SCREENS.filter(({ id }) => ['home', 'errors'].includes(id))
     assert.equal((await diagnostic.json()).code, 'resolution_browser_fixture');
     const dashboard = await (await page.request.get(new URL('/api/team/dashboard', page.url()).href)).json();
     assert.equal(dashboard.errors.some((item) => item.errorId === errorId), false);
-  }];
+  }] : [];
 }
 
 await import('./ui-acceptance.playwright.test.mjs');

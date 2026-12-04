@@ -20,9 +20,15 @@ const { buildPrompt, retimePromptText, replaceVoiceSection, replaceModelLine } =
 const { validateConfirmation } = await import('../lib/one-click-film/selling-points.ts');
 const {
   applyScriptPlan, confirmAnalysis, confirmEntry, createAnalysisVersion, getEntry,
-  getOrCreateRun, listEntries, listScriptRevisions, listSellingPoints, markAnalysisSucceeded, redraftEntry,
+  getCurrentAnalysis, getLatestFailedAnalysis, getOrCreateRun, listEntries, listScriptRevisions, listSellingPoints,
+  markAnalysisFailed, markAnalysisSucceeded, redraftEntry,
   replaceSellingPoints, restoreRetiredScripts, updateEntryDraft,
 } = await import('../lib/one-click-film/store.ts');
+const { resolveFilmCoverTitleParts, splitFilmCoverTitle } = await import('../lib/one-click-film/packaging-edit.ts');
+const v18 = ONE_CLICK_FILM_MIGRATIONS.find(migration => migration.version === 18);
+assert.ok(v18, '一键成片迁移流必须包含 v18');
+assert.match(v18.sql, /one_click_film_entries ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''/);
+assert.match(v18.sql, /one_click_film_script_revisions ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''/);
 
 // ── 契约边界 ──
 assert.equal(parseEntryCount(1), 1);
@@ -34,6 +40,68 @@ assert.equal(parseSoundMode('tts'), 'tts');
 assert.throws(() => parseSoundMode('voice'), /配音方式/);
 assert.equal(entryCode(1), 'F01');
 assert.equal(entryCode(12), 'F12');
+
+// ── 封面主副标题：旧单字段按标点拆行，手改草稿保持原样 ──
+assert.deepEqual(splitFilmCoverTitle('下班后的放松角落：每天十分钟就够'), {
+  title: '下班后的放松角落', subtitle: '每天十分钟就够',
+});
+assert.deepEqual(splitFilmCoverTitle('卧室焕新\n给自己一个松弛的角落'), {
+  title: '卧室焕新', subtitle: '给自己一个松弛的角落',
+});
+assert.deepEqual(splitFilmCoverTitle('柔软承托｜久坐也不累'), {
+  title: '柔软承托', subtitle: '久坐也不累',
+});
+assert.deepEqual(splitFilmCoverTitle('小而稳——儿童房里的安心选择'), {
+  title: '小而稳', subtitle: '儿童房里的安心选择',
+});
+assert.deepEqual(splitFilmCoverTitle('一坐就放松，卧室里的私人角落'), {
+  title: '一坐就放松', subtitle: '卧室里的私人角落',
+});
+assert.deepEqual(splitFilmCoverTitle('下班回家 给自己留十分钟'), {
+  title: '下班回家', subtitle: '给自己留十分钟',
+});
+assert.deepEqual(splitFilmCoverTitle('好：'), { title: '好：', subtitle: '' });
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '新脚本主标题', subtitle: '新脚本副标题' },
+), { title: '新脚本主标题', subtitle: '新脚本副标题' });
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '手改主标题', subtitle: '' },
+  { title: '已保存主标题', options: { coverText: { subtitle: '已保存副标题' } } },
+), { title: '已保存主标题', subtitle: '已保存副标题' });
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '下班后的放松角落：每天十分钟就够', subtitle: '' },
+  { title: '下班后的放松角落', options: { coverText: { subtitle: '' } } },
+), { title: '下班后的放松角落', subtitle: '每天十分钟就够' },
+'旧自动稿的空副标题不得误判为人工清空，仍按标点拆行');
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '主标题：副标题', subtitle: '' },
+  { title: 'F01', options: {} },
+), { title: '主标题', subtitle: '副标题' },
+'代码兜底标题不得误判为人工主标题');
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '新脚本主标题', subtitle: '新脚本副标题' },
+  { title: '人工主标题', options: { coverTextMode: 'manual', coverText: { subtitle: '' } } },
+), { title: '人工主标题', subtitle: '' },
+'显式人工稿保留空副标题，不得自动回填');
+assert.deepEqual(resolveFilmCoverTitleParts(
+  { code: 'F01', title: '主标题：自动副标题' },
+  { title: '主标题', options: { coverText: { subtitle: '人工副标题' } } },
+), { title: '主标题', subtitle: '人工副标题' },
+'确实改过副标题的旧稿仍按人工稿保留');
+const { normalizeFilmScriptTitleFields } = await import('../lib/one-click-film/script-generation.ts');
+const { listPackaging } = await import('../lib/one-click-film/packaging.ts');
+assert.deepEqual(
+  normalizeFilmScriptTitleFields('下班后的放松角落\n每天十分钟就够', '', '卧室里的松弛感'),
+  { title: '下班后的放松角落', subtitle: '每天十分钟就够' },
+);
+assert.deepEqual(
+  normalizeFilmScriptTitleFields('给孩子的安心角落', '柔软承托，久坐也不累', '卧室里的松弛感'),
+  { title: '给孩子的安心角落', subtitle: '柔软承托，久坐也不累' },
+);
+assert.deepEqual(
+  normalizeFilmScriptTitleFields('给孩子的安心角落', '', '柔软承托'),
+  { title: '给孩子的安心角落', subtitle: '柔软承托' },
+);
 
 const auto = parseStructurePlan({ mode: 'auto' });
 assert.deepEqual([0, 1, 2, 3].map((index) => structureAt(auto, index)), ['scene', 'result', 'problem', 'scene']);
@@ -154,14 +222,132 @@ db.exec(`
   INSERT INTO projects (id, name) VALUES ('proj-1', '20261120-X店-XQ9A-AI种草-紫菜卷');
 `);
 const backupRoot = path.join(dataRoot, 'data', 'backups', 'schema-upgrades');
-db.exec('CREATE TABLE one_click_film_schema_migrations (version INTEGER PRIMARY KEY, appliedAt TEXT NOT NULL)');
-for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version <= 15)) {
-  db.exec(migration.sql);
-  db.prepare("INSERT INTO one_click_film_schema_migrations VALUES (?, datetime('now'))").run(migration.version);
+const initialSchema = await ensureOneClickFilmSchemaReady({ db, backupRoot });
+assert.equal(initialSchema.state, 'ready');
+assert.ok(initialSchema.appliedVersions.includes(18), '新建数据库必须应用 v18');
+for (const table of ['one_click_film_entries', 'one_click_film_script_revisions']) {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+    cid: number; name: string; type: string; notnull: number; dflt_value: string; pk: number;
+  }>;
+  const subtitle = columns.find(column => column.name === 'subtitle');
+  assert.ok(subtitle);
+  assert.equal(subtitle.type, 'TEXT');
+  assert.equal(subtitle.notnull, 1);
+  assert.equal(subtitle.dflt_value, "''");
 }
+
+const legacyDb = new Database(path.join(dataRoot, 'legacy-upgrade.db'));
+legacyDb.pragma('foreign_keys = ON');
+legacyDb.exec(`
+  CREATE TABLE projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, createdAt TEXT NOT NULL DEFAULT (datetime('now')),
+    providerId TEXT NOT NULL DEFAULT 'p', model TEXT NOT NULL DEFAULT 'm', prompt TEXT NOT NULL DEFAULT '',
+    storeCode TEXT NOT NULL DEFAULT '', productCode TEXT NOT NULL DEFAULT '',
+    productSubmodel TEXT NOT NULL DEFAULT '', productionType TEXT NOT NULL DEFAULT '',
+    editorName TEXT NOT NULL DEFAULT ''
+  );
+  INSERT INTO projects (id, name) VALUES ('legacy-proj', '旧版项目');
+  CREATE TABLE one_click_film_schema_migrations (version INTEGER PRIMARY KEY, appliedAt TEXT NOT NULL);
+`);
+for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version <= 15)) {
+  legacyDb.exec(migration.sql);
+  legacyDb.prepare("INSERT INTO one_click_film_schema_migrations VALUES (?, datetime('now'))").run(migration.version);
+}
+legacyDb.exec(`
+  INSERT INTO one_click_film_runs (id, projectId, createdAt, updatedAt)
+    VALUES ('legacy-run', 'legacy-proj', datetime('now'), datetime('now'));
+  INSERT INTO one_click_film_analyses
+    (id, runId, projectId, versionNumber, sourceFingerprint, status, createdAt, updatedAt)
+    VALUES
+      ('legacy-first', 'legacy-run', 'legacy-proj', 1, 'a', 'succeeded', datetime('now'), datetime('now')),
+      ('legacy-analysis', 'legacy-run', 'legacy-proj', 2, 'b', 'succeeded', datetime('now'), datetime('now')),
+      ('legacy-failed', 'legacy-run', 'legacy-proj', 3, 'c', 'failed', datetime('now'), datetime('now'));
+  UPDATE one_click_film_runs SET currentAnalysisId = 'legacy-failed' WHERE id = 'legacy-run';
+  INSERT INTO one_click_film_entries
+    (id, runId, projectId, ordinal, code, structure, analysisId, createdAt, updatedAt)
+    VALUES
+      ('legacy-f01', 'legacy-run', 'legacy-proj', 1, 'F01', 'scene', 'legacy-analysis', datetime('now'), datetime('now')),
+      ('legacy-f02', 'legacy-run', 'legacy-proj', 2, 'F02', 'problem', 'legacy-analysis', datetime('now'), datetime('now'));
+  INSERT INTO one_click_film_packaging
+    (id, runId, entryId, entryCode, status, optionsJson, relativePath, createdAt, updatedAt)
+    VALUES
+      ('legacy-p01', 'legacy-run', 'legacy-f01', 'F01', 'ready', '{"cover":true}', 'old.mp4', datetime('now'), datetime('now')),
+      ('legacy-p02', 'legacy-run', 'legacy-f02', 'F02', 'ready', '{"cover":false,"decoration":false}', 'old.mp4', datetime('now'), datetime('now'));
+`);
+const legacyCover = legacyDb.prepare(`INSERT INTO one_click_film_cover_assets
+  (id,runId,projectId,entryId,entryCode,status,requestKey,requestHash,providerId,model,referenceImagesJson,
+    prompt,requestedSize,providerFingerprint,remoteId,errorCode,operationId,createdAt,updatedAt)
+  VALUES (?, 'legacy-run', 'legacy-proj', 'legacy-f01', 'F01', 'failed', ?,'hash','p','m','[]','','1024x1024','fp',?,?,?,datetime('now'),datetime('now'))`);
+for (const [id, remoteId, reason, operationId] of [
+  ['timed-out', 'opaque/id', 'poll_timeout', null],
+  ['rejected', null, 'policy', null],
+  ['unconfirmed-team', null, 'submission_unknown', 'team-operation'],
+  ['unconfirmed-local', null, 'submission_unknown', null],
+]) {
+  legacyCover.run(id, id, remoteId, reason, operationId);
+}
+const legacyReady = await ensureOneClickFilmSchemaReady({ db: legacyDb, backupRoot });
+assert.equal(legacyReady.state, 'ready');
+assert.ok(legacyReady.appliedVersions.includes(20));
+const repairedRun = getOrCreateRun(legacyDb, 'legacy-proj');
+assert.equal(repairedRun.currentAnalysisId, 'legacy-analysis');
+assert.equal(getLatestFailedAnalysis(legacyDb, repairedRun.id)?.id, 'legacy-failed');
+assert.equal(confirmAnalysis(legacyDb, { analysisId: 'legacy-analysis', productName: '旧版产品', points: [] }).id, 'legacy-analysis');
+assert.ok(listEntries(legacyDb, repairedRun.id).every(entry => entry.analysisId === repairedRun.currentAnalysisId));
+const migratedPackaging = legacyDb.prepare('SELECT status,revision FROM one_click_film_packaging WHERE entryCode=?');
+assert.deepEqual(migratedPackaging.get('F01'), { status: 'pending', revision: 2 });
+assert.deepEqual(migratedPackaging.get('F02'), { status: 'ready', revision: 1 });
+const migratedCover = legacyDb.prepare('SELECT status, remoteId, nextAttemptAt FROM one_click_film_cover_assets WHERE id=?');
+assert.deepEqual(migratedCover.get('rejected'), { status: 'failed', remoteId: null, nextAttemptAt: null });
+const timedOut = migratedCover.get('timed-out') as { status: string; remoteId: string; nextAttemptAt: string };
+assert.equal(timedOut.status, 'running');
+assert.equal(timedOut.remoteId, 'opaque/id');
+assert.ok(Date.parse(timedOut.nextAttemptAt) <= Date.now());
+const unconfirmed = migratedCover.get('unconfirmed-team') as { status: string; nextAttemptAt: string };
+assert.equal(unconfirmed.status, 'running');
+assert.ok(Date.parse(unconfirmed.nextAttemptAt) <= Date.now());
+assert.deepEqual(migratedCover.get('unconfirmed-local'), { status: 'failed', remoteId: null, nextAttemptAt: null });
+const legacySubtitle = legacyDb.prepare(`PRAGMA table_info(one_click_film_entries)`).all() as Array<{ name: string }>;
+assert.ok(legacySubtitle.some(column => column.name === 'subtitle'), '旧库升级后条目表带 subtitle');
+legacyDb.close();
 
 const run = getOrCreateRun(db, 'proj-1');
 assert.equal(getOrCreateRun(db, 'proj-1').id, run.id, '同一项目复用同一个 run');
+
+// ── 分析版本：运行/失败不顶掉最后成功版本，可选部分素材 ──
+db.prepare("INSERT INTO projects (id, name) VALUES ('proj-versioning', '分析版本测试')").run();
+const versionRun = getOrCreateRun(db, 'proj-versioning');
+const readVersionRun = () => getOrCreateRun(db, 'proj-versioning');
+const analysisV1 = createAnalysisVersion(db, {
+  run: versionRun, sourceImageIds: ['img-1', 'img-2'], status: 'running',
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun()), null, '新分析运行中不得提前成为当前版本');
+markAnalysisSucceeded(db, {
+  analysisId: analysisV1.id, productName: '云朵床', appearance: '卧室', sceneClues: '卧室',
+  providerId: 'vision', model: 'vision-model', raw: {}, points: [],
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '分析成功后才推进当前版本');
+createAnalysisVersion(db, { run: versionRun, sourceImageIds: ['img-2'] });
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '旧调用默认创建的排队版本不能取代成功版本');
+
+const analysisV2 = createAnalysisVersion(db, {
+  run: versionRun, sourceImageIds: ['img-2'], status: 'running',
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '重新分析运行中仍保留上次成功版本');
+markAnalysisFailed(db, { analysisId: analysisV2.id, code: 'analysis_failed', message: '上游内容审核拒绝' });
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV1.id, '重新分析失败不得顶掉上次成功版本');
+assert.equal(getLatestFailedAnalysis(db, versionRun.id)?.id, analysisV2.id, '保留最近一次失败记录供界面提示');
+assert.deepEqual(analysisV2.sourceImageIds, ['img-2'], '只分析本次勾选的部分素材');
+
+const analysisV3 = createAnalysisVersion(db, {
+  run: versionRun, sourceImageIds: ['img-2'], status: 'running',
+});
+markAnalysisSucceeded(db, {
+  analysisId: analysisV3.id, productName: '云朵床', appearance: '卧室', sceneClues: '卧室',
+  providerId: 'vision', model: 'vision-model', raw: {}, points: [],
+});
+assert.equal(getCurrentAnalysis(db, readVersionRun())?.id, analysisV3.id, '新的成功版本完成后才切换');
+assert.equal(getLatestFailedAnalysis(db, versionRun.id)?.id, analysisV2.id, '成功重试后仍可展示最近失败记录');
 
 const analysis = createAnalysisVersion(db, {
   run, sourceImageIds: ['img-1', 'img-2'], status: 'running',
@@ -197,41 +383,51 @@ assert.deepEqual(applied.added, ['F01', 'F02']);
 assert.deepEqual(applied.entries.map((entry) => entry.code), ['F01', 'F02']);
 assert.deepEqual(applied.entries.map((entry) => entry.structure), ['scene', 'problem']);
 assert.ok(applied.entries.every((entry) => entry.sellingPointsSnapshot.length === 2));
+assert.ok(applied.entries.every((entry) => entry.title && entry.subtitle && entry.title !== entry.subtitle),
+  '确定性兜底脚本必须分开输出主标题与副标题');
+const packagingInsert = db.prepare(`INSERT INTO one_click_film_packaging
+  (id,runId,entryId,entryCode,status,optionsJson,title,createdAt,updatedAt)
+  VALUES (?,?,?,?,'pending',?,?,datetime('now'),datetime('now'))`);
+db.exec(`CREATE TABLE video_jobs (
+  id TEXT PRIMARY KEY, localVideoPath TEXT, filmGenerationStage TEXT, status TEXT
+)`);
+updateEntryDraft(db, { run, code: 'F01', title: '一坐就放松，卧室里的私人角落', subtitle: '' });
+packagingInsert.run('pack-cover-map', run.id, applied.entries[0].id, 'F01', '{"titleMode":"auto"}', '一坐就放松，卧室里的私人角落');
+let mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.title, '一坐就放松，卧室里的私人角落');
+assert.equal(mappedPackaging.options.coverText?.subtitle, '', '脚本中明确清空的副标题必须保留');
+// A pre-upgrade single-field draft still splits on punctuation.
+db.prepare('UPDATE one_click_film_entries SET subtitleExplicit=0 WHERE id=?').run(applied.entries[0].id);
+updateEntryDraft(db, { run, code: 'F01', subtitle: '', narration: '只改口播，保留旧封面自动拆分。' });
+mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.title, '一坐就放松');
+assert.equal(mappedPackaging.options.coverText?.subtitle, '卧室里的私人角落');
+updateEntryDraft(db, { run, code: 'F01', subtitle: '', subtitleEdited: true });
+assert.equal(listPackaging(db, run)[0]?.options.coverText?.subtitle, '');
+db.prepare('UPDATE one_click_film_packaging SET title=?, optionsJson=? WHERE id=?').run(
+  '人工主标题', JSON.stringify({ titleMode: 'auto', coverText: { subtitle: '人工副标题' }, coverTextMode: 'manual' }),
+  'pack-cover-map',
+);
+mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.title, '人工主标题', '人工草稿主标题不被旧稿拆行覆盖');
+assert.equal(mappedPackaging.options.coverText?.subtitle, '人工副标题', '人工草稿副标题不被旧稿拆行覆盖');
+updateEntryDraft(db, { run, code: 'F01', title: '新脚本主标题', subtitle: '新脚本副标题' });
+mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.title, '人工主标题', '脚本更新也不能覆盖人工草稿主标题');
+assert.equal(mappedPackaging.options.coverText?.subtitle, '人工副标题', '脚本更新也不能覆盖人工草稿副标题');
+db.prepare('UPDATE one_click_film_packaging SET optionsJson=? WHERE id=?').run(
+  JSON.stringify({ titleMode: 'auto', coverText: { subtitle: '' }, coverTextMode: 'manual' }),
+  'pack-cover-map',
+);
+mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.options.coverText?.subtitle, '', '人工清空副标题后不得用脚本副标题回填');
+db.prepare('UPDATE one_click_film_packaging SET title=?, optionsJson=? WHERE id=?').run(
+  '新脚本主标题', '{"titleMode":"auto"}', 'pack-cover-map',
+);
+mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.title, '新脚本主标题');
+assert.equal(mappedPackaging.options.coverText?.subtitle, '新脚本副标题');
 
-const legacyCover = db.prepare(`INSERT INTO one_click_film_cover_assets
-  (id,runId,projectId,entryId,entryCode,status,requestKey,requestHash,providerId,model,referenceImagesJson,
-    prompt,requestedSize,providerFingerprint,remoteId,errorCode,operationId,createdAt,updatedAt)
-  VALUES (?,?,'proj-1',?,'F01','failed',?,'hash','p','m','[]','','1024x1024','fp',?,?,?,datetime('now'),datetime('now'))`);
-for (const [id, remoteId, reason, operationId] of [
-  ['timed-out', 'opaque/id', 'poll_timeout', null],
-  ['rejected', null, 'policy', null],
-  ['unconfirmed-team', null, 'submission_unknown', 'team-operation'],
-  ['unconfirmed-local', null, 'submission_unknown', null],
-]) {
-  legacyCover.run(id, run.id, applied.entries[0].id, id, remoteId, reason, operationId);
-}
-const legacyPackaging = db.prepare(`INSERT INTO one_click_film_packaging
-  (id,runId,entryId,entryCode,status,optionsJson,relativePath,createdAt,updatedAt)
-  VALUES (?,?,?,?,'ready',?,'old.mp4',datetime('now'),datetime('now'))`);
-for (const entry of applied.entries) {
-  const options = entry.code === 'F01' ? { cover: true } : { cover: false, decoration: false };
-  legacyPackaging.run(entry.code, run.id, entry.id, entry.code, JSON.stringify(options));
-}
-const first = await ensureOneClickFilmSchemaReady({ db, backupRoot });
-assert.equal(first.state, 'ready');
-const migratedPackaging = db.prepare('SELECT status,revision FROM one_click_film_packaging WHERE entryCode=?');
-assert.deepEqual(migratedPackaging.get('F01'), { status: 'pending', revision: 2 });
-assert.deepEqual(migratedPackaging.get('F02'), { status: 'ready', revision: 1 });
-const migratedCover = db.prepare('SELECT status, remoteId, nextAttemptAt FROM one_click_film_cover_assets WHERE id=?');
-assert.deepEqual(migratedCover.get('rejected'), { status: 'failed', remoteId: null, nextAttemptAt: null });
-const timedOut = migratedCover.get('timed-out') as { status: string; remoteId: string; nextAttemptAt: string };
-assert.equal(timedOut.status, 'running');
-assert.equal(timedOut.remoteId, 'opaque/id');
-assert.ok(Date.parse(timedOut.nextAttemptAt) <= Date.now());
-const unconfirmed = migratedCover.get('unconfirmed-team') as { status: string; nextAttemptAt: string };
-assert.equal(unconfirmed.status, 'running');
-assert.ok(Date.parse(unconfirmed.nextAttemptAt) <= Date.now());
-assert.deepEqual(migratedCover.get('unconfirmed-local'), { status: 'failed', remoteId: null, nextAttemptAt: null });
 const second = await ensureOneClickFilmSchemaReady({ db, backupRoot });
 assert.equal(second.state, 'current', '重复执行迁移必须幂等');
 
@@ -239,21 +435,32 @@ assert.equal(second.state, 'current', '重复执行迁移必须幂等');
 const f01Before = getEntry(db, run.id, 'F01');
 const f01HandEdited = updateEntryDraft(db, {
   run, code: 'F01',
+  title: '手改封面主标题',
+  subtitle: '手改封面副标题',
   outline: '手改大纲：下班回家先坐一会儿',
   narration: '手改口播：我把手机放到一边，在床边坐了一会儿。',
 });
+assert.equal(f01HandEdited.title, '手改封面主标题');
+assert.equal(f01HandEdited.subtitle, '手改封面副标题');
 const f01Confirmed = confirmEntry(db, { run, code: 'F01' });
 assert.equal(f01Confirmed.status, 'confirmed');
 assert.ok(f01Confirmed.scriptConfirmedAt, '确认时写入确认记录');
+assert.equal((JSON.parse(db.prepare('SELECT scriptConfirmedJson FROM one_click_film_entries WHERE id = ?')
+  .pluck().get(f01Before.id) as string) as { subtitle: string }).subtitle, '手改封面副标题', '确认快照保存副标题');
 const f01Revisions = db.prepare(`SELECT COUNT(*) AS n FROM one_click_film_script_revisions WHERE entryId = ?`)
   .get(f01Before.id) as { n: number };
 assert.ok(f01Revisions.n >= 1, '确认时写入脚本修订历史');
+assert.equal(listScriptRevisions(db, run.id, 'F01')[0]!.subtitle, '手改封面副标题', '历史稿件保存副标题');
 
 const f02Before = getEntry(db, run.id, 'F02');
-const f02Edited = updateEntryDraft(db, { run, code: 'F02', outline: '未确认的手改大纲' });
+const f02Edited = updateEntryDraft(db, {
+  run, code: 'F02', title: '未确认主标题', subtitle: '未确认副标题', outline: '未确认的手改大纲',
+});
 const f02Redrafted = redraftEntry(db, { run, code: 'F02' });
 const history = listScriptRevisions(db, run.id, 'F02');
 assert.deepEqual(history.map(record => record.outline), [f02Redrafted.outline, f02Edited.outline, f02Before.outline]);
+assert.equal(history[1]!.subtitle, '未确认副标题');
+assert.ok(f02Redrafted.subtitle, '单条重做继续输出副标题');
 assert.deepEqual(listScriptRevisions(db, 'another-run', 'F02'), []);
 assert.equal(f02Redrafted.status, 'pending', '重做后回到待确认');
 assert.equal(f02Redrafted.structure, 'problem', '重做沿用原结构');
