@@ -7,6 +7,10 @@ import { authorizeManagedFileRead, requireAccessContext } from './access-context
 import { assertNoStorageSymlink } from './storage-path.ts';
 import { fileContentWitness, fileIdentityJson, fileIdentityMatches, readFileHandleWitness } from './file-identity.ts';
 import {
+  consumePreviewJob, createPreviewJobLifecycle, runPreviewOperation, stopPreviewJobs,
+  waitForPreviewJob, type PreviewJobLifecycle, type SharedPreviewJob,
+} from './shared-preview-job.ts';
+import {
   ifNoneMatchMatches,
   managedMediaEtag,
   mergeVaryCookie,
@@ -35,13 +39,14 @@ interface CacheUsage {
 }
 
 interface ThumbnailState {
-  inflight: Map<string, { preview: Promise<Buffer>; invalidated?: boolean }>;
+  inflight: Map<string, SharedPreviewJob<Buffer> & { invalidated?: boolean }>;
   verifiedSources: Map<string, { fingerprint: string; stat: string; identity: string }>;
   usage: Map<string, CacheUsage>;
   writing?: Set<string>;
   queued: Map<string, ThumbnailSource>;
   warming: Map<string, Promise<void>>;
   stopping: boolean;
+  previewLifecycle?: PreviewJobLifecycle;
 }
 
 const stateKey = Symbol.for('creative-studio.preview-thumbnails');
@@ -51,6 +56,7 @@ const state: ThumbnailState = globals[stateKey] ??= {
   queued: new Map(), warming: new Map(), stopping: false,
 };
 const writing = state.writing ??= new Set<string>();
+const previewLifecycle = state.previewLifecycle ??= createPreviewJobLifecycle();
 
 export function trackPreviewThumbnailStaging(file: string): () => void {
   writing.add(file);
@@ -66,27 +72,11 @@ async function renderPreview(bytes: Buffer, size: ThumbnailSize, signal?: AbortS
   signal?.throwIfAborted();
   const { default: sharp } = await import('sharp');
   signal?.throwIfAborted();
-  const encoding = sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
+  const result = await sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
     fit: 'inside', withoutEnlargement: true,
   }).webp({ quality: size === 1280 ? 82 : 76 }).toBuffer();
-  if (!signal) return encoding;
-  // Only detach the Buffer-only encoder. The owning job still drains all filesystem
-  // reads/writes and its FileHandle finally before reporting cancellation.
-  return new Promise<Buffer>((resolve, reject) => {
-    const abort = () => {
-      signal.removeEventListener('abort', abort);
-      reject(signal.reason);
-    };
-    signal.addEventListener('abort', abort, { once: true });
-    encoding.then(bytes => {
-      signal.removeEventListener('abort', abort);
-      resolve(bytes);
-    }, error => {
-      signal.removeEventListener('abort', abort);
-      reject(error);
-    });
-    if (signal.aborted) abort();
-  });
+  signal?.throwIfAborted();
+  return result;
 }
 
 function cacheFile(storageRoot: string, fingerprint: string, size: ThumbnailSize): string {
@@ -265,67 +255,86 @@ async function verifySource(
 }
 
 async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize, preserveMtime = false, signal?: AbortSignal, allowLinked = false): Promise<Buffer> {
-  signal?.throwIfAborted();
-  if (!FINGERPRINT.test(source.fingerprint)) throw missing();
-  if (!allowLinked) {
-    assertNoStorageSymlink(source.storageRoot, source.absolutePath, { allowAbsolute: true });
-  }
-  const handle = await open(source.absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const originalStat = await handle.stat();
-    if (!originalStat.isFile()) throw missing();
-    const originalIdentity = statIdentity(originalStat);
-    const verifiedBytes = await verifySource(handle, source, originalStat, originalIdentity);
+  return runPreviewOperation(previewLifecycle, async (assertActive) => {
     signal?.throwIfAborted();
-    schedulePreviewThumbnailCachePrune(source.storageRoot);
-    const file = cacheFile(source.storageRoot, source.fingerprint, size);
-    let entry = state.inflight.get(file);
-    if (!entry) {
-      const preview = (async () => {
-        const cached = await readPreviewThumbnailCache(file, { preserveMtime });
-        if (cached) return cached;
-        const original = verifiedBytes ?? await handle.readFile();
-        if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
-        const result = await renderPreview(original, size, signal);
-        await writePreviewThumbnailCache({
-          file,
-          bytes: result,
-          storageRoot: source.storageRoot,
-          mayPublish: () => !entry?.invalidated,
-          beforePublish: () => {
-            signal?.throwIfAborted();
-            assertOriginal(source, originalIdentity);
-          },
-          afterPublish: () => {
-            try {
-              assertOriginal(source, originalIdentity);
-            } catch (error) {
-              fs.rmSync(file, { force: true });
-              fs.rmSync(file + '.sha256', { force: true });
-              throw error;
-            }
-          },
-        }).catch(() => {
-          signal?.throwIfAborted();
-          // Cache write failures are recoverable, provided the authorized source still exists.
-          assertOriginal(source, originalIdentity);
-        });
-        return result;
-      })();
-      entry = { preview };
-      state.inflight.set(file, entry);
+    if (!FINGERPRINT.test(source.fingerprint)) throw missing();
+    if (!allowLinked) {
+      assertNoStorageSymlink(source.storageRoot, source.absolutePath, { allowAbsolute: true });
     }
+    const handle = await open(source.absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    let handleOwnedByJob = false;
     try {
-      const bytes = await entry.preview;
+      const originalStat = await handle.stat();
+      if (!originalStat.isFile()) throw missing();
+      const originalIdentity = statIdentity(originalStat);
+      const verifiedBytes = await verifySource(handle, source, originalStat, originalIdentity);
+      assertActive();
+      signal?.throwIfAborted();
+      schedulePreviewThumbnailCachePrune(source.storageRoot);
+      const file = cacheFile(source.storageRoot, source.fingerprint, size);
+      let entry = state.inflight.get(file);
+      while (entry?.controller.signal.aborted) {
+        await waitForPreviewJob(entry.promise.catch(() => undefined), signal);
+        entry = state.inflight.get(file);
+      }
+      assertActive();
+      signal?.throwIfAborted();
+      assertOriginal(source, originalIdentity);
+      if (!entry) {
+        const controller = new AbortController();
+        const jobSignal = controller.signal;
+        const promise = (async () => {
+          try {
+            const cached = await readPreviewThumbnailCache(file, { preserveMtime });
+            jobSignal.throwIfAborted();
+            if (cached) return cached;
+            const original = verifiedBytes ?? await handle.readFile();
+            if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
+            const result = await renderPreview(original, size, jobSignal);
+            await writePreviewThumbnailCache({
+              file,
+              bytes: result,
+              storageRoot: source.storageRoot,
+              mayPublish: () => !entry?.invalidated,
+              beforePublish: () => {
+                jobSignal.throwIfAborted();
+                assertOriginal(source, originalIdentity);
+              },
+              afterPublish: () => {
+                try {
+                  assertOriginal(source, originalIdentity);
+                } catch (error) {
+                  fs.rmSync(file, { force: true });
+                  fs.rmSync(file + '.sha256', { force: true });
+                  throw error;
+                }
+              },
+            }).catch(() => {
+              jobSignal.throwIfAborted();
+              // Cache write failures are recoverable, provided the authorized source still exists.
+              assertOriginal(source, originalIdentity);
+            });
+            return result;
+          } finally {
+            await handle.close();
+          }
+        })();
+        handleOwnedByJob = true;
+        entry = { controller, promise, consumers: 0 };
+        state.inflight.set(file, entry);
+        const current = entry;
+        void promise.finally(() => {
+          if (state.inflight.get(file) === current) state.inflight.delete(file);
+        }).catch(() => undefined);
+      }
+      const bytes = await consumePreviewJob(entry, signal);
       signal?.throwIfAborted();
       assertOriginal(source, originalIdentity);
       return bytes;
     } finally {
-      if (state.inflight.get(file) === entry) state.inflight.delete(file);
+      if (!handleOwnedByJob) await handle.close();
     }
-  } finally {
-    await handle.close();
-  }
+  });
 }
 
 async function localThumbnail(file: string, size: ThumbnailSize): Promise<Buffer> {
@@ -416,7 +425,7 @@ export function schedulePreviewThumbnailWarmup(source: ThumbnailSource): void {
 export async function stopPreviewThumbnailWarmup(): Promise<void> {
   state.stopping = true;
   state.queued.clear();
-  await Promise.all(state.warming.values());
+  await Promise.all([...state.warming.values(), stopPreviewJobs(previewLifecycle, state.inflight.values())]);
   await Promise.all(Array.from(state.usage.values(), usage => usage.prune));
 }
 
