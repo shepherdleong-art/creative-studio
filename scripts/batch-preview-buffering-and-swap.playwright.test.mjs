@@ -145,6 +145,43 @@ try {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   browser = await chromium.launch({headless:true});
+  // Use the same public path as opening an already auto-selected running batch.
+  // Observe recovery before asserting so a red run records the polling delay.
+  for (const status of ['running','completed']) {
+  batch.status=status;
+  const repeated = await browser.newPage({viewport:{width:1280,height:900}});
+  repeated.on('pageerror',e=>errors.push(e.message));
+  const initialDetail=repeated.waitForResponse(r=>new URL(r.url()).pathname==='/api/batch-production/batches/test'&&r.ok());
+  const initialWorkspace=repeated.waitForResponse(r=>new URL(r.url()).pathname==='/api/batch-production/batches/test/workspace'&&r.ok());
+  await repeated.goto(`http://127.0.0.1:${server.address().port}/?panel=1`);
+  await Promise.all([initialDetail,initialWorkspace]);
+  const reviewStep=repeated.getByRole('button',{name:'检查成片',exact:true});
+  await repeated.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent.includes('检查成片')&&!b.disabled));
+  const selectedAt=Date.now(),beforeRequests=requests.length;
+  await repeated.getByRole('button',{name:/06批次 /}).click();
+  const disabledAfterRepeat=await reviewStep.isDisabled();
+  await repeated.waitForFunction(()=>[...document.querySelectorAll('button')].some(b=>b.textContent.includes('检查成片')&&!b.disabled),null,{timeout:5000});
+  const recoveredAfterMs=Date.now()-selectedAt;
+  console.log('Repeated batch selection:',JSON.stringify({status,disabledAfterRepeat,recoveredAfterMs,requests:requests.slice(beforeRequests).map(r=>({path:r.path,afterMs:r.at-selectedAt}))}));
+  assert.equal(disabledAfterRepeat,false,'reselecting the auto-selected batch must keep 检查成片 enabled without waiting for the 3s poll');
+  assert.ok(recoveredAfterMs<1000,'same-batch selection must not wait for task/workspace polling');
+  await reviewStep.click();
+  await repeated.locator('[data-testid=batch-unified-review-screen]').waitFor();
+  await repeated.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2);
+  await repeated.getByRole('button',{name:'脚本与口播',exact:true}).click();
+  await repeated.getByRole('button',{name:/06批次 /}).click();
+  assert.equal(await repeated.getByRole('button',{name:'准备素材',exact:true}).getAttribute('aria-current'),'step','reselecting from another step must still return to preparation');
+  assert.equal(await reviewStep.isDisabled(),false,'returning to preparation through the same batch must retain loaded plans');
+  const arrangementReads=requests.filter(r=>r.path.endsWith('/arrangement')).length;
+  await reviewStep.click();
+  assert.equal(await repeated.locator('[data-media-frame]').count(),1,'same-batch return must restore the cached review immediately');
+  await repeated.waitForTimeout(450);
+  assert.equal(requests.filter(r=>r.path.endsWith('/arrangement')).length,arrangementReads,'same-batch return must retain arrangements until their revision changes');
+  console.log(`PASS repeated selection: ${status} batch retains plans and review memory while returning to preparation`);
+  await repeated.close();
+  }
+  batch.status='completed';
+  if (!process.env.BATCH_REPEAT_SELECTION_ONLY) {
   const page = await browser.newPage();
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
@@ -429,6 +466,7 @@ try {
     assert.ok(await material.evaluate(()=>window.materialVideo===document.querySelector('[role=dialog] video')),'background proxy completion must preserve the active video instance');
     assert.ok(await material.evaluate(()=>!window.materialVideo.paused&&window.materialVideo.currentTime>.3),'proxy-ready must not interrupt or reset playback');
     console.log('PASS proxy: real preparation task completion updates status without busting the playing source');
+  }
   }
   assert.deepEqual(errors, []);
 } finally {
