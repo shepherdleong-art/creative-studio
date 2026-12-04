@@ -579,11 +579,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           <button type="button" className="cap" disabled={!offset} onClick={() => { setSelected('cover'); seek(0); }}>跳到封面</button>
           <button type="button" className="cap" onClick={() => updateOptions({ layouts: { ...draft.options.layouts, [draft.template]: {} } })}>恢复默认版式</button>
           <button type="button" className="cap" onClick={() => {
-            const title = resolveFilmCoverTitleParts(
-              draft.options.titleMode === 'shared' && draft.options.title.trim()
-                ? { ...entry, title: draft.options.title }
-                : entry,
-            );
+            const title = resolveFilmCoverTitleParts(entry);
             onChange({
               ...draft,
               title: title.title,
