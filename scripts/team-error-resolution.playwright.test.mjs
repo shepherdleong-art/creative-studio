@@ -39,7 +39,17 @@ for (const screen of SCREENS.filter(({ id }) => ['home', 'errors'].includes(id))
       assert.equal(await main.getByText('出错的任务', { exact: true }).count(), 0, '首页不得再显示错误区块');
       const headings = await main.locator('.group-heading span').allTextContents();
       assert.equal(headings[0]?.trim(), '接着做', '「接着做」必须是首页第一主区块');
-      await page.getByTestId('workspace-badge-errors').waitFor();
+      const sidebar = page.getByTestId('workspace-sidebar');
+      await page.waitForFunction(() => {
+        const element = document.querySelector('[data-testid="workspace-sidebar"]');
+        return element?.getAttribute('data-badges-ready') === 'true';
+      });
+      const errorsBadge = page.getByTestId('workspace-badge-errors');
+      await errorsBadge.waitFor({ state: 'attached' });
+      assert.ok((await errorsBadge.textContent())?.trim(), '有未处理错误时左侧导航必须显示角标');
+      if ((await sidebar.getAttribute('data-narrow')) !== 'rail') {
+        await errorsBadge.waitFor({ state: 'visible' });
+      }
     }
   };
   screen.actions = screen.id === 'errors' ? [async (page) => {
