@@ -509,7 +509,7 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.waitForTimeout(1500);
     }],
   }),
-  base('phase3-batch-prepare', '批量生产 · 真实视频素材准备', 'phase3-07', {
+  base('phase3-batch-prepare', '批量生产 · 真实视频素材准备', '07', {
     href: ({ project }) => `/projects/${project.id}?tab=final-edit`,
     skipUnless: ['batchScripts', 'batchStickerStates'],
     ready: async page => {
