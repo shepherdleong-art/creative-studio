@@ -50,6 +50,7 @@ export interface FilmEntry {
   status: 'pending' | 'draft' | 'confirmed';
   title: string;
   subtitle: string;
+  subtitleExplicit?: boolean;
   outline: string;
   narration: string;
   promptText: string;

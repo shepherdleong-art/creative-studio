@@ -65,6 +65,7 @@ const AUDIT_SCOPES: ReadonlyArray<SchemaUpgradeScope> = [
   'team-service',
   'execution',
   'one-click-film',
+  'final-edit',
   // 实拍混剪已于 2026-10-30 迁出工作台；保留这个名字只为认得旧的升级记录和迁移备份，不要删。
   'live-mixcut',
 ];

@@ -19,6 +19,7 @@ const logs = [];
 let queueStarts = 0;
 const deps = {
   'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
+  '@/lib/one-click-film/reference-images': await import('../lib/one-click-film/reference-images.ts'),
   '@/lib/db': { getDb: () => db },
   '@/lib/logger': { writeLog: (entry) => logs.push(entry) },
   '@/lib/video-queue': {
@@ -118,6 +119,17 @@ try {
   assert.equal((await retry(downloadOnly.id)).status, 200);
   assert.equal(read(downloadOnly.id).executionRevision, downloadOnly.executionRevision,
     'download-only recovery must keep the original execution operation');
+  db.exec(`CREATE TABLE one_click_film_video_jobs (videoJobId TEXT);
+    CREATE TABLE image_assets (id TEXT, filename TEXT, usage TEXT, path TEXT, createdAt TEXT, projectId TEXT, role TEXT);
+    INSERT INTO one_click_film_video_jobs VALUES ('stale-reference'), ('accepted-remote');`);
+  fixture('stale-reference');
+  const stale = await retry('stale-reference');
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, 'reference_resubmit');
+  assert.equal(read('stale-reference').executionRevision, 0);
+  fixture('accepted-remote', { remoteVideoUrl: 'https://example.com/accepted.mp4' });
+  assert.equal((await retry('accepted-remote')).status, 200);
+  assert.equal(read('accepted-remote').executionRevision, 0);
   fixture('running', { status: 'running' });
   assert.equal((await retry('running')).status, 400);
   assert.equal((await retry('missing')).status, 404);

@@ -6,6 +6,7 @@ import { importFinalEditBgmFiles } from '@/lib/final-edit/bgm-import';
 import { importFinalEditBgmFromFormData, bgmImportResponseStatus } from '@/lib/final-edit/bgm-import-http';
 import { FinalEditError } from '@/lib/final-edit/errors';
 import { finalEditErrorResponse } from '@/lib/final-edit/http';
+import { hasBgmCategory } from '@/lib/media-core/bgm-catalog';
 import { cleanBgmCategory } from '@/lib/media-core/bgm-category';
 import { requirePrincipal } from '@/lib/team-service/auth/request';
 import { publishTeamResource } from '@/lib/team-service/files/publication';
@@ -49,6 +50,7 @@ async function updateCategories(request: Request) {
     if (!trackIds.length) throw new FinalEditError('invalid_input', '请选择至少一首曲目');
     const category = cleanBgmCategory(body.category);
     const db = getDb();
+    if (!hasBgmCategory(db)) throw new FinalEditError('schema_unavailable', '音乐分类尚未完成安全升级', 503);
     const placeholders = trackIds.map(() => '?').join(',');
     const found = db.prepare(`SELECT COUNT(*) AS count FROM final_edit_bgm_tracks
       WHERE status='ready' AND id IN (${placeholders})`).get(...trackIds) as { count: number };

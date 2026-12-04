@@ -394,6 +394,11 @@ db.exec(`CREATE TABLE video_jobs (
 updateEntryDraft(db, { run, code: 'F01', title: '一坐就放松，卧室里的私人角落', subtitle: '' });
 packagingInsert.run('pack-cover-map', run.id, applied.entries[0].id, 'F01', '{"titleMode":"auto"}', '一坐就放松，卧室里的私人角落');
 let mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.title, '一坐就放松，卧室里的私人角落');
+assert.equal(mappedPackaging.options.coverText?.subtitle, '', '脚本中明确清空的副标题必须保留');
+// A pre-upgrade single-field draft still splits on punctuation.
+db.prepare('UPDATE one_click_film_entries SET subtitleExplicit=0 WHERE id=?').run(applied.entries[0].id);
+mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
 assert.equal(mappedPackaging.title, '一坐就放松');
 assert.equal(mappedPackaging.options.coverText?.subtitle, '卧室里的私人角落');
 db.prepare('UPDATE one_click_film_packaging SET title=?, optionsJson=? WHERE id=?').run(

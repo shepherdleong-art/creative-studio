@@ -1,5 +1,5 @@
 import { FINAL_EDIT_FPS } from '../media-core/render-contract.ts';
-import { planSubtitleCueSplit } from '../media-core/subtitle-split.ts';
+import { planSubtitleCueSplit, splitTimeAtNearestFrame } from '../media-core/subtitle-split.ts';
 import type { PackagingRecord, TextCue } from './packaging.ts';
 
 export interface TimelineCueMutation<T extends TextCue = TextCue> {
@@ -62,6 +62,7 @@ function splitCue<T extends TextCue>(
   id: string,
   bodySec: number,
   fps: number,
+  kind: 'subtitle' | 'point',
 ): TimelineCueMutation<T> {
   const index = cues.findIndex((cue) => cue.id === id);
   if (index < 0) return { cues: [...cues], newId: null };
@@ -75,14 +76,17 @@ function splitCue<T extends TextCue>(
     requestedSplitUs: Math.round(bodySec * 1e6),
     fps,
   });
-  if (!plan) return { cues: [...cues], newId: null };
-  const splitSec = alignedSecond(plan.splitUs / 1e6, fps);
+  const splitUs = plan?.splitUs ?? (kind === 'point'
+    ? splitTimeAtNearestFrame(Math.round(cue.startSec * 1e6), Math.round(cue.endSec * 1e6), Math.round(bodySec * 1e6), fps)
+    : null);
+  if (splitUs === null) return { cues: [...cues], newId: null };
+  const splitSec = alignedSecond(splitUs / 1e6, fps);
   if (splitSec - cue.startSec < frameSec - 1e-9 || cue.endSec - splitSec < frameSec - 1e-9) {
     return { cues: [...cues], newId: null };
   }
   const rightId = uniqueDerivedId(cues, id);
-  const left = { ...cue, text: plan.leftText, endSec: splitSec };
-  const right = { ...cue, id: rightId, text: plan.rightText, startSec: splitSec };
+  const left = { ...cue, text: plan?.leftText ?? cue.text, endSec: splitSec };
+  const right = { ...cue, id: rightId, text: plan?.rightText ?? cue.text, startSec: splitSec };
   return {
     cues: cues.flatMap((item, itemIndex) => itemIndex === index ? [left, right] : [item]),
     newId: rightId,
@@ -95,7 +99,7 @@ export function splitSubtitleCueAt(
   bodySec: number,
   fps = FINAL_EDIT_FPS,
 ): TimelineCueMutation {
-  return splitCue(cues, id, bodySec, fps);
+  return splitCue(cues, id, bodySec, fps, 'subtitle');
 }
 
 export function mergeSubtitleWithNext(cues: readonly TextCue[], id: string): TimelineCueMutation {
@@ -163,7 +167,7 @@ export function splitPointCueAt(
   bodySec: number,
   fps = FINAL_EDIT_FPS,
 ): TimelineCueMutation {
-  return splitCue(cues, id, bodySec, fps);
+  return splitCue(cues, id, bodySec, fps, 'point');
 }
 
 export function addPointCueAt(

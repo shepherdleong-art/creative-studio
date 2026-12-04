@@ -21,6 +21,14 @@ export interface ReadyBgmTrack {
   category: string;
 }
 
+export function hasBgmCategory(db: Database.Database): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM pragma_table_info('final_edit_bgm_tracks') WHERE name='category'").get());
+}
+
+export function bgmCategoryProjection(db: Database.Database): string {
+  return hasBgmCategory(db) ? 'category' : "'' AS category";
+}
+
 /** 同步读取当前可用的共享曲库，供不需要重新探测文件时长的模块使用。 */
 export function listReadyBgmTracks(db: Database.Database): ReadyBgmTrack[] {
   const access = requireAccessContext();
@@ -35,7 +43,7 @@ export function listReadyBgmTracks(db: Database.Database): ReadyBgmTrack[] {
   };
   try {
     return db.prepare(`
-      SELECT id, relativePath, durationUs, category
+      SELECT id, relativePath, durationUs, ${bgmCategoryProjection(db)}
       FROM final_edit_bgm_tracks
       WHERE status='ready' ${visibility.sql}
       ORDER BY CASE WHEN category='' THEN 1 ELSE 0 END, category, relativePath
@@ -51,8 +59,10 @@ export function listReadyBgmTracks(db: Database.Database): ReadyBgmTrack[] {
 /** 单条与批量共用曲库。失效记录退出 ready 列表，历史身份保留以供恢复和冻结产物核验。 */
 export async function scanBgmTracks(db: Database.Database, storageRoot: string): Promise<ScannedBgmTrack[]> {
   const access = requireAccessContext();
+  const categorized = hasBgmCategory(db);
+  const projection = categorized ? 'category' : "'' AS category";
   if (access.kind === 'team') {
-    const rows = db.prepare("SELECT id, relativePath, fileFingerprint, durationUs, category FROM final_edit_bgm_tracks WHERE status = 'ready'")
+    const rows = db.prepare(`SELECT id, relativePath, fileFingerprint, durationUs, ${projection} FROM final_edit_bgm_tracks WHERE status = 'ready'`)
       .all() as ScannedBgmTrack[];
     return rows.filter((row) => {
       try {
@@ -85,9 +95,9 @@ export async function scanBgmTracks(db: Database.Database, storageRoot: string):
       const category = pathBelowBgm.length > 1 ? pathBelowBgm[0] : '';
       const durationUs = Math.round(await probeDurationSec(file) * 1_000_000);
       const candidateId = fingerprint.slice(0, 32);
-      db.prepare(`INSERT INTO final_edit_bgm_tracks (id, relativePath, fileFingerprint, durationUs, format, category, status, scannedAt) VALUES (?, ?, ?, ?, ?, ?, 'ready', ?) ON CONFLICT(ownerKey, fileFingerprint) DO UPDATE SET relativePath=excluded.relativePath, durationUs=excluded.durationUs, format=excluded.format, category=excluded.category, status='ready', errorMessage=NULL, scannedAt=excluded.scannedAt`)
-        .run(candidateId, relativePath, fingerprint, durationUs, path.extname(file).slice(1).toLowerCase(), category, new Date().toISOString());
-      const authoritative = db.prepare(`SELECT id, relativePath, fileFingerprint, durationUs, category FROM final_edit_bgm_tracks
+      db.prepare(`INSERT INTO final_edit_bgm_tracks (id, relativePath, fileFingerprint, durationUs, format, ${categorized ? 'category,' : ''} status, scannedAt) VALUES (?, ?, ?, ?, ?, ${categorized ? '?,' : ''} 'ready', ?) ON CONFLICT(ownerKey, fileFingerprint) DO UPDATE SET relativePath=excluded.relativePath, durationUs=excluded.durationUs, format=excluded.format, ${categorized ? 'category=excluded.category,' : ''} status='ready', errorMessage=NULL, scannedAt=excluded.scannedAt`)
+        .run(candidateId, relativePath, fingerprint, durationUs, path.extname(file).slice(1).toLowerCase(), ...(categorized ? [category] : []), new Date().toISOString());
+      const authoritative = db.prepare(`SELECT id, relativePath, fileFingerprint, durationUs, ${projection} FROM final_edit_bgm_tracks
         WHERE fileFingerprint=? AND ownerKey='local' AND status='ready'`).get(fingerprint) as ScannedBgmTrack | undefined;
       if (!authoritative) throw new Error('BGM 扫描结果未能写入索引');
       result.push(authoritative);

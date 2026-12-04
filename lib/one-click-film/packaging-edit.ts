@@ -131,7 +131,7 @@ export function isManualFilmCoverTitleDraft(
 
 /** 新脚本双字段优先；旧单字段仅在草稿未手改时按标点拆分。 */
 export function resolveFilmCoverTitleParts(
-  entry: { code?: string; title: string; subtitle?: string },
+  entry: { code?: string; title: string; subtitle?: string; subtitleExplicit?: boolean },
   existingDraft?: FilmCoverTitleDraft,
 ): { title: string; subtitle: string } {
   if (existingDraft && isManualFilmCoverTitleDraft(entry, existingDraft)) {
@@ -142,7 +142,7 @@ export function resolveFilmCoverTitleParts(
   }
   const title = entry.title.trim() || entry.code?.trim() || '';
   const subtitle = entry.subtitle?.trim() ?? '';
-  return subtitle ? { title, subtitle } : splitFilmCoverTitle(title);
+  return subtitle || entry.subtitleExplicit ? { title, subtitle } : splitFilmCoverTitle(title);
 }
 
 export const isUneditedFilmPointSticker = (sticker: PackagingStickerInstance) =>

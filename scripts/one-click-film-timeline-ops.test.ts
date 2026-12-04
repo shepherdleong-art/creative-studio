@@ -114,6 +114,8 @@ assert.deepEqual(deleteSubtitleCue([
   cue('sub-1', '删除', 2, 4),
 ], 'sub-1'), [cue('sub-0', '留下', 0, 2)]);
 
+assert.deepEqual(splitPointCueAt([cue('point-0', '新', 0, 2)], 'point-0', 1, fps).cues,
+  [cue('point-0', '新', 0, 1), cue('point-0-b', '新', 1, 2)]);
 const pointSplit = splitPointCueAt([cue('point-0', '稳固，承托', 1, 3)], 'point-0', 2, fps);
 assert.equal(pointSplit.newId, 'point-0-b');
 assert.deepEqual(pointSplit.cues, [

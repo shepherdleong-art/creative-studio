@@ -572,6 +572,15 @@ export const ONE_CLICK_FILM_MIGRATIONS: ReadonlyArray<OneClickFilmMigration> = [
       );
     `,
   },
+  {
+    version: 21,
+    sql: `
+      ALTER TABLE one_click_film_entries ADD COLUMN subtitleExplicit INTEGER NOT NULL DEFAULT 0;
+      UPDATE one_click_film_entries SET subtitleExplicit=1
+        WHERE subtitle<>'' OR CASE WHEN json_valid(scriptConfirmedJson)
+          THEN json_type(scriptConfirmedJson, '$.subtitle')='text' ELSE 0 END;
+    `,
+  },
 ];
 
 export type OneClickFilmSchemaFailureCode =

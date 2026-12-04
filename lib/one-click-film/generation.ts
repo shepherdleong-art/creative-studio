@@ -2,7 +2,6 @@ import { scheduleFilmAutoCover } from './cover-auto.ts';
 import { readFilmBody } from './composition.ts';
 import { preparePackaging } from './packaging.ts';
 import type Database from 'better-sqlite3';
-import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import { getDb } from '../db.ts';
@@ -22,7 +21,8 @@ import { upsertReviewFromDetection } from './review.ts';
 import { narrationGate, narrationSignature } from './tts.ts';
 import { videoReferenceCapability } from '../video-reference-contract.ts';
 import { QINIU_KLING_4_PROJECT_RESOLUTION, supportsQiniuKling4Modes } from '../company-qiniu-kling-4.ts';
-import { oneClickFilmReferenceImageScopeSql } from './reference-image-scope.ts';
+import { listActiveReferenceImages, videoRetryNeedsSubmission } from './reference-images.ts';
+export { listActiveReferenceImages, type OneClickFilmReferenceImage } from './reference-images.ts';
 
 /**
  * 确认稿直出原片（05）。
@@ -38,6 +38,7 @@ export interface OneClickFilmVideoJob {
   entryCode: string;
   sourceImageId: string | null;
   sourceImageDeleted: boolean;
+  recoverExistingTask: boolean;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_check' | 'canceled';
   videoJobId: string | null;
   errorMessage: string | null;
@@ -52,41 +53,6 @@ export interface OneClickFilmVideoJob {
   cuts: { status: string; durationUs: number; fps: number; cuts: number[]; errorMessage: string | null } | null;
 }
 
-export interface OneClickFilmReferenceImage {
-  id: string;
-  filename: string;
-  usage: string;
-  path: string;
-  createdAt: string;
-}
-
-function readableFile(filePath: string): boolean {
-  try {
-    fs.accessSync(filePath, fs.constants.R_OK);
-    return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-
-export function listActiveReferenceImages(
-  db: Database.Database,
-  projectId: string,
-): OneClickFilmReferenceImage[] {
-  const hasTeamScopes = Boolean(db.prepare(`
-    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_resource_scopes'
-  `).get());
-  const teamFilter = oneClickFilmReferenceImageScopeSql({ team: hasTeamScopes });
-  const rows = db.prepare(`
-    SELECT a.id, a.filename, COALESCE(a.usage, '') AS usage, a.path, a.createdAt
-    FROM image_assets a
-    WHERE a.projectId = ? AND a.role = 'input' AND a.usage IN ('scene_seed', 'detail_page')
-      ${teamFilter}
-    ORDER BY CASE WHEN a.usage = 'scene_seed' THEN 0 ELSE 1 END, a.createdAt ASC, a.rowid ASC
-  `).all(projectId) as OneClickFilmReferenceImage[];
-  return rows.filter((image) => readableFile(image.path));
-}
-
 function videoPathOf(db: Database.Database, videoJobId: string | null): string | null {
   if (!videoJobId) return null;
   const row = db.prepare(`SELECT localVideoPath FROM video_jobs WHERE id = ?`)
@@ -97,7 +63,7 @@ function videoPathOf(db: Database.Database, videoJobId: string | null): string |
 export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneClickFilmVideoJob[] {
   const activeReferenceIds = new Set(listActiveReferenceImages(db, run.projectId).map((image) => image.id));
   const rows = db.prepare(`
-    SELECT v.*, vj.status AS queueStatus, vj.localVideoPath, vj.displayName, vj.rejectedAt, vj.rejectReason
+    SELECT v.*, vj.status AS queueStatus, vj.providerStatus, vj.providerTaskId, vj.remoteVideoUrl, vj.localVideoPath, vj.displayName, vj.rejectedAt, vj.rejectReason
     FROM one_click_film_video_jobs v
     LEFT JOIN video_jobs vj ON vj.id = v.videoJobId
     WHERE v.runId = ?
@@ -107,6 +73,7 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
     videoJobId: string | null; errorMessage: string | null; model: string; providerId: string;
     aspectRatio: string; durationSec: number; localVideoPath: string | null;
     displayName: string | null; createdAt: string; rejectedAt: string | null; rejectReason: string | null;
+    queueStatus: string; providerStatus: string | null; providerTaskId: string | null; remoteVideoUrl: string | null;
     scriptSnapshotJson: string;
   }>;
   return rows.map((row) => {
@@ -129,6 +96,7 @@ export function listVideoJobs(db: Database.Database, run: OneClickFilmRun): OneC
       entryId: row.entryId,
       entryCode: row.entryCode,
       sourceImageId,
+      recoverExistingTask: !row.rejectedAt && !videoRetryNeedsSubmission({ ...row, status: row.queueStatus }),
       sourceImageDeleted: Boolean(sourceImageId && !activeReferenceIds.has(sourceImageId)),
       status: row.rejectedAt ? 'failed' : row.queueStatus === 'needs_check' || row.queueStatus === 'canceled' ? row.queueStatus : row.status,
       videoJobId: row.videoJobId,
@@ -248,12 +216,15 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const retryJobId = input.retryJobId ?? input.retryRejectedJobId;
   if (retryJobId) {
     const retryJob = db.prepare(`
-      SELECT v.entryId, j.status, j.rejectedAt
+      SELECT v.entryId, j.status, j.rejectedAt, j.providerStatus, j.providerTaskId, j.remoteVideoUrl, j.localVideoPath
       FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
       WHERE v.runId = ? AND j.id = ?
-    `).get(input.run.id, retryJobId) as { entryId: string; status: string; rejectedAt: string | null } | undefined;
+    `).get(input.run.id, retryJobId) as ({ entryId: string; rejectedAt: string | null } & Parameters<typeof videoRetryNeedsSubmission>[0]) | undefined;
     if (!retryJob || (retryJob.status !== 'failed' && !retryJob.rejectedAt)) {
       throw new OneClickFilmError('invalid_input', '只有已失败的原任务可以换图重新提交');
+    }
+    if (!retryJob.rejectedAt && !videoRetryNeedsSubmission(retryJob)) {
+      throw new OneClickFilmError('invalid_input', '请继续恢复原视频任务');
     }
     if (entries.length !== 1 || entries[0].id !== retryJob.entryId) {
       throw new OneClickFilmError('invalid_input', '待重新生成的原片与当前条目不匹配');
@@ -286,9 +257,9 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   for (const entry of entries) {
     const requestedSourceImageId = input.sourceImageOverrides?.[entry.code]?.trim()
       || input.sourceImageId?.trim() || '';
-    const sourceImage = requestedSourceImageId
-      ? activeReferenceById.get(requestedSourceImageId)
-      : activeReferenceImages[0];
+    const sourceImage = retryJobId
+      ? activeReferenceById.get(requestedSourceImageId) ?? activeReferenceById.get(input.sourceImageId ?? '') ?? activeReferenceImages[0]
+      : requestedSourceImageId ? activeReferenceById.get(requestedSourceImageId) : activeReferenceImages[0];
     if (!sourceImage) {
       throw new OneClickFilmError(
         'invalid_input',
@@ -322,14 +293,17 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
     };
     const keyWithResolution = (tier: string) => JSON.stringify([entry.id, entry.scriptConfirmedAt, entry.scriptRevision, input.providerId,
       provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImage.id]);
-    const requestKey = retryJobId
-      ? JSON.stringify([keyWithResolution(resolution), 'retry-failed', retryJobId])
-      : keyWithResolution(resolution);
-    // Older Kling submissions omitted the default tier from their key but already ran at 1080p.
-    const legacyKey = !retryJobId && kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION
-      ? keyWithResolution('') : requestKey;
-    const findExisting = () => db.prepare('SELECT videoJobId FROM one_click_film_video_jobs WHERE runId=? AND requestKey IN (?, ?)')
-      .pluck().get(input.run.id, requestKey, legacyKey) as string | undefined;
+    const tiers = kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION ? [resolution, ''] : [resolution];
+    const keys = tiers.flatMap(tier => {
+      const base = keyWithResolution(tier);
+      return retryJobId
+        ? ['retry-failed', 'retry-rejected'].map(tag => JSON.stringify([base, tag, retryJobId]))
+        : [base];
+    });
+    const requestKey = keys[0];
+    const findExisting = () => db.prepare(`SELECT videoJobId FROM one_click_film_video_jobs
+      WHERE runId=? AND requestKey IN (${keys.map(() => '?').join(',')})`)
+      .pluck().get(input.run.id, ...keys) as string | undefined;
     if (findExisting()) {
       reused.push(entry.code);
       continue;

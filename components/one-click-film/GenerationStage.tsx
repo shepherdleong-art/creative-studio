@@ -35,6 +35,7 @@ interface VideoJob {
   entryCode: string;
   sourceImageId: string | null;
   sourceImageDeleted: boolean;
+  recoverExistingTask: boolean;
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'needs_check' | 'canceled';
   errorMessage: string | null;
   rejected?: boolean;
@@ -188,7 +189,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
   const submit = async (rejectedJob?: VideoJob) => {
     setError('');
     if (!providerId) { setError('请选择视频通道。'); return; }
-    if (!effectiveDefaultSourceImageId) { setError('没有可用参考图，请先回到上传素材页补充图片。'); return; }
+    if (!rejectedJob && !effectiveDefaultSourceImageId) { setError('没有可用参考图，请先回到上传素材页补充图片。'); return; }
     if (!durationValid) { setError(`正文时长须为 ${option?.durationLabel ?? '通道支持的范围'}`); return; }
     if (!ratioValid) { setError(`该通道不支持 ${aspectRatio} 画幅`); return; }
     if (!modeValid) { setError('该通道不支持所选生成模式'); return; }
@@ -220,12 +221,20 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
     }
   };
 
-  const retry = async (id: string) => {
+  const retry = async (job: VideoJob) => {
+    if (job.rejected) return submit(job);
     setError('');
     setSubmitting(true);
     try {
-      const response = await fetch(`/api/video-jobs/${id}/retry`, { method: 'POST' });
-      const result = await response.json() as { message?: string; error?: string };
+      const response = await fetch(`/api/video-jobs/${job.videoJobId}/retry`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceImageId: overrideFor(job.entryCode) || effectiveDefaultSourceImageId }),
+      });
+      const result = await response.json() as { message?: string; error?: string; code?: string };
+      if (response.status === 409 && result.code === 'reference_resubmit') {
+        await submit(job);
+        return;
+      }
       if (!response.ok) throw new Error(result.message || result.error || '重试失败');
       await load();
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
@@ -233,7 +242,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
   };
 
   const needsReferenceResubmit = (job: VideoJob) => {
-    if (!job.videoJobId || job.status !== 'failed') return false;
+    if (!job.videoJobId || job.status !== 'failed' || job.recoverExistingTask) return false;
     if (job.rejected || job.sourceImageDeleted) return true;
     const selected = overrideFor(job.entryCode) || effectiveDefaultSourceImageId;
     return Boolean(job.sourceImageId && selected && job.sourceImageId !== selected);
@@ -403,13 +412,11 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
                     : job.status === 'succeeded' && cuts?.status !== 'succeeded' ? <p className={styles.hint}>正在识别实际切点…</p> : null}
                   {job.status === 'needs_check' ? <p className={styles.hintWarn}>{job.errorMessage || '等待核对供应商结果。'}</p> : null}
                   {job.status === 'failed' ? <p className={styles.hintFail}>{job.errorMessage || '生成失败，可以单独重试。'}</p> : null}
-                  {job.status === 'failed' && job.sourceImageDeleted ? <p className={styles.hintWarn}>
+                  {job.status === 'failed' && job.sourceImageDeleted && !job.recoverExistingTask ? <p className={styles.hintWarn}>
                     原参考图已删除或不可读，重试会自动改用当前有效参考图。
                   </p> : null}
                   {job.status === 'failed' && job.videoJobId ? (
-                    <ToolbarButton disabled={submitting} onClick={() => void (
-                      needsReferenceResubmit(job) ? submit(job) : retry(job.videoJobId!)
-                    )}>
+                    <ToolbarButton disabled={submitting} onClick={() => void retry(job)}>
                       {needsReferenceResubmit(job) ? '换图重新生成' : '重试'} {code}
                     </ToolbarButton>
                   ) : null}

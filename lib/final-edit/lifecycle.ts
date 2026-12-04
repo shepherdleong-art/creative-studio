@@ -1,8 +1,9 @@
 import type Database from 'better-sqlite3';
+import { upgradeFinalEditSchema } from './schema.ts';
 import type { ExecutionModuleLifecycle } from '../media-core/execution/contracts.ts';
 
 export function createFinalEditExecutionLifecycle(
-  _db: Database.Database,
+  db: Database.Database,
   options: {
     recoverPrepare?: () => void;
     wakeWorker?: () => void;
@@ -10,7 +11,10 @@ export function createFinalEditExecutionLifecycle(
 ): ExecutionModuleLifecycle {
   return {
     name: 'final-edit',
-    ensureSchemaReady() {},
+    async ensureSchemaReady() {
+      const readiness = await upgradeFinalEditSchema(db);
+      if (!readiness.available) console.warn('[final-edit]', readiness.message);
+    },
     registerRecovery() {},
     recover() {},
     async start(context) {

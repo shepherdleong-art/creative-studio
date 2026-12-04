@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { filmRetryNeedsNewReference, videoRetryNeedsSubmission } from '@/lib/one-click-film/reference-images';
 import { getDb } from '@/lib/db';
 import { writeLog } from '@/lib/logger';
 import { getVideoQueueStatus, runVideoQueue, DEFAULT_VIDEO_TIMEOUT_MS } from '@/lib/video-queue';
@@ -8,17 +9,19 @@ import { productionParamsFor } from '@/lib/team-service/production-defaults';
 
 
 async function __teamRoutePOST(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await params;
+    const body = await request?.json().catch(() => null);
+    const selectedImageId = typeof body?.sourceImageId === 'string' ? body.sourceImageId : undefined;
     const db = getDb();
     const result = db.transaction(() => {
       const job = db.prepare(`SELECT * FROM video_jobs WHERE id = ?`).get(id) as {
         id: string; status: string; projectId: string; providerStatus: string | null;
         providerTaskId: string | null; remoteVideoUrl: string | null; localVideoPath: string | null;
-        attempt: number;
+        sourceImageId: string; attempt: number;
       } | undefined;
       if (!job) return { error: 'Video job not found', status: 404 } as const;
       if (!['failed', 'canceled'].includes(job.status)) {
@@ -27,9 +30,10 @@ async function __teamRoutePOST(
 
       // A terminal submit failure without a remote identity also needs a new operation.
       // Unknown/canceled/download failures with a remote identity retain it for recovery.
-      const resubmit = !job.remoteVideoUrl && !job.localVideoPath && (
-        !job.providerTaskId || (job.status === 'failed' && job.providerStatus === 'failed')
-      );
+      const resubmit = videoRetryNeedsSubmission(job);
+      if (resubmit && filmRetryNeedsNewReference(db, job, selectedImageId)) {
+        return { error: '请使用当前有效参考图重新生成', code: 'reference_resubmit', status: 409 } as const;
+      }
       if (resubmit) {
         db.prepare(`UPDATE video_jobs SET status = 'pending', errorMessage = NULL,
           providerTaskId = NULL, providerStatus = NULL, providerRawResponse = NULL,
@@ -45,7 +49,7 @@ async function __teamRoutePOST(
       // Frozen model, multiShot, prompt and input assets survive every retry.
       return { job, resubmit };
     })();
-    if ('error' in result) return NextResponse.json({ error: result.error }, { status: result.status });
+    if ('error' in result) return NextResponse.json({ error: result.error, code: result.code }, { status: result.status });
     const { job, resubmit } = result;
     if (resubmit) {
       writeLog({ jobId: id, projectId: job.projectId, level: 'info', attempt: job.attempt,

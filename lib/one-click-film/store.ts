@@ -77,6 +77,7 @@ export interface OneClickFilmEntry {
   status: 'pending' | 'draft' | 'confirmed';
   title: string;
   subtitle: string;
+  subtitleExplicit?: boolean;
   outline: string;
   narration: string;
   promptText: string;
@@ -140,6 +141,7 @@ interface EntryRow {
   status: OneClickFilmEntry['status'];
   title: string;
   subtitle?: string;
+  subtitleExplicit?: number;
   outline: string;
   narration: string;
   promptText: string;
@@ -195,6 +197,7 @@ function toEntry(row: EntryRow): OneClickFilmEntry {
     modelCustom: row.modelCustom || '',
     modelSource: row.modelSource === 'individual' ? 'individual' : 'batch',
     title: (row.title?.trim() || previousTitle || row.productNameSnapshot || '').slice(0, SCRIPT_TITLE_LIMIT),
+    subtitleExplicit: Boolean(row.subtitleExplicit),
     subtitle: (row.subtitle?.trim() || '').slice(0, SCRIPT_TITLE_LIMIT),
     promptBaseline,
     sellingPointsSnapshot: stringArray(row.sellingPointsSnapshotJson),
@@ -642,15 +645,15 @@ export function applyScriptPlan(db: Database.Database, input: {
     const insert = db.prepare(`
       INSERT INTO one_click_film_entries
         (id, runId, projectId, ordinal, code, structure, structureSource, soundMode, modelPreset, modelCustom,
-         modelSource, status, title, subtitle, outline, narration, promptText, promptBaselineJson, promptDurationSec,
+         modelSource, status, title, subtitle, subtitleExplicit, outline, narration, promptText, promptBaselineJson, promptDurationSec,
          promptAspectRatio, scriptRevision, scriptConfirmedAt, scriptConfirmedJson, analysisId,
          productNameSnapshot, sellingPointsSnapshotJson, ttsProviderId, ttsVoice, ttsSpeed, createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, NULL, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const update = db.prepare(`
       UPDATE one_click_film_entries
       SET structure = ?, structureSource = ?, soundMode = ?, modelPreset = ?, modelCustom = ?, modelSource = ?,
-          status = ?, title = ?, subtitle = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
+          status = ?, title = ?, subtitle = ?, subtitleExplicit = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
           promptDurationSec = ?, promptAspectRatio = ?, scriptRevision = ?, scriptConfirmedAt = ?,
           scriptConfirmedJson = '{}', analysisId = ?, productNameSnapshot = ?, sellingPointsSnapshotJson = ?,
           ttsProviderId = ?, ttsVoice = ?, ttsSpeed = ?, updatedAt = ?
@@ -708,7 +711,7 @@ export function applyScriptPlan(db: Database.Database, input: {
         const prompt = promptFor({ subject, structure, sound, copy, durationSec, aspectRatio });
         update.run(
           structure, structureSource, sound, targetModel.preset, targetModel.custom, targetModelSource,
-          'pending', copy.title, copy.subtitle, copy.story, copy.narration, prompt.text,
+          'pending', copy.title, copy.subtitle, 1, copy.story, copy.narration, prompt.text,
           JSON.stringify(prompt.baseline), durationSec, aspectRatio, previous.scriptRevision + 1,
           null, input.analysis.id, subject.product, JSON.stringify(subject.points),
           tts.providerId ?? previous.ttsProviderId, tts.voice ?? previous.ttsVoice,
@@ -734,7 +737,7 @@ export function applyScriptPlan(db: Database.Database, input: {
         }).split('\n\n');
         update.run(
           structure, structureSource, sound, targetModel.preset, targetModel.custom, targetModelSource,
-          'pending', previous.title, previous.subtitle, previous.outline, previous.narration, promptText,
+          'pending', previous.title, previous.subtitle, Number(previous.subtitleExplicit ?? false), previous.outline, previous.narration, promptText,
           JSON.stringify(baseline), previous.promptDurationSec, previous.promptAspectRatio,
           previous.scriptRevision + 1, null, input.analysis.id, subject.product, JSON.stringify(subject.points),
           tts.providerId ?? previous.ttsProviderId, tts.voice ?? previous.ttsVoice,
@@ -814,11 +817,11 @@ export function updateEntryDraft(db: Database.Database, input: {
   const now = new Date().toISOString();
   db.prepare(`
     UPDATE one_click_film_entries
-    SET title = ?, subtitle = ?, outline = ?, narration = ?, promptText = ?, modelPreset = ?, modelCustom = ?, modelSource = ?,
+    SET title = ?, subtitle = ?, subtitleExplicit = ?, outline = ?, narration = ?, promptText = ?, modelPreset = ?, modelCustom = ?, modelSource = ?,
         status = ?, updatedAt = ?
     WHERE id = ?
   `).run(
-    title, subtitle, input.outline ?? entry.outline,
+    title, subtitle, Number(input.subtitle !== undefined || entry.subtitleExplicit), input.outline ?? entry.outline,
     input.narration ?? entry.narration,
     promptText,
     nextModel.preset,
@@ -928,7 +931,7 @@ export function redraftEntry(db: Database.Database, input: {
     preserveCurrentScript(db, entry);
     db.prepare(`
       UPDATE one_click_film_entries
-      SET title = ?, subtitle = ?, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
+      SET title = ?, subtitle = ?, subtitleExplicit = 1, outline = ?, narration = ?, promptText = ?, promptBaselineJson = ?,
           modelPreset = ?, modelCustom = ?, modelSource = ?, scriptRevision = ?,
           status = 'pending', scriptConfirmedAt = NULL, scriptConfirmedJson = '{}', updatedAt = ?
       WHERE id = ?

@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { bgmCategoryProjection } from '../media-core/bgm-catalog.ts';
 import { requireAccessContext } from '../media-core/access-context.ts';
 
 /** 冻结的 BGM 池条目:身份 + 受管相对路径 + 内容指纹,全部在锁定时快照。 */
@@ -54,7 +55,7 @@ export function listBatchBgmTracks(db: Database.Database): BatchBgmTrackView[] {
   const access = requireAccessContext();
   try {
     const rows = db.prepare(`
-      SELECT id AS trackId, relativePath, durationUs, category
+      SELECT id AS trackId, relativePath, durationUs, ${bgmCategoryProjection(db)}
       FROM final_edit_bgm_tracks
       WHERE status = 'ready'
       ORDER BY CASE WHEN category = '' THEN 1 ELSE 0 END, category, relativePath, id

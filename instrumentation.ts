@@ -52,7 +52,11 @@ export async function register(): Promise<void> {
       import('./lib/db'),
       import('./lib/usage-ledger'),
     ]);
-    reconcileUsageLedger(getDb());
+    const db = getDb();
+    const { upgradeFinalEditSchema } = await import('./lib/final-edit/schema');
+    const readiness = await upgradeFinalEditSchema(db);
+    if (!readiness.available) console.warn('[final-edit]', readiness.message);
+    reconcileUsageLedger(db);
   } catch {
     // Usage accounting is deliberately best-effort at startup; it must never
     // prevent the existing batch scheduler from recovering its work.

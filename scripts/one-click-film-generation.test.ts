@@ -173,7 +173,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
       (id, name, type, defaultModel, enabled, baseUrl, accessKey, secretKey)
       VALUES ('recovery-provider', '测试通道', 'kling', 'kling-v3', 1, 'http://fixture.invalid', 'ak', 'sk');
   `);
-  for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version < 20)) recoveryDb.exec(migration.sql);
+  for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version !== 20)) recoveryDb.exec(migration.sql);
 
   const recoveryRun = getOrCreateRun(recoveryDb, 'proj-recovery');
   const recoveryAnalysis = createAnalysisVersion(recoveryDb, {
@@ -200,7 +200,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     run: recoveryRun, sourceImageIds: ['product-detail'], status: 'failed',
   });
   recoveryDb.prepare('UPDATE one_click_film_runs SET currentAnalysisId=? WHERE id=?').run(failedAnalysis.id, recoveryRun.id);
-  for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version >= 20)) recoveryDb.exec(migration.sql);
+  for (const migration of ONE_CLICK_FILM_MIGRATIONS.filter(item => item.version === 20)) recoveryDb.exec(migration.sql);
 
   const humanPath = path.join(dataRoot, 'recovery-human.png');
   const productPath = path.join(dataRoot, 'recovery-product.png');
@@ -242,7 +242,7 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     recoveryDb.prepare(`UPDATE team_resource_scopes SET deletedAt = '2026-08-04T00:00:00.000Z'
       WHERE resourceType = 'image' AND resourceId = 'human-scene'`).run();
     const retried = await submitOneClickFilmGeneration({
-      ...settings, sourceImageId: undefined, retryJobId: firstRow.videoJobId,
+      ...settings, sourceImageId: 'human-scene', retryJobId: firstRow.videoJobId,
     });
     assert.deepEqual(retried.submitted, ['F01'], '已删图失败任务必须按新参考图重新提交');
     const retryRow = recoveryDb.prepare(`
@@ -252,6 +252,14 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     `).get(recoveryRun.id) as { videoJobId: string; sourceImageId: string; requestKey: string };
     assert.equal(retryRow.sourceImageId, 'product-detail', '原参考图软删后自动切换至当前有效图');
     assert.notEqual(retryRow.requestKey, firstRow.requestKey, '换图重试必须派生新的请求键');
+
+    const [retryBase] = JSON.parse(retryRow.requestKey);
+    recoveryDb.prepare('UPDATE one_click_film_video_jobs SET requestKey=? WHERE videoJobId=?')
+      .run(JSON.stringify([retryBase, 'retry-rejected', firstRow.videoJobId]), retryRow.videoJobId);
+    const replay = await submitOneClickFilmGeneration({ ...settings, retryRejectedJobId: firstRow.videoJobId });
+    assert.deepEqual(replay.reused, ['F01']);
+    assert.deepEqual(replay.submitted, []);
+    assert.equal(recoveryDb.prepare('SELECT count(*) FROM video_jobs').pluck().get(), 2);
 
     const overridden = await submitOneClickFilmGeneration({
       ...settings, sourceImageOverrides: { F01: 'product-override' },

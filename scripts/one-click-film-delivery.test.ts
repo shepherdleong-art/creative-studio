@@ -418,6 +418,18 @@ assert.ok(zipEntries.some((entry) => entry.filename === legacyExport.filename));
 assert.ok(!zipEntries.some((entry) => entry.filename === legacyExport.coverFilename));
 assert.equal(new Set(zipEntries.map((entry) => entry.filename)).size, 7, 'ZIP 内文件名可区分');
 
+// Re-rendering identical video bytes with a JPEG must keep the historical MP4-only record.
+const originalVideoKey = `F01:${transactionExport.versions.packagingRevision}:${transactionExport.checksum}`;
+db.prepare(`UPDATE one_click_film_exports SET requestKey=?, coverRelativePath=NULL, coverFilename=NULL,
+  coverChecksum=NULL WHERE id=?`).run(originalVideoKey, transactionExport.id);
+const paired = exportEntries(db, { run, codes: ['F01'] }).exported[0]!;
+assert.notEqual(paired.id, transactionExport.id);
+assert.equal(paired.coverChecksum, transactionExport.coverChecksum);
+assert.equal(exportEntries(db, { run, codes: ['F01'] }).exported[0]?.id, paired.id);
+const mixedFiles = exportZipEntries(db, { run, ids: [paired.id, transactionExport.id] });
+assert.equal(mixedFiles.length, 3);
+assert.equal(new Set(mixedFiles.map(file => file.filename)).size, 3);
+
 db.close();
 fs.rmSync(dataRoot, { recursive: true, force: true });
 console.log('one-click-film delivery tests passed');

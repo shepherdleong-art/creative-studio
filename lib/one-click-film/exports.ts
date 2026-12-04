@@ -158,9 +158,11 @@ export function exportEntries(db: Database.Database, input: {
     }
     const checksum = sha256File(absoluteSource);
     const coverChecksum = absoluteCoverSource ? sha256File(absoluteCoverSource) : null;
-    const requestKey = `${target.entryCode}:${record.revision}:${checksum}`;
-    const existing = db.prepare(`SELECT * FROM one_click_film_exports WHERE runId = ? AND requestKey = ?`)
-      .get(input.run.id, requestKey) as ExportRow | undefined;
+    const videoKey = `${target.entryCode}:${record.revision}:${checksum}`;
+    const requestKey = `${videoKey}:${coverChecksum ?? 'no-cover'}`;
+    const existing = db.prepare(`SELECT * FROM one_click_film_exports
+      WHERE runId=? AND requestKey IN (?, ?) AND coverChecksum IS ?`)
+      .get(input.run.id, requestKey, videoKey, coverChecksum) as ExportRow | undefined;
     if (existing) {
       reused.push(target.entryCode);
       exported.push(toRecord(existing, input.run.projectId));
@@ -237,13 +239,20 @@ export function exportZipEntries(db: Database.Database, input: {
 }): Array<{ filePath: string; filename: string }> {
   if (input.ids.length === 0) throw new OneClickFilmError('invalid_input', '请先选择要下载的交付记录');
   const placeholders = input.ids.map(() => '?').join(',');
-  const rows = db.prepare(`SELECT filename, relativePath, coverFilename, coverRelativePath FROM one_click_film_exports
+  const rows = db.prepare(`SELECT id, filename, relativePath, coverFilename, coverRelativePath FROM one_click_film_exports
     WHERE runId = ? AND id IN (${placeholders})`).all(input.run.id, ...input.ids) as Array<{
-      filename: string; relativePath: string; coverFilename: string | null; coverRelativePath: string | null;
+      id: string; filename: string; relativePath: string; coverFilename: string | null; coverRelativePath: string | null;
     }>;
   if (rows.length !== new Set(input.ids).size) throw new OneClickFilmError('not_found', '找不到可下载的交付记录', 404);
+  const nameCounts = new Map<string, number>();
+  for (const row of rows) {
+    for (const name of [row.filename, row.coverFilename]) {
+      if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+    }
+  }
   return rows.flatMap((row) => {
-    const video = { filePath: filmStoragePath(row.relativePath), filename: row.filename };
+    const prefix = [row.filename, row.coverFilename].some(name => name && nameCounts.get(name)! > 1) ? row.id + '/' : '';
+    const video = { filePath: filmStoragePath(row.relativePath), filename: prefix + row.filename };
     if (!fs.existsSync(video.filePath)) {
       throw new OneClickFilmError('not_found', `交付视频文件不存在：${row.filename}`, 404);
     }
@@ -252,7 +261,7 @@ export function exportZipEntries(db: Database.Database, input: {
     if (!fs.existsSync(coverFile)) {
       throw new OneClickFilmError('not_found', `交付封面文件不存在：${row.coverFilename}`, 404);
     }
-    return [video, { filePath: coverFile, filename: row.coverFilename }];
+    return [video, { filePath: coverFile, filename: prefix + row.coverFilename }];
   });
 }
 

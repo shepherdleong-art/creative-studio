@@ -5,7 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 
 const { pickBatchFilmBgm } = await import('../lib/one-click-film/bgm-matcher.ts');
-const { FINAL_EDIT_MIGRATIONS, initFinalEditSchema } = await import('../lib/final-edit/schema.ts');
+const { FINAL_EDIT_MIGRATIONS, initFinalEditSchema, upgradeFinalEditSchema } = await import('../lib/final-edit/schema.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { scanBgmTracks } = await import('../lib/media-core/bgm-catalog.ts');
 const {
@@ -165,8 +165,9 @@ fs.mkdirSync(path.join(bgmRoot, '温馨童趣', '子目录'), { recursive: true 
 fs.writeFileSync(path.join(bgmRoot, '根目录散曲.wav'), wavBytes(100));
 fs.writeFileSync(path.join(bgmRoot, '温馨童趣', '子目录', '亲子音乐.wav'), wavBytes(900));
 
-const db = new Database(':memory:');
+const db = new Database(path.join(root, 'workbench.db'));
 initFinalEditSchema(db);
+assert.equal((await upgradeFinalEditSchema(db, root)).available, true);
 const columns = db.prepare('PRAGMA table_info(final_edit_bgm_tracks)').all() as Array<{ name: string; notnull: number; dflt_value: string }>;
 const categoryColumn = columns.find((column) => column.name === 'category');
 assert.deepEqual(
@@ -239,8 +240,9 @@ const importStorage = path.join(importRoot, 'storage');
 const uploadRoot = path.join(importRoot, 'uploads');
 fs.mkdirSync(importStorage, { recursive: true });
 fs.mkdirSync(uploadRoot, { recursive: true });
-const importDb = new Database(':memory:');
+const importDb = new Database(path.join(importRoot, 'workbench.db'));
 initFinalEditSchema(importDb);
+assert.equal((await upgradeFinalEditSchema(importDb, importRoot)).available, true);
 let uploadIndex = 0;
 const upload = (filename: string, bytes: string, category?: string) => {
   const temporaryPath = path.join(uploadRoot, `upload-${uploadIndex++}`);
