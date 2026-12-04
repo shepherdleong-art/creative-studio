@@ -21,6 +21,7 @@ function PoolScrubPoster({ asset }: { asset: BatchOutputPoolAssetView }) {
   const [hovering, setHovering] = useState(false);
   const [ratio, setRatio] = useState(0);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
   const cached = useRef<{ etag: string; blob: Blob } | null>(null);
   const entry = useRef(0);
   const hoveredEntry = useRef<number | null>(null);
@@ -101,13 +102,22 @@ function PoolScrubPoster({ asset }: { asset: BatchOutputPoolAssetView }) {
       onPointerMove={event => {
         if (!asset.scrubStripUrl) return;
         const rect = event.currentTarget.getBoundingClientRect();
-        if (rect.width > 0) setRatio(Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)));
+        if (rect.width > 0) {
+          const nextRatio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+          const nextIndex = Math.min(9, Math.floor(nextRatio * 10));
+          // Continuous pointer events can defer React's commit past the next paint.
+          if (stripRef.current) {
+            stripRef.current.style.backgroundPosition = `${nextIndex * 100 / 9}% 0%`;
+            stripRef.current.dataset.scrubFrame = String(nextIndex);
+          }
+          setRatio(nextRatio);
+        }
       }}>
       {asset.thumbnailUrl ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img src={asset.thumbnailUrl} alt={asset.displayName} loading="lazy" draggable={false} />
       ) : <div className="flex h-full w-full items-center justify-center text-[10px] text-ink-tertiary">无封面</div>}
-      {hovering && imageUrl && <div className={styles.poolPosterStrip} data-scrub-frame={index}
+      {hovering && imageUrl && <div ref={stripRef} className={styles.poolPosterStrip} data-scrub-frame={index}
         style={{ backgroundImage: `url("${imageUrl}")`, backgroundPosition: `${index * 100 / 9}% 0%` }} />}
       {hovering && <>
         <div className={styles.poolPosterScrubBar}><div className={styles.poolPosterScrubProgress} style={{ width: `${ratio * 100}%` }} /></div>

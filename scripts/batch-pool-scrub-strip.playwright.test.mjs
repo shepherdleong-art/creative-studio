@@ -130,9 +130,17 @@ try {
       await poster.locator('[data-scrub-frame]').waitFor();
       await poster.evaluate(el => {
         window.scrubPaintMs = [];
+        window.scrubPaintFrames = [];
+        window.scrubSynchronousFrames = [];
+        window.addEventListener('pointermove', event => {
+          if (el.contains(event.target)) {
+            const cell = el.querySelector('[data-scrub-frame]');
+            window.scrubSynchronousFrames.push({ frame: Number(cell?.dataset.scrubFrame), position: cell ? getComputedStyle(cell).backgroundPositionX : null });
+          }
+        });
         el.addEventListener('pointermove', () => {
           const start = performance.now();
-          requestAnimationFrame(() => { const cell = el.querySelector('[data-scrub-frame]'); if (cell) { const position = getComputedStyle(cell).backgroundPositionX; if (position) window.scrubPaintMs.push(performance.now() - start); } });
+          requestAnimationFrame(() => { const cell = el.querySelector('[data-scrub-frame]'); if (cell) { const position = getComputedStyle(cell).backgroundPositionX; if (position) { window.scrubPaintMs.push(performance.now() - start); window.scrubPaintFrames.push({ frame: Number(cell.dataset.scrubFrame), position }); } } });
         });
       });
       const latencies = [];
@@ -140,12 +148,20 @@ try {
         const x = box.x + box.width * (i === 9 ? .999 : (i + .1) / 10);
         const t = performance.now();
         await page.mouse.move(x, box.y + box.height / 2);
-        await page.waitForFunction(expected => document.querySelector('[data-scrub-frame]')?.dataset.scrubFrame === String(expected), i);
+        await page.waitForFunction(expected => {
+          const cell = document.querySelector('[data-scrub-frame]');
+          const progress = document.querySelector('[class*="poolPosterScrubProgress"]');
+          return cell?.dataset.scrubFrame === String(expected) && Math.abs(parseFloat(progress?.style.width) - (expected === 9 ? 99.9 : expected * 10 + 1)) < 1;
+        }, i);
         latencies.push(performance.now() - t);
         const position = await poster.locator('[data-scrub-frame]').evaluate(el => getComputedStyle(el).backgroundPositionX);
         assert.ok(Math.abs(parseFloat(position) - i * 100 / 9) < .01, `correct cell ${i}`);
       }
       assert.equal(requests.slice(start).filter(r => r.path === '/scrub-strip/0.webp').length, 1);
+      const synchronousFrames = await page.evaluate(() => window.scrubSynchronousFrames);
+      const firstRafFrames = await page.evaluate(() => window.scrubPaintFrames);
+      assert.deepEqual(firstRafFrames.map(s => s.frame), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 'first rAF after each public pointermove already shows the new cell');
+      firstRafFrames.forEach((s, i) => assert.ok(Math.abs(parseFloat(s.position) - i * 100 / 9) < .01, `first rAF computed background cell ${i}`));
       const paintMs = await page.evaluate(() => window.scrubPaintMs);
       assert.ok(paintMs.length >= 10, 'ten real pointer-to-CSS-paint samples');
       const p95Ms = [...paintMs].sort((a, b) => a - b)[Math.ceil(paintMs.length * .95) - 1];
@@ -247,7 +263,7 @@ try {
       await waitUntil(() => requests.slice(start).filter(r => r.path === '/scrub-strip/3.webp').every(r => r.aborted), 'unmount aborts the remaining fetch');
       await page.waitForFunction(() => window.blobAudit.created.length === window.blobAudit.revoked.length);
       assert.deepEqual(errors, []);
-      measurements.push({ engine: name, theme, cards: 13, revalidation, lifecycle, pointerRoundTripMs: latencies, pointerToCssPaintMs: paintMs, p95Ms, geometry, requests: requests.slice(start) });
+      measurements.push({ engine: name, theme, cards: 13, revalidation, lifecycle, synchronousFrames, firstRafFrames, pointerRoundTripMs: latencies, pointerToCssPaintMs: paintMs, p95Ms, geometry, requests: requests.slice(start) });
       console.log(`PASS ${name}/${theme}: slow hover/reentry, actual 304/zero body, source/unmount cleanup; pointer paint p95 ${p95Ms}ms`);
       await context.close();
     } } finally { await browser.close(); }
