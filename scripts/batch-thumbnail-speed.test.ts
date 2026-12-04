@@ -303,13 +303,17 @@ try {
     const imported = await registerManagedCopy(db, 'project', { sourcePath: source });
     scheduleAssetThumbnailWarmup(db, 'project', imported);
     await Promise.race([stalled.promise, delay(3000).then(() => assert.fail('warmup never reached encoder'))]);
-    await Promise.race([stopAssetThumbnailWarmup(), delay(1000).then(() =>
-      assert.fail('stopping must not await a stalled encoder'))]);
+    let stopped = false;
+    const stopping = stopAssetThumbnailWarmup().then(() => { stopped = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(stopped, false, 'stopping must drain the real native encoder');
+    releaseStall.resolve();
+    await stopping;
   } finally {
     releaseStall.resolve();
     sharpPrototype.toBuffer = toBuffer;
   }
-  console.log('PASS shutdown aborts a stalled warmup without awaiting its encoder');
+  console.log('PASS shutdown aborts warmup and drains its real native encoder');
   for (const file of fs.readdirSync(path.join(import.meta.dirname, '../lib/batch-production'), { recursive: true })) {
     if (!String(file).endsWith('.ts')) continue;
     const code = fs.readFileSync(path.join(import.meta.dirname, '../lib/batch-production', String(file)), 'utf8');

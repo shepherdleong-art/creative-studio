@@ -72,7 +72,7 @@ try {
   module.syncBuiltinESMExports();
 }
 
-// A stalled encoder consumes a Buffer, so cancelling it can close the real job's fd immediately.
+// A stalled native encoder must drain before its real job releases the source fd.
 fs.mkdirSync(sourceDirectory);
 await sharp({ create: { width: 800, height: 600, channels: 3, background: '#49687f' } }).png().toFile(source);
 
@@ -137,11 +137,15 @@ try {
   scheduleAssetThumbnailWarmup(db, 'project', assetId);
   const watchdog = setTimeout(() => assert.fail('image warmup stalled before encoding'), 3000);
   try { await encoding.promise; } finally { clearTimeout(watchdog); }
-  await stopAssetThumbnailWarmup();
+  let stopped = false;
+  const stopping = stopAssetThumbnailWarmup().then(() => { stopped = true; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopped, false, 'shutdown drains real Sharp encoding before closing source handles');
+  resumeEncoding.resolve();
+  await stopping;
   assert.equal(closed, opened, 'shutdown must drain actual image source handles, including preview verification');
   db.close();
   fs.rmSync(root, { recursive: true, force: true }); // immediately after shutdown, no sleep/retry
-  resumeEncoding.resolve();
   await encoded.promise;
   assert.equal(fs.existsSync(root), false, 'late Buffer encoding must not recreate cache or staging files');
   console.log('PASS image warmup shutdown drains I/O, closes DB and permits immediate root deletion');
