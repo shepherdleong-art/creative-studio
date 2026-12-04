@@ -14,7 +14,7 @@ import {
 } from './image-thumbnail.ts';
 import { FINAL_EDIT_FPS } from './render-contract.ts';
 import {
-  consumePreviewJob, createPreviewJobLifecycle, runPreviewOperation, stopPreviewJobs,
+  consumePreviewJob, createPreviewJobLifecycle, runPreviewOperation, stopPreviewJobs, stopPreviewSourceOperations,
   waitForPreviewJob, type PreviewJobLifecycle, type SharedPreviewJob,
 } from './shared-preview-job.ts';
 
@@ -48,7 +48,10 @@ const previewLifecycle = videoFrameState().previewLifecycle ??= createPreviewJob
 
 /** Process shutdown owns real jobs, even when their original warmup reader left. */
 export function stopVideoPreviewJobs(): Promise<void> {
-  return stopPreviewJobs(previewLifecycle, [...inFlightPreviewFrames.values(), ...inFlightScrubStrips.values()]);
+  return Promise.all([
+    stopPreviewSourceOperations(),
+    stopPreviewJobs(previewLifecycle, [...inFlightPreviewFrames.values(), ...inFlightScrubStrips.values()]),
+  ]).then(() => undefined);
 }
 
 /** Compatibility entry; shared frames and strips now drain together. */

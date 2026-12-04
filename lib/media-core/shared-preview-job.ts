@@ -55,6 +55,39 @@ export function stopPreviewJobs(
   return drain;
 }
 
+// Public adapters do source verification before joining a derived media job,
+// and reverify it after that job exits. Both media shutdown entry points own
+// these complete calls, including foreground readers that never joined a job.
+const sourceOperationsKey = Symbol.for('creative-studio.preview-source-operations');
+const sourceGlobals = globalThis as Record<PropertyKey, unknown>;
+const sourceOperations = (sourceGlobals[sourceOperationsKey] ??= {
+  lifecycle: createPreviewJobLifecycle(), jobs: new Set<SharedPreviewJob<unknown>>(),
+}) as { lifecycle: PreviewJobLifecycle; jobs: Set<SharedPreviewJob<unknown>> };
+
+export function runPreviewSourceOperation<T>(
+  work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal,
+): Promise<T> {
+  return runPreviewOperation(sourceOperations.lifecycle, async (assertActive) => {
+    const controller = new AbortController();
+    const ownedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const promise = Promise.resolve().then(() => { ownedSignal.throwIfAborted(); return work(ownedSignal); });
+    const job: SharedPreviewJob<T> = { controller, promise, consumers: 1 };
+    sourceOperations.jobs.add(job);
+    try {
+      const result = await promise;
+      ownedSignal.throwIfAborted();
+      assertActive();
+      return result;
+    } finally {
+      sourceOperations.jobs.delete(job);
+    }
+  });
+}
+
+export function stopPreviewSourceOperations(): Promise<void> {
+  return stopPreviewJobs(sourceOperations.lifecycle, sourceOperations.jobs);
+}
+
 export async function waitForPreviewJob<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
   if (!signal) return promise;
