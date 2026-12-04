@@ -20,7 +20,7 @@
 | [03 批次素材池缩略图轻量核验与统一缓存预热](03-批次素材池缩略图轻量核验与统一缓存预热.md) | 视频预览缓存下沉 `lib/media-core/`；批量缩略图改轻量首尾见证核验 + 480px WebP + 导入/分析预生成 | 01、02 | `batch-production/` 反向导入 `final-edit/`；原片篡改后误放行旧缩略图；漏出 2 GiB LRU 或备份排除 | `ready-for-human` |
 | [04 素材池纯雪碧图划屏预览与零隐藏视频改造](04-素材池纯雪碧图划屏预览与零隐藏视频改造.md) | 新增 10 格 × 240px WebP 划屏拼图接口与预热；彻底移除 `BatchReviewPoolDock` 卡片内隐藏 `<video>` | 03 | 极短视频或图片素材抽帧异常；未纳入 2 GiB LRU 与物理删文清理；1024×720 卡片布局回归 | `ready-for-human` |
 | [05 团队版低优先级自动代理与磁盘上限淘汰](05-团队版低优先级自动代理与磁盘上限淘汰.md) | 团队版对进批次视频低优先级自动入队 `proxy_generate`（跳过轻量兼容原片）；调度降级不抢主生产；新增 10 GiB 自动 LRU 淘汰 | 01 | 代理任务抢占配音/语义/导出位；淘汰误删正在读取的代理文件；本地版被误默认开启自动代理 | `ready-for-human` |
-| [06 批量实时预览声画缓冲等待与换片段预热及切步减负](06-批量实时预览声画缓冲等待与换片段预热及切步减负.md) | `BatchTimelinePreview` 声画同步缓冲等待 + 角落轻提示；换片段/暂停仅预热当前+下一段；代理就绪不打断播；切子步骤保留轻状态 | 02、04、05 | 缓冲等待死锁导致无法续播或无法暂停；后台代理就绪强行打断播放；切回子步骤回显陈旧修订 | `ready-for-agent` |
+| [06 批量实时预览声画缓冲等待与换片段预热及切步减负](06-批量实时预览声画缓冲等待与换片段预热及切步减负.md) | `BatchTimelinePreview` 声画同步缓冲等待 + 角落轻提示；换片段/暂停仅预热当前+下一段；代理就绪不打断播；切子步骤保留轻状态 | 02、04、05 | 缓冲等待死锁导致无法续播或无法暂停；后台代理就绪强行打断播放；切回子步骤回显陈旧修订 | `ready-for-human` |
 | [07 前后对比复测与全量安全导出回归验收](07-前后对比复测与全量安全导出回归验收.md) | 用 01 同套回环延迟基准复测前后对比，全量安全/权限/换号/导出保真/一二期回归与双内核界面尺寸验收 | 01–06 | 改写 01 基线；遗漏跨员工 `If-Range` / 软删视频流测试；未验证正式导出仍严格走原片完整指纹 | `ready-for-agent` |
 
 ## 开工入口
@@ -61,3 +61,10 @@
 - 原票证据 `outputs/2026-12-04-phase3-execution/ticket04/verification.json` 的 29 项 Node 回归、5 项检查均退出 0；真实 UI 以 `ticket04/ui-retry/ui-acceptance.json` 为准，Chromium/WebKit、1024×720、浅深色共 4 次非空测量全部通过、零已知失败。早期 `ui-acceptance`、`ui-acceptance-final`、`ui-complete` 仍记录退出 1，不计入通过。
 - 合并后仅补跑 `node scripts/batch-pool-scrub-strip.test.ts` 与 `node scripts/batch-thumbnail-speed.test.ts`，均退出 0；使用短 `TEMP/TMP` 和独立测试数据根，未触及真实 runtime 或 shutdown 端点。命令、环境、退出码及日志见 `outputs/2026-12-04-phase3-execution/integration-ticket04/verification.json` 与同目录两项 `.json` / `.log`，源 diff、preflight、merge 记录也保存在该目录。冻结基线 `outputs/2026-12-03-batch-preview-speed-baseline/local-before.json` 合并前后 SHA-256 均为 `a316fb7f1c5e05ca057a5aa15a9de90c48a16684cd5b025e05861f5eb22a0a24`，只读属性、长度与修改时间均未变。
 - 已知限制：原票 Windows `asset-preparation` 的 symlink 安全子例因 OS 权限按原约定跳过，不宣称通过；生产构建、冻结 0/200ms 前后性能复测及全量验收仍归 07，本次未重复。原票 layout 无贴纸包装夹具与真实开启包装的 `batch-sticker-panel` UI 分别验收，不能将前者当作后者的覆盖。
+
+### 2026-12-04：06 票集成
+
+- 06 票从 `codex/phase3-ticket06` 以 `--no-ff` 合入 `codex/batch-preview-speed-phase3`，合并提交 `e4683a83df7d9ffb380dfc5a11c9985df328e3a6`；合并前主树 `63b32d6fbcec4e17a2e1d04db12cce5e6278b803` 与源树均 clean，源 tip `622075da6096d8a7470ac998682b3fab6525a858`，实现 `304fbb9f1fa5a7588cc700a8c8119840b08f4585`。源已完整包含父级集成，10 文件范围及关键实现已核对，无冲突；06 行与源票据均为 `ready-for-human`。merger 仅独立提交本 README，保留来源生产与测试代码及用户文件，未操作 07 工作树。
+- 集成验证采用用户确认的精确比较口径：合并提交整棵 Git tree 与源 tip 完全一致，10 个改动文件逐项 blob 一致，`git diff --check` 退出 0。原票 `ticket06/verification.json` 的 10 项 final exit 均为 0；已逐项比对独立 `*-exit.json`、命令与日志 SHA-256，layout 完整双内核／三尺寸／浅深／本地团队矩阵 24/24。Inspector 冷读同步、已编辑草稿保护与保存中切步回归均在源浏览器套件通过。
+- 本次**未重跑 buffering、tsc、layout、main-path 或其他源回归，未运行生产构建**：无冲突、整树及生产／测试 blob 一致，没有新增运行风险；沿用源真实 public UI、200 ms 回环 HTTP 与媒体故障边界的通过证据。证据见 `outputs/2026-12-04-phase3-execution/integration-ticket06/verification.json`，同目录保存 preflight、merge、精确比较与实际退出记录，以及 `source-final/` 的原票汇总、10 项 exit 和日志快照。未启动服务、触及真实数据、3000、付费调用或 shutdown。
+- 冻结基线 `outputs/2026-12-03-batch-preview-speed-baseline/local-before.json` 合并前后保持只读，长度和修改时间未变，SHA-256 仍为 `a316fb7f1c5e05ca057a5aa15a9de90c48a16684cd5b025e05861f5eb22a0a24`。已知限制沿用源记录：Windows Playwright WebKit 无 `requestVideoFrameCallback`，seek 套件仅该内核的暂停画布像素核验为 gap，其位置／媒体身份／网络／无闪烁检查及 Chromium 像素核验均通过；新增媒体故障套件运行 Chromium。最终生产构建与全量性能／安全／导出验收仍归 07。
