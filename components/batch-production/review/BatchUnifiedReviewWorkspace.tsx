@@ -182,7 +182,11 @@ export default function BatchUnifiedReviewWorkspace({
   const [arrangementState, setArrangementState] = useState<{ revision: string; values: Record<string, BatchOutputClipEditView> }>({
     revision: restored ? arrangementRevision : '', values: restored?.arrangements ?? {},
   });
-  const arrangements = arrangementState.values;
+  // An authoritative workspace revision invalidates the active projection in
+  // this render, even if new details are delayed or fail. Inspector keeps its
+  // local unsaved drafts while the matching plan shell remains mounted.
+  const arrangements = useMemo<Record<string, BatchOutputClipEditView>>(() => arrangementState.revision === arrangementRevision
+    ? arrangementState.values : {}, [arrangementState, arrangementRevision]);
   // Eye visibility map: planId -> boolean (default true)
   const [eyeMap, setEyeMap] = useState<Record<string, boolean>>(restored?.eyeMap ?? {});
   const reviewPendingRef = useRef(false);
