@@ -1,6 +1,6 @@
 # 批量生产预览与素材池提速（第三期）：执行索引
 
-**状态：** `ready-for-agent`
+**状态：** `ready-for-human`
 
 **规格：** [批量生产预览与素材池提速（第三期）](../../specs/2026-12-03-批量生产预览与素材池提速-第三期-功能方案.md)\
 **前置基线：** [第一期执行索引](../2026-12-01-团队版页面切换与响应提速-第一期/README.md) · [第二期执行索引](../2026-12-01-项目内步骤切换与媒体包装提速-第二期/README.md)\
@@ -21,7 +21,7 @@
 | [04 素材池纯雪碧图划屏预览与零隐藏视频改造](04-素材池纯雪碧图划屏预览与零隐藏视频改造.md) | 新增 10 格 × 240px WebP 划屏拼图接口与预热；彻底移除 `BatchReviewPoolDock` 卡片内隐藏 `<video>` | 03 | 极短视频或图片素材抽帧异常；未纳入 2 GiB LRU 与物理删文清理；1024×720 卡片布局回归 | `ready-for-human` |
 | [05 团队版低优先级自动代理与磁盘上限淘汰](05-团队版低优先级自动代理与磁盘上限淘汰.md) | 团队版对进批次视频低优先级自动入队 `proxy_generate`（跳过轻量兼容原片）；调度降级不抢主生产；新增 10 GiB 自动 LRU 淘汰 | 01 | 代理任务抢占配音/语义/导出位；淘汰误删正在读取的代理文件；本地版被误默认开启自动代理 | `ready-for-human` |
 | [06 批量实时预览声画缓冲等待与换片段预热及切步减负](06-批量实时预览声画缓冲等待与换片段预热及切步减负.md) | `BatchTimelinePreview` 声画同步缓冲等待 + 角落轻提示；换片段/暂停仅预热当前+下一段；代理就绪不打断播；切子步骤保留轻状态 | 02、04、05 | 缓冲等待死锁导致无法续播或无法暂停；后台代理就绪强行打断播放；切回子步骤回显陈旧修订 | `ready-for-human` |
-| [07 前后对比复测与全量安全导出回归验收](07-前后对比复测与全量安全导出回归验收.md) | 用 01 同套回环延迟基准复测前后对比，全量安全/权限/换号/导出保真/一二期回归与双内核界面尺寸验收 | 01–06 | 改写 01 基线；遗漏跨员工 `If-Range` / 软删视频流测试；未验证正式导出仍严格走原片完整指纹 | `ready-for-agent` |
+| [07 前后对比复测与全量安全导出回归验收](07-前后对比复测与全量安全导出回归验收.md) | 用 01 同套回环延迟基准复测前后对比，全量安全/权限/换号/导出保真/一二期回归与双内核界面尺寸验收 | 01–06 | 改写 01 基线；遗漏跨员工 `If-Range` / 软删视频流测试；未验证正式导出仍严格走原片完整指纹 | `ready-for-human` |
 
 ## 开工入口
 
@@ -46,6 +46,41 @@
 
 - 每完成一票，在对应票末尾 `## Comments` 记录改动 commit、文件清单、逐项验收结果、运行的测试命令与退出码，并将该票状态改为 `ready-for-human`。
 - 07 票全部验收通过后，在本索引下方补充最终前后对比数据表与回归证据汇总。
+
+## 07 最终 v6 验收（2026-12-04）
+
+07 已完成并置为 `ready-for-human`。构建源码 `fd33a22ce1e00b89d74d8618b0d7284898101351` 已含最新 integration `efdbd39f`；相对 v5 source `0f385317` 仅 README 变化，全部运行时及测试/构建 blob 一致。最终 BUILD_ID 为 `uNOm7jpJXnXWI_9Y4iWjR`，完整 `npm run build` 实际退出 0。验收只运行新的独立分发副本，共 11949 文件 / 1785233992B，全部路径、尺寸及 SHA 与原构建一致，manifest SHA `3e3a75aa0c710e59c815608ab522fdb3ef76c7b9ad103d59129b40427526fc81`。[构建对象](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/build-object-v6.json)、[复制清单](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/standalone-copy-v6-manifest.json)、[运行中实际 HTTP BUILD_ID/进程路径](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/ui-production-v6-service-identity.json)。
+
+最终原件：[v6 local-after](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/after-v6/local-after.json)，SHA-256 `fcf4a344fbfadf36115064ecefb76a5cd26c7b06f5cba0da08ee7c48883dbff8`；[canonical local-after](I:/m7-studio/outputs/2026-12-03-batch-preview-speed-after/local-after.json)、[完整 comparison](I:/m7-studio/outputs/2026-12-03-batch-preview-speed-after/comparison.md)、[机器表](I:/m7-studio/outputs/2026-12-03-batch-preview-speed-after/comparison.json) 为原件独占复制，逐 SHA 相同，[发布核验](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/canonical-publication-v6.json)。before 仍只读，SHA `a316fb7f1c5e05ca057a5aa15a9de90c48a16684cd5b025e05861f5eb22a0a24`；collector SHA `47d63f966bf438e27c3fdd96d1fc68ee56a083da3354ee8ec3faaf2258a785c1` 与冻结版一致。冻结媒体绝对路径保持 `I:/m7-studio/outputs/2026-12-03-batch-preview-speed-baseline/fixture-media-v1`，12 素材 / 4 计划×5 片段 / 3:4。一次 Chromium launch → 原 RTT/五场景顺序 → 各20 fresh context，200/200 有效，所有首冷样本进入分布；真实 HTTP 回环 proxy，无 context.route、DEBUG/profiler、额外采集 observer、人工预热或裁样本。`full200-v6` 与 `comparison-v6` 均实际退出 0，严格 **29/29 PASS**。
+
+| 场景 | RTT | 样本 | p50 before→after ms | p95 before→after ms | max before→after ms | p50下降 | 总传输 before→after B | 字节下降 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|素材池打开|0|20|3190.57→219.09|3288.09→843.89|3675.69→3459.51|93.13%|872432078→78437669|91.01%|
+|素材池划屏|0|20|1225.97→1186.04|1348.62→1203.04|1522.21→1234.25|3.26%|159137751→1220000|99.23%|
+|重播/替换/切回|0|20|1163.61→560.07|1404.14→735.75|1525.57→748.14|51.87%|213880303→32482207|84.81%|
+|审片步骤切回|0|20|673.36→240.70|799.14→254.79|808.38→264.18|64.25%|220311772→829380|99.62%|
+|受管媒体重复读取|0|20|251.17→165.82|330.65→180.83|342.42→182.90|33.98%|276227020→13783000|95.01%|
+|素材池打开|200|20|3703.85→988.66|3754.42→1028.53|3757.66→1043.73|73.31%|480948458→76536660|84.09%|
+|素材池划屏|200|20|1281.60→1189.09|1327.62→1220.21|1329.87→1226.91|7.22%|334503554→1387840|99.59%|
+|重播/替换/切回|200|20|2253.82→2093.87|2319.00→2312.18|2338.63→2468.34|7.10%|303929533→31251271|89.72%|
+|审片步骤切回|200|20|943.55→228.78|1001.61→253.05|1012.57→256.98|75.75%|67934671→829380|98.78%|
+|受管媒体重复读取|200|20|2301.12→2202.76|2359.78→2231.83|2389.10→2235.56|4.27%|276227020→13783000|95.01%|
+
+其余硬门槛均按每组真实 wire 判定：两档卡片 video 元素/请求均 0；每张 WebP 最大 21252B（上限 **100000B**）；每档三张卡×20 组的二次划过全部实际304/0B，共各60次，新增视频流0，指针切格 p95均0.60ms≤30ms。两档 return 缩略图正文均0B；replay-replace 每档20组真实 A→B→A帧身份通过，视频正文下降87.23%/91.07%；managed-repeat 每档20个二次视频全部真实304/0B，较 baseline 二次字节下降100%。播放器槽位复用而无新HTTP时不冒称304。
+
+**warm 口径与 raw 计数：** 0ms pool-open 全20组 raw 合计 SHA20次/119239500B、FFmpeg19、ffprobe HTTP窗口12；200ms为0/0/0，原表完整保留。正常历史补齐、非可见素材、中央播放器与自动 proxy 安全核验均没有减写为零。spec warm-zero 只约束已预热首批可见 thumbnail：同BUILD_ID独立public API四素材冷前置后，两轮共8次并发热读均实际304/0B，SHA/FFmpeg/ffprobe=0/0/0；0/200ms各3个跨context已实际解码可见4素材窗口，按真实URL/请求开始时间/文件归因均0/0/0。该独立服务未预热正式测量根。实际链接：[final-warmed-public-api-v6](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-warmed-public-api-v6.json)、[final-warm-origin-v6-0](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-warm-origin-v6-0.json)、[final-warm-origin-v6-200](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-warm-origin-v6-200.json)、[qualified-warm-v6](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/qualified-warm-v6.json)。
+
+| 验收范围 | 实际结果与证据 |
+| --- | --- |
+| 生产安全 | [security-production-v6](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/security-production-v6.result.json) 实际退出0，14 pass / 0 fail / 0 skip；[146行真实wire](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/security-production-v6-wire.json)覆盖 A/B/匿名五路媒体正向304/206、跨员工/软删/撤权旧与伪造校验头禁304/206、原片→代理旧If-Range完整200、已填充缓存logout/swap Clear-Site-Data与零复用、JSON/previewInfo/202/attachment/正式ZIP no-store、租约释放/活跃读保护。另造真实frozen输入池，经workspace自动入队和真实worker完成proxy，未改冻结测速fixture。 |
+| 真实准备/统一审片 UI | 标准入口 `node scripts/team-server/acceptance.mjs --level ui`，选择 `phase3-batch-prepare,batch-sticker-panel`，Chromium/WebKit ×1024×720/1536×864 ×浅深主题 **16/16 passed**、无blocked/knownFailure，实际退出0。[测量及截图索引](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/ui-production-v6/prep-review/ui-acceptance.json)。准备页8例等真实受管缩略图解码；审片8例各有1个实测主媒体框、真实视频身份/包装/贴纸和真实自动layout引擎，双核同一暂停封面图片态，所有required几何阈值保留。53屏静态owner/规则检查通过，不宣称53屏动态全测。 |
+| 最终静态/主流程/发布边界 | 直接 `node node_modules/typescript/bin/tsc --noEmit --incremental false`、changed ESLint `--max-warnings 0`、`npm run check:main-path`、standalone/Windows/Python/company startup均实际0；最终70个batch TS文件零final-edit导入。[21个最终实际命令/日志与覆盖账本](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-required-coverage-v6.json)。NFT whole-project warning未作为忽略依据，实际副本forbidden路径为空，Sharp/SQLite原生加载与FFmpeg/ffprobe/打包关键文件存在均通过。 |
+| 代理/导出/本地兼容/一二期 | 复用实际退出0的原始结果并核对原始log/result SHA、逐scope source blobs；优先级/10GiB LRU读写租约/local默认关闭、真实proxy生命周期、export preflight/完整SHA原片保真/正式renderer/ZIP/身份、本地batch flow与一期keepalive/view-review、二期security/media-speed/conditional均有证据。最新e5c backend10项、Return8核心（含revision失败不展示旧数据、seek/packaging/layout24）、7033 LUT实际WebGL/default-visible补充5项和life双核4case通过按scope映射；明确列出变更overlay，不称旧backend/整个renderer无变化，也不冒充final包重跑。详见[最终覆盖源码blob账本](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-required-coverage-v6.json)。 |
+| 完整 packaging 资源 | v5的409 `layout_engine_missing` 在任何UI测量前发生；已证实两资源目录为空，原因未证实。父级在package.json/lock/film-runtime字节前置一致后离线恢复5418文件/406805415B逐SHA一致，未改版本或业务代码；v6新build包含HyperFrames0.8.134/Chrome152资源。[UI/security后资源检查](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/packaging-boundary-v6-after-ui-security.json)与[测量后检查](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/packaging-boundary-v6-after-measurement.json)均实际0，main/copy保留5128依赖文件+290runtime文件，关键SHA、文件数及路径/尺寸指纹一致。HyperFrames package.json SHA `b49de8a46c2f924099152dea36af3f53fd006850b10a5080040eb62a86369c91`；Chrome exe SHA `909fa4a0d2866f5b5b6cabd0a3b3545edeaf84db361148dbc8e992e25e61e7e6`。 |
+
+**保留的限制与历史失败：** Windows WebKit受Cookie保护的native video请求不带Cookie，仍为平台gap，不称该内核原生鉴权视频播放通过；Chromium最终包实际播放由原collector与buffer/seek覆盖。Windows asset-preparation symlink越界子例因OS权限跳过，不计pass；额外single-layout开发harness在启动阶段受Turbopack junction根与Webpack既有builtin/pure-selector CSS问题阻断，断言未开始，不计pass。详见[已知限制与旧启动失败](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/v4-source-unchanged-checks-map.json)、[WebKit公开差分](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/parent-webkit-auth-differential.json)。原worktree FFmpeg执行路径问题通过同构建全字节一致独立副本验收，未改系统安全/权限、未硬编码生产FFmpeg路径。两份incomplete、单独5-return红、v1–v5对象/全部失败报告均保留；单独return新browser与原基准60/160前序contexts不同，不能据其p50冒充同条件结论或声称暖缓存保证通过。
+
+完整汇总为[final-results.json](I:\m7-studio\outputs\2026-12-04-phase3-execution\ticket07/final-results.json)。本票实现/验收已齐备，后续 **FINAL fresh Standards + Spec 双轴审查 pending**，由父级fresh merger合入后执行；不是已完成最终独立复审。未做任何tree/output/cache/junction自清理，父级后续统一no-follow inventory/cleanup；UI runner的L3/L4现场/容量签收亦不属于本票的UI16通过声明。
 
 ## Comments
 
