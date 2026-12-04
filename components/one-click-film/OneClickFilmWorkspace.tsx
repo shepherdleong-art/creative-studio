@@ -30,7 +30,9 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
-  const [focus, setFocus] = useState<{ code: string; shotId?: string }>();
+  const [scriptFocusCode, setScriptFocusCode] = useState<string>();
+  const [reviewFocus, setReviewFocus] = useState<{ code: string; shotId?: string }>();
+  const clearReviewFocus = useCallback(() => setReviewFocus(undefined), []);
 
   const reload = useCallback(async () => {
     try {
@@ -105,7 +107,10 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
       <span className={styles.createdStep}><span><Icon name="check" size={13} /></span>创建项目</span>
       <Segmented<'materials' | StageTabId>
         value={activeStep}
-        onChange={(step) => setStage(step === 'materials' ? (inMaterials ? stage : 'upload') : step)}
+        onChange={(step) => {
+          setReviewFocus(undefined);
+          setStage(step === 'materials' ? (inMaterials ? stage : 'upload') : step);
+        }}
         label="一键成片流程"
         options={PRODUCTION_STEPS.map((step, index) => ({
           value: step.id,
@@ -142,16 +147,16 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
       state={state}
       busy={false}
       onReload={reload}
-      focusCode={focus?.code}
+      focusCode={scriptFocusCode}
       onBack={() => setStage('analysis')}
       onContinue={() => setStage('generation')}
     /> : null}
 
     {stage === 'generation' ? <GenerationStage state={state} entries={state.entries} onReload={reload}
-      onReview={(code, shotId) => { setFocus({ code, shotId }); setStage('review'); }}
-      onAdjustSound={(code) => { setFocus({ code }); setStage('scripts'); }} /> : null}
+      onReview={(code, shotId) => { setReviewFocus({ code, shotId }); setStage('review'); }}
+      onAdjustSound={(code) => { setScriptFocusCode(code); setStage('scripts'); }} /> : null}
 
-    {stage === 'review' ? <PackagingStage state={state} focus={focus}
-      onAdjustSound={(code) => { setFocus({ code }); setStage('scripts'); }} /> : null}
+    {stage === 'review' ? <PackagingStage state={state} focus={reviewFocus} onClearFocus={clearReviewFocus}
+      onAdjustSound={(code) => { setScriptFocusCode(code); setStage('scripts'); }} /> : null}
   </div>;
 }

@@ -165,7 +165,12 @@ export const SCREENS = [
   }),
   base('errors', '出错的任务', 'ui-14', {
     href: () => '/team/errors',
-    ready: async (page) => { await page.getByRole('heading', { name: '出错的任务', exact: true }).waitFor({ timeout: 60_000 }); },
+    ready: async (page) => {
+      // 首帧外壳标题与页面标题会短暂并存，等页面自己的工具栏接管后再判定就绪。
+      await page.locator('[data-testid="page-toolbar"]:not([data-toolbar-mode="shell"])')
+        .getByTestId('page-toolbar-title')
+        .waitFor({ timeout: 60_000 });
+    },
   }),
   // 05 号票：用量页改成「额度卡 → 账期与筛选 → 图表 → 成员统计 → 明细页签」，
   // 明细默认「制作任务」页签。ready 必须等明细真的画出来（数据由 usageLedger 造多页记录）。
