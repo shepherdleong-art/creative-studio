@@ -220,8 +220,8 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
       FROM one_click_film_video_jobs v JOIN video_jobs j ON j.id = v.videoJobId
       WHERE v.runId = ? AND j.id = ?
     `).get(input.run.id, retryJobId) as ({ entryId: string; rejectedAt: string | null } & Parameters<typeof videoRetryNeedsSubmission>[0]) | undefined;
-    if (!retryJob || (retryJob.status !== 'failed' && !retryJob.rejectedAt)) {
-      throw new OneClickFilmError('invalid_input', '只有已失败的原任务可以换图重新提交');
+    if (!retryJob || (!['failed', 'canceled'].includes(retryJob.status) && !retryJob.rejectedAt)) {
+      throw new OneClickFilmError('invalid_input', '只有已失败或已取消的原任务可以换图重新提交');
     }
     if (!retryJob.rejectedAt && !videoRetryNeedsSubmission(retryJob)) {
       throw new OneClickFilmError('invalid_input', '请继续恢复原视频任务');
@@ -247,7 +247,11 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const reused: string[] = [];
   const now = new Date().toISOString();
   const kling4 = supportsQiniuKling4Modes(provider.type, provider.defaultModel);
-  const resolution = input.resolution || (kling4 ? QINIU_KLING_4_PROJECT_RESOLUTION : '');
+  const draft = input.mode === 'draft';
+  const resolution = draft ? '480p' : input.resolution || (kling4 ? QINIU_KLING_4_PROJECT_RESOLUTION : '');
+  // Drafts always run at 480p; older callers keyed them by the requested tier.
+  const tiers = draft ? [...new Set([resolution, '', '720p', '1080p', input.resolution ?? ''])]
+    : kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION ? [resolution, ''] : [resolution];
   const activeReferenceImages = listActiveReferenceImages(db, input.run.projectId);
   if (activeReferenceImages.length === 0) {
     throw new OneClickFilmError('invalid_input', '项目还没有可用作首帧的素材图');
@@ -293,7 +297,6 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
     };
     const keyWithResolution = (tier: string) => JSON.stringify([entry.id, entry.scriptConfirmedAt, entry.scriptRevision, input.providerId,
       provider.defaultModel, input.durationSec, input.aspectRatio, input.mode ?? 'direct', tier, sourceImage.id]);
-    const tiers = kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION ? [resolution, ''] : [resolution];
     const keys = tiers.flatMap(tier => {
       const base = keyWithResolution(tier);
       return retryJobId
@@ -334,7 +337,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
           container.shotSetId, container.shotId, videoJobId,
           JSON.stringify(snapshot), provider.defaultModel, provider.id, provider.type,
           input.mode === 'draft' ? 'draft' : generationMode,
-          input.aspectRatio, input.durationSec, input.mode === 'draft' ? '480p' : resolution, now, now,
+          input.aspectRatio, input.durationSec, resolution, now, now,
         );
         wasCreated = true;
       },

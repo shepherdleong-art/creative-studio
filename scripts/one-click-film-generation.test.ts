@@ -272,6 +272,27 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
     `).get(recoveryRun.id) as { videoJobId: string; sourceImageId: string };
     assert.equal(overrideRow.sourceImageId, 'product-override', '单条参考图覆写优先于本批默认图');
 
+    recoveryDb.prepare(`INSERT INTO video_providers (id,name,type,defaultModel,baseUrl,apiKey)
+      VALUES ('draft-provider','样片测试','jimeng','doubao-seedance-2-5-260628','http://fixture.invalid','fixture')`).run();
+    const draftSettings = { ...settings, providerId: 'draft-provider', mode: 'draft' as const };
+    const draftJobs = await submitOneClickFilmGeneration(draftSettings);
+    const originalDraft = draftJobs.jobs.find(job => job.providerId === 'draft-provider')!.videoJobId!;
+    recoveryDb.prepare("UPDATE video_jobs SET status='canceled' WHERE id=?").run(originalDraft);
+    const withNewImage = { ...draftSettings, retryJobId: originalDraft, sourceImageId: 'product-override' };
+    assert.deepEqual((await submitOneClickFilmGeneration(withNewImage)).submitted, ['F01']);
+    assert.deepEqual((await submitOneClickFilmGeneration({ ...withNewImage, resolution: '480p' })).reused, ['F01']);
+    const draftReceipt = recoveryDb.prepare(`SELECT requestKey FROM one_click_film_video_jobs
+      WHERE providerId='draft-provider' AND videoJobId<>?`).pluck().get(originalDraft) as string;
+    const [key, tag, parent] = JSON.parse(draftReceipt);
+    const legacyParts = JSON.parse(key);
+    legacyParts[8] = '';
+    recoveryDb.prepare('UPDATE one_click_film_video_jobs SET requestKey=? WHERE requestKey=?')
+      .run(JSON.stringify([JSON.stringify(legacyParts), tag, parent]), draftReceipt);
+    assert.deepEqual((await submitOneClickFilmGeneration({ ...withNewImage, resolution: '480p' })).reused, ['F01']);
+    assert.equal(recoveryDb.prepare("SELECT count(*) FROM video_jobs WHERE providerId='draft-provider'").pluck().get(), 2);
+    recoveryDb.prepare("UPDATE video_jobs SET providerTaskId='accepted' WHERE id=?").run(originalDraft);
+    await assert.rejects(submitOneClickFilmGeneration(withNewImage), /恢复原视频任务/);
+
     const listed = listVideoJobs(recoveryDb, recoveryRun);
     assert.equal(listed.find((job) => job.videoJobId === firstRow.videoJobId)?.sourceImageDeleted, true);
     assert.equal(listed.find((job) => job.videoJobId === retryRow.videoJobId)?.sourceImageDeleted, false);

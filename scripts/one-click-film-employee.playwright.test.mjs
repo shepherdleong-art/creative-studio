@@ -1113,7 +1113,7 @@ try {
   };
   await dragBy(caption, 0, -8);
   const subtitleSvg = page.locator('[class*="captionArt"] svg');
-  await expect(subtitleSvg.locator('text').last()).toHaveText('这是校对后的旁白');
+  await expect(subtitleSvg.locator('text').last()).toHaveText('这是校对后的旁白。');
   assert.equal(await subtitleSvg.locator('tspan').count(), 0);
   await page.getByRole('tab', { name: '镜头', exact: true }).click();
   await playhead.fill('200');
@@ -1159,7 +1159,7 @@ try {
   assert.equal(f02Draft.options.titleFont.file, fontId);
   assert.ok(f02Draft.options.subtitlePosition.y < 82);
   assert.ok(f02Draft.options.layouts['overlay-minimal'].cover.title);
-  assert.equal(f02Draft.subtitleCues[0].text, '这是校对后的旁白');
+  assert.equal(f02Draft.subtitleCues[0].text, '这是校对后的旁白。');
   assert.ok(f02Draft.subtitleCues[0].endSec > 2.8);
   assert.ok(f02Draft.pointCues[0].startSec > originalPointStart);
   assert.ok(f02Draft.options.assetStickers.some((sticker) => sticker.origin.kind === 'manual'));
