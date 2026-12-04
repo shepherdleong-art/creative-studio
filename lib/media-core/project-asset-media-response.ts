@@ -59,105 +59,126 @@ export function projectAssetMediaResponse(
   const grant = options.grant ?? authorizeManagedFileRead(absolutePath);
   const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
   const fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | noFollow);
-  const stat = fs.fstatSync(fd);
-  if (!stat.isFile() || (expectedIdentity && !matchesIdentity(stat, expectedIdentity))) {
+  let fdOwned = true;
+  let sourceStream: fs.ReadStream | undefined;
+  const closeFd = () => {
+    if (!fdOwned) return;
+    fdOwned = false;
     fs.closeSync(fd);
-    throw new Error('素材文件在最终打开时发生变化');
-  }
-  const size = stat.size;
-  const noStore = options.cacheControl?.toLowerCase().includes('no-store');
-  const cacheControl = grant
-    ? (noStore ? TEAM_PRIVATE_NO_STORE : TEAM_PRIVATE_REVALIDATE)
-    : options.cacheControl ?? PROJECT_ASSET_MEDIA_HEADERS['Cache-Control'];
-  const teamActorUserId = grant ? currentTeamActorUserId() : null;
-  const etag = teamActorUserId
-    ? managedMediaEtag(grant!, options.etagParts, managedMediaFileIdentity(stat))
-    : options.etag;
-  const varyCookie = Boolean(grant && cacheControl === TEAM_PRIVATE_REVALIDATE);
-  const baseHeaders: Record<string, string> = {
-    'Cache-Control': cacheControl,
-    'Accept-Ranges': 'bytes',
-    ...(etag ? { ETag: etag } : {}),
-    ...(varyCookie ? { Vary: mergeVaryCookie(extraHeaders.Vary ?? null) } : {}),
-    'Content-Type': contentType,
-    ...extraHeaders,
   };
-  /**
-   * onClose 释放语义直接挂在源文件流上,而不是再包一层 pipeTo:Readable.toWeb
-   * 本身是消费者驱动的 pull(客户端不读就不读文件),取消/断流会 destroy 源流,
-   * autoClose 关闭 fd 并触发 'close'。'close' 已覆盖正常结束、错误和取消;
-   * 'error' 兜底,closeOnce 保证租约只释放一次。
-   */
-  const attachOnClose = (stream: Readable): ReadableStream<Uint8Array> => {
-    if (options.onClose) {
-      let closed = false;
-      const closeOnce = () => {
-        if (closed) return;
-        closed = true;
-        options.onClose?.();
-      };
-      stream.once('close', closeOnce);
-      stream.once('error', closeOnce);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || (expectedIdentity && !matchesIdentity(stat, expectedIdentity))) {
+      closeFd();
+      throw new Error('素材文件在最终打开时发生变化');
     }
-    return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
-  };
+    const size = stat.size;
+    const extra = new Headers(extraHeaders);
+    const requestedCacheControl = options.cacheControl ?? extra.get('Cache-Control')
+      ?? (grant ? TEAM_PRIVATE_REVALIDATE : PROJECT_ASSET_MEDIA_HEADERS['Cache-Control']);
+    const attachment = /\battachment\b/i.test(extra.get('Content-Disposition') ?? '');
+    const noStore = requestedCacheControl.toLowerCase().includes('no-store') || attachment;
+    const cacheControl = grant ? (noStore ? TEAM_PRIVATE_NO_STORE : TEAM_PRIVATE_REVALIDATE)
+      : attachment ? TEAM_PRIVATE_NO_STORE : requestedCacheControl;
+    const teamActorUserId = grant ? currentTeamActorUserId() : null;
+    const etag = noStore ? undefined : teamActorUserId
+      ? managedMediaEtag(grant!, options.etagParts, managedMediaFileIdentity(stat))
+      : options.etag ?? (options.etagParts
+        ? buildMediaEtag([absolutePath, ...options.etagParts, ...managedMediaFileIdentity(stat)])
+        : undefined);
+    const varyCookie = Boolean(grant && cacheControl === TEAM_PRIVATE_REVALIDATE);
+    extra.set('Cache-Control', cacheControl);
+    extra.set('Accept-Ranges', 'bytes');
+    extra.set('Content-Type', contentType);
+    extra.delete('ETag');
+    if (etag) extra.set('ETag', etag);
+    if (varyCookie) extra.set('Vary', mergeVaryCookie(extra.get('Vary')));
+    const baseHeaders = Object.fromEntries(extra);
+    /**
+     * onClose 释放语义直接挂在源文件流上,而不是再包一层 pipeTo:Readable.toWeb
+     * 本身是消费者驱动的 pull(客户端不读就不读文件),取消/断流会 destroy 源流,
+     * autoClose 关闭 fd 并触发 'close'。'close' 已覆盖正常结束、错误和取消;
+     * 'error' 兜底,closeOnce 保证租约只释放一次。
+     */
+    const attachOnClose = (stream: Readable): ReadableStream<Uint8Array> => {
+      if (options.onClose) {
+        let closed = false;
+        const closeOnce = () => {
+          if (closed) return;
+          closed = true;
+          options.onClose?.();
+        };
+        stream.once('close', closeOnce);
+        stream.once('error', closeOnce);
+      }
+      return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+    };
 
-  if (etag && requestAllowsConditionalRead(request)) {
-    const ifNoneMatch = request.headers.get('if-none-match');
-    if (ifNoneMatch !== null && ifNoneMatchMatches(ifNoneMatch, etag)) {
-      fs.closeSync(fd);
-      return new Response(null, { status: 304, headers: baseHeaders });
+    if (etag && requestAllowsConditionalRead(request)) {
+      const ifNoneMatch = request.headers.get('if-none-match');
+      if (ifNoneMatch !== null && ifNoneMatchMatches(ifNoneMatch, etag)) {
+        closeFd();
+        return new Response(null, { status: 304, headers: baseHeaders });
+      }
     }
-  }
 
-  const range = request.headers.get('range');
-  const ifRange = etag ? request.headers.get('if-range') : null;
-  const rangeEffective = range !== null && (ifRange === null || ifRange.trim() === etag);
-  // HEAD 复用 GET 的实现（Next 未导出 HEAD 时会自动转发），但响应体不会被消费也不会被
-  // cancel：若照常创建源流，流上的 close/error 永不触发，代理读租约与 fd 都会泄漏。
-  // HEAD 只需要按同一套 ETag/Range 规则算出状态与头，随即同步关闭 fd。
-  const isHead = request.method === 'HEAD';
-  if (!rangeEffective) {
-    const headers = { ...baseHeaders, 'Content-Length': String(size) };
+    const range = request.headers.get('range');
+    const ifRange = request.headers.get('if-range');
+    const rangeEffective = range !== null && (ifRange === null || ifRange.trim() === etag);
+    // HEAD 复用 GET 的实现（Next 未导出 HEAD 时会自动转发），但响应体不会被消费也不会被
+    // cancel：若照常创建源流，流上的 close/error 永不触发，代理读租约与 fd 都会泄漏。
+    // HEAD 只需要按同一套 ETag/Range 规则算出状态与头，随即同步关闭 fd。
+    const isHead = request.method === 'HEAD';
+    if (!rangeEffective) {
+      const headers = { ...baseHeaders, 'Content-Length': String(size) };
+      if (isHead) {
+        closeFd();
+        return new Response(null, { status: 200, headers });
+      }
+      const stream = sourceStream = fs.createReadStream(absolutePath, { fd, autoClose: true });
+      return new Response(attachOnClose(stream), { headers });
+    }
+
+    const rangeError = (): Response => {
+      closeFd();
+      const headers = new Headers(baseHeaders);
+      headers.set('Cache-Control', TEAM_PRIVATE_NO_STORE);
+      headers.delete('ETag');
+      headers.set('Content-Range', `bytes */${size}`);
+      return new Response(isHead ? null : 'Range Not Satisfiable', {
+        status: 416,
+        headers,
+      });
+    };
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (!match || (!match[1] && !match[2])) return rangeError();
+    let start = match[1] ? Number.parseInt(match[1], 10) : 0;
+    let end = match[1] && match[2] ? Number.parseInt(match[2], 10) : size - 1;
+    if (!match[1]) {
+      const suffixLength = Number.parseInt(match[2], 10);
+      if (!Number.isFinite(suffixLength) || suffixLength <= 0) return rangeError();
+      start = Math.max(0, size - suffixLength);
+      end = size - 1;
+    } else if (Number.isFinite(end)) {
+      end = Math.min(end, size - 1);
+    }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+      || start < 0 || end < start || start >= size || end >= size) return rangeError();
+    const length = end - start + 1;
+    const headers = {
+      ...baseHeaders,
+      'Content-Length': String(length),
+      'Content-Range': `bytes ${start}-${end}/${size}`,
+    };
     if (isHead) {
-      fs.closeSync(fd);
-      return new Response(null, { status: 200, headers });
+      closeFd();
+      return new Response(null, { status: 206, headers });
     }
-    const stream = fs.createReadStream(absolutePath, { fd, autoClose: true });
-    return new Response(attachOnClose(stream), { headers });
+    const stream = sourceStream = fs.createReadStream(absolutePath, { fd, autoClose: true, start, end });
+    return new Response(attachOnClose(stream), { status: 206, headers });
+  } catch (error) {
+    if (sourceStream) sourceStream.destroy();
+    else closeFd();
+    throw error;
   }
-
-  const rangeError = (): Response => {
-    fs.closeSync(fd);
-    return new Response(isHead ? null : 'Range Not Satisfiable', {
-      status: 416,
-      headers: { ...baseHeaders, 'Content-Range': `bytes */${size}` },
-    });
-  };
-  const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-  if (!match || (!match[1] && !match[2])) return rangeError();
-  let start = match[1] ? Number.parseInt(match[1], 10) : 0;
-  let end = match[1] && match[2] ? Number.parseInt(match[2], 10) : size - 1;
-  if (!match[1]) {
-    const suffixLength = Number.parseInt(match[2], 10);
-    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return rangeError();
-    start = Math.max(0, size - suffixLength);
-    end = size - 1;
-  } else if (Number.isFinite(end)) {
-    end = Math.min(end, size - 1);
-  }
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)
-    || start < 0 || end < start || start >= size || end >= size) return rangeError();
-  const length = end - start + 1;
-  const headers = {
-    ...baseHeaders,
-    'Content-Length': String(length),
-    'Content-Range': `bytes ${start}-${end}/${size}`,
-  };
-  if (isHead) {
-    fs.closeSync(fd);
-    return new Response(null, { status: 206, headers });
-  }
-  const stream = fs.createReadStream(absolutePath, { fd, autoClose: true, start, end });
-  return new Response(attachOnClose(stream), { status: 206, headers });
 }

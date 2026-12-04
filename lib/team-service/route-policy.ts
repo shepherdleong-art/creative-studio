@@ -416,6 +416,9 @@ const SERVER_DISABLED = new Set([
 ]);
 
 const PRIVATE_REVALIDATE_ROUTES = new Set([
+  '/api/batch-production/preview/[assetId] GET',
+  '/api/batch-production/assets/[assetId]/preview GET',
+  '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',

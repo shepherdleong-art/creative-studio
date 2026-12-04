@@ -112,6 +112,19 @@ try {
   assert.equal(plainRange.status, 206);
   assert.equal(plainRange.headers.get('content-range'), `bytes 0-7/${mediaSize}`);
   assert.equal(plainRange.headers.get('etag'), null);
+  await plainRange.arrayBuffer();
+  const implicitNoStore = projectAssetMediaResponse(requestFor({ 'If-None-Match': '*' }), mediaPath, 'video/mp4', {}, undefined, {
+    etagParts: ['original-bytes'],
+  });
+  assert.equal(implicitNoStore.status, 200, 'effective default no-store must disable conditional reuse');
+  assert.equal(implicitNoStore.headers.get('ETag'), null);
+  await implicitNoStore.arrayBuffer();
+  const local416 = projectAssetMediaResponse(requestFor({ Range: 'bytes=-0' }), mediaPath, 'video/mp4', {}, undefined, {
+    cacheControl: 'private, no-cache', etagParts: ['original-bytes'],
+  });
+  assert.equal(local416.status, 416);
+  assert.match(local416.headers.get('Cache-Control') ?? '', /no-store/);
+  assert.equal(local416.headers.get('ETag'), null, 'local 416 must not expose a reusable validator');
 
   // --- etag + If-None-Match 命中 → 304 空 body ---
   const etag = buildMediaEtag(['proxy', 'fp', 'v1']);
@@ -135,7 +148,7 @@ try {
   assert.equal(
     projectAssetMediaResponse(
       requestFor({ 'If-None-Match': '*' }),
-      mediaPath, 'video/mp4', {}, undefined, { etag },
+      mediaPath, 'video/mp4', {}, undefined, { cacheControl: 'private, no-cache', etag },
     ).status,
     304,
     'If-None-Match: * 必须命中',
@@ -143,7 +156,7 @@ try {
   assert.equal(
     projectAssetMediaResponse(
       requestFor({ 'If-None-Match': `"other", ${etag}` }),
-      mediaPath, 'video/mp4', {}, undefined, { etag },
+      mediaPath, 'video/mp4', {}, undefined, { cacheControl: 'private, no-cache', etag },
     ).status,
     304,
     '逗号列表中存在相等项必须命中',
@@ -151,7 +164,7 @@ try {
   assert.equal(
     projectAssetMediaResponse(
       requestFor({ 'If-None-Match': '"stale"' }),
-      mediaPath, 'video/mp4', {}, undefined, { etag },
+      mediaPath, 'video/mp4', {}, undefined, { cacheControl: 'private, no-cache', etag },
     ).status,
     200,
     '不相等的 If-None-Match 走正常响应',
@@ -164,7 +177,7 @@ try {
     'video/mp4',
     {},
     undefined,
-    { etag },
+    { cacheControl: 'private, no-cache', etag },
   );
   assert.equal(fullOnStaleIfRange.status, 200, 'If-Range 不匹配必须忽略 Range 回 200,而不是 416');
   assert.equal(fullOnStaleIfRange.headers.get('content-range'), null);
@@ -177,7 +190,7 @@ try {
     'video/mp4',
     {},
     undefined,
-    { etag },
+    { cacheControl: 'private, no-cache', etag },
   );
   assert.equal(partialOnFreshIfRange.status, 206);
   assert.equal(partialOnFreshIfRange.headers.get('content-range'), `bytes 8-15/${mediaSize}`);
@@ -189,7 +202,7 @@ try {
     'video/mp4',
     {},
     undefined,
-    { etag },
+    { cacheControl: 'private, no-cache', etag },
   );
   assert.equal(plainRangeWithEtag.status, 206);
   assert.equal(plainRangeWithEtag.headers.get('etag'), etag, '206 也必须带 ETag 供后续条件请求');
@@ -211,13 +224,13 @@ try {
     'video/mp4',
     {},
     undefined,
-    { etag },
+    { cacheControl: 'private, no-cache', etag },
   );
   assert.equal(invalidRange.status, 416, 'bytes=-0 必须拒绝');
   assert.equal(
     projectAssetMediaResponse(
       requestFor({ Range: `bytes=${mediaSize}-${mediaSize + 10}` }),
-      mediaPath, 'video/mp4', {}, undefined, { etag },
+      mediaPath, 'video/mp4', {}, undefined, { cacheControl: 'private, no-cache', etag },
     ).status,
     416,
     '起点越界必须 416',
@@ -298,7 +311,7 @@ try {
   const streamedCapture = responseCapturingSourceStreams(
     requestFor({ Range: 'bytes=0-15' }),
     mediaPath,
-    { etag, onClose: () => { closeCount += 1; } },
+    { cacheControl: 'private, no-cache', etag, onClose: () => { closeCount += 1; } },
   );
   assert.equal(streamedCapture.response.status, 206);
   assert.equal((await streamedCapture.response.arrayBuffer()).byteLength, 16);
@@ -309,7 +322,7 @@ try {
   const fullCapture = responseCapturingSourceStreams(
     requestFor({}),
     mediaPath,
-    { etag, onClose: () => { fullCloseCount += 1; } },
+    { cacheControl: 'private, no-cache', etag, onClose: () => { fullCloseCount += 1; } },
   );
   await fullCapture.response.arrayBuffer();
   await waitForStreamClose(fullCapture.streams[0]);
@@ -320,15 +333,30 @@ try {
   projectAssetMediaResponse(
     requestFor({ 'If-None-Match': etag }),
     mediaPath, 'video/mp4', {}, undefined,
-    { etag, onClose: () => { earlyExitCloseCount += 1; } },
+    { cacheControl: 'private, no-cache', etag, onClose: () => { earlyExitCloseCount += 1; } },
   );
   projectAssetMediaResponse(
     requestFor({ Range: 'bytes=-0' }),
     mediaPath, 'video/mp4', {}, undefined,
-    { etag, onClose: () => { earlyExitCloseCount += 1; } },
+    { cacheControl: 'private, no-cache', etag, onClose: () => { earlyExitCloseCount += 1; } },
   );
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(earlyExitCloseCount, 0, '早退分支不经过流,onClose 不得触发');
+
+  // Failure after open must close the descriptor even before a source stream exists.
+  const originalFstatSync = fs.fstatSync;
+  let failedFd: number | undefined;
+  fs.fstatSync = ((fd: number) => {
+    failedFd = fd;
+    throw new Error('synthetic fstat failure');
+  }) as typeof fs.fstatSync;
+  try {
+    assert.throws(() => projectAssetMediaResponse(requestFor({}), mediaPath, 'video/mp4'), /synthetic fstat failure/);
+  } finally {
+    fs.fstatSync = originalFstatSync;
+  }
+  assert.ok(failedFd !== undefined);
+  assert.throws(() => originalFstatSync(failedFd!), { code: 'EBADF' }, 'fstat failure must not leak an opened fd');
 
   // --- 慢消费:读取随消费推进,读盘量始终不超过已消费量 + 固定上界 ---
   const slowPath = path.join(root, 'slow-64.mp4');

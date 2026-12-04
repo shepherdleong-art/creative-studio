@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto';
-import fs from 'node:fs';
 import {
   authorizeManagedFileRead,
   type ManagedFileGrant,
@@ -14,12 +12,6 @@ export interface FileResponseOptions {
   onClose?: () => void;
   /** 已由 team-files 完成实体授权时传入，避免重复解析。 */
   grant?: ManagedFileGrant;
-}
-
-function localStrongEtag(file: string): string {
-  const stat = fs.statSync(file);
-  const identity = `${file}\0${stat.size}\0${stat.mtimeMs}`;
-  return `"${createHash('sha256').update(identity).digest('hex')}"`;
 }
 
 /** 单文件共享入口：团队模式先完成登记与实体授权，再打开文件。 */
@@ -38,11 +30,11 @@ export function fileResponse(
     ? (options.downloadName || options.cacheControl?.toLowerCase().includes('no-store')
       ? 'private, no-store'
       : 'private, no-cache')
-    : options.cacheControl ?? 'private, max-age=3600';
+    : options.downloadName ? 'private, no-store' : options.cacheControl ?? 'private, max-age=3600';
   const response = projectAssetMediaResponse(request, file, contentType, headers, undefined, {
     cacheControl: clientCacheControl,
-    etag: options.etag ?? (grant ? undefined : localStrongEtag(file)),
-    etagParts: options.etagParts,
+    etag: options.etag,
+    etagParts: options.etagParts ?? ['file-response'],
     onClose: options.onClose,
     grant: grant ?? undefined,
   });
