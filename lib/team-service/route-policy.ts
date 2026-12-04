@@ -10,6 +10,7 @@ export type TeamHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD
  * 新增 DELETE 入口必须先在这里分类，`team-delete-coverage.test.ts` 会检查遗漏。
  */
 export const SERVER_SOFT_DELETE_TARGETS: Record<string, { resourceType: string; param?: string }> = {
+  '/api/team/users/[id] DELETE': { resourceType: 'team_user' },
   '/api/projects/[id] DELETE': { resourceType: 'project' },
   '/api/images/[id] DELETE': { resourceType: 'image' },
   '/api/canvas/[id] DELETE': { resourceType: 'canvas' },
