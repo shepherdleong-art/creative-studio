@@ -31,3 +31,4 @@
 ## Comments
 
 - 2026-12-04：依据已确认的功能方案拆分 5 张垂直切片任务单并建立索引；尚未修改任何源码文件。
+- 2026-12-05：完成本轮 review 修复：规划入口统一归一可选时长（`video-edit` 保持 `-1`）、`@参考N` 只按媒体槽位预测、画布外松手取消、参考条仅限同节点内重排、短视口 Popover 按真实剩余高度收敛、固定样片 fixture 路由保持到页面生命周期；同时收口画布令牌/12–13px 字号/等宽数字/无省略号，并合并共享节点几何与七牛可灵 4.0 的 3:4→1080p 策略，移除未使用的参考控制器方法。验证：`npm run build`、TypeScript、目标 ESLint、相关单测与外观静态守卫均 exit 0；`assets`、`interaction`、`editor`、`mentions`、`execution` 五个 Playwright suite 均 exit 0。浏览器外观守卫因本 worktree 缺少 `UI_APPEARANCE_*` 登录环境未执行。

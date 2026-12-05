@@ -11,9 +11,8 @@ import {
 } from 'react';
 import { useOnViewportChange } from '@xyflow/react';
 import {
-  kling4CanvasAspectRatio,
   QINIU_KLING_4_PORTRAIT,
-  QINIU_KLING_4_PROVIDER_ID,
+  qiniuKling4PortraitResolution,
 } from '@/lib/company-qiniu-kling-4';
 import type { CanvasCapabilityParameter } from '@/lib/creative-canvas/capabilities';
 import {
@@ -73,9 +72,7 @@ function lockedResolution(
   const stage = String(parameters.generationStage ?? '');
   if (stage === 'draft') return '480p';
   if (stage === 'final-from-draft') return '1080p';
-  const portrait = capability.key.split(':provider:')[0] === QINIU_KLING_4_PROVIDER_ID
-    && kling4CanvasAspectRatio(mode, parameters) === '3:4';
-  return portrait ? QINIU_KLING_4_PORTRAIT.resolution : null;
+  return qiniuKling4PortraitResolution(capability, mode, parameters);
 }
 
 function WithLockedResolution({
@@ -164,8 +161,7 @@ function ResolutionField({
   locked: string | null;
   onChange: (next: ParameterValues) => void;
 }) {
-  const portrait = capability.key.split(':provider:')[0] === QINIU_KLING_4_PROVIDER_ID
-    && kling4CanvasAspectRatio(mode, parameters) === '3:4';
+  const portrait = qiniuKling4PortraitResolution(capability, mode, parameters) !== null;
   const options = portrait
     ? [QINIU_KLING_4_PORTRAIT.resolution]
     : canvasParameterOptions(capability.key, parameter.key, parameter.options, parameters, capability);
@@ -285,7 +281,7 @@ function DurationField({
             <button
               key={option.value}
               type="button"
-              className="sc-canvas-spec-segment"
+              className="sc-canvas-spec-segment tnum"
               data-testid={`duration-option-${option.value}`}
               aria-pressed={draft === option.value}
               onClick={() => {
@@ -362,7 +358,7 @@ function VariantField({
           <button
             key={count}
             type="button"
-            className="sc-canvas-spec-segment"
+            className="sc-canvas-spec-segment tnum"
             aria-label={`生成 ${count} 个变体`}
             aria-pressed={variantCount === count}
             onClick={() => onChange(count)}

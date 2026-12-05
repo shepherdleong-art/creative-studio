@@ -26,6 +26,8 @@ export interface CanvasNodeKindSpec {
   defaultData(): Record<string, unknown>;
   /** 系统控制的节点宽度。 */
   defaultWidth: number;
+  /** measured 缺失时的统一高度估算。 */
+  fallbackHeight: number;
   /** UI 图标键：组件侧映射到具体图形，本层保持纯数据。 */
   iconKey: 'material' | 'prompt' | 'image' | 'video';
 }
@@ -39,6 +41,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
     acceptsInputKinds: null,
     defaultData: () => ({ title: '素材', assetId: null, mediaKind: 'image' }),
     defaultWidth: 260,
+    fallbackHeight: 260,
     iconKey: 'material',
   },
   {
@@ -49,6 +52,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
     acceptsInputKinds: null,
     defaultData: () => ({ title: '提示词', text: '' }),
     defaultWidth: 260,
+    fallbackHeight: 200,
     iconKey: 'prompt',
   },
   {
@@ -67,6 +71,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
       referenceLabelCounter: 0,
     }),
     defaultWidth: 360,
+    fallbackHeight: 500,
     iconKey: 'image',
   },
   {
@@ -85,11 +90,13 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
       referenceLabelCounter: 0,
     }),
     defaultWidth: 360,
+    fallbackHeight: 520,
     iconKey: 'video',
   },
 ];
 
 const SPEC_BY_KIND = new Map(CANVAS_NODE_KIND_SPECS.map((spec) => [spec.kind, spec]));
+const DEFAULT_FALLBACK_SIZE = { width: 280, height: 260 } as const;
 
 export function nodeKindSpec(kind: CanvasNodeKind): CanvasNodeKindSpec {
   const spec = SPEC_BY_KIND.get(kind);
@@ -102,6 +109,16 @@ export function nodeKindWidth(kind: CanvasNodeKind, data?: unknown): number {
   const mediaKind = data && typeof data === 'object' && 'mediaKind' in data ? data.mediaKind : undefined;
   if (kind === 'material' && mediaKind === 'audio') return 240;
   return nodeKindSpec(kind).defaultWidth;
+}
+
+/** 连线命中与落位避让共用同一套兜底几何，宽度仍以 node-kinds 为单一事实源。 */
+export function canvasNodeFallbackSize(
+  kind: string | null | undefined,
+  data?: unknown,
+): { width: number; height: number } {
+  const knownKind = typeof kind === 'string' ? SPEC_BY_KIND.get(kind as CanvasNodeKind) : undefined;
+  if (knownKind) return { width: nodeKindWidth(knownKind.kind, data), height: knownKind.fallbackHeight };
+  return { ...DEFAULT_FALLBACK_SIZE };
 }
 
 /** 节点输出端口类型：素材节点输出自身媒体类型，提示词输出文本，生成节点输出结果媒体。 */

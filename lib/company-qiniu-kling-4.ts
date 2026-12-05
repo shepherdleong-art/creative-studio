@@ -19,6 +19,24 @@ export function kling4CanvasAspectRatio(mode: string, parameters: Readonly<Recor
   return mode === 'reference-to-video' ? parameters.aspectRatio : parameters.frameAspectRatio;
 }
 
+/**
+ * 七牛可灵 4.0 的 3:4 画幅统一锁定 1080p。
+ * 界面能力只带 key，规划侧完整能力还带 modelAlias；两处共用这一条身份判定。
+ */
+export function qiniuKling4PortraitResolution(
+  identity: { key?: string | null; modelAlias?: string | null },
+  mode: string,
+  parameters: Readonly<Record<string, unknown>>,
+): string | null {
+  const key = typeof identity.key === 'string' ? identity.key : '';
+  const isQiniuKling4 = key === QINIU_KLING_4_PROVIDER_ID
+    || key.startsWith(`${QINIU_KLING_4_PROVIDER_ID}:provider:`)
+    || identity.modelAlias === QINIU_KLING_4_MODEL;
+  return isQiniuKling4 && kling4CanvasAspectRatio(mode, parameters) === '3:4'
+    ? QINIU_KLING_4_PORTRAIT.resolution
+    : null;
+}
+
 /** Keep the creative prompt intact, including confirmed narration and prompts copied from the successful sample. */
 export function qiniuKling4VideoPrompt(prompt: string, aspectRatio: unknown, resolution?: unknown): string {
   if (aspectRatio !== '3:4') return prompt;

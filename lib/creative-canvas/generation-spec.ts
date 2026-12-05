@@ -240,7 +240,7 @@ export function canvasSpecPopoverPosition(input: {
   return {
     left,
     top,
-    maxHeight: Math.max(120, available),
+    maxHeight: Math.max(0, available),
     placement: openBelow ? 'bottom' : 'top',
   };
 }

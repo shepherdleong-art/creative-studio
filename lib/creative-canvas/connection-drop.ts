@@ -4,7 +4,7 @@
  */
 
 import { checkCanvasConnection } from './graph.ts';
-import { nodeKindSpec, outputKindOf } from './node-kinds.ts';
+import { canvasNodeFallbackSize, outputKindOf } from './node-kinds.ts';
 import type {
   CanvasGraph,
   CanvasNodeKind,
@@ -41,6 +41,13 @@ export interface CanvasConnectCardRect extends CanvasPoint {
   height: number;
 }
 
+export interface CanvasClientRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
 export type CanvasConnectDropResolution =
   | {
     kind: 'connect';
@@ -64,15 +71,6 @@ export type CanvasConnectDropResolution =
     anchorFlow: CanvasPoint;
   };
 
-const FALLBACK_HEIGHT: Record<CanvasNodeKind, number> = {
-  material: 200,
-  prompt: 170,
-  'image-generation': 420,
-  'video-generation': 440,
-};
-
-const DEFAULT_CARD_SIZE = { width: 280, height: 260 };
-
 function positiveNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
@@ -88,17 +86,21 @@ function kindOf(card: CanvasConnectCardNode): CanvasNodeKind | null {
 
 export function cardBounds(card: CanvasConnectCardNode): CanvasConnectCardRect {
   const kind = kindOf(card);
-  const fallbackWidth = kind ? nodeKindSpec(kind).defaultWidth : DEFAULT_CARD_SIZE.width;
-  const fallbackHeight = kind ? FALLBACK_HEIGHT[kind] : DEFAULT_CARD_SIZE.height;
+  const fallback = canvasNodeFallbackSize(kind);
   const width = positiveNumber(card.measured?.width)
     ?? positiveNumber(card.width)
     ?? positiveNumber(card.style?.width)
-    ?? fallbackWidth;
+    ?? fallback.width;
   const height = positiveNumber(card.measured?.height)
     ?? positiveNumber(card.height)
     ?? positiveNumber(card.style?.height)
-    ?? fallbackHeight;
+    ?? fallback.height;
   return { id: card.id, x: card.position.x, y: card.position.y, width, height };
+}
+
+export function pointWithinClientRect(point: CanvasPoint, rect: CanvasClientRect): boolean {
+  return point.x >= rect.left && point.x <= rect.right
+    && point.y >= rect.top && point.y <= rect.bottom;
 }
 
 export function cardAnchor(card: CanvasConnectCardNode, side: CanvasConnectCardSide): CanvasPoint {
@@ -134,7 +136,8 @@ function connectHint(graph: CanvasGraph, sourceId: string, targetId: string): st
   if (!source || !target) return '松手接入';
   if (target.kind === 'material') return '松手关联素材';
   if (outputKindOf(source) === 'text') return '松手关联提示词';
-  return `松手接入 · @参考${(target.data.references?.length ?? 0) + 1}`;
+  const mediaReferences = target.data.references?.filter((slot) => slot.sourceKind !== 'text').length ?? 0;
+  return `松手接入 · @参考${mediaReferences + 1}`;
 }
 
 export function resolveCanvasConnectDrop(params: {

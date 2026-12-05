@@ -30,6 +30,7 @@ import {
 } from '@xyflow/react';
 import {
   cardAnchor,
+  pointWithinClientRect,
   resolveCanvasConnectDrop,
   type CanvasConnectDropResolution,
   type CanvasConnectHandleType,
@@ -379,6 +380,8 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     const handleType = origin?.handleType
       ?? (state.fromHandle?.type === 'source' || state.fromHandle?.type === 'target' ? state.fromHandle.type : null);
     if (!fromNodeId || !handleType) return;
+    const surfaceBounds = wrapperRef.current?.getBoundingClientRect();
+    if (!surfaceBounds || !pointWithinClientRect(point, surfaceBounds)) return;
 
     const moved = origin
       ? Math.hypot(point.x - origin.startClientX, point.y - origin.startClientY) >= CLICK_CONNECT_TOLERANCE
@@ -753,7 +756,7 @@ function EditorInner({ canvasId }: { canvasId: string }) {
           <span className="text-[13px] font-semibold text-ink" data-testid="canvas-name">{controller.name || '创作画布'}</span>
           {/* 固定最小宽度：保存状态文案在「保存中…／已保存」之间切换时不能挤动右侧按钮 */}
           <span
-            className="inline-flex min-w-[56px] items-center gap-1.5 text-[11px] text-ink-secondary"
+            className="inline-flex min-w-[56px] items-center gap-1.5 text-label text-ink-secondary"
             data-testid="save-state"
           >
             <StatusDot tone={SAVE_TONES[controller.saveState] ?? 'idle'} />

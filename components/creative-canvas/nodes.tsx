@@ -9,7 +9,7 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { Handle, Position, useOnViewportChange, type NodeProps } from '@xyflow/react';
 import { CANVAS_DRAFT_FINAL_HANDLE, resolveCanvasMentions } from '@/lib/creative-canvas/graph';
 import { normalizeCanvasParameterValue } from '@/lib/creative-canvas/capabilities';
-import { kling4CanvasAspectRatio, QINIU_KLING_4_PROVIDER_ID, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
+import { qiniuKling4PortraitResolution, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
 import {
   canvasGenerationSpecSummary,
   canvasGenerationSubmitParameters,
@@ -183,7 +183,7 @@ function TitleEditor({ value, placeholder, onSave, onCancel }: {
   return (
     <input
       ref={inputRef}
-      className="nodrag sc-canvas-input min-w-0 w-full bg-transparent text-[13px] font-medium outline-none"
+      className="nodrag sc-canvas-input min-w-0 w-full bg-transparent text-input font-medium outline-none"
       {...ime}
       placeholder={placeholder}
       aria-label="节点名称"
@@ -218,7 +218,7 @@ function NodeTitle({ nodeId, value, placeholder }: { nodeId: string; value: stri
       context.finishRenaming();
     }} />;
   }
-  return <span className="sc-canvas-input min-w-0 w-full select-none truncate text-[13px] font-medium" title={value || placeholder} data-testid="node-title">{value || placeholder}</span>;
+  return <span className="sc-canvas-input min-w-0 w-full select-none truncate text-input font-medium" title={value || placeholder} data-testid="node-title">{value || placeholder}</span>;
 }
 
 const STATUS_TEXT: Record<string, string> = {
@@ -300,14 +300,14 @@ function NodeStatus({ nodeId }: { nodeId: string }) {
   };
 
   return (
-    <div className={`mt-2 text-[11px] ${tone}`} data-canvas-status={phase}>
+    <div className={`mt-2 text-label ${tone}`} data-canvas-status={phase}>
       {STATUS_TEXT[phase] ?? phase}
       {runtime.activeTaskError ? `：${runtime.activeTaskError}` : ''}
       {/* 并发多变体：多任务并存时按变体逐个显示阶段 */}
       {runtime.activeTasks.length > 1 ? (
         <div className="mt-1 flex flex-wrap items-center gap-1" data-testid="variant-status-row">
           {runtime.activeTasks.map((task) => (
-            <span key={task.taskId} className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px]">
+            <span key={task.taskId} className="tnum rounded bg-surface-subtle px-1.5 py-0.5 text-label">
               #{task.variantIndex + 1} {STATUS_TEXT[task.phase] ?? task.phase}
             </span>
           ))}
@@ -349,7 +349,7 @@ function NodeStatus({ nodeId }: { nodeId: string }) {
               {remoteIdInput !== null ? (
                 <span className="flex items-center gap-1">
                   <input
-                    className="nodrag sc-canvas-input w-36 text-[11px]"
+                    className="nodrag sc-canvas-input w-36 text-input"
                     placeholder="粘贴远端任务 ID"
                     value={remoteIdInput}
                     data-testid="reconcile-remote-id-input"
@@ -778,7 +778,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
         ref={inputRef}
         rows={2}
         disabled={field === 'prompt' && data.parameters?.generationStage === 'final-from-draft'}
-        className="nodrag nowheel sc-canvas-prompt-text sc-canvas-input w-full resize-none bg-transparent text-[12px] outline-none"
+        className="nodrag nowheel sc-canvas-prompt-text sc-canvas-input w-full resize-none bg-transparent text-input outline-none"
         placeholder={field === 'text' ? '可复用的文本，输入 @ 选择素材' : '提示词，输入 @ 选择素材'}
         {...ime}
         onChange={(event) => {
@@ -814,7 +814,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
       </CanvasMentionMenu> : null}
     </div>
     {field === 'prompt' ? <AttachedPromptCapsules nodeId={nodeId} references={attachedPromptReferences} /> : null}
-    {unknownLabels.length > 0 ? <div className="mt-2 text-[11px] text-[var(--color-fail)]" data-testid="mention-unknown">
+    {unknownLabels.length > 0 ? <div className="mt-2 text-label text-[var(--color-fail)]" data-testid="mention-unknown">
       提示词中的参考已移除或不存在：@参考{unknownLabels.join('、@参考')}
     </div> : null}
   </>;
@@ -883,7 +883,7 @@ function GenerationReferenceStrip({
     };
   });
   return (
-    <div className="sc-canvas-reference-strip" data-testid="reference-strip">
+    <div className="sc-canvas-reference-strip" data-testid="reference-strip" data-reference-strip-node={nodeId}>
       {cards.map(({ slot, kind, assetId, frameRole, title }, index) => (
         <div
           key={slot.refId}
@@ -926,6 +926,8 @@ function GenerationReferenceStrip({
             window.setTimeout(() => { suppressInsertRef.current = false; }, 0);
             const target = document.elementFromPoint(event.clientX, event.clientY)
               ?.closest<HTMLElement>('[data-reference-index]');
+            const targetStrip = target?.closest<HTMLElement>('[data-reference-strip-node]');
+            if (!target || targetStrip?.dataset.referenceStripNode !== nodeId) return;
             const targetIndex = Number(target?.dataset.referenceIndex);
             if (Number.isInteger(targetIndex)) controller.reorderReference(nodeId, drag.refId, targetIndex);
           }}
@@ -1062,8 +1064,11 @@ export const GenerationNode = memo(function GenerationNode({
     ? ['text-to-video', 'image-to-video']
     : ['text-to-image', 'image-to-image']);
   const currentMode = (data.generationMode ?? modeOptions[0]) as CanvasGenerationMode;
-  const portraitResolutionLocked = capability?.key.split(':provider:')[0] === QINIU_KLING_4_PROVIDER_ID
-    && kling4CanvasAspectRatio(currentMode, data.parameters ?? {}) === '3:4';
+  const portraitResolutionLocked = Boolean(capability && qiniuKling4PortraitResolution(
+    capability,
+    currentMode,
+    data.parameters ?? {},
+  ));
   const modeHint = capability?.modeHints?.[currentMode] ?? REFERENCE_MODE_HINTS[currentMode];
   const evidenceLabel = capability?.evidence === 'verified'
     ? '能力状态：已通过真实链路验证'
@@ -1129,13 +1134,13 @@ export const GenerationNode = memo(function GenerationNode({
         </div>
 
         {modelChangeNote ? (
-          <div role="status" className="mt-1 text-[10px] leading-4 text-ink-secondary">{modelChangeNote}</div>
+          <div role="status" className="mt-1 text-label leading-4 text-ink-secondary">{modelChangeNote}</div>
         ) : null}
 
         <CanvasPromptInput nodeId={id} data={data} field="prompt" />
 
         {mentionIssues.unknownLabels.length > 0 ? (
-          <div className="mt-2 text-[11px] text-[var(--color-fail)]" data-testid="mention-unknown">
+          <div className="mt-2 text-label text-[var(--color-fail)]" data-testid="mention-unknown">
             提示词中的参考已移除或不存在：@参考{mentionIssues.unknownLabels.join('、@参考')}
           </div>
         ) : null}
@@ -1147,6 +1152,7 @@ export const GenerationNode = memo(function GenerationNode({
             <select
               className="nodrag sc-canvas-footer-select"
               aria-label="模型"
+              title={available.find((candidate) => candidate.key === data.modelKey)?.displayName ?? '未选择模型'}
               value={data.modelKey ?? ''}
               data-testid="model-select"
               onChange={(event) => {
@@ -1199,6 +1205,7 @@ export const GenerationNode = memo(function GenerationNode({
             <select
               className="nodrag sc-canvas-footer-select"
               aria-label="模式"
+              title={capability?.modeLabels?.[currentMode] ?? MODE_LABELS[currentMode] ?? currentMode}
               value={currentMode}
               data-testid="mode-select"
               disabled={data.parameters?.generationStage === 'final-from-draft'}
@@ -1228,7 +1235,7 @@ export const GenerationNode = memo(function GenerationNode({
             <button
               ref={specTriggerRef}
               type="button"
-              className="nodrag sc-canvas-spec-summary"
+              className="nodrag sc-canvas-spec-summary tnum"
               data-testid="spec-summary"
               aria-haspopup="dialog"
               aria-expanded={specOpen}
@@ -1244,7 +1251,7 @@ export const GenerationNode = memo(function GenerationNode({
             </button>
           <button
             type="button"
-              className="nodrag sc-canvas-button sc-canvas-button-primary"
+              className="nodrag sc-canvas-button sc-canvas-button-primary tnum"
             data-testid="run-node"
             title={activePhase
               ? `已有 ${activeCount} 个任务进行中（${STATUS_TEXT[activePhase] ?? activePhase}），新变体将并行排队。`

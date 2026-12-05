@@ -11,7 +11,7 @@ const {
   toGraphNode,
 } = await import('../components/creative-canvas/editor/graph-mapping.ts');
 const { parseCanvasGraph } = await import('../lib/creative-canvas/graph.ts');
-const { nodeKindWidth } = await import('../lib/creative-canvas/node-kinds.ts');
+const { canvasNodeFallbackSize, nodeKindWidth } = await import('../lib/creative-canvas/node-kinds.ts');
 
 function widthOf(node: ReturnType<typeof toFlowNode>): number | undefined {
   const width = node.style?.width;
@@ -64,6 +64,11 @@ assert.equal(nodeKindWidth('material', { mediaKind: 'audio' }), 240);
 assert.equal(nodeKindWidth('prompt'), 260);
 assert.equal(nodeKindWidth('image-generation'), 360);
 assert.equal(nodeKindWidth('video-generation'), 360);
+assert.deepEqual(canvasNodeFallbackSize('material'), { width: 260, height: 260 });
+assert.deepEqual(canvasNodeFallbackSize('prompt'), { width: 260, height: 200 });
+assert.deepEqual(canvasNodeFallbackSize('image-generation'), { width: 360, height: 500 });
+assert.deepEqual(canvasNodeFallbackSize('video-generation'), { width: 360, height: 520 });
+assert.deepEqual(canvasNodeFallbackSize('unknown'), { width: 280, height: 260 }, '未知节点共用同一兜底几何');
 
 const flowNode: CanvasFlowNode = {
   id: 'legacy-flow',

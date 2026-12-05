@@ -8,6 +8,11 @@ import {
 } from '../lib/creative-canvas/generation-spec.ts';
 import type { CanvasCapabilityParameter } from '../lib/creative-canvas/capabilities.ts';
 import type { CanvasModelCapability } from '../lib/creative-canvas/capabilities.ts';
+import {
+  QINIU_KLING_4_MODEL,
+  QINIU_KLING_4_PROVIDER_ID,
+  qiniuKling4PortraitResolution,
+} from '../lib/company-qiniu-kling-4.ts';
 
 function durationParameter(overrides: Partial<CanvasCapabilityParameter>): CanvasCapabilityParameter {
   return { key: 'durationSec', label: '时长（秒）', type: 'integer', ...overrides };
@@ -154,6 +159,53 @@ assert.deepEqual(
   }),
   { left: 932, top: 120, maxHeight: 592, placement: 'bottom' },
   '右侧与顶部锚点必须水平收进视口并优先向下展开',
+);
+
+assert.deepEqual(
+  canvasSpecPopoverPosition({
+    anchor: { top: 90, left: 100, width: 220, height: 34 },
+    panel: { width: 340, height: 300 },
+    viewport: { width: 1280, height: 160 },
+  }),
+  { left: 100, top: 8, maxHeight: 76, placement: 'top' },
+  '短视口下 maxHeight 必须使用真实剩余高度，不能固定抬高到 120px',
+);
+
+assert.equal(
+  qiniuKling4PortraitResolution(
+    { key: QINIU_KLING_4_PROVIDER_ID },
+    'reference-to-video',
+    { aspectRatio: '3:4' },
+  ),
+  '1080p',
+  '七牛可灵 4.0 的全能参考 3:4 必须统一锁定 1080p',
+);
+assert.equal(
+  qiniuKling4PortraitResolution(
+    { key: `${QINIU_KLING_4_PROVIDER_ID}:provider:custom` },
+    'image-to-video',
+    { frameAspectRatio: '3:4' },
+  ),
+  '1080p',
+  '同一七牛可灵 4.0 的不同供应商行也必须命中同一画幅策略',
+);
+assert.equal(
+  qiniuKling4PortraitResolution(
+    { key: 'other-provider', modelAlias: QINIU_KLING_4_MODEL },
+    'reference-to-video',
+    { aspectRatio: '3:4' },
+  ),
+  '1080p',
+  '规划侧按精确模型身份也必须命中同一策略',
+);
+assert.equal(
+  qiniuKling4PortraitResolution(
+    { key: QINIU_KLING_4_PROVIDER_ID },
+    'reference-to-video',
+    { aspectRatio: '16:9' },
+  ),
+  null,
+  '非 3:4 画幅不得被错误锁定清晰度',
 );
 
 console.log('PASS: canvas generation duration control contract');

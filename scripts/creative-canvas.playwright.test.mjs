@@ -344,9 +344,31 @@ async function dragElementTo(page, source, target) {
 /** 从输出端拉线到空白处松手：用于验证落点菜单。 */
 async function dragToEmpty(page, sourceId, offset = { x: 240, y: 160 }) {
   const from = await handleBox(page, sourceId, 'source');
+  const surface = await surfaceBox(page);
+  const target = await page.evaluate(({ surfaceBox, sourcePoint, delta }) => {
+    const margin = 16;
+    const inside = (point) => point.x >= surfaceBox.x + margin
+      && point.x <= surfaceBox.x + surfaceBox.width - margin
+      && point.y >= surfaceBox.y + margin
+      && point.y <= surfaceBox.y + surfaceBox.height - margin;
+    const candidates = [
+      { x: sourcePoint.x + delta.x, y: sourcePoint.y + delta.y },
+      ...[0.75, 0.5, 0.25, 0.9, 0.1].flatMap((ratioY) =>
+        [0.75, 0.6, 0.9, 0.4, 0.2].map((ratioX) => ({
+          x: surfaceBox.x + surfaceBox.width * ratioX,
+          y: surfaceBox.y + surfaceBox.height * ratioY,
+        }))),
+    ];
+    return candidates.find((point) => {
+      if (!inside(point)) return false;
+      const element = document.elementFromPoint(point.x, point.y);
+      return !element?.closest('.react-flow__node, button, a, input, textarea, select');
+    }) ?? null;
+  }, { surfaceBox: surface, sourcePoint: from, delta: offset });
+  assert.ok(target, '画布内找不到可用的空白落点');
   await page.mouse.move(from.x, from.y);
   await page.mouse.down();
-  await page.mouse.move(from.x + offset.x, from.y + offset.y, { steps: 12 });
+  await page.mouse.move(target.x, target.y, { steps: 12 });
   await page.mouse.up();
   await page.waitForTimeout(200);
 }
@@ -645,7 +667,8 @@ async function edgeInteractionSuite(page) {
   await page.waitForTimeout(250);
   const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', 'edge-cut-interaction.png');
   await page.screenshot({ path: screenshot });
-  await page.unroute('**/api/canvas/assets/missing-draft-asset**');
+  // 固定样片节点可能留下延迟缩略图请求；路由必须活到页面生命周期结束，
+  // 否则 --suite all 会在后续套件的全局 browser-error 检查看到 404。
   return {
     hitAreaPx: beforeHover.hitWidth,
     doubleClickCut: true,
@@ -1477,6 +1500,16 @@ async function mentionsSuite(page) {
   );
   const firstCard = await video.locator('[data-reference="1"]').boundingBox();
   assert.ok(firstCard && Math.abs(firstCard.width - 56) < 1 && Math.abs(firstCard.height - 56) < 1, '参考卡必须是 56×56');
+  const referenceLabelSizes = await Promise.all([
+    video.locator('[data-testid="reference-badge-1"]').evaluate((element) => parseFloat(getComputedStyle(element).fontSize)),
+    video.locator('[data-reference="1"] .sc-canvas-reference-frame').evaluate((element) => parseFloat(getComputedStyle(element).fontSize)),
+    video.locator('[data-testid^="attached-prompt-ref-"]').evaluate((element) => parseFloat(getComputedStyle(element).fontSize)),
+  ]);
+  assert.ok(referenceLabelSizes.every((size) => size >= 12), `参考卡标签不得小于 12px：${referenceLabelSizes.join(',')}`);
+  assert.ok(
+    await video.locator('[data-testid="generation-prompt"]').evaluate((element) => parseFloat(getComputedStyle(element).fontSize)) >= 13,
+    '生成节点提示词输入不得小于 13px',
+  );
   assert.equal(await video.locator('[data-testid="reference-add-slot"]').count(), 1);
   assert.equal(await video.locator('[data-testid="reference-list"]').count(), 0, '旧纵向参考列表必须移除');
   assert.equal(await video.locator('input[placeholder="说明（可选）"]').count(), 0, '常驻说明输入框必须移除');
@@ -1569,6 +1602,24 @@ async function mentionsSuite(page) {
     document.querySelector('.react-flow__node[data-id="video"] [data-reference]')?.getAttribute('data-source-node') === 'image'
   ));
   assert.equal(await undoPast(), historyBeforeDrag, '撤销一次恢复原参考顺序');
+  const videoOrderBeforeCrossNodeDrag = await video.locator('[data-reference]').evaluateAll((cards) => (
+    cards.map((card) => card.getAttribute('data-source-node'))
+  ));
+  const kindsOrderBeforeCrossNodeDrag = await kinds.locator('[data-reference]').evaluateAll((cards) => (
+    cards.map((card) => card.getAttribute('data-source-node'))
+  ));
+  await dragElementTo(page, video.locator('[data-reference="2"]'), kinds.locator('[data-reference="3"]'));
+  await page.waitForTimeout(250);
+  assert.deepEqual(
+    await video.locator('[data-reference]').evaluateAll((cards) => cards.map((card) => card.getAttribute('data-source-node'))),
+    videoOrderBeforeCrossNodeDrag,
+    '跨节点拖到另一条参考条不得重排来源节点',
+  );
+  assert.deepEqual(
+    await kinds.locator('[data-reference]').evaluateAll((cards) => cards.map((card) => card.getAttribute('data-source-node'))),
+    kindsOrderBeforeCrossNodeDrag,
+    '目标生成节点的参考顺序也不得被跨节点拖拽改变',
+  );
 
   await prompt.locator('[data-testid="prompt-text"]').fill('附带提示词预览');
   await prompt.locator('[data-testid="prompt-text"]').blur();
@@ -1654,6 +1705,23 @@ async function editorSuite(page) {
   const imageNodeId = await addNode(page, 'image-generation');
   await selectModel(page, imageNodeId, 'fixture-image-edit');
   await fillPrompt(page, imageNodeId, '把 @参考1 放到客厅');
+  await page.waitForFunction((id) => {
+    const select = document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="model-select"]`);
+    return select instanceof HTMLSelectElement && select.title === '测试图片模型（fixture）';
+  }, imageNodeId);
+  const footerTypography = await page.evaluate((id) => {
+    const node = document.querySelector(`.react-flow__node[data-id="${id}"]`);
+    const selects = [...(node?.querySelectorAll('.sc-canvas-footer-select') ?? [])];
+    const summary = node?.querySelector('[data-testid="spec-summary"]');
+    return {
+      selectSizes: selects.map((select) => parseFloat(getComputedStyle(select).fontSize)),
+      selectOverflow: selects.map((select) => getComputedStyle(select).textOverflow),
+      summaryDigits: summary ? getComputedStyle(summary).fontVariantNumeric : '',
+    };
+  }, imageNodeId);
+  assert.ok(footerTypography.selectSizes.every((size) => size >= 13), '模型/模式 select 不得小于 13px');
+  assert.ok(footerTypography.selectOverflow.every((value) => value !== 'ellipsis'), '模型/模式 select 不得显式使用省略号');
+  assert.equal(footerTypography.summaryDigits, 'tabular-nums', '规格汇总必须使用等宽数字');
 
   // 固定布局（走真实保存接口 + 刷新），避免节点互相遮挡导致手柄点不到
   await applyLayout(page, {

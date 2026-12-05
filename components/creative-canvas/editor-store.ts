@@ -118,9 +118,7 @@ export interface CanvasEditorController {
    * 已存在连线时不重复建边、直接返回既有编号；其余校验失败 toast 并返回 null。
    */
   connectReference: (targetNodeId: string, sourceNodeId: string) => number | null;
-  moveReference: (nodeId: string, refId: string, direction: -1 | 1) => void;
   reorderReference: (nodeId: string, refId: string, targetIndex: number) => void;
-  updateReference: (nodeId: string, refId: string, patch: Partial<Pick<CanvasReferenceSlot, 'role' | 'note'>>) => void;
   copySelection: () => void;
   pasteClipboard: () => Promise<void>;
   undo: () => void;
@@ -550,18 +548,6 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     return slot?.label ?? null;
   }, [commit, toasts]);
 
-  const moveReference = useCallback((nodeId: string, refId: string, direction: -1 | 1) => {
-    const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
-    const references = node?.data.references;
-    if (!references) return;
-    const index = references.findIndex((slot) => slot.refId === refId);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= references.length) return;
-    const next = [...references];
-    [next[index], next[target]] = [next[target], next[index]];
-    updateNodeData(nodeId, { references: next });
-  }, [updateNodeData]);
-
   const reorderReference = useCallback((nodeId: string, refId: string, targetIndex: number) => {
     const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
     const references = node?.data.references;
@@ -569,19 +555,6 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     const next = reorderCanvasReferenceSlots(references, refId, targetIndex);
     if (next === references) return;
     updateNodeData(nodeId, { references: next });
-  }, [updateNodeData]);
-
-  const updateReference = useCallback((
-    nodeId: string,
-    refId: string,
-    patch: Partial<Pick<CanvasReferenceSlot, 'role' | 'note'>>,
-  ) => {
-    const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
-    const references = node?.data.references;
-    if (!references) return;
-    updateNodeData(nodeId, {
-      references: references.map((slot) => (slot.refId === refId ? { ...slot, ...patch } : slot)),
-    }, { coalesce: `ref:${nodeId}:${refId}` });
   }, [updateNodeData]);
 
   const runNode = useCallback(async (nodeId: string, options?: { variantCount?: number }) => {
@@ -708,9 +681,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     deleteEdge: (edgeId: string) => deleteEdgesInternal([edgeId]),
     disconnectReference,
     connectReference,
-    moveReference,
     reorderReference,
-    updateReference,
     copySelection,
     pasteClipboard,
     undo: history.undo,

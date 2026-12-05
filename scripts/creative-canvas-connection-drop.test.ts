@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   cardAnchor,
+  pointWithinClientRect,
   resolveCanvasConnectDrop,
   type CanvasConnectCardNode,
 } from '../lib/creative-canvas/connection-drop.ts';
@@ -108,6 +109,31 @@ function card(
 }
 
 {
+  const target = generationNode('target', 'video-generation', 1);
+  target.data.references.unshift({
+    refId: 'text-ref',
+    label: 1,
+    role: 'reference',
+    note: '',
+    sourceNodeId: 'prompt',
+    sourceKind: 'text',
+  });
+  const value = graph([material('material'), target]);
+  const result = resolveCanvasConnectDrop({
+    graph: value,
+    cards: [card('material', 0, 0, 200, 200), card('target', 420, 40)],
+    origin: { nodeId: 'material', handleType: 'source' },
+    pointer: { x: 500, y: 100 },
+  });
+
+  assert.equal(
+    result?.kind === 'connect' ? result.hint : null,
+    '松手接入 · @参考2',
+    '提示中的 @参考N 只按媒体槽位预测，不能被文本提示词槽位挤大',
+  );
+}
+
+{
   const value = graph([promptNode('prompt'), generationNode('target', 'image-generation')]);
   const result = resolveCanvasConnectDrop({
     graph: value,
@@ -174,9 +200,17 @@ function card(
 }
 
 {
-  const value = graph([material('material'), generationNode('target', 'image-generation')]);
   assert.deepEqual(cardAnchor(card('material', 20, 30, 200, 120), 'right'), { x: 220, y: 90 });
   assert.deepEqual(cardAnchor(card('target', 420, 40, 300, 420), 'left'), { x: 420, y: 250 });
+}
+
+{
+  const bounds = { left: 100, top: 80, right: 500, bottom: 400 };
+  assert.equal(pointWithinClientRect({ x: 100, y: 80 }, bounds), true, '左/上边界属于画布表面');
+  assert.equal(pointWithinClientRect({ x: 500, y: 400 }, bounds), true, '右/下边界属于画布表面');
+  assert.equal(pointWithinClientRect({ x: 99, y: 200 }, bounds), false, '画布左侧外必须取消');
+  assert.equal(pointWithinClientRect({ x: 501, y: 200 }, bounds), false, '画布右侧外必须取消');
+  assert.equal(pointWithinClientRect({ x: 200, y: 401 }, bounds), false, '画布底部外必须取消');
 }
 
 console.log('creative-canvas-connection-drop.test.ts 通过');

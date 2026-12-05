@@ -12,6 +12,8 @@ const root = process.cwd();
 const globalsCss = fs.readFileSync(path.join(root, 'app', 'globals.css'), 'utf8');
 const fontsCss = fs.readFileSync(path.join(root, 'app', 'fonts.css'), 'utf8');
 const slices = JSON.parse(fs.readFileSync(path.join(root, 'public', 'fonts', 'slices.json'), 'utf8'));
+const canvasNodesSource = fs.readFileSync(path.join(root, 'components', 'creative-canvas', 'nodes.tsx'), 'utf8');
+const canvasSpecSource = fs.readFileSync(path.join(root, 'components', 'creative-canvas', 'generation-spec-popover.tsx'), 'utf8');
 
 /** 取 @theme { ... } 里的浅色令牌。 */
 function themeBlock(css) {
@@ -106,6 +108,38 @@ assert.ok(fontStack.includes('"PingFang SC"'), '字体栈必须退化到苹方')
 // 等宽数字：时长 / 金额 / 计数用 tabular-nums。
 assert.match(globalsCss, /\.tnum\s*\{[^}]*font-variant-numeric:\s*tabular-nums/,
   'globals.css 必须提供 .tnum 工具类（tabular-nums）给时长 / 金额 / 计数使用');
+
+// ── 创作画布新 UI：标签 ≥12px、输入 ≥13px、颜色与阴影走令牌 ──
+const canvasStart = globalsCss.indexOf('/* ===== 创作画布');
+const canvasEnd = globalsCss.indexOf('/* React Flow 基础样式', canvasStart);
+assert.ok(canvasStart >= 0 && canvasEnd > canvasStart, '缺少创作画布样式段');
+const canvasCss = globalsCss.slice(canvasStart, canvasEnd);
+assert.doesNotMatch(canvasCss, /font-size:\s*(?:[0-9]|1[01](?:\.[0-9]+)?)px/,
+  '创作画布 CSS 不得写死小于 12px 的字号');
+assert.doesNotMatch(canvasCss, /#fff\b|rgba\(\s*0\s*,\s*0\s*,\s*0/i,
+  '创作画布新增颜色和阴影必须引用设计令牌或 token-derived color-mix');
+assert.match(canvasCss, /\.sc-canvas-footer-select\s*\{[^}]*font-size:\s*var\(--text-input\)/,
+  '画布底栏 select 必须使用 13px 输入字号');
+assert.doesNotMatch(
+  /\.sc-canvas-footer-select\s*\{[^}]*\}/.exec(canvasCss)?.[0] ?? '',
+  /text-overflow:\s*ellipsis/,
+  '底部模型/模式 select 不得显式加省略号',
+);
+assert.match(canvasCss, /\.sc-canvas-spec-summary\s*\{[^}]*font-variant-numeric:\s*tabular-nums/,
+  '规格汇总中的数量与时长必须使用等宽数字');
+assert.match(canvasCss, /\.sc-canvas-spec-segment\s*\{[^}]*font-variant-numeric:\s*tabular-nums/,
+  '时长与数量分段按钮必须使用等宽数字');
+assert.doesNotMatch(
+  canvasNodesSource,
+  /sc-canvas-prompt-text[^"]*text-\[(?:[0-9]|1[0-2])px\]/,
+  '画布提示词输入不得小于 13px',
+);
+assert.match(canvasNodesSource, /sc-canvas-prompt-text[^"]*text-input/, '画布提示词输入必须使用输入字号令牌');
+assert.match(
+  canvasSpecSource,
+  /key=\{count\}[\s\S]{0,180}className="sc-canvas-spec-segment tnum"/,
+  '生成数量按钮必须带 tnum',
+);
 
 // ── 外观机制保持不变 ──
 assert.match(globalsCss, /html\[data-theme='dark'\]/, '深色仍由 html[data-theme="dark"] 驱动');
