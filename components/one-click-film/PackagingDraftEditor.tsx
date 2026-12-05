@@ -99,7 +99,7 @@ function isEditableShortcutTarget(target: EventTarget | null) {
     && Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"], dialog'));
 }
 
-export function PackagingDraftEditor({ projectId, images, entry, initialShot, draft, media, tracks, busy, onChange: onDraftChange, onRecognize, onRefresh, onAdjustSound, onRetryAutoCover }: {
+export function PackagingDraftEditor({ projectId, images, entry, initialShot, draft, historyVersion = 0, media, tracks, busy, onChange: onDraftChange, onRecognize, onRefresh, onAdjustSound, onRetryAutoCover }: {
   projectId: string;
   images: FilmImage[];
   entry: FilmEntry;
@@ -107,6 +107,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   onRefresh: () => Promise<void>;
   onAdjustSound: () => void;
   draft: PackagingRecord;
+  historyVersion?: number;
   media: PackagingMedia;
   tracks: Array<{ id: string; name: string }>;
   busy: boolean;
@@ -140,7 +141,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   const [overflow, setOverflow] = useState<TimelineOverflowItem[]>([]);
   const [historyState, setHistoryState] = useState({ undo: false, redo: false });
   const history = useRef(createDraftHistory(draftSnapshot(draft)));
-  const historyRevision = useRef(draft.revision);
+  const lastHistoryVersion = useRef(historyVersion);
   const historyRecordId = useRef(draft.id);
   const monitor = useRef<HTMLDivElement>(null);
   const overlayFrame = useRef<HTMLIFrameElement | null>(null);
@@ -194,12 +195,12 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     onDraftChange(applyDraftSnapshot(draft, next.present));
   };
   useEffect(() => {
-    if (historyRevision.current === draft.revision && historyRecordId.current === draft.id) return;
-    historyRevision.current = draft.revision;
+    if (lastHistoryVersion.current === historyVersion && historyRecordId.current === draft.id) return;
+    lastHistoryVersion.current = historyVersion;
     historyRecordId.current = draft.id;
     history.current = createDraftHistory(draftSnapshot(draft));
     syncHistoryState();
-  }, [draft]);
+  }, [draft, historyVersion]);
 
   const toggleFullscreen = async () => {
     if (expanded) { setExpanded(false); return; }
@@ -606,8 +607,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   useEffect(() => {
     const cues: TextCue[] = draft.options.subtitles ? draft.subtitleCues : [];
     if (!cues.length) {
-      setOverflow([]);
-      return;
+      const timer = setTimeout(() => setOverflow([]), 0);
+      return () => clearTimeout(timer);
     }
     const abort = new AbortController();
     void measureSubtitleOverflowWidths(cues, '3x4', subtitleStyle, abort.signal, {

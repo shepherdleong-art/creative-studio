@@ -10,7 +10,7 @@ import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { ensureCreativeCanvasSchemaReady } from '../lib/creative-canvas/schema.ts';
 import { clearCanvasCapabilities, registerCanvasCapability } from '../lib/creative-canvas/capabilities.ts';
-import { COMPANY_CANVAS_CAPABILITIES, COMPANY_CANVAS_QINIUYUN_KLING_CAPABILITY } from '../lib/creative-canvas/adapters/company-capabilities.ts';
+import { COMPANY_CANVAS_CAPABILITIES, COMPANY_CANVAS_KLING_3_0_CAPABILITY, COMPANY_CANVAS_QINIUYUN_KLING_CAPABILITY } from '../lib/creative-canvas/adapters/company-capabilities.ts';
 import { configuredCanvasVideos } from '../lib/creative-canvas/adapters/configured-videos.ts';
 import { QINIU_KLING_4_MODEL, QINIU_KLING_4_PROVIDER_ID } from '../lib/company-qiniu-kling-4.ts';
 import { createCanvasExecutorAdapter } from '../lib/creative-canvas/adapters/index.ts';
@@ -459,6 +459,54 @@ async function runOnce(
       assert.equal(result.plan.tasks[0].parameters.durationSec, '8');
     }
   }
+
+  // 文生不走素材交付，三个精确通道各走自己的输出字段。
+  db.prepare('UPDATE video_providers SET baseUrl = ? WHERE id = ?').run(baseUrl, QINIU_KLING_4_PROVIDER_ID);
+  const textVideoAdapter = companyAdapter({
+    name: 'text-only',
+    async deliver() { throw new Error('文生视频不应交付素材'); },
+  });
+  const textVideoCases: Array<{
+    key: string; modelAlias: string;
+    parameters: Record<string, string | number | boolean>;
+    output: Record<string, unknown>;
+  }> = [
+    {
+      ...capability,
+      parameters: { durationSec: 18, resolution: '1080p', textAspectRatio: '9:16' },
+      output: { duration: 18, seconds: '18', resolution: '1080p', aspect_ratio: '9:16' },
+    },
+    {
+      ...COMPANY_CANVAS_QINIUYUN_KLING_CAPABILITY,
+      parameters: { durationSec: 6, textAspectRatio: '1:1' },
+      output: { duration: '6', seconds: '6', mode: 'pro', generate_audio: true, multi_shot: false, aspect_ratio: '1:1' },
+    },
+    {
+      ...COMPANY_CANVAS_KLING_3_0_CAPABILITY,
+      parameters: { durationSec: 8, aspectRatio: '9:16' },
+      output: { seconds: '8', response_format: 'mp4', OutputConfig: { Duration: 8, Resolution: '1080P', AspectRatio: '9:16' } },
+    },
+  ];
+  for (const { key, modelAlias, parameters, output } of textVideoCases) {
+    const node = videoNode('kling-text', key, parameters, 'text-to-video');
+    save([node], []);
+    const result = await runOnce(node.id, textVideoAdapter);
+    assert.equal(result.phase, 'succeeded', result.errorMessage ?? '');
+    assert.equal(result.posts, 1);
+    assert.deepEqual(result.body, { model: modelAlias, prompt: '让镜头缓慢推进', ...output });
+  }
+  const textNode = videoNode('invalid-kling-text', capability.key, {}, 'text-to-video');
+  assert.ok(textNode.kind === 'video-generation');
+  save([material('text-ref', firstFrameAsset), textNode], [edge('text-edge', 'text-ref', textNode.id)]);
+  const request = { canvasId: canvas.id, mode: 'single', targetNodeId: textNode.id, requestKey: textNode.id } as const;
+  const withMedia = planCanvasRun(db, request);
+  assert.equal(withMedia.ok, false);
+  if (!withMedia.ok) assert.ok(withMedia.problems.some(problem => /输入类型/.test(problem.message)));
+  textNode.data.prompt = '  ';
+  save([textNode], []);
+  const empty = planCanvasRun(db, request);
+  assert.equal(empty.ok, false);
+  if (!empty.ok) assert.ok(empty.problems.some(problem => /提示词/.test(problem.message)));
 }
 
 // --- 2. Seedance 2.5：双图参考 + 1080p size -----------------------------------

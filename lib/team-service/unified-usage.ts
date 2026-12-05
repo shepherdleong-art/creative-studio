@@ -11,6 +11,7 @@ import {
   type TeamPagination,
 } from './pagination.ts';
 import type { TeamUsageFilters } from './usage.ts';
+import { attemptSqlSources } from './usage-sql.ts';
 import {
   attemptCostStatus,
   summarizeUnifiedAttemptCosts,
@@ -98,6 +99,17 @@ export interface TeamUnifiedTaskView {
   channels?: TeamUnifiedChannelView[];
 }
 
+export interface TeamStandaloneTaskView extends Omit<TeamUnifiedTaskView,
+  'mediaTaskId' | 'unifiedModel' | 'ruleVersion' | 'channelCallCount' | 'usedChannelCount' | 'channels'> {
+  mediaTaskId: null;
+  operationId: string;
+  step: string;
+  attemptCount: number;
+  attempts?: TeamUnifiedAttemptView[];
+}
+
+export type TeamProductionTaskView = TeamUnifiedTaskView | TeamStandaloneTaskView;
+
 interface TaskRow {
   id: string;
   actorId: string;
@@ -117,6 +129,14 @@ interface TaskRow {
   actorDisplayName: string;
 }
 
+interface StandaloneTaskRow extends Omit<TaskRow, 'unifiedModel' | 'ruleVersion' | 'cancelRequestedAt'> {
+  unifiedModel: null;
+  model: string;
+  step: string;
+}
+
+type ProductionTaskRow = TaskRow | StandaloneTaskRow;
+
 interface ChannelRow {
   mediaTaskId: string;
   channelKey: string;
@@ -130,8 +150,8 @@ interface ChannelRow {
 }
 
 interface AttemptRow {
-  mediaTaskId: string;
-  channelKey: string;
+  mediaTaskId: string | null;
+  channelKey: string | null;
   attemptId: string;
   operationId: string;
   operationKey: string;
@@ -223,7 +243,7 @@ function taskModelFilterValues(value: string): { unified: string | null; raw: st
 
 function scopeNames(
   db: Database.Database,
-  rows: readonly TaskRow[],
+  rows: readonly ProductionTaskRow[],
 ): Map<string, string> {
   const names = new Map<string, string>();
   const projectIds = [...new Set(rows.filter((row) => row.scopeType === 'project').map((row) => row.scopeId))];
@@ -324,49 +344,86 @@ function taskWhere(clauses: readonly string[]): string {
   return clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
 }
 
-function taskRows(
+function unifiedTaskSelection(
+  viewer: TeamViewer,
+  filters: TeamUsageFilters,
+) {
+  const { clauses, values } = taskFilter(viewer, filters);
+  return {
+    sql: `SELECT ${TASK_SELECT_COLUMNS}, t.unifiedModel AS model, NULL AS step
+      FROM execution_media_tasks t
+      JOIN team_users u ON u.id = t.actorId
+      ${taskWhere(clauses)}`,
+    values,
+  };
+}
+
+function standaloneAttemptSelection(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters,
-): TaskRow[] {
-  const { clauses, values } = taskFilter(viewer, filters);
-  return db.prepare(`
-    SELECT ${TASK_SELECT_COLUMNS}
-    FROM execution_media_tasks t
-    JOIN team_users u ON u.id = t.actorId
-    ${taskWhere(clauses)}
-    ORDER BY t.createdAt DESC, t.id DESC
-  `).all(...values) as TaskRow[];
+) {
+  const actorId = scopedActor(viewer, filters.actorUserId);
+  const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin' });
+  const clauses = [sources.standalone];
+  const values: string[] = [];
+  if (actorId) { clauses.push('a.actorId = ?'); values.push(actorId); }
+  if (filters.module) { clauses.push('o.module = ?'); values.push(filters.module); }
+  if (filters.from) { clauses.push('a.createdAt >= ?'); values.push(filters.from); }
+  if (filters.to) { clauses.push('a.createdAt < ?'); values.push(filters.to); }
+  if (filters.outcome) { clauses.push('a.terminalState = ?'); values.push(filters.outcome); }
+  if (filters.model) {
+    clauses.push(`COALESCE(${sources.model}, '未定价模型') = ?`);
+    values.push(filters.model);
+  }
+  return { from: sources.from, model: sources.model, clauses, values };
 }
 
-/** 全范围制作任务计数（授权与筛选在计数之前）。 */
-export function countTeamUnifiedUsageTasks(
+function productionTaskSelection(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters,
+) {
+  const unified = unifiedTaskSelection(viewer, filters);
+  const standalone = standaloneAttemptSelection(db, viewer, filters);
+  // 一个执行操作可有多次传输尝试，沿用原操作冻结的模型和原始尝试费用。
+  return {
+    sql: `${unified.sql}
+      UNION ALL
+      SELECT o.id, o.actorId, o.scopeType, o.scopeId, o.module, o.taskId,
+        NULL, NULL, o.status, NULL,
+        CASE o.scopeType WHEN 'canvas' THEN 'canvas_node' ELSE 'one_click_film' END,
+        NULL, o.createdAt, o.updatedAt, u.employeeId, u.displayName,
+        COALESCE(MAX(${standalone.model}), '未定价模型'), o.step
+      ${standalone.from}
+      ${taskWhere(standalone.clauses)}
+      GROUP BY o.id`,
+    values: [...unified.values, ...standalone.values],
+  };
+}
+
+type TaskSelection = ReturnType<typeof unifiedTaskSelection>;
+
+function countSelectedTasks(db: Database.Database, { sql, values }: TaskSelection): number {
+  return Number(db.prepare(`SELECT COUNT(*) FROM (${sql})`).pluck().get(...values) ?? 0);
+}
+
+export function countTeamProductionUsageTasks(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
 ): number {
-  const { clauses, values } = taskFilter(viewer, filters);
-  return Number(db.prepare(`
-    SELECT COUNT(*) FROM execution_media_tasks t
-    JOIN team_users u ON u.id = t.actorId
-    ${taskWhere(clauses)}
-  `).pluck().get(...values) ?? 0);
+  return countSelectedTasks(db, productionTaskSelection(db, viewer, filters));
 }
 
-/** 按统一模型统计制作任务数（摘要模型排行用；任务数不是通道调用数）。 */
-export function countUnifiedUsageTasksByModel(
+export function countProductionUsageTasksByModel(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
-): Array<{ unifiedModel: string; taskCount: number }> {
-  const { clauses, values } = taskFilter(viewer, filters);
-  return db.prepare(`
-    SELECT t.unifiedModel AS unifiedModel, COUNT(*) AS taskCount
-    FROM execution_media_tasks t
-    JOIN team_users u ON u.id = t.actorId
-    ${taskWhere(clauses)}
-    GROUP BY t.unifiedModel
-  `).all(...values) as Array<{ unifiedModel: string; taskCount: number }>;
+): Array<{ unifiedModel: string | null; model: string; taskCount: number }> {
+  const { sql, values } = productionTaskSelection(db, viewer, filters);
+  return db.prepare(`SELECT unifiedModel, model, COUNT(*) AS taskCount
+    FROM (${sql}) GROUP BY unifiedModel, model`).all(...values) as ReturnType<typeof countProductionUsageTasksByModel>;
 }
 
 function channelRows(db: Database.Database, taskIds: readonly string[]): ChannelRow[] {
@@ -377,6 +434,14 @@ function channelRows(db: Database.Database, taskIds: readonly string[]): Channel
     WHERE mediaTaskId IN (${taskIds.map(() => '?').join(',')})
     ORDER BY mediaTaskId, priority, channelKey`).all(...taskIds) as ChannelRow[];
 }
+
+const ATTEMPT_SELECT_COLUMNS = `o.mediaTaskId, o.channelKey, a.id AS attemptId, a.operationId,
+  o.operationKey, o.inputRevision, a.submissionState, a.terminalState, a.remoteId,
+  a.providerSnapshotJson, a.pricingSnapshotJson, o.quoteJson,
+  a.reservedMinor, a.actualMinor, a.costState, a.errorCode,
+  a.intentJournalSeq, a.createdAt, o.status AS operationStatus,
+  o.waitReason AS operationWaitReason`;
+const ATTEMPT_ORDER = 'a.createdAt, a.transportSeq, a.id';
 
 function attemptRows(
   db: Database.Database,
@@ -390,17 +455,12 @@ function attemptRows(
   if (filters.to) { clauses.push('a.createdAt < ?'); values.push(filters.to); }
   if (filters.outcome) { clauses.push('a.terminalState = ?'); values.push(filters.outcome); }
   return db.prepare(`
-    SELECT o.mediaTaskId, o.channelKey, a.id AS attemptId, a.operationId,
-      o.operationKey, o.inputRevision, a.submissionState, a.terminalState, a.remoteId,
-      a.providerSnapshotJson, a.pricingSnapshotJson, o.quoteJson,
-      a.reservedMinor, a.actualMinor, a.costState, a.errorCode,
-      a.intentJournalSeq, a.createdAt, o.status AS operationStatus,
-      o.waitReason AS operationWaitReason
+    SELECT ${ATTEMPT_SELECT_COLUMNS}
     FROM execution_attempts a
     JOIN execution_operations o ON o.id = a.operationId
     WHERE o.mediaTaskId IN (${taskIds.map(() => '?').join(',')})
       ${clauses.length ? `AND ${clauses.join(' AND ')}` : ''}
-    ORDER BY a.createdAt, a.transportSeq, a.id
+    ORDER BY ${ATTEMPT_ORDER}
   `).all(...taskIds, ...values) as AttemptRow[];
 }
 
@@ -440,6 +500,63 @@ function mapAttempt(row: AttemptRow): TeamUnifiedAttemptView {
     errorCode: row.errorCode,
     createdAt: row.createdAt,
   };
+}
+
+function scopeName(row: ProductionTaskRow, names: ReadonlyMap<string, string>): string {
+  return names.get(`${row.scopeType}:${row.scopeId}`)
+    ?? (row.scopeType === 'project' ? '项目已删除或不可用'
+      : row.scopeType === 'canvas' ? '画布已删除或不可用' : '');
+}
+
+function buildStandaloneTaskViews(
+  db: Database.Database,
+  viewer: TeamViewer,
+  rows: readonly StandaloneTaskRow[],
+  filters: TeamUsageFilters,
+): TeamStandaloneTaskView[] {
+  if (rows.length === 0) return [];
+  const names = scopeNames(db, rows);
+  const { from, clauses, values } = standaloneAttemptSelection(db, viewer, filters);
+  const ids = rows.map((row) => row.id);
+  const attempts = db.prepare(`
+    SELECT ${ATTEMPT_SELECT_COLUMNS} ${from}
+    WHERE o.id IN (${ids.map(() => '?').join(',')}) AND ${clauses.join(' AND ')}
+    ORDER BY ${ATTEMPT_ORDER}
+  `).all(...ids, ...values) as AttemptRow[];
+  const attemptsByOperation = new Map<string, AttemptRow[]>();
+  for (const attempt of attempts) {
+    const group = attemptsByOperation.get(attempt.operationId) ?? [];
+    group.push(attempt);
+    attemptsByOperation.set(attempt.operationId, group);
+  }
+  return rows.map((row): TeamStandaloneTaskView => {
+    const rawAttempts = attemptsByOperation.get(row.id) ?? [];
+    const mappedAttempts = rawAttempts.map(mapAttempt);
+    return {
+      mediaTaskId: null,
+      operationId: row.id,
+      step: row.step,
+      taskId: row.taskId,
+      module: row.module,
+      model: row.model,
+      status: row.status,
+      cancelRequestedAt: null,
+      actorUserId: row.actorId,
+      employeeId: row.employeeId,
+      actorDisplayName: row.actorDisplayName,
+      scope: { resourceType: row.scopeType, resourceId: row.scopeId },
+      scopeName: scopeName(row, names),
+      sourceType: row.sourceType,
+      sourceId: row.sourceId,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      generationTaskCount: 1,
+      attemptCount: rawAttempts.length,
+      submissionCount: rawAttempts.filter((attempt) => attempt.intentJournalSeq !== null).length,
+      ...summarizeUnifiedAttemptCosts(mappedAttempts),
+      ...(viewer.role === 'admin' ? { attempts: mappedAttempts } : {}),
+    };
+  });
 }
 
 function taskRowsByMediaTaskIds(
@@ -545,9 +662,7 @@ function buildTaskViews(
       employeeId: row.employeeId,
       actorDisplayName: row.actorDisplayName,
       scope: { resourceType: row.scopeType, resourceId: row.scopeId },
-      scopeName: names.get(`${row.scopeType}:${row.scopeId}`)
-        ?? (row.scopeType === 'project' ? '项目已删除或不可用'
-          : row.scopeType === 'canvas' ? '画布已删除或不可用' : ''),
+      scopeName: scopeName(row, names),
       sourceType: row.sourceType,
       sourceId: row.sourceId,
       createdAt: row.createdAt,
@@ -579,41 +694,54 @@ export function queryUnifiedTaskUsage(
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
 ): { tasks: TeamUnifiedTaskView[] } {
-  const rows = taskRows(db, viewer, filters);
+  const { sql, values } = unifiedTaskSelection(viewer, filters);
+  const rows = db.prepare(`${sql} ORDER BY t.createdAt DESC, t.id DESC`).all(...values) as TaskRow[];
   return { tasks: buildTaskViews(db, viewer, rows, filters) };
 }
 
-/**
- * 分页读取统一制作任务（04 号票 `section=tasks`）。
- *
- * 分页单位是「统一制作任务」（自动兜底仍是一条任务），排序
- * `createdAt DESC, mediaTaskId DESC`；先按完整筛选范围计数，再只投影当前页任务，
- * 页内通道尝试仍按同一日期/结果筛选展开。员工投影不含 `channels`。
- */
+function pageTaskRows(
+  db: Database.Database,
+  selection: TaskSelection,
+  page: TeamPageParamInput,
+): { rows: ProductionTaskRow[]; pagination: TeamPagination } {
+  const { pagination, offset } = resolveTeamPage(parseTeamPage(page), countSelectedTasks(db, selection));
+  const rows = pagination.total === 0 ? [] : db.prepare(`
+    SELECT * FROM (${selection.sql})
+    ORDER BY createdAt DESC, id DESC, unifiedModel DESC
+    LIMIT ? OFFSET ?
+  `).all(...selection.values, pagination.pageSize, offset) as ProductionTaskRow[];
+  return { rows, pagination };
+}
+
 export function listTeamUnifiedUsageTasks(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
   page: TeamPageParamInput = {},
 ): { items: TeamUnifiedTaskView[]; pagination: TeamPagination } {
-  const request = parseTeamPage(page);
-  // 计数与选页在同一读事务里（一致读视图）；页内通道/尝试只加载选中页的任务。
-  const run = db.transaction((): { items: TeamUnifiedTaskView[]; pagination: TeamPagination } => {
-    const total = countTeamUnifiedUsageTasks(db, viewer, filters);
-    const { pagination, offset } = resolveTeamPage(request, total);
-    if (total === 0) return { items: [], pagination };
-    const { clauses, values } = taskFilter(viewer, filters);
-    const rows = db.prepare(`
-      SELECT ${TASK_SELECT_COLUMNS}
-      FROM execution_media_tasks t
-      JOIN team_users u ON u.id = t.actorId
-      ${taskWhere(clauses)}
-      ORDER BY t.createdAt DESC, t.id DESC
-      LIMIT ? OFFSET ?
-    `).all(...values, pagination.pageSize, offset) as TaskRow[];
-    return { items: buildTaskViews(db, viewer, rows, filters), pagination };
-  });
-  return run.deferred();
+  return db.transaction(() => {
+    const { rows, pagination } = pageTaskRows(db, unifiedTaskSelection(viewer, filters), page);
+    return { items: buildTaskViews(db, viewer, rows as TaskRow[], filters), pagination };
+  }).deferred();
+}
+
+/** 合并两种制作来源后再分页，详情只查当页抽中的任务。 */
+export function listTeamProductionUsageTasks(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters = {},
+  page: TeamPageParamInput = {},
+): { items: TeamProductionTaskView[]; pagination: TeamPagination } {
+  return db.transaction(() => {
+    const { rows, pagination } = pageTaskRows(db, productionTaskSelection(db, viewer, filters), page);
+    const unified = buildTaskViews(db, viewer, rows.filter((row) => row.unifiedModel !== null), filters);
+    const standalone = buildStandaloneTaskViews(db, viewer, rows.filter((row) => row.unifiedModel === null), filters);
+    // 各投影保持输入顺序，按选页的顺序重新交错。
+    const unifiedItems = unified.values();
+    const standaloneItems = standalone.values();
+    const items = rows.map((row) => (row.unifiedModel === null ? standaloneItems : unifiedItems).next().value!);
+    return { items, pagination };
+  }).deferred();
 }
 
 /**

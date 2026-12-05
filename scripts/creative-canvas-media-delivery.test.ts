@@ -112,18 +112,19 @@ try {
       return Response.json({ id: 'fixture-image' });
     },
   });
-  for (const [alias, status] of [['sunburst', 206], ['flare', 206], ['sunburst', 403]] as const) {
+  for (const [alias, status] of [['sunburst', 206], ['flare', 206], ['sunburst', 403], ['flare', 403]] as const) {
     originStatus = status;
     const image = images.find(entry => entry.modelAlias === 'qiniuyun/gpt-image-2.6-' + alias)!;
     const request = context(image, smallPath, small, 'image/png');
-    Object.assign(request, { mediaKind: 'image', generationMode: 'image-to-image', parameters: { aspectRatio: '16:9', resolution: '4K' } });
+    Object.assign(request, { mediaKind: 'image', generationMode: 'image-to-image', parameters: { aspectRatio: '3:4', resolution: '4K' } });
     await imageAdapter.prepare(request);
     await imageAdapter.submit(request);
   }
-  assert.deepEqual(submitted.map(url => url.hostname), [originHost, 'canvas-cos.test', 'canvas-cos.test']);
-  assert.equal(originReads, 2, '仅 Sunburst 探测源站，每次生成最多一次 POST');
-  assert.equal(submitted[0].pathname + submitted[0].search, submitted[1].pathname + submitted[1].search,
-    '缓存命中时只换下载域名，保留原对象和签名');
+  assert.deepEqual(submitted.map(url => url.hostname), [originHost, originHost, 'canvas-cos.test', 'canvas-cos.test'],
+    'Flare 和 Sunburst 均优先使用可读源站，探测失败时沿用 CDN');
+  assert.equal(originReads, 4, '每次提交前探测图片源站');
+  assert.equal(new Set(submitted.map(url => url.pathname + url.search)).size, 1,
+    '切换下载域名时保留原对象和签名');
   delete process.env.CREATIVE_STUDIO_COS_SIGN_HOST;
 
   const kling4Model = 'qiniuyun/kling-4.0';

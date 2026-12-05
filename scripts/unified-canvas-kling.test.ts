@@ -159,7 +159,7 @@ const available = ensureCanvasCapabilitiesRegistered(db);
 const unifiedCapability = available.find((capability) =>
   capability.key === COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.key);
 assert.ok(unifiedCapability, 'server canvas must expose one unified 可灵 3.0');
-assert.deepEqual(unifiedCapability?.modes, ['image-to-video']);
+assert.deepEqual(unifiedCapability?.modes, ['image-to-video', 'text-to-video']);
 assert.equal(available.some((capability) =>
   capability.key !== COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.key
   &&
@@ -213,17 +213,17 @@ async function createVideoTask(input: {
 }) {
   const canvas = runWithAccessContext(access, () => createCanvas(db, { name: input.name }));
   const nodeId = `node-${crypto.randomUUID()}`;
-  const firstAsset = await makeAsset(canvas.id, `${input.name}-first.png`);
+  const firstAsset = input.generationMode === 'text-to-video' ? null : await makeAsset(canvas.id, `${input.name}-first.png`);
   const tailAsset = input.withTail ? await makeAsset(canvas.id, `${input.name}-tail.png`) : null;
-  const nodes: Array<Record<string, unknown>> = [{
+  const nodes: Array<Record<string, unknown>> = firstAsset ? [{
     id: 'material-first',
     kind: 'material',
     position: { x: 0, y: 0 },
     data: { title: '首帧', assetId: firstAsset, mediaKind: 'image' },
-  }];
-  const edges: Array<{ id: string; source: string; target: string }> = [{
+  }] : [];
+  const edges: Array<{ id: string; source: string; target: string }> = firstAsset ? [{
     id: 'edge-first', source: 'material-first', target: nodeId,
-  }];
+  }] : [];
   if (tailAsset) {
     nodes.push({
       id: 'material-tail',
@@ -413,6 +413,31 @@ try {
       false,
       'employee projection must not expose the actual channel identity',
     );
+  }
+
+  for (const [resolution, expected] of [['1K', qiniu], ['4K', tencent]] as const) {
+    const scenario = await createVideoTask({
+      name: `text-${resolution}`,
+      generationMode: 'text-to-video',
+      parameters: { durationSec: 6, textAspectRatio: '1:1', resolution },
+    });
+    const adapter = fakeAdapter({
+      async submit(context) {
+        assert.equal(context.generationMode, 'text-to-video');
+        assert.equal(context.prompt, `prompt-text-${resolution}`);
+        assert.deepEqual(context.inputs, []);
+        assert.equal(context.parameters.textAspectRatio, '1:1');
+        return { providerTaskId: `text-${resolution}` };
+      },
+    });
+    const outcome = await execute(scenario, adapter);
+    assert.equal(outcome.phase, 'succeeded', outcome.errorCode ?? '');
+    assert.equal(adapter.submissions.length, 1);
+    assert.equal(adapter.submissions[0]?.providerIdentity, expected.providerId);
+    const snapshot = db.prepare('SELECT inputSnapshotJson FROM execution_media_tasks WHERE taskKey = ?')
+      .pluck().get(`canvas:${scenario.task.id}`) as string;
+    assert.equal(JSON.parse(snapshot).sourceImageId, null);
+    assert.equal(JSON.parse(snapshot).generationMode, 'text-to-video');
   }
 
   // 2. Explicit qiniu rejection switches to tencent on the same canvas task.
@@ -605,7 +630,7 @@ try {
     assert.equal(adapter.submissions.length, 1);
   }
 
-  // 7. Unsupported text-to-video mode and resolution are rejected before a task.
+  // 7. Unsupported modes are rejected before creating a task.
   {
     const canvas = runWithAccessContext(access, () => createCanvas(db, { name: 'invalid-mode' }));
     const nodeId = 'invalid-kling';
@@ -622,7 +647,7 @@ try {
           data: {
             title: '非法模式',
             modelKey: COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.key,
-            generationMode: 'text-to-video',
+            generationMode: 'reference-to-video',
             prompt: 'test',
             parameters: { durationSec: 5, aspectRatio: '3:4', resolution: '1K', multiShot: false },
             references: [],

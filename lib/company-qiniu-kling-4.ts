@@ -16,6 +16,7 @@ export function supportsQiniuKling4Modes(providerType: string, model: string): b
 }
 
 export function kling4CanvasAspectRatio(mode: string, parameters: Readonly<Record<string, unknown>>) {
+  if (mode === 'text-to-video') return parameters.textAspectRatio;
   return mode === 'reference-to-video' ? parameters.aspectRatio : parameters.frameAspectRatio;
 }
 
@@ -69,6 +70,10 @@ function qiniuKling4OutputFields(durationSec: number, requestedResolution?: stri
   const resolution = QINIU_KLING_4_RESOLUTIONS.find(tier => tier === (requestedResolution ?? QINIU_KLING_4_DEFAULT_RESOLUTION));
   if (!resolution) throw new Error(`输出清晰度 ${requestedResolution} 不受支持`);
   return { seconds: String(durationSec), duration: durationSec, resolution };
+}
+
+export function qiniuKling4TextFields(durationSec: number, aspectRatio: string, resolution?: string) {
+  return { ...qiniuKling4OutputFields(durationSec, resolution), aspect_ratio: aspectRatio };
 }
 
 export function qiniuKling4ReferenceFields(

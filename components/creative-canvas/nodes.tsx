@@ -13,6 +13,7 @@ import { qiniuKling4PortraitResolution, QINIU_KLING_4_PORTRAIT } from '@/lib/com
 import {
   canvasGenerationSpecSummary,
   canvasGenerationSubmitParameters,
+  canvasParametersWithTextAspectRatio,
 } from '@/lib/creative-canvas/generation-spec';
 import {
   filterMentionCandidates,
@@ -657,7 +658,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
 }) {
   const context = useContext(CanvasNodeContext);
   if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
-  const { controller, graph, resolveSourceAssetId } = context;
+  const { controller, graph, resolveSourceAssetId, promptEditors } = context;
   const { field: ime, setValue } = useNodeTextField(String(data[field] ?? ''), useCallback(
     (next) => controller.updateNodeData(nodeId, { [field]: next }, { coalesce: `${field}:${nodeId}` }),
     [controller, nodeId, field],
@@ -734,9 +735,9 @@ function CanvasPromptInput({ nodeId, data, field }: {
     selectionAfterMention.current = replaced.caret;
     setValue(replaced.text);
   }, [controller, nodeId, field, setValue]);
-  const insertReferenceMention = useCallback((label: number) => {
+  const insertMention = useCallback((label: number) => {
     const input = inputRef.current;
-    if (!input) return;
+    if (!input || input.disabled) return;
     const caret = input.selectionStart ?? input.value.length;
     const selectionEnd = input.selectionEnd ?? caret;
     const replaced = replaceMentionWithLabel(input.value, caret, selectionEnd, label);
@@ -745,6 +746,32 @@ function CanvasPromptInput({ nodeId, data, field }: {
     selectionAfterMention.current = replaced.caret;
     setValue(replaced.text);
   }, [setValue]);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (field !== 'text' || !input) return;
+    promptEditors.set(nodeId, {
+      input,
+      insertReference(sourceNodeId) {
+        const reference = mentionReferences.find(slot => slot.sourceNodeId === sourceNodeId);
+        if (!reference) return false;
+        insertMention(reference.label);
+        return true;
+      },
+    });
+    return () => { promptEditors.delete(nodeId); };
+  }, [field, insertMention, mentionReferences, nodeId, promptEditors]);
+  const insertReferenceMention = (reference: CanvasReferenceSlot) => {
+    const focused = document.activeElement;
+    if (focused !== inputRef.current) {
+      const editors = attachedPromptReferences.flatMap(slot => {
+        const editor = promptEditors.get(slot.sourceNodeId);
+        return editor ? [editor] : [];
+      });
+      const editor = editors.find(candidate => candidate.input === focused) ?? editors[0];
+      if (editor?.insertReference(reference.sourceNodeId)) return;
+    }
+    insertMention(reference.label);
+  };
   const onKeyDown = useCallback((event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || !mention) return;
     if (event.key === 'Escape') {
@@ -846,7 +873,7 @@ function GenerationReferenceStrip({
   nodeId: string;
   references: CanvasReferenceSlot[];
   mode: string;
-  onInsert: (label: number) => void;
+  onInsert: (reference: CanvasReferenceSlot) => void;
 }) {
   const controller = useController();
   const [draggingRefId, setDraggingRefId] = useState<string | null>(null);
@@ -944,7 +971,7 @@ function GenerationReferenceStrip({
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               if (suppressInsertRef.current) return;
-              onInsert(slot.label);
+              onInsert(slot);
             }}
           >
             {kind === 'audio' ? (
@@ -1077,9 +1104,12 @@ export const GenerationNode = memo(function GenerationNode({
       : '能力状态：仅平台资料，公司转发未核对';
   const evidenceTitle = capability ? `${evidenceLabel}。${capability.evidenceNote}` : '';
   const rawParameters = data.parameters ?? {};
-  const specParameters = portraitResolutionLocked
-    ? { ...rawParameters, resolution: QINIU_KLING_4_PORTRAIT.resolution }
+  const displayParameters = capability
+    ? canvasParametersWithTextAspectRatio(capability, currentMode, rawParameters)
     : rawParameters;
+  const specParameters = portraitResolutionLocked
+    ? { ...displayParameters, resolution: QINIU_KLING_4_PORTRAIT.resolution }
+    : displayParameters;
   const specSummary = canvasGenerationSpecSummary(
     capability ?? { parameters: [] },
     currentMode,
@@ -1271,7 +1301,7 @@ export const GenerationNode = memo(function GenerationNode({
         <GenerationSpecPopover
           capability={capability}
           mode={currentMode}
-          parameters={rawParameters}
+          parameters={displayParameters}
           variantCount={variantCount}
           modeHint={modeHint}
           open={specOpen}

@@ -102,6 +102,9 @@
 }
 
 .inlineActions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.analysisModel { display: flex; align-items: center; gap: 7px; max-width: 100%; min-width: 0; }
+.analysisModel > span { flex: none; color: var(--color-ink-secondary); font-size: var(--text-label); }
+.analysisModel > select { min-width: 0; }
 .materials, .generation, .scriptStage {
   display: flex;
   width: min(100%, 1052px);
@@ -763,6 +766,33 @@
   border-radius: 12px;
   background: var(--color-content);
 }
+.exportProgress {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--color-group);
+}
+.exportProgressHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--color-ink-secondary);
+  font-size: var(--text-label);
+}
+.exportProgress progress {
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--color-track);
+}
+.exportProgress progress::-webkit-progress-bar { background: var(--color-track); }
+.exportProgress progress::-webkit-progress-value { background: var(--color-accent); transition: width 180ms ease-out; }
+.exportProgress progress::-moz-progress-bar { background: var(--color-accent); }
+
 .packagingMain {
   display: flex;
   flex: 1;
@@ -805,6 +835,7 @@
 .draftWorkspace { display: grid; min-width: 0; gap: 12px; }
 .draftToolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .draftToolbar > b { margin-inline-end: auto; overflow-wrap: anywhere; }
+.draftSaveStatus { align-self: center; color: var(--color-ink-secondary); font-size: var(--text-label); }
 .draftEditor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(228px, 292px); gap: 12px; align-items: start; }
 .draftCenter { display: grid; min-width: 0; gap: 10px; }
 .draftMonitor { display: grid; place-items: center; gap: 8px; overflow: hidden; padding: 8px; border-radius: var(--radius-card); background: var(--color-preview); }
@@ -839,13 +870,23 @@
   border-radius: var(--radius-control); background: var(--color-preview); color: var(--color-ink-secondary); }
 .filmCoverThumb img { width: 100%; height: 100%; object-fit: contain; }
 .filmCoverSource { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.filmCoverReady { display: flex; align-items: center; gap: 6px; color: var(--color-ok); font-size: var(--text-label); }
 .filmCoverShots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-.filmCoverShot { display: grid; justify-items: center; gap: 2px; min-width: 0; padding: 3px;
+.filmCoverShot { display: grid; align-content: start; justify-items: center; gap: 2px; min-width: 0; padding: 3px;
   border: 1px solid var(--color-hairline); border-radius: var(--radius-control); cursor: pointer;
   background: var(--color-card); color: var(--color-ink); font-size: var(--text-label); }
+.filmCoverShot:hover:not(:disabled),
 .filmCoverShot[aria-pressed='true'] { border-color: var(--color-accent); color: var(--color-accent); }
 .filmCoverShot:disabled { cursor: default; }
 .filmCoverShot img { display: block; width: 100%; height: 50px; object-fit: cover; border-radius: var(--radius-control); }
+.filmCoverStatus { grid-column: 1 / -1; display: grid; gap: 4px; min-width: 0; padding: 8px; overflow-wrap: anywhere;
+  border: 1px solid var(--color-hairline); border-radius: var(--radius-control); background: var(--color-group); }
+.filmCoverStatusHeader { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  color: var(--color-ink-secondary); font-size: var(--text-label); }
+.filmCoverStatusHeader .spinner { flex: none; width: 12px; height: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .filmCoverStatusHeader .spinner { animation: none; }
+}
 .filmCoverFilename { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filmCoverReferences { display: grid; gap: 4px; min-width: 0; max-height: 165px; overflow: auto; padding: 0; border: 0; }
 .filmCoverReference { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--color-ink-secondary); font-size: var(--text-label); }

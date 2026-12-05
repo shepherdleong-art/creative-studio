@@ -393,7 +393,7 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
         }
       }
     } catch (error) {
-      if (!controller.signal.aborted) console.error(error);
+      if (!signal.aborted) console.error(error);
     } finally {
       if (progressRequest.current === controller) progressRequest.current = null;
     }

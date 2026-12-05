@@ -17,12 +17,18 @@ export function AnalysisStage({
   onBack,
   onReanalyze,
   onConfirmed,
+  trial,
+  onTrial,
+  onDismissTrial,
 }: {
   state: FilmState;
   busy: boolean;
   onBack: () => void;
   onReanalyze: (imageIds?: string[]) => void;
   onConfirmed: () => void;
+  trial: boolean;
+  onTrial: () => void;
+  onDismissTrial: () => void;
 }) {
   const analysis = state.analysis;
   const latestFailure = state.latestFailedAnalysis
@@ -88,8 +94,10 @@ export function AnalysisStage({
       <div className={styles.stageFoot}>
         <div className={styles.footActions}>
           <button type="button" className={rejectionTitle ? 'cap cap-primary' : 'cap'} onClick={onBack}>回到上传素材</button>
-          <button type="button" className="cap cap-primary" disabled={busy}
-            onClick={() => onReanalyze(analysis.sourceImageIds)}>重新分析</button>
+          {trial
+            ? <button type="button" className="cap cap-primary" onClick={onDismissTrial}>返回已确认分析</button>
+            : <button type="button" className="cap cap-primary" disabled={busy}
+              onClick={() => onReanalyze(analysis.sourceImageIds)}>重新分析</button>}
         </div>
       </div>
     </div>;
@@ -170,7 +178,7 @@ export function AnalysisStage({
         </div>
         <div className={styles.analysisMeta}>
           <Tag tone="idle">分析 v{analysis.versionNumber}</Tag>
-          {analysis.confirmedAt ? <Tag tone="ok">已确认</Tag> : <Tag tone="warn">待确认</Tag>}
+          {trial ? <Tag tone="idle">试跑结果</Tag> : analysis.confirmedAt ? <Tag tone="ok">已确认</Tag> : <Tag tone="warn">待确认</Tag>}
           {analysis.appearance ? <small title={analysis.appearance}>{analysis.appearance}</small> : null}
         </div>
       </div>
@@ -211,16 +219,21 @@ export function AnalysisStage({
 
     <div className={styles.stageFoot}>
       <p className={error ? styles.hintFail : canConfirm ? styles.hint : styles.hintWarn} role={error ? 'alert' : undefined}>
-        {error || (canConfirm ? '确认后，选用的卖点会带入脚本页。' : '产品名有效且至少勾选一项有来源的卖点，才能去生成脚本。')}
+        {error || (trial ? '试跑结果供查看，项目继续使用已确认的分析。' : canConfirm ? '确认后，选用的卖点会带入脚本页。' : '产品名有效且至少勾选一项有来源的卖点，才能去生成脚本。')}
       </p>
       <div className={styles.footActions}>
-        <button type="button" className="cap" onClick={onBack}>回到上传素材</button>
-        <button type="button" className="cap" disabled={busy} onClick={() => onReanalyze()}>
-          <Icon name="sparkle" size={14} />重新分析
-        </button>
-        <button type="button" className="cap cap-primary" disabled={!canConfirm || saving} onClick={() => void confirm()} data-testid="one-click-film-confirm">
-          {saving ? '保存中…' : '确认内容，去生成脚本'}
-        </button>
+        {trial ? <button type="button" className="cap" onClick={onDismissTrial}>返回已确认分析</button> : <>
+          <button type="button" className="cap" onClick={onBack}>回到上传素材</button>
+          {analysis.confirmedAt ? <button type="button" className="cap" disabled={busy} onClick={onTrial}>
+            {busy ? '正在分析…' : '试跑分析'}
+          </button> : null}
+          <button type="button" className="cap" disabled={busy} onClick={() => onReanalyze()}>
+            <Icon name="sparkle" size={14} />重新分析
+          </button>
+          <button type="button" className="cap cap-primary" disabled={!canConfirm || saving || busy} onClick={() => void confirm()} data-testid="one-click-film-confirm">
+            {saving ? '保存中…' : '确认内容，去生成脚本'}
+          </button>
+        </>}
       </div>
     </div>
   </div>;

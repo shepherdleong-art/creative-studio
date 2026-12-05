@@ -17,10 +17,10 @@ import {
 } from '../media-core/unified-media/catalog.ts';
 import { parseTeamPage, resolveTeamPage, type TeamPageParamInput, type TeamPagination } from './pagination.ts';
 import {
-  countTeamUnifiedUsageTasks,
-  countUnifiedUsageTasksByModel,
-  listTeamUnifiedUsageTasks,
-  type TeamUnifiedTaskView,
+  countTeamProductionUsageTasks,
+  countProductionUsageTasksByModel,
+  listTeamProductionUsageTasks,
+  type TeamProductionTaskView,
 } from './unified-usage.ts';
 import {
   isAdminOnlyUsageSection,
@@ -134,8 +134,8 @@ export interface TeamUsageTotals {
 }
 
 /**
- * 完整筛选范围的三类真实尝试计数。`channels` / `legacy` / `unmapped` 互斥，
- * 并集等于该筛选下全部真实尝试；`generationTasks` 是制作任务数（分页单位）。
+ * 完整筛选范围的明细计数。独立制作操作的尝试计入制作任务的费用与详情；
+ * `generationTasks` 是制作任务数（分页单位）。
  */
 export interface TeamUsageCounts {
   generationTasks: number;
@@ -306,7 +306,7 @@ function attemptQuery(
     const unifiedFilter = ['image2', UNIFIED_KLING3_MODEL_KEY]
       .find((key) => filters.model === key || filters.model === unifiedMediaDisplayName(key));
     const displayModel = unifiedFilter ?? filters.model;
-    clauses.push(`(${sources.model} = ? OR ${sources.unifiedModel} = ?)`);
+    clauses.push(`(COALESCE(${sources.model}, '未定价模型') = ? OR ${sources.unifiedModel} = ?)`);
     values.push(filters.model, displayModel);
   }
   return { sources, clauses, values };
@@ -381,7 +381,7 @@ export function queryTeamUsageCounts(
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
 ): TeamUsageCounts {
-  const generationTasks = countTeamUnifiedUsageTasks(db, viewer, filters);
+  const generationTasks = countTeamProductionUsageTasks(db, viewer, filters);
   const { sources, clauses, values } = attemptQuery(db, viewer, filters);
   const row = db.prepare(`
     SELECT
@@ -449,7 +449,7 @@ function usageTrend(
 
 function buildModelUsage(
   rows: readonly ModelGroupRow[],
-  unifiedTaskCounts: ReadonlyMap<string, number>,
+  productionTaskCounts: ReadonlyMap<string, number>,
   legacyTaskCounts: ReadonlyMap<string, number>,
 ): TeamModelUsage[] {
   const modelMap = new Map<string, TeamModelUsage>();
@@ -468,7 +468,7 @@ function buildModelUsage(
     if (!current.modules.includes(row.module)) current.modules.push(row.module);
     modelMap.set(model, current);
   }
-  for (const [model, taskCount] of unifiedTaskCounts) {
+  for (const [model, taskCount] of productionTaskCounts) {
     const current = modelMap.get(model) ?? {
       model, modules: [], taskCount: 0, callCount: 0, chargedMinor: 0,
       settledMinor: 0, estimatedMinor: 0, unpricedCount: 0, uncertainCount: 0, percentage: 0,
@@ -568,20 +568,19 @@ export function queryTeamUsageAnalytics(
     ${from ? `${from} AND` : 'WHERE'} (${sources.legacy})
     GROUP BY ${sources.model}
   `).all(...values) as Array<{ model: string | null; taskCount: number }>;
-  const unifiedTaskCounts = new Map<string, number>();
-  for (const row of countUnifiedUsageTasksByModel(db, viewer, filters)) {
-    const model = reportingModelName(row.unifiedModel, row.unifiedModel);
-    unifiedTaskCounts.set(model, (unifiedTaskCounts.get(model) ?? 0) + Number(row.taskCount));
+  const productionTaskCounts = new Map<string, number>();
+  for (const row of countProductionUsageTasksByModel(db, viewer, filters)) {
+    const model = reportingModelName(row.unifiedModel, row.model);
+    productionTaskCounts.set(model, (productionTaskCounts.get(model) ?? 0) + Number(row.taskCount));
   }
   const legacyTaskCounts = new Map<string, number>();
   for (const row of legacyTaskRows) {
     const model = reportingModelName(null, row.model ?? '未定价模型');
     legacyTaskCounts.set(model, (legacyTaskCounts.get(model) ?? 0) + Number(row.taskCount));
   }
-  const models = buildModelUsage(modelRows, unifiedTaskCounts, legacyTaskCounts);
-  const generationTasks = countTeamUnifiedUsageTasks(db, viewer, filters);
-  const taskCount = generationTasks
-    + [...legacyTaskCounts.values()].reduce((sum, count) => sum + count, 0);
+  const models = buildModelUsage(modelRows, productionTaskCounts, legacyTaskCounts);
+  const taskCount = [...productionTaskCounts.values(), ...legacyTaskCounts.values()]
+    .reduce((sum, count) => sum + count, 0);
   const defaults = getShanghaiUsagePeriods(now).month;
   const trend = usageTrend(filters.from ?? defaults.from, filters.to ?? defaults.to, trendRows);
   const modelOptions = queryModelOptions(db, viewer);
@@ -591,7 +590,10 @@ export function queryTeamUsageAnalytics(
 
   const memberRows = listTeamMembers(db, viewer, { now }).items;
   const rangeRows = db.prepare(`
-    SELECT a.actorId AS userId, COUNT(DISTINCT o.taskId) AS taskCount, COUNT(*) AS callCount,
+    SELECT a.actorId AS userId,
+      COUNT(DISTINCT CASE WHEN ${sources.standalone} THEN json_array('operation', o.id)
+        ELSE json_array('task', o.taskId) END) AS taskCount,
+      COUNT(*) AS callCount,
       COALESCE(SUM(${sources.chargedMinor}), 0) AS rangeChargedMinor
     ${sources.from}
     ${from}
@@ -692,16 +694,15 @@ export function listTeamUsageAttempts(
 }
 
 /**
- * `section=tasks`：统一制作任务分页（单位 = 每个统一制作任务，自动兜底仍是一条）。
- * 委托 `unified-usage.ts` 的页选择，页内通道尝试按同一日期/结果筛选展开。
+ * `section=tasks`：统一制作任务及独立制作操作分页。
  */
 export function listTeamUsageTasks(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
   page: TeamPageParamInput = {},
-): { items: TeamUnifiedTaskView[]; pagination: TeamPagination } {
-  return listTeamUnifiedUsageTasks(db, viewer, filters, page);
+): { items: TeamProductionTaskView[]; pagination: TeamPagination } {
+  return listTeamProductionUsageTasks(db, viewer, filters, page);
 }
 
 interface MemberRow {

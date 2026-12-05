@@ -157,6 +157,8 @@ export interface CompleteJsonInput {
   executionContext?: LlmExecutionContext;
   /** A new user action may retry an earlier, definitive HTTP 400 for the same input. */
   retryAfterBadRequest?: boolean;
+  /** A new user action may retry a saved response that could not be parsed as JSON. */
+  retryAfterInvalidJson?: boolean;
   onTextDelta?: (accumulated: string) => void;
   onReasoningDelta?: (accumulated: string) => void;
 }
@@ -311,7 +313,7 @@ async function executeLlmGrant(
     quote: grant.operation.quote,
     persistCheckpoint: (attemptId, rawText) => writeLlmExecutionCheckpoint(grant.operation.id, attemptId, rawText),
   };
-  const input = liveInput ?? snapshot.request;
+  const input = liveInput ? { ...liveInput, maxTokens: snapshot.request.maxTokens } : snapshot.request;
   try {
     const requestBudget = input.executionContext?.requestBudget;
     if (requestBudget && grant.attempt.submitRound === 1) {
@@ -338,6 +340,10 @@ const LLM_CONTINUATION_KEY = 'script-providers.completeJson.v1';
 registerExecutionContinuation(LLM_CONTINUATION_KEY, async (grant, facade) => {
   await executeLlmGrant(grant, facade);
 });
+
+function llmResponseText(operationId: string, result: unknown): string | null {
+  return typeof result === 'string' ? result : readLlmExecutionCheckpoint(operationId);
+}
 
 export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   const moduleRuntime = getExecutionModuleRuntime();
@@ -368,35 +374,55 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   let inputRevision = revision;
   let operationKey = `llm/${context.taskId}/${context.step}/${inputRevision}`;
   const requiredPools = context.requiredPools ?? ['llm:remote'];
-  const quote = llmExecutionQuote(runtime, runtime.model);
+  const quote = llmExecutionQuote(runtime, runtime.model, {
+    systemPrompt: input.systemPrompt,
+    userPrompt: input.userPrompt,
+    maxTokens: input.maxTokens ?? runtime.maxTokens,
+  });
   let inputHash = createHash('sha256').update(JSON.stringify({ snapshot, context })).digest('hex');
   const findOperation = getDb().prepare<[string, string], {
+    id: string;
     inputSnapshotJson: string;
     inputHash: string;
+    resultJson: string | null;
     status: OperationRecord['status'];
     terminalState: string | null;
     errorCode: string | null;
   }>(`
-    SELECT o.inputSnapshotJson, o.inputHash, o.status, a.terminalState, a.errorCode
+    SELECT o.id, o.inputSnapshotJson, o.inputHash, o.resultJson, o.status, a.terminalState, a.errorCode
     FROM execution_operations o LEFT JOIN execution_attempts a ON a.id = o.currentAttemptId
     WHERE o.actorId = ? AND o.operationKey = ?
   `);
   let existing = findOperation.get(access.actor.userId, operationKey);
   let retry = 0;
-  while (input.retryAfterBadRequest && existing?.status === 'failed' && existing.terminalState === 'failed'
-    && (existing.errorCode === 'http_400' || existing.errorCode === LLM_REGIONAL_ENDPOINT_REQUIRED)) {
+  const comparable = (request: CompleteJsonInput) => JSON.stringify({ ...persistentRequest(request), model: undefined });
+  while (existing) {
+    const persisted = JSON.parse(existing.inputSnapshotJson) as LlmOperationSnapshot;
+    // Resuming an operation without a new override keeps the token limit frozen for that operation.
+    const resumed = { ...input, maxTokens: input.maxTokens ?? persisted.request.maxTokens };
+    const sameRequest = comparable(resumed) === comparable(persisted.request);
+
+    let retryable = input.retryAfterBadRequest && existing.status === 'failed' && existing.terminalState === 'failed'
+      && (existing.errorCode === 'http_400' || existing.errorCode === LLM_REGIONAL_ENDPOINT_REQUIRED);
+    if (sameRequest && input.retryAfterInvalidJson && existing.status === 'succeeded') {
+      const result: unknown = existing.resultJson === null ? null : JSON.parse(existing.resultJson);
+      const rawText = llmResponseText(existing.id, result);
+      if (rawText !== null) {
+        try { parseJsonResponse(rawText, runtime.name); }
+        catch { retryable = true; }
+      }
+    }
+    if (!retryable) {
+      if (sameRequest) {
+        snapshot = persisted;
+        inputHash = existing.inputHash;
+      }
+      break;
+    }
     retry += 1;
     inputRevision = `${revision}:retry-${retry}`;
     operationKey = `llm/${context.taskId}/${context.step}/${inputRevision}`;
     existing = findOperation.get(access.actor.userId, operationKey);
-  }
-  if (existing) {
-    const persisted = JSON.parse(existing.inputSnapshotJson) as LlmOperationSnapshot;
-    const comparable = (request: CompleteJsonInput) => JSON.stringify({ ...persistentRequest(request), model: undefined });
-    if (comparable(input) === comparable(persisted.request)) {
-      snapshot = persisted;
-      inputHash = existing.inputHash;
-    }
   }
   const businessAttempt = context.businessAttempt ?? {
     id: retry === 0 ? `${context.taskId}:${context.step}` : operationKey,
@@ -423,9 +449,7 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   for (;;) {
     input.signal?.throwIfAborted();
     if (operation.status === 'succeeded') {
-      const rawText = typeof operation.result === 'string'
-        ? operation.result
-        : readLlmExecutionCheckpoint(operation.id);
+      const rawText = llmResponseText(operation.id, operation.result);
       if (rawText === null) throw new Error('LLM 执行检查点缺少原始正文');
       return parseJsonResponse<T>(rawText, runtime.name);
     }

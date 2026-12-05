@@ -26,6 +26,8 @@ import { COMPANY_SEEDREAM_55 } from './company-seedream-image.ts';
 
 export const CORE_USAGE_PRICING_VERSION = 'core-usage-pricing-2026-09-30';
 export const PRICING_VERSION = CORE_USAGE_PRICING_VERSION;
+export const DEEPSEEK_FLASH_USAGE_MODEL_KEY = 'company-deepseek-v4-1-flash';
+const DEEPSEEK_FLASH_PRICING_VERSION = 'deepseek-v4-1-flash-2026-12-05';
 
 export type CoreUsageProviderTable =
   | 'providers'
@@ -47,6 +49,7 @@ export type CoreUsageModelKey =
   | 'company-seedance-2-5'
   | 'company-minimax-h3'
   | 'company-wan-3-0'
+  | typeof DEEPSEEK_FLASH_USAGE_MODEL_KEY
   | 'company-gpt-5-6-luna'
   | 'company-seedream-5-0-pro'
   | 'company-nano-banana-3-0'
@@ -186,6 +189,15 @@ const GPT_COMPONENTS: readonly CoreUsagePriceComponentV1[] = [
   { key: 'output_token', unit: 'token', unitPriceMicros: 12_995_200, priceScale: 1_000_000 },
   { key: 'cached_input_token', unit: 'token', unitPriceMicros: 288_780, priceScale: 1_000_000 },
 ];
+const DEEPSEEK_FLASH_COMPONENTS: readonly CoreUsagePriceComponentV1[] = [
+  { key: 'input_token', unit: 'token', unitPriceMicros: 840_000, priceScale: 1_000_000 },
+  { key: 'output_token', unit: 'token', unitPriceMicros: 3_220_000, priceScale: 1_000_000 },
+];
+const DEEPSEEK_FLASH_CHANNELS = [
+  { id: DEEPSEEK_FLASH_USAGE_MODEL_KEY, model: 'DeepSeek-V4-1-Flash', apiStyle: 'openai-compatible' },
+  { id: DEEPSEEK_FLASH_USAGE_MODEL_KEY, model: 'DeepSeek-V4-1-Flash', apiStyle: 'anthropic-messages' },
+  { id: 'company-deepseek-v4-1-flash-openai', model: 'DeepSeek-V4-1-Flash-OpenAi', apiStyle: 'openai-compatible' },
+] as const;
 const TTS_COMPONENT: CoreUsagePriceComponentV1 = {
   key: 'character',
   unit: 'character',
@@ -368,6 +380,17 @@ export function resolveCoreUsagePlan(
 ): CoreUsagePlan | null {
   if (!providerSnapshot || typeof providerSnapshot !== 'object') return null;
   const provider = providerSnapshot as Partial<CoreUsageProviderSnapshot>;
+
+  for (const channel of DEEPSEEK_FLASH_CHANNELS) {
+    if (!matchesScriptIdentity(provider, {
+      canonicalProviderId: channel.id, configuredModel: channel.model, requestModel: channel.model,
+      executionScope: 'company', providerType: channel.apiStyle, apiStyle: channel.apiStyle,
+    })) continue;
+    return Object.freeze({
+      ...createPlan(DEEPSEEK_FLASH_USAGE_MODEL_KEY, 'llm_text', channel.model, DEEPSEEK_FLASH_COMPONENTS),
+      pricingVersion: DEEPSEEK_FLASH_PRICING_VERSION,
+    });
+  }
 
   for (const entry of BILLING_MODEL_PRICES) {
     const identity = { configuredModel: entry.model, requestModel: entry.model };

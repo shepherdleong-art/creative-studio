@@ -49,6 +49,50 @@ test('team warm views preserve role boundaries and click history against standal
     const api = createUiAcceptanceApi(service.origin);
     const browser = await chromium.launch({ headless: true });
     try {
+      await t.test('starting the video queue cancels an outdated progress read without reporting an error', async () => {
+        await withPage(browser, service.origin, fixtures.employeeSession, async page => {
+          const project = '/projects/' + fixtures.b.id;
+          const progressPath = '/api' + project + '/workbench-progress';
+          const runPath = '/api' + project + '/video-run';
+          await page.route(url => url.pathname === runPath, route => route.fulfill({ json: { queueStatus: 'running' } }));
+          await page.goto(service.origin + project);
+          await expect(page.getByRole('tab', { name: '场景图', exact: true })).toBeVisible();
+          // Settle the initial model configuration check before holding the progress read.
+          await Promise.all([
+            page.waitForResponse(response => new URL(response.url()).pathname === '/api/team/auth/session'),
+            page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+          ]);
+          const errors = [];
+          page.on('console', message => {
+            if (message.type() === 'error') errors.push(message.text());
+          });
+          page.on('pageerror', error => errors.push(String(error)));
+
+          const release = Promise.withResolvers();
+          const matchesProgress = request => new URL(request.url()).pathname === progressPath;
+          const refresh = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+          await page.route(url => url.pathname === progressPath, async route => {
+            await release.promise;
+            await route.continue().catch(() => undefined);
+          }, { times: 1 });
+          try {
+            const [pending] = await Promise.all([page.waitForRequest(matchesProgress), refresh()]);
+            const [, status] = await Promise.all([
+              page.waitForEvent('requestfailed', { predicate: request => request === pending }),
+              page.evaluate(async path => (await fetch(path, { method: 'POST' })).status, runPath),
+            ]);
+            assert.equal(status, 200);
+          } finally {
+            release.resolve();
+          }
+          const [fresh] = await Promise.all([
+            page.waitForResponse(response => matchesProgress(response.request())), refresh(),
+          ]);
+          assert.equal(fresh.status(), 200);
+          assert.deepEqual(errors.filter(message => /AbortError|signal is aborted/i.test(message)), []);
+        });
+      });
+
       await t.test('an administrator demoted in another session cannot retain the privileged overview', async () => {
         const owner = await api.login(fixtures.admin.id, fixtures.admin.password);
         const account = await api.createEmployee(owner, {

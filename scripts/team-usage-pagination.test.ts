@@ -73,6 +73,7 @@ const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/ru
 const { sessionCookie } = await import('../lib/team-service/auth/request.ts');
 const {
   listTeamUsageAttempts,
+  listTeamUsageTasks,
   queryTeamUsage,
   queryTeamUsageCounts,
   queryTeamUsageSummary,
@@ -172,6 +173,7 @@ db.prepare("INSERT INTO projects (id, name, providerId, model, prompt, status) V
 let readySeq = 0;
 function insertOperation(input: {
   id: string; actorUserId: string; taskId: string; createdAt: string;
+  scopeType?: 'project' | 'canvas'; scopeId?: string;
   mediaTaskId?: string | null; channelKey?: string | null;
   status?: string; step?: string; module?: string;
   providerSnapshot?: unknown; quoteJson?: string;
@@ -182,10 +184,10 @@ function insertOperation(input: {
     businessAttemptId, businessAttemptNo, inputHash, inputSnapshotJson, continuationKey,
     providerSnapshotJson, requiredPoolsJson, quoteJson, status, waitReason, readySeq,
     createdAt, updatedAt, mediaTaskId, channelKey
-  ) VALUES (?, ?, ?, 'project', ?, ?, ?, ?, 'r1', ?, 1, ?, '{}', 'image.submit', ?, '[]', ?,
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'r1', ?, 1, ?, '{}', 'image.submit', ?, '[]', ?,
     ?, NULL, ?, ?, ?, ?, ?)`)
     .run(
-      input.id, `key-${input.id}`, input.actorUserId, PROJECT_ID,
+      input.id, `key-${input.id}`, input.actorUserId, input.scopeType ?? 'project', input.scopeId ?? PROJECT_ID,
       input.module ?? 'image', input.taskId, input.step ?? 'submit', `business-${input.id}`,
       `hash-${input.id}`, JSON.stringify(input.providerSnapshot ?? { model: 'image2-medium' }),
       input.quoteJson ?? '{"kind":"priced"}', input.status ?? 'succeeded', readySeq,
@@ -199,7 +201,7 @@ function insertAttempt(input: {
   reservedMinor: number; actualMinor: number | null;
   terminalState?: string | null; submissionState?: string;
   intentJournalSeq?: number | null; accountingPeriod?: string;
-  providerSnapshot?: unknown;
+  providerSnapshot?: unknown; transportSeq?: number;
 }): void {
   // 真实账本里尝试会带一份与操作一致的 provider 快照；这里默认继承，保证统一模型可识别。
   const providerSnapshot = input.providerSnapshot ?? JSON.parse(
@@ -212,10 +214,10 @@ function insertAttempt(input: {
     instanceId, fence, leaseOwner, leaseUntil, remoteId, receiptJson,
     intentJournalSeq, receiptJournalSeq, errorCode, policyVersion, accountingPeriod,
     currency, reservedMinor, actualMinor, costState, createdAt, updatedAt
-  ) VALUES (?, ?, ?, ?, 1, 1, 1, ?, NULL, ?, ?, 'usage-pagination', 1, 'test', '2099-01-01T00:00:00.000Z',
+  ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, NULL, ?, ?, 'usage-pagination', 1, 'test', '2099-01-01T00:00:00.000Z',
     NULL, NULL, ?, NULL, NULL, 1, ?, 'CNY', ?, ?, ?, ?, ?)`)
     .run(
-      input.id, input.operationId, `permit-${input.id}`, input.actorUserId,
+      input.id, input.operationId, `permit-${input.id}`, input.actorUserId, input.transportSeq ?? 1,
       JSON.stringify(providerSnapshot),
       input.submissionState ?? 'terminal', input.terminalState ?? 'succeeded',
       input.intentJournalSeq === undefined ? 1 : input.intentJournalSeq,
@@ -888,6 +890,66 @@ try {
   assert.equal(adminSelfCsv.status, 200);
   assert.equal((await adminSelfCsv.text()).trim().split('\r\n').length, 1, '管理员 scope=self 只导出本人记录（空）');
   console.log('PASS: usage route serves sections with pagination, 400/403 semantics and full-range CSV');
+
+  // 历史一键成片和非统一画布操作进入同一制作任务列表，费用仍来自原尝试。
+  const originalTotals = queryTeamUsageTotals(db, adminView, RANGE_NOV);
+  const filmProjectId = 'project-one-click-usage';
+  db.prepare(`INSERT INTO projects (id, name, providerId, model, prompt, status, workflowType)
+    VALUES (?, '历史一键成片', 'provider-usage', 'image2-medium', '', 'draft', 'one_click_film')`).run(filmProjectId);
+  const oldOperation = '2026-10-29T01:00:00.000Z';
+  const inRange = '2026-11-30T01:00:00.000Z';
+  const actorUserId = alice.principal.userId;
+  for (const [id, module, step, model] of [
+    ['film-video', 'video', 'submit', 'film-video-model'],
+    ['film-cover', 'one-click-film-cover', 'generate', 'film-cover-model'],
+    ['film-script-1', 'llm', 'script-F01', 'film-script-model'],
+    ['film-script-2', 'llm', 'script-F02', 'film-script-model'],
+    ['film-alignment', 'alignment', 'one-click-film-subtitles:volc:1', undefined],
+  ] as const) {
+    insertOperation({ id, actorUserId, scopeId: filmProjectId, taskId: 'shared-film-run', module, step, createdAt: oldOperation, providerSnapshot: { model } });
+    insertAttempt({ id: `attempt-${id}`, operationId: id, actorUserId, createdAt: inRange, costState: 'settled', reservedMinor: 10, actualMinor: 10 });
+  }
+  insertAttempt({ id: 'attempt-film-script-retry', operationId: 'film-script-2', actorUserId, createdAt: inRange,
+    transportSeq: 2, terminalState: 'failed', costState: 'settled', reservedMinor: 4, actualMinor: 4 });
+
+  const canvasOperation = { actorUserId: bob.principal.userId, scopeType: 'canvas' as const, scopeId: 'canvas-history',
+    taskId: 'canvas-node-task', module: 'canvas', createdAt: inRange };
+  insertOperation({ ...canvasOperation, id: 'canvas-standalone', providerSnapshot: { model: 'canvas-exact-model' } });
+  insertOperation({ ...canvasOperation, id: 'canvas-unmapped', providerSnapshot: { model: 'canvas-exact-model', unifiedModel: 'image2' } });
+  for (const id of ['canvas-standalone', 'canvas-unmapped']) {
+    insertAttempt({ id: `attempt-${id}`, operationId: id, actorUserId: canvasOperation.actorUserId, createdAt: inRange, costState: 'settled', reservedMinor: 6, actualMinor: 6 });
+  }
+
+  const production = queryTeamUsageSummary(db, adminView, RANGE_NOV, FIXED_NOW);
+  assert.deepEqual(production.counts, { generationTasks: 517, channelCalls: 512, legacyAttempts: 3, unmappedAttempts: 3 });
+  const allAttemptTotals = queryTeamUsageTotals(db, adminView, RANGE_NOV);
+  assert.deepEqual(production.totals, { ...originalTotals, settledMinor: originalTotals.settledMinor + 66 });
+  assert.deepEqual(production.totals, allAttemptTotals);
+  assert.equal(walkAttemptItems(adminView, 'legacy', RANGE_NOV, 25).items.length, 3);
+  const unmapped = walkAttemptItems(adminView, 'unmapped', RANGE_NOV, 25).items;
+  assert.ok(unmapped.some((item) => item.operationId === 'canvas-unmapped'));
+  assert.equal(production.models.find((model) => model.model === 'film-script-model')?.taskCount, 2);
+  assert.equal(production.models.find((model) => model.model === 'film-script-model')?.chargedMinor, 24);
+
+  const productionLastPage = listTeamUsageTasks(db, adminView, RANGE_NOV, { page: 999, pageSize: 25 });
+  assert.equal(productionLastPage.pagination.total, production.counts.generationTasks);
+  assert.equal(productionLastPage.items.filter((task) => task.mediaTaskId === null).length, 5);
+  const video = listTeamUsageTasks(db, adminView, { ...RANGE_NOV, model: 'film-video-model' }).items[0];
+  assert.equal(video?.scopeName, '历史一键成片');
+  const script = listTeamUsageTasks(db, adminView, { ...RANGE_NOV, model: 'film-script-model', outcome: 'failed' }).items[0];
+  assert.ok(script && script.mediaTaskId === null);
+  assert.equal(script.operationId, 'film-script-2');
+  assert.equal(script.chargedMinor, 4);
+  assert.equal(script.attempts?.length, 1);
+  const selfScripts = listTeamUsageTasks(db, aliceView, { ...RANGE_NOV, model: 'film-script-model' });
+  assert.deepEqual(selfScripts.items.map((item) => item.chargedMinor), [14, 10]);
+  assert.ok(selfScripts.items.every((item) => !('attempts' in item) && !('channels' in item)));
+  assert.equal(listTeamUsageTasks(db, aliceView, { ...RANGE_NOV, module: 'canvas' }).pagination.total, 0);
+  assert.equal(listTeamUsageTasks(db, bobView, { ...RANGE_NOV, module: 'canvas' }).pagination.total, 1);
+  assert.equal(listTeamUsageTasks(db, adminView, { ...RANGE_NOV, model: '未定价模型' }).pagination.total, 1);
+  const productionCsv = await (await exportRoute.GET(request(exportUrl(csvUrlBase), adminCookie))).text();
+  assert.equal(productionCsv.trim().split('\r\n').length, 526, '每个原始尝试仍只导出一次');
+  console.log('PASS: historical film and canvas charges appear as production tasks with unchanged billing and role scope');
 
   console.log('\nteam usage pagination and summary contract passed');
 } finally {

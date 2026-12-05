@@ -27,6 +27,16 @@ model_list:
       api_key: your-company-key
 
   # ── 聊天模型同理，例如 ──
+  # DeepSeek V4.1 Flash：一键成片素材分析（支持图文输入）
+  - model_name: DeepSeek-V4-1-Flash-OpenAi
+    litellm_params:
+      model: openai/DeepSeek-V4-1-Flash-OpenAi
+      api_base: https://gateway.example.com/v1
+      api_key: your-company-key
+    model_info:
+      mode: chat
+      supports_vision: true
+
   # - model_name: my-gpt
   #   litellm_params:
   #     model: openai/gpt-4o

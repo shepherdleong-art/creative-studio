@@ -9,11 +9,12 @@ import {
 
 export const UNIFIED_KLING3_MIN_DURATION_SEC = 3;
 export const UNIFIED_KLING3_MAX_DURATION_SEC = 15;
+export const KLING3_TEXT_ASPECT_RATIOS: readonly string[] = ['16:9', '9:16', '1:1'];
 
-export type UnifiedKlingGenerationMode = 'image-to-video';
+export type UnifiedKlingGenerationMode = 'image-to-video' | 'text-to-video';
 
 export interface UnifiedKlingVideoFreezeInput {
-  sourceImageId: string;
+  sourceImageId: string | null;
   tailImageId: string | null;
   referenceAssetIds: string[];
   prompt: string;
@@ -27,7 +28,7 @@ export interface UnifiedKlingVideoFreezeInput {
 export interface FrozenUnifiedKlingVideoRequest {
   unifiedModel: typeof UNIFIED_KLING3_MODEL_KEY;
   ruleVersion: typeof UNIFIED_MEDIA_RULE_VERSION;
-  sourceImageId: string;
+  sourceImageId: string | null;
   tailImageId: string | null;
   referenceAssetIds: string[];
   prompt: string;
@@ -67,13 +68,16 @@ export function unifiedKlingChannelSupports(
     'durationSec' | 'generationMode' | 'multiShot' | 'aspectRatio' | 'resolution' | 'tailImageId'
   >,
 ): boolean {
-  if (request.generationMode !== 'image-to-video') return false;
   if (videoDurationError('openai-video', channel.model, request.durationSec)) return false;
   if (request.multiShot !== null && typeof request.multiShot !== 'boolean') return false;
   const caps = companyVideoCapsForModel(channel.model);
   if (!caps) return false;
-  if (request.aspectRatio && !caps.ratios.includes(request.aspectRatio)) return false;
   if (request.resolution && !caps.tiers.includes(request.resolution)) return false;
+  if (request.generationMode === 'text-to-video') {
+    return !request.tailImageId && !!request.aspectRatio && KLING3_TEXT_ASPECT_RATIOS.includes(request.aspectRatio);
+  }
+  if (request.generationMode !== 'image-to-video') return false;
+  if (request.aspectRatio && !caps.ratios.includes(request.aspectRatio)) return false;
   // 腾讯可灵尾帧的原生 OutputConfig 只做过 1080P 级样例；4K 尾帧没有可信
   // 上游证据，不能按“支持 4K”推断后静默落回 1080P。
   if (request.tailImageId && request.resolution === '4K') return false;
@@ -94,20 +98,27 @@ export function unifiedKlingCompatibleChannels(
 
 export function freezeUnifiedKlingVideoRequest(
   input: UnifiedKlingVideoFreezeInput,
+  options: { allowTextToVideo?: boolean } = {},
 ): FrozenUnifiedKlingVideoRequest {
-  const sourceImageId = String(input.sourceImageId ?? '').trim();
+  const sourceImageId = normalizedOptional(input.sourceImageId);
+  const tailImageId = normalizedOptional(input.tailImageId);
   const prompt = String(input.prompt ?? '').trim();
-  if (!sourceImageId) {
-    throw new UnifiedKlingRequestError('invalid_unified_kling_request', '统一可灵任务缺少首帧图片。');
-  }
-  if (!prompt) {
-    throw new UnifiedKlingRequestError('invalid_unified_kling_request', '统一可灵任务缺少视频提示词。');
-  }
-  if (input.generationMode !== 'image-to-video') {
+  const mode = input.generationMode;
+  const textToVideo = mode === 'text-to-video' && options.allowTextToVideo === true;
+  if (mode !== 'image-to-video' && !textToVideo) {
     throw new UnifiedKlingRequestError(
       'unsupported_kling_mode',
       '当前可灵 3.0 统一入口只开放图生视频（首帧＋可选尾帧），任务未提交。',
     );
+  }
+  if (textToVideo && (sourceImageId || tailImageId)) {
+    throw new UnifiedKlingRequestError('invalid_unified_kling_request', '可灵 3.0 文生视频仅接受提示词，请断开素材连线。');
+  }
+  if (!textToVideo && !sourceImageId) {
+    throw new UnifiedKlingRequestError('invalid_unified_kling_request', '统一可灵任务缺少首帧图片。');
+  }
+  if (!prompt) {
+    throw new UnifiedKlingRequestError('invalid_unified_kling_request', '统一可灵任务缺少视频提示词。');
   }
   if (!Number.isSafeInteger(input.durationSec)) {
     throw new UnifiedKlingRequestError('invalid_unified_kling_request', '视频时长必须是整数秒。');
@@ -137,11 +148,11 @@ export function freezeUnifiedKlingVideoRequest(
     unifiedModel: UNIFIED_KLING3_MODEL_KEY,
     ruleVersion: UNIFIED_MEDIA_RULE_VERSION,
     sourceImageId,
-    tailImageId: normalizedOptional(input.tailImageId),
+    tailImageId,
     referenceAssetIds,
     prompt,
     durationSec: input.durationSec,
-    generationMode: 'image-to-video',
+    generationMode: mode,
     multiShot,
     aspectRatio: normalizedOptional(input.aspectRatio),
     resolution: normalizedResolution(input.resolution),

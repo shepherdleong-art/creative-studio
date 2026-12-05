@@ -21,6 +21,7 @@ import {
   unifiedKlingCompatibleChannels,
   UnifiedKlingRequestError,
   type FrozenUnifiedKlingVideoRequest,
+  type UnifiedKlingGenerationMode,
 } from '../media-core/unified-media/video-requests.ts';
 import {
   claimUnifiedChannelHealthForSelection,
@@ -143,13 +144,13 @@ export interface CanvasUnifiedKlingContract {
   nodeEpoch: number;
   variantIndex: number;
   mediaKind: 'video';
-  generationMode: 'image-to-video';
+  generationMode: UnifiedKlingGenerationMode;
   prompt: string;
   durationSec: number;
   aspectRatio: string;
   resolution: string;
   multiShot: boolean;
-  sourceImageId: string;
+  sourceImageId: string | null;
   tailImageId: string | null;
   inputs: Array<{
     refId: string;
@@ -276,10 +277,10 @@ function freezeContract(
   if (task.mediaKind !== 'video') {
     throw new CanvasUnifiedTerminalError('invalid_contract', '统一可灵 3.0 只能用于画布视频节点。');
   }
-  if (context.generationMode !== 'image-to-video') {
+  const textToVideo = context.generationMode === 'text-to-video';
+  if (textToVideo && context.inputs.some((input) => input.kind !== 'text')) {
     throw new CanvasUnifiedTerminalError(
-      'unsupported_kling_mode',
-      '当前画布可灵 3.0 只开放图生视频（首帧＋可选尾帧），任务未提交。',
+      'invalid_input', '可灵 3.0 文生视频仅接受提示词，请断开素材连线。',
     );
   }
   const imageInputs = context.inputs.filter((input) => input.kind === 'image');
@@ -292,32 +293,34 @@ function freezeContract(
   }
   const source = imageInputs.find((input) => input.role === 'first-frame');
   const tail = imageInputs.find((input) => input.role === 'last-frame') ?? null;
-  if (!source?.assetId) {
-    throw new CanvasUnifiedTerminalError('invalid_input', '可灵 3.0 图生视频需要一张固定首帧图片。');
-  }
   if (imageInputs.length > 2) {
     throw new CanvasUnifiedTerminalError('invalid_input', '可灵 3.0 最多接受首帧和尾帧两张图片。');
   }
-  const dimensions = imageAssetDimensions(db, task.canvasId, source.assetId);
-  if (!dimensions) {
-    throw new CanvasUnifiedTerminalError('invalid_input', '无法读取可灵 3.0 首帧尺寸，任务未提交。');
-  }
   const durationSec = Number(context.parameters.durationSec ?? 5);
-  const aspectRatio = String(context.parameters.aspectRatio ?? '');
+  const aspectRatio = String(context.parameters[textToVideo ? 'textAspectRatio' : 'aspectRatio'] ?? '');
   const resolution = String(context.parameters.resolution ?? '').toUpperCase();
   const multiShot = context.parameters.multiShot === true;
-  const caps = companyVideoCapsForModel(UNIFIED_KLING3_MODEL_KEY)!;
-  const sourceRatio = snapCompanyVideoAspectRatio(dimensions.width, dimensions.height, caps);
-  if (!aspectRatio || !sourceRatio || aspectRatio !== sourceRatio) {
-    throw new CanvasUnifiedTerminalError(
-      'output_ratio_mismatch',
-      `输出比例 ${aspectRatio || '未设置'} 与首帧比例 ${sourceRatio ?? '无法识别'} 不一致，任务未提交。`,
-    );
+  if (context.generationMode === 'image-to-video') {
+    if (!source?.assetId) {
+      throw new CanvasUnifiedTerminalError('invalid_input', '可灵 3.0 图生视频需要一张固定首帧图片。');
+    }
+    const dimensions = imageAssetDimensions(db, task.canvasId, source.assetId);
+    if (!dimensions) {
+      throw new CanvasUnifiedTerminalError('invalid_input', '无法读取可灵 3.0 首帧尺寸，任务未提交。');
+    }
+    const caps = companyVideoCapsForModel(UNIFIED_KLING3_MODEL_KEY)!;
+    const sourceRatio = snapCompanyVideoAspectRatio(dimensions.width, dimensions.height, caps);
+    if (!aspectRatio || !sourceRatio || aspectRatio !== sourceRatio) {
+      throw new CanvasUnifiedTerminalError(
+        'output_ratio_mismatch',
+        `输出比例 ${aspectRatio || '未设置'} 与首帧比例 ${sourceRatio ?? '无法识别'} 不一致，任务未提交。`,
+      );
+    }
   }
   let frozen: FrozenUnifiedKlingVideoRequest;
   try {
     frozen = freezeUnifiedKlingVideoRequest({
-      sourceImageId: source.assetId,
+      sourceImageId: source?.assetId ?? null,
       tailImageId: tail?.assetId ?? null,
       referenceAssetIds: [],
       prompt: context.prompt,
@@ -326,7 +329,7 @@ function freezeContract(
       multiShot,
       aspectRatio,
       resolution,
-    });
+    }, { allowTextToVideo: true });
   } catch (error) {
     if (error instanceof UnifiedKlingRequestError) {
       throw new CanvasUnifiedTerminalError(error.code, error.message);
@@ -344,7 +347,7 @@ function freezeContract(
     nodeEpoch: task.nodeEpoch,
     variantIndex: task.variantIndex,
     mediaKind: 'video',
-    generationMode: 'image-to-video',
+    generationMode: frozen.generationMode,
     prompt: frozen.prompt,
     durationSec: frozen.durationSec,
     aspectRatio: frozen.aspectRatio!,
@@ -621,19 +624,10 @@ function actualCapability(
     displayName: provider.name || COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.displayName,
     providerIdentity: provider.id,
     modelAlias: definition.model,
-    parameters: [
-      { key: 'durationSec', label: '时长（秒）', type: 'integer', min: 3, max: 15, default: 5 },
-      {
-        key: 'aspectRatio', label: '比例', type: 'enum',
-        options: caps.ratios, default: caps.ratios.includes('3:4') ? '3:4' : caps.ratios[0],
-      },
-      {
-        key: 'resolution', label: '清晰度', type: 'enum',
-        options: caps.tiers.filter((tier) => tier === '1K' || tier === '4K'),
-        default: caps.tiers.includes('1K') ? '1K' : caps.tiers[0],
-      },
-      { key: 'multiShot', label: '智能分镜', type: 'boolean', default: false },
-    ],
+    parameters: COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.parameters.map(parameter =>
+      parameter.key === 'resolution'
+        ? { ...parameter, options: parameter.options?.filter(tier => caps.tiers.includes(tier)) }
+        : parameter),
     evidence: 'mapped',
     evidenceNote: '由统一可灵 3.0 路由冻结并选择精确七牛/腾讯通道；真实通道只出现在执行记录。',
   };

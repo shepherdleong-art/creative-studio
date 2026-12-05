@@ -15,6 +15,8 @@ export interface ComposeCoverInput {
   overlays?: string[];
   /** 输出 JPG 绝对路径（quality 92）。 */
   jpgPath: string;
+  /** 列表缩略图可以使用更低的 JPEG 质量。 */
+  quality?: number;
   /** 中间 PNG 绝对路径（视频片头静帧输入需要时传；不传则不落 PNG）。 */
   pngPath?: string;
 }
@@ -39,5 +41,5 @@ export async function composeCoverJpg(input: ComposeCoverInput): Promise<void> {
   const pngInput = input.pngPath
     ? await pipeline.png().toFile(input.pngPath).then(() => input.pngPath as string)
     : await pipeline.png().toBuffer();
-  await sharp(pngInput).jpeg({ quality: 92 }).toFile(input.jpgPath);
+  await sharp(pngInput).jpeg({ quality: input.quality ?? 92 }).toFile(input.jpgPath);
 }

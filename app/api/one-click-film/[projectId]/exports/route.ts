@@ -71,45 +71,89 @@ async function __teamRoutePOST(
     if (revisions && records.some((record) => revisions[record.entryCode] !== record.revision)) {
       throw new OneClickFilmError('conflict', '选中的包装草稿已更新，请确认后再导出', 409);
     }
-    const leases: NonNullable<Awaited<ReturnType<typeof tryFilmRequestLock>>>[] = [];
-    try {
+    const renderSelection = async (report?: (percent: number, label: string) => void) => {
+      const leases: NonNullable<Awaited<ReturnType<typeof tryFilmRequestLock>>>[] = [];
       const rendered: string[] = [];
       const pinned: typeof records = [];
       const failed: Array<{ entryCode: string; reason: string }> = [];
-      for (const record of records) {
-        try {
-          if (!record.canExport) throw new Error(record.reason || '成片待复核');
-          const film = readFilmBody(db, run, record.entryCode);
-          if (!film) throw new Error('还没有生成原片');
-          // The chosen automatic frame stays pinned through media rendering and delivery copy.
-          const lease = await tryFilmRequestLock('cover-draft', [film.entryId]);
-          if (!lease) throw new Error('这条成片正在更新封面或导出，请稍后重试');
-          leases.push(lease);
-          pinned.push(record);
-        } catch (cause) {
-          failed.push({ entryCode: record.entryCode, reason: cause instanceof Error ? cause.message : String(cause) });
+      try {
+        report?.(0, '正在检查所选成片');
+        for (const record of records) {
+          try {
+            if (!record.canExport) throw new Error(record.reason || '成片待复核');
+            const film = readFilmBody(db, run, record.entryCode);
+            if (!film) throw new Error('还没有生成原片');
+            // The chosen automatic frame stays pinned through media rendering and delivery copy.
+            const lease = await tryFilmRequestLock('cover-draft', [film.entryId]);
+            if (!lease) throw new Error('这条成片正在更新封面或导出，请稍后重试');
+            leases.push(lease);
+            pinned.push(record);
+          } catch (cause) {
+            failed.push({ entryCode: record.entryCode, reason: cause instanceof Error ? cause.message : String(cause) });
+          }
         }
-      }
-      for (const record of pinned) {
-        try {
-          await renderFilmPackaging(db, run, record.entryCode, false, record.revision);
-          rendered.push(record.entryCode);
-        } catch (cause) {
-          failed.push({ entryCode: record.entryCode, reason: cause instanceof Error ? cause.message : String(cause) });
+        for (const record of pinned) {
+          const completed = rendered.length + failed.length;
+          const progress = (ratio: number, stage: string) => {
+            report?.(Math.floor(95 * (completed + ratio) / records.length), `${record.entryCode} · ${stage}`);
+          };
+          try {
+            progress(0, '正在准备渲染');
+            await renderFilmPackaging(db, run, record.entryCode, false, record.revision, report ? progress : undefined);
+            rendered.push(record.entryCode);
+            progress(1, '渲染完成');
+          } catch (cause) {
+            failed.push({ entryCode: record.entryCode, reason: cause instanceof Error ? cause.message : String(cause) });
+            progress(1, '渲染失败');
+          }
         }
+        const current = new Map(listPackaging(db, run).map((record) => [record.entryCode, record]));
+        const unchanged = rendered.filter((code) => {
+          if (current.get(code)?.revision === records.find((record) => record.entryCode === code)?.revision) return true;
+          failed.push({ entryCode: code, reason: '包装草稿已更新，请确认后再导出' });
+          return false;
+        });
+        if (unchanged.length) report?.(96, '正在写入导出文件');
+        const result = unchanged.length ? exportEntries(db, { run, codes: unchanged, all: false }) : { exported: [], failed: [], reused: [] };
+        result.failed.push(...failed);
+        return { ...result, exports: listExports(db, run) };
+      } finally {
+        for (const lease of leases) lease.release();
       }
-      const current = new Map(listPackaging(db, run).map((record) => [record.entryCode, record]));
-      const unchanged = rendered.filter((code) => {
-        if (current.get(code)?.revision === records.find((record) => record.entryCode === code)?.revision) return true;
-        failed.push({ entryCode: code, reason: '包装草稿已更新，请确认后再导出' });
-        return false;
-      });
-      const result = unchanged.length ? exportEntries(db, { run, codes: unchanged, all: false }) : { exported: [], failed: [], reused: [] };
-      result.failed.push(...failed);
-      return NextResponse.json({ ...result, exports: listExports(db, run) });
-    } finally {
-      for (const lease of leases) lease.release();
+    };
+    if (!request.headers.get('accept')?.includes('application/x-ndjson')) {
+      return NextResponse.json(await renderSelection());
     }
+    const encoder = new TextEncoder();
+    let connected = true;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let percentSent = -1;
+        let labelSent = '';
+        const send = (event: object) => {
+          if (!connected) return;
+          try { controller.enqueue(encoder.encode(JSON.stringify(event) + '\n')); }
+          catch { connected = false; }
+        };
+        void renderSelection((percent, label) => {
+          if (percent < percentSent || (percent === percentSent && label === labelSent)) return;
+          percentSent = percent;
+          labelSent = label;
+          send({ type: 'progress', percent, label });
+        }).then(
+          (result) => send({ type: 'result', result }),
+          (cause: unknown) => send({ type: 'error', message: cause instanceof Error ? cause.message : '导出失败' }),
+        ).finally(() => { if (connected) controller.close(); });
+      },
+      cancel() {
+        connected = false;
+      },
+    });
+    return new Response(stream, { headers: {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+    } });
   } catch (error) {
     return jsonError(error);
   }

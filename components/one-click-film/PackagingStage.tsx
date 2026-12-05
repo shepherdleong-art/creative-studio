@@ -7,7 +7,7 @@ import { Icon } from '@/components/ui/Icon';
 import type { PackagingRecord } from '@/lib/one-click-film/packaging';
 import type { FilmState } from './types';
 import { PackagingDraftEditor, type PackagingMedia } from './PackagingDraftEditor';
-import { useShotThumbnails } from './useShotThumbnails';
+import { FilmHdActions } from './FilmHdActions';
 import styles from './one-click-film.module.css';
 
 interface ExportRecord {
@@ -22,7 +22,7 @@ interface ExportRecord {
   coverChecksum: string | null;
 }
 
-type PreviewSource = { entryCode: string; url: string; startSec: number; signature: string };
+type PreviewSource = { entryCode: string; signature: string };
 type ResponseBody = {
   packaging?: PackagingRecord[];
   subtitleWarning?: string;
@@ -39,33 +39,45 @@ type ResponseBody = {
 
 function errorSummary(message: string) {
   if (/video-only\.webm/.test(message) && /permission denied/i.test(message)) return '包装临时视频写入失败，请重新确认导出。';
+  if (message.includes('包装运行组件缺失')) return '本机缺少包装运行组件，请安装后重试。';
   if (message.startsWith('包装管线执行失败')) return '包装渲染失败，请查看错误详情。';
   return message;
 }
 
-function FilmCover({ url, coverUrl, startSec, label, disabled, onOpen }: {
-  url?: string;
+function FilmCover({ coverUrl, label, disabled, onOpen }: {
   coverUrl?: string;
-  startSec: number;
   label: string;
   disabled: boolean;
   onOpen: () => void;
 }) {
   const [failedCover, setFailedCover] = useState('');
-  const at = Math.round((startSec + 0.001) * 1e6);
-  const thumbnail = useShotThumbnails(coverUrl ? undefined : url, String(at))(at);
-  const cover = coverUrl && coverUrl !== failedCover ? coverUrl : thumbnail;
+  const cover = coverUrl && coverUrl !== failedCover ? coverUrl : undefined;
   return <button type="button" className={`${styles.packagingMedia} ${styles.staticFilmCover}`} aria-label={label}
     disabled={disabled} onClick={onOpen}>
     {cover ? (
       // eslint-disable-next-line @next/next/no-img-element -- 从实际成片提取的本地封面
-      <img src={cover} alt="" loading="lazy" onError={() => setFailedCover(cover)} />
-    ) : <span><Icon name="image" size={24} />{failedCover ? '封面无法加载' : url ? '封面加载中' : '暂无视频'}</span>}
+      <img src={cover} alt="" loading="lazy" decoding="async" onError={() => setFailedCover(cover)} />
+    ) : <span><Icon name="image" size={24} />{failedCover ? '封面无法加载' : '暂无视频'}</span>}
   </button>;
 }
 
 const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
 const draftValues = (record: PackagingRecord) => JSON.stringify([record.title, record.template, record.options, record.subtitleCues, record.pointCues]);
+type DraftSession = { draft: PackagingRecord; baseline: PackagingRecord };
+
+function rebaseDraft(current: PackagingRecord, previous: PackagingRecord, saved: PackagingRecord): PackagingRecord {
+  const keepEdit = <T,>(value: T, before: T, stored: T): T => JSON.stringify(value) === JSON.stringify(before) ? stored : value;
+  const optionKeys = new Set([...Object.keys(previous.options), ...Object.keys(current.options)]) as Set<keyof PackagingRecord['options']>;
+  const changes = [...optionKeys].filter(key => JSON.stringify(current.options[key]) !== JSON.stringify(previous.options[key]));
+  return {
+    ...saved,
+    title: keepEdit(current.title, previous.title, saved.title),
+    template: keepEdit(current.template, previous.template, saved.template),
+    subtitleCues: keepEdit(current.subtitleCues, previous.subtitleCues, saved.subtitleCues),
+    pointCues: keepEdit(current.pointCues, previous.pointCues, saved.pointCues),
+    options: { ...saved.options, ...Object.fromEntries(changes.map(key => [key, current.options[key]])) },
+  };
+}
 
 function coverMatches(left: PackagingRecord, right: PackagingRecord) {
   return JSON.stringify(left.options.coverMedia ?? null) === JSON.stringify(right.options.coverMedia ?? null);
@@ -87,11 +99,45 @@ async function readResponse(response: Response): Promise<ResponseBody> {
   return body;
 }
 
-export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
+type ExportProgress = { percent: number; label: string };
+type ExportEvent =
+  | ({ type: 'progress' } & ExportProgress)
+  | { type: 'result'; result: ResponseBody }
+  | { type: 'error'; message: string };
+
+async function readExportResponse(response: Response, onProgress: (progress: ExportProgress) => void): Promise<ResponseBody> {
+  if (!response.ok || !response.headers.get('content-type')?.includes('application/x-ndjson')) {
+    return readResponse(response);
+  }
+  if (!response.body) throw new Error('服务器没有返回导出状态');
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let remaining = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('导出状态连接中断，请刷新查看已导出成片');
+      remaining += value;
+      const lines = remaining.split('\n');
+      remaining = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line) as ExportEvent;
+        if (event.type === 'result') return event.result;
+        if (event.type === 'error') throw new Error(event.message);
+        if (event.type === 'progress') onProgress(event);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leaveGuard }: {
   state: FilmState;
   focus?: { code: string; shotId?: string };
   onClearFocus: () => void;
   onAdjustSound: (code: string) => void;
+  leaveGuard: React.RefObject<(() => Promise<boolean>) | null>;
 }) {
   const base = `/api/one-click-film/${state.project.id}`;
   const [records, setRecords] = useState<PackagingRecord[]>([]);
@@ -103,15 +149,24 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [working, setWorking] = useState('');
-  const [draft, setDraft] = useState<PackagingRecord | null>(null);
-  const [baseline, setBaseline] = useState<PackagingRecord | null>(null);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [session, setSession] = useState<DraftSession | null>(null);
+  const sessionRef = useRef<DraftSession | null>(null);
+  const draft = session?.draft;
+  const baseline = session?.baseline;
+  const publishSession = useCallback((next: DraftSession | null) => {
+    sessionRef.current = next;
+    setSession(next);
+  }, []);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const saveInFlight = useRef<Promise<PackagingRecord | null> | null>(null);
   const [subtitleWaiting, setSubtitleWaiting] = useState<{ entryCode: string; fromOpen: boolean } | null>(null);
   const [media, setMedia] = useState<PackagingMedia | null>(null);
   const [initialShot, setInitialShot] = useState<string>();
   const [confirm, setConfirm] = useState(false);
-  const [discard, setDiscard] = useState(false);
   const closeConfirm = useCallback(() => setConfirm(false), []);
-  const closeDiscard = useCallback(() => setDiscard(false), []);
   const exportList = useRef<HTMLDivElement>(null);
   const focusAbort = useRef<AbortController | null>(null);
 
@@ -129,7 +184,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
   }, [base]);
   useEffect(() => { const timer = setTimeout(() => void load(), 0); return () => clearTimeout(timer); }, [load]);
 
-  const post = async (route: 'packaging' | 'exports', body: object) => readResponse(await fetch(`${base}/${route}`, {
+  const post = async (route: 'packaging', body: object) => readResponse(await fetch(`${base}/${route}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }));
 
@@ -142,15 +197,15 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
         body: JSON.stringify({ action: 'open', entryCode, prepareSubtitles: true }), signal }).then(readResponse);
       if (!result.record || !result.media) throw new Error('这条成片的包装草稿不可用');
       if (signal?.aborted) return;
-      setBaseline(result.record);
-      setDraft(result.record);
+      publishSession({ baseline: result.record, draft: result.record });
+      setSaveError('');
       setMedia(result.media);
       setNotice(result.subtitleWarning || '');
       setSubtitleWaiting(result.subtitleWaiting ? { entryCode, fromOpen: true } : null);
       setInitialShot(shotId);
     } catch (cause) { if (!signal?.aborted) setError(message(cause)); }
     finally { if (!signal?.aborted) setWorking(''); }
-  }, [base]);
+  }, [base, publishSession]);
 
   useEffect(() => () => {
     focusAbort.current?.abort();
@@ -196,8 +251,9 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
         const updated = result.packaging?.find(item => item.entryCode === entryCode);
         if (!updated) throw new Error('未能读取字幕识别结果');
         setRecords(result.packaging!);
-        setBaseline(updated);
-        setDraft(updated);
+        const current = sessionRef.current;
+        if (current?.draft.id === updated.id) publishSession({ baseline: updated, draft: rebaseDraft(current.draft, current.baseline, updated) });
+        setHistoryVersion(version => version + 1);
         setSelected(current => Object.hasOwn(current, updated.entryCode) ? { ...current, [updated.entryCode]: updated.revision } : current);
         setSubtitleWaiting(null);
         setNotice(updated.subtitleCues.length ? '口播字幕已对时。' : '未识别到口播。');
@@ -210,34 +266,33 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
     };
     timer = setTimeout(() => void check(), 4000);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [base, canPrepareSubtitles, subtitleRevision, subtitleWaiting, working]);
+  }, [base, canPrepareSubtitles, publishSession, subtitleRevision, subtitleWaiting, working]);
 
   const refreshSequence = useRef(0);
   const activeCode = draft?.entryCode;
   const coverSignature = media?.signature;
   const applyCoverRefresh = useCallback((updated: PackagingRecord) => {
-    if (!baseline || updated.entryCode !== baseline.entryCode || updated.revision < baseline.revision) return;
+    const current = sessionRef.current;
+    if (!current || current.baseline.id !== updated.id || updated.revision < current.baseline.revision) return;
+    const { draft: editing, baseline } = current;
     const mayRebase = hasOnlyAutomaticCoverChange(baseline, updated);
     if (mayRebase) {
-      setBaseline(updated);
       setSelected(current => current[updated.entryCode] === baseline.revision
         ? { ...current, [updated.entryCode]: updated.revision } : current);
     }
-    setDraft(current => {
-      if (!current || current.entryCode !== updated.entryCode || current.revision !== baseline.revision) return current;
-      const refreshed = { ...current, autoCover: updated.autoCover, autoCoverPublicationPending: updated.autoCoverPublicationPending };
-      if (!mayRebase) return refreshed;
+    const refreshed = { ...editing, autoCover: updated.autoCover, autoCoverPublicationPending: updated.autoCoverPublicationPending };
+    if (mayRebase) {
       refreshed.revision = updated.revision;
-      if (coverMatches(current, baseline)) {
-        refreshed.options = { ...current.options, coverMedia: updated.options.coverMedia };
+      if (coverMatches(editing, baseline)) {
+        refreshed.options = { ...editing.options, coverMedia: updated.options.coverMedia };
         refreshed.coverFrameClamped = updated.coverFrameClamped;
-      } else if (current.options.coverMedia?.kind === 'auto_frame' && updated.autoCover?.media) {
+      } else if (editing.options.coverMedia?.kind === 'auto_frame' && updated.autoCover?.media) {
         // The draft may have opted back into automatic selection or adjusted its framing.
-        refreshed.options = { ...current.options, coverMedia: { ...updated.autoCover.media, framing: current.options.coverMedia.framing } };
+        refreshed.options = { ...editing.options, coverMedia: { ...updated.autoCover.media, framing: editing.options.coverMedia.framing } };
       }
-      return refreshed;
-    });
-  }, [baseline]);
+    }
+    publishSession({ baseline: mayRebase ? updated : baseline, draft: refreshed });
+  }, [publishSession]);
   const waitingForCover = draft?.autoCover?.status === 'pending' || draft?.autoCoverPublicationPending;
   const cardsHavePendingCover = records.some(record => record.autoCover?.status === 'pending' || record.autoCoverPublicationPending);
   useEffect(() => {
@@ -279,8 +334,11 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
     setMedia(current => current?.review.entryCode === activeCode ? refreshedMedia : current);
     applyCoverRefresh(result.record);
     const { canExport, reason, subtitlesPrepared } = result.record;
-    setDraft(current => current?.entryCode === activeCode ? { ...current, canExport, reason, subtitlesPrepared } : current);
-  }, [activeCode, applyCoverRefresh, base]);
+    const current = sessionRef.current;
+    if (current?.draft.entryCode === activeCode && result.record.revision >= current.baseline.revision) {
+      publishSession({ ...current, draft: { ...current.draft, canExport, reason, subtitlesPrepared } });
+    }
+  }, [activeCode, applyCoverRefresh, base, publishSession]);
 
   const retryAutoCover = async () => {
     if (!draft?.autoCover || !media || draft.autoCover.sourceSignature !== media.signature || working) return;
@@ -294,49 +352,129 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
     finally { setWorking(''); }
   };
 
-  const save = async (record: PackagingRecord) => {
-    if (baseline && draftValues(baseline) === draftValues(record)) return record;
-    const changedSubtitles = JSON.stringify(record.subtitleCues) !== JSON.stringify(baseline?.subtitleCues);
-    const result = await post('packaging', {
-      action: 'edit', entryCode: record.entryCode, revision: record.revision, title: record.title,
-      template: record.template, options: { ...record.options, titleFont: record.options.titleFont ?? null,
-        subtitleFont: record.options.subtitleFont ?? null, pointFont: record.options.pointFont ?? null, bgmId: record.options.bgmId ?? null,
-        coverMedia: record.options.coverMedia ?? null }, pointCues: record.pointCues,
-      subtitleCues: changedSubtitles ? record.subtitleCues : undefined,
+  const save = useCallback(() => {
+    if (saveInFlight.current) return saveInFlight.current;
+    const pending = async () => {
+      let rebased = false;
+      for (;;) {
+        const current = sessionRef.current;
+        if (!current || draftValues(current.draft) === draftValues(current.baseline)) return current?.draft ?? null;
+        const { draft: record, baseline: expected } = current;
+        setSaving(true);
+        setSaveError('');
+        const changedSubtitles = JSON.stringify(record.subtitleCues) !== JSON.stringify(expected.subtitleCues);
+        const body = JSON.stringify({
+          action: 'edit', entryCode: record.entryCode, revision: expected.revision, title: record.title,
+          template: record.template, options: { ...record.options, titleFont: record.options.titleFont ?? null,
+            subtitleFont: record.options.subtitleFont ?? null, pointFont: record.options.pointFont ?? null, bgmId: record.options.bgmId ?? null,
+            coverMedia: record.options.coverMedia ?? null }, pointCues: record.pointCues,
+          subtitleCues: changedSubtitles ? record.subtitleCues : undefined,
+        });
+        const response = await fetch(`${base}/packaging`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body, keepalive: new Blob([body]).size <= 60 * 1024 });
+        if (response.status === 409 && !rebased) {
+          const fresh = await fetch(`${base}/packaging?autoCover=${encodeURIComponent(record.entryCode)}`, { cache: 'no-store' }).then(readResponse);
+          const latest = fresh.record;
+          const editing = sessionRef.current;
+          if (latest?.id === record.id && editing?.draft.id === record.id && latest.revision > expected.revision) {
+            const automaticCover = hasOnlyAutomaticCoverChange(expected, latest);
+            if (automaticCover || draftValues(latest) === draftValues(record)) {
+              publishSession({ baseline: latest, draft: rebaseDraft(editing.draft, automaticCover ? expected : record, latest) });
+              rebased = true;
+              continue;
+            }
+          }
+        }
+        const result = await readResponse(response);
+        const updated = result.packaging?.find(item => item.id === record.id);
+        if (!updated) throw new Error('未能读取已保存的包装草稿');
+        const editing = sessionRef.current;
+        if (editing?.draft.id !== updated.id) return updated;
+        const saved = editing.baseline.revision > updated.revision ? editing.baseline : updated;
+        publishSession({ baseline: saved, draft: rebaseDraft(editing.draft, record, saved) });
+        setRecords(result.packaging!);
+        setSelected(current => Object.hasOwn(current, saved.entryCode) ? { ...current, [saved.entryCode]: saved.revision } : current);
+        rebased = false;
+      }
+    };
+    saveInFlight.current = pending().catch(cause => {
+      setSaveError(message(cause));
+      throw cause;
+    }).finally(() => {
+      saveInFlight.current = null;
+      setSaving(false);
     });
-    const updated = result.packaging?.find((item) => item.entryCode === record.entryCode);
-    if (!updated) throw new Error('未能读取已保存的包装草稿');
-    setRecords(result.packaging!);
-    setBaseline(updated);
-    setDraft(updated);
-    setSelected((current) => Object.hasOwn(current, updated.entryCode)
-      ? { ...current, [updated.entryCode]: updated.revision } : current);
-    return updated;
-  };
+    return saveInFlight.current;
+  }, [base, publishSession]);
+
+  const editKey = draft && draftValues(draft);
+  const savedKey = baseline && draftValues(baseline);
+  const dirty = editKey !== savedKey;
+  useEffect(() => {
+    if (working || editKey === savedKey) return;
+    const timer = setTimeout(() => void save().catch(() => {}), 650);
+    return () => clearTimeout(timer);
+  }, [editKey, savedKey, save, working]);
+
+  useEffect(() => {
+    const flush = () => {
+      const current = sessionRef.current;
+      if (current && draftValues(current.draft) !== draftValues(current.baseline)) void save().catch(() => {});
+    };
+    const hide = () => { if (document.visibilityState === 'hidden') flush(); };
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      const current = sessionRef.current;
+      if (!current || draftValues(current.draft) === draftValues(current.baseline)) return;
+      flush();
+      event.preventDefault();
+    };
+    document.addEventListener('visibilitychange', hide);
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => {
+      document.removeEventListener('visibilitychange', hide);
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', beforeUnload);
+      flush();
+    };
+  }, [save]);
+
+  const flushBeforeLeaving = useCallback(async () => {
+    if (working) return false;
+    if (!sessionRef.current) return true;
+    setWorking('leave');
+    try { await save(); return true; }
+    catch { return false; }
+    finally { setWorking(''); }
+  }, [save, working]);
+
+  useEffect(() => {
+    leaveGuard.current = flushBeforeLeaving;
+    return () => { if (leaveGuard.current === flushBeforeLeaving) leaveGuard.current = null; };
+  }, [flushBeforeLeaving, leaveGuard]);
 
   const leaveEditor = () => {
-    setDiscard(false);
-    setDraft(null);
+    publishSession(null);
     setMedia(null);
-    setBaseline(null);
     setError('');
+    setSaveError('');
     setNotice('');
     onClearFocus();
     return load();
   };
 
-  const returnToCards = () => {
-    if (draft && baseline && draftValues(draft) !== draftValues(baseline)) setDiscard(true);
-    else void leaveEditor();
+  const returnToCards = async () => {
+    if (await flushBeforeLeaving()) await leaveEditor();
   };
 
-  const finishEditing = async (action: 'save' | 'select' | 'approve' | 'sound') => {
+  const finishEditing = async (action: 'select' | 'approve' | 'sound') => {
     if (!draft || working) return;
     setError('');
     setNotice('');
     setWorking('save');
     try {
-      const record = await save(draft);
+      const record = await save().catch(() => null);
+      if (!record) return;
       if (action === 'sound') { onAdjustSound(record.entryCode); return; }
       if (action === 'approve' && media) {
         await fetch(`${base}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -349,8 +487,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
         if (!record.canExport) throw new Error(record.reason || '请先完成审片与复核');
         setSelected((current) => ({ ...current, [record.entryCode]: record.revision }));
       }
-      if (action !== 'save') await leaveEditor();
-      else setNotice('已保存草稿。');
+      await leaveEditor();
     } catch (cause) { setError(message(cause)); }
     finally { setWorking(''); }
   };
@@ -361,7 +498,8 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
     setError('');
     setNotice('');
     try {
-      const record = await save(draft);
+      const record = await save().catch(() => null);
+      if (!record) return;
       const result = await post('packaging', { action: 'recognize-subtitles', entryCode: record.entryCode, revision: record.revision });
       if (result.subtitleWaiting) {
         setSubtitleWaiting({ entryCode: record.entryCode, fromOpen: false });
@@ -370,8 +508,8 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
       }
       const updated = result.packaging?.find((item) => item.entryCode === record.entryCode);
       if (!updated) throw new Error('未能读取字幕识别结果');
-      setDraft(updated);
-      setBaseline(updated);
+      publishSession({ baseline: updated, draft: updated });
+      setHistoryVersion(version => version + 1);
       setSubtitleWaiting(null);
       setRecords(result.packaging!);
       setSelected((current) => Object.hasOwn(current, updated.entryCode)
@@ -384,17 +522,29 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
   const exportNow = async () => {
     closeConfirm();
     setWorking('export');
+    setExportProgress({ percent: 0, label: '正在准备导出' });
     setError('');
     setNotice('');
     const codes = Object.keys(selected);
     try {
-      const result = await post('exports', { codes, revisions: selected });
-      if (result.failed?.length) setError(result.failed.map((item) => `${item.entryCode} ${errorSummary(item.reason)}`).join('。'));
+      const response = await fetch(`${base}/exports`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+        body: JSON.stringify({ codes, revisions: selected }),
+      });
+      const result = await readExportResponse(response, setExportProgress);
+      if (result.failed?.length) setError(result.failed.map((item) => `${item.entryCode} ${errorSummary(item.reason)}`).join('\n'));
       const failed = new Set(result.failed?.map((item) => item.entryCode));
+      setExportProgress({ percent: 100, label: failed.size
+        ? `导出结束，${codes.length - failed.size}/${codes.length} 条成功`
+        : `导出完成，共 ${codes.length} 条` });
       setSelected(Object.fromEntries(codes.filter((code) => failed.has(code)).map((code) => [code, selected[code]])));
       await load();
       if (codes.some((code) => !failed.has(code))) exportList.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    } catch (cause) { setError(message(cause)); }
+    } catch (cause) {
+      setExportProgress(null);
+      setError(message(cause));
+    }
     finally { setWorking(''); }
   };
 
@@ -416,29 +566,37 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
   const busy = Boolean(working);
   if (draft && media) return <div className={styles.draftWorkspace}>
     <div className={styles.draftToolbar}>
-      <ToolbarButton icon="chevron-left" disabled={busy} onClick={returnToCards}>返回成片卡片</ToolbarButton>
+      <ToolbarButton icon="chevron-left" disabled={busy} onClick={() => void returnToCards()}>返回成片卡片</ToolbarButton>
       <b>{draft.entryCode} · {draft.title}</b>
-      <ToolbarButton disabled={busy} onClick={() => void finishEditing('save')}>{working === 'save' ? '保存中…' : '保存草稿'}</ToolbarButton>
-      <ToolbarButton variant="primary" disabled={busy || media.review.approved} onClick={() => void finishEditing('approve')}
-        data-testid="one-click-film-approve">{media.review.approved ? '已通过审片' : '标记审片通过'}</ToolbarButton>
-      {Object.hasOwn(selected, draft.entryCode)
-        ? <ToolbarButton disabled={busy} onClick={() => setSelected((current) => Object.fromEntries(Object.entries(current)
-          .filter(([code]) => code !== draft.entryCode)))}>移出导出选择</ToolbarButton>
-        : <ToolbarButton variant="primary" disabled={busy || !draft.canExport}
-          onClick={() => void finishEditing('select')}>选入导出</ToolbarButton>}
+      <div className={styles.footActions} role="group" aria-label="审片工具栏操作">
+        <span className={styles.draftSaveStatus} role="status">
+          {saving ? '正在自动保存…' : saveError ? '自动保存失败' : dirty ? '等待自动保存…' : '已自动保存'}
+        </span>
+        <ToolbarButton variant="primary" disabled={busy || media.review.approved} onClick={() => void finishEditing('approve')}
+          data-testid="one-click-film-approve">{media.review.approved ? '已通过审片' : '标记审片通过'}</ToolbarButton>
+        {media.review.approved && media.review.draft ? <FilmHdActions key={`${media.review.jobId}:${media.signature}`}
+          projectId={state.project.id} review={media.review} busy={busy} reload={refreshReview} onError={setError} /> : null}
+        {Object.hasOwn(selected, draft.entryCode)
+          ? <ToolbarButton disabled={busy} onClick={() => setSelected((current) => Object.fromEntries(Object.entries(current)
+            .filter(([code]) => code !== draft.entryCode)))}>移出导出选择</ToolbarButton>
+          : <ToolbarButton variant="primary" disabled={busy || !draft.canExport}
+            onClick={() => void finishEditing('select')}>选入导出</ToolbarButton>}
+      </div>
     </div>
     {!draft.canExport ? <p className={styles.hintWarn}>{draft.reason || '待审片复核'}</p> : null}
     {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
     {error ? <p className={styles.hintFail} role="alert">{error}</p> : null}
-    <Dialog open={discard} title="放弃未保存的修改？" onClose={closeDiscard}
-      footer={<div className={styles.inlineActions}>
-        <ToolbarButton onClick={closeDiscard}>继续编辑</ToolbarButton>
-        <ToolbarButton variant="primary" onClick={() => void leaveEditor()}>放弃修改</ToolbarButton>
-      </div>} />
+    {saveError ? <div className={styles.inlineActions}>
+      <p className={styles.hintFail} role="alert">自动保存失败：{saveError}</p>
+      <ToolbarButton disabled={busy || saving} onClick={() => void save().catch(() => {})}>重试</ToolbarButton>
+    </div> : null}
     <PackagingDraftEditor key={media.review.jobId} projectId={state.project.id} images={state.images}
       entry={state.entries.find(entry => entry.code === draft.entryCode)!} initialShot={initialShot}
       onRefresh={refreshReview} onAdjustSound={() => void finishEditing('sound')}
-      draft={draft} media={media} tracks={bgmTracks} busy={busy} onChange={setDraft} onRecognize={() => void recognize()}
+      draft={draft} historyVersion={historyVersion} media={media} tracks={bgmTracks} busy={busy} onChange={next => {
+        const current = sessionRef.current;
+        if (current?.draft.id === next.id) publishSession({ ...current, draft: rebaseDraft(next, draft, current.draft) });
+      }} onRecognize={() => void recognize()}
       onRetryAutoCover={() => void retryAutoCover()} />
   </div>;
 
@@ -454,17 +612,24 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound }: {
         data-testid="one-click-film-export" onClick={() => setConfirm(true)}>
         {working === 'export' ? '渲染导出中…' : `渲染并导出所选 ${exportCount} 条`}
       </button></div>}>成片卡片</GroupHeading>
+      {exportProgress ? <div className={styles.exportProgress} data-testid="one-click-film-export-progress">
+        <div className={styles.exportProgressHeader}>
+          <span role="status">{exportProgress.label}</span>
+          <span className="tnum">{exportProgress.percent}%</span>
+        </div>
+        <progress aria-label="导出进度" max={100} value={exportProgress.percent} />
+      </div> : null}
       {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
-      {error ? <p className={styles.hintFail} role="alert">{error}</p> : null}
+      {error ? <p className={`${styles.hintFail} whitespace-pre-line`} role="alert">{error}</p> : null}
       {state.entries.length === 0 ? <EmptyState icon="film" title="还没有成片" /> : <div className={styles.packagingList}>
         {state.entries.map((entry) => {
           const record = records.find((item) => item.entryCode === entry.code);
           const preview = previews.find((item) => item.entryCode === entry.code);
           const failed = record?.status === 'failed';
-          const coverUrl = preview && record && (record.options.cover || record.options.coverMedia)
-            ? `${base}/packaging?${new URLSearchParams({ cover: entry.code, thumbnail: '1', revision: String(record.revision), signature: preview.signature })}` : undefined;
+          const coverUrl = preview
+            ? `${base}/packaging?${new URLSearchParams({ cover: entry.code, thumbnail: '1', revision: String(record?.revision ?? 0), signature: preview.signature })}` : undefined;
           return <article key={entry.id} className={styles.packagingCard}>
-            <FilmCover url={record?.videoUrl || preview?.url} coverUrl={coverUrl} startSec={record?.videoUrl ? 0 : preview?.startSec ?? 0}
+            <FilmCover coverUrl={coverUrl}
               label={`打开 ${entry.code} 预览与编辑`} disabled={busy || !preview} onOpen={() => void openEditor(entry.code)} />
             <div className={styles.packagingHead}>
               <b>{entry.code}</b>

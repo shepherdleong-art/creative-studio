@@ -31,7 +31,7 @@ export async function runLlmTransport<T>(
     requestSnapshot: unknown;
     signal?: AbortSignal;
     retryKind?: 'initial' | 'protocol_fallback';
-    send: () => Promise<LlmTransportOutcome<T>>;
+    send: (attemptId: string) => Promise<LlmTransportOutcome<T>>;
   },
 ): Promise<T> {
   const intent = await transport.facade.markSubmitting({
@@ -44,7 +44,7 @@ export async function runLlmTransport<T>(
   let outcome: LlmTransportOutcome<T> | undefined;
   await transport.facade.transmit(intent, async (): Promise<ExecutionReceipt> => {
     try {
-      outcome = await input.send();
+      outcome = await input.send(intent.attemptId);
     } catch (error) {
       if (input.signal?.aborted) {
         throw new ExecutionTransportFailure(input.signal.reason?.name === 'TimeoutError'

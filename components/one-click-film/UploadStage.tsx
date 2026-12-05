@@ -15,12 +15,16 @@ const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 export function UploadStage({
   state,
   busy,
+  analysisProviderId,
+  onAnalysisProviderChange,
   onChange,
   onAnalyze,
   onOpenAnalysis,
 }: {
   state: FilmState;
   busy: boolean;
+  analysisProviderId?: string;
+  onAnalysisProviderChange: (id: string) => void;
   onChange: () => Promise<void>;
   onAnalyze: (imageIds: string[]) => void;
   onOpenAnalysis: () => void;
@@ -68,6 +72,13 @@ export function UploadStage({
       </div>
       <div className={styles.inlineActions}>
         {hasResult && <ToolbarButton onClick={onOpenAnalysis}>查看已有结果</ToolbarButton>}
+        {(state.analysisProviders?.length ?? 0) > 1 ? <label className={styles.analysisModel}>
+          <span>分析模型</span>
+          <select className="input-field" value={analysisProviderId} disabled={busy || updating}
+            onChange={(event) => onAnalysisProviderChange(event.target.value)}>
+            {state.analysisProviders?.map(({ id, model, name }) => <option key={id} value={id}>{model || name}</option>)}
+          </select>
+        </label> : null}
         <button
           type="button"
           className="cap cap-primary"

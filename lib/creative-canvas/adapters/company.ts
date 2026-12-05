@@ -14,9 +14,11 @@ import { videoDurationError } from '../../video-duration.ts';
 import sharp from 'sharp';
 import type Database from 'better-sqlite3';
 import { snapCompanyImageSize, companyImageCapsForModel, companyImageCellExecutable, companyVideoCapsForModel, snapCompanyVideoSize, snapCompanyVideoAspectRatio } from '../../company-gateway-size.ts';
+import { QINIU_IMAGE_26_MODELS } from '../../company-qiniu-image-models.ts';
 import {
   QINIU_KLING_4_IMAGE_MAX_BYTES, QINIU_KLING_4_IMAGE_MIME_TYPES, QINIU_KLING_4_MODEL,
-  kling4CanvasAspectRatio, qiniuKling4FirstFrameFields, qiniuKling4ReferenceFields, qiniuKling4VideoPrompt, QINIU_KLING_4_PORTRAIT,
+  kling4CanvasAspectRatio, qiniuKling4FirstFrameFields, qiniuKling4ReferenceFields, qiniuKling4TextFields,
+  qiniuKling4VideoPrompt, QINIU_KLING_4_PORTRAIT,
 } from '../../company-qiniu-kling-4.ts';
 import { assertCompanyTailFrameTransport } from '../../company-gateway-tail-frame.ts';
 import { validateVideoReferenceRequest } from '../../video-reference-contract.ts';
@@ -24,11 +26,13 @@ import { companyNativeVideoModel } from '../../company-gateway-video-models.ts';
 import { isLoopbackLiteLlmUrl } from '../../provider-execution-gate.ts';
 import { downloadGatewayMedia, normalizeGatewayResultUrl } from '../../gateway-media-url.ts';
 import { isAmbiguousSubmissionHttpStatus } from '../../media-core/submission-evidence.ts';
+import { KLING3_TEXT_ASPECT_RATIOS } from '../../media-core/unified-media/video-requests.ts';
 import { resolveGptImage2Size } from '../../gpt-image-2-size-presets.ts';
 import { shouldInjectCompanyKlingMultiShot } from '../../video-multi-shot.ts';
 import { findCanvasCapability, validateCapabilityInputs, type CanvasModelCapability } from '../capabilities.ts';
 import {
   COMPANY_CANVAS_SEEDANCE_2_5_CAPABILITY,
+  COMPANY_CANVAS_KLING_3_0_CAPABILITY,
   COMPANY_CANVAS_QINIUYUN_KLING_CAPABILITY,
   companyCanvasModelRequiresCos,
   companyCanvasSupportsTailFrame,
@@ -159,10 +163,26 @@ function isFrameRole(role: string): boolean {
   return role === 'first-frame' || role === 'last-frame' || role === 'middle-frame';
 }
 
-/** Recheck frozen inputs before delivery and POST; never silently discard unsupported inputs. */
-function validateKling4CanvasInputs(capability: CanvasModelCapability, context: CanvasTaskContext): void {
+function isKling3CanvasTextToVideo(capability: CanvasModelCapability, context: CanvasTaskContext): boolean {
+  return context.generationMode === 'text-to-video'
+    && (capability.modelAlias === COMPANY_CANVAS_QINIUYUN_KLING_CAPABILITY.modelAlias
+      || capability.modelAlias === COMPANY_CANVAS_KLING_3_0_CAPABILITY.modelAlias);
+}
+
+/** Recheck frozen inputs before delivery and POST. */
+function validateKlingCanvasInputs(capability: CanvasModelCapability, context: CanvasTaskContext): void {
+  const parameters = { ...context.parameters };
+  if (context.generationMode === 'text-to-video') {
+    if (!context.prompt.trim()) {
+      throw new CanvasAdapterError('prepare', '文生视频需要填写提示词。', { code: 'missing_prompt' });
+    }
+    // 读取旧腾讯任务冻结的 aspectRatio，新任务使用 textAspectRatio。
+    if (capability.modelAlias === COMPANY_CANVAS_KLING_3_0_CAPABILITY.modelAlias && parameters.textAspectRatio === undefined) {
+      delete parameters.aspectRatio;
+    }
+  }
   const problems = validateCapabilityInputs({
-    capability, mode: context.generationMode, refs: context.inputs, parameters: context.parameters,
+    capability, mode: context.generationMode, refs: context.inputs, parameters,
   }).map(problem => problem.message);
   if (context.generationMode === 'reference-to-video') {
     const references = context.inputs.flatMap(input => input.kind === 'text' ? [] : [{
@@ -257,11 +277,11 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
       const capability = findGatewayCapability(context.capabilityKey);
       const route = routeFor(context);
       const isKling4 = capability.modelAlias === QINIU_KLING_4_MODEL;
-      if (isKling4) {
-        validateKling4CanvasInputs(capability, context);
-        if (context.inputs.some(input => input.role === 'last-frame')) {
-          await assertCompanyTailFrameTransport(route.baseUrl);
-        }
+      if (isKling4 || isKling3CanvasTextToVideo(capability, context)) {
+        validateKlingCanvasInputs(capability, context);
+      }
+      if (isKling4 && context.inputs.some(input => input.role === 'last-frame')) {
+        await assertCompanyTailFrameTransport(route.baseUrl);
       }
       await nativeVideoOutputConfig(capability, context, route);
       if (capability.mediaKind === 'image' && companyImageCapsForModel(capability.modelAlias)) {
@@ -278,6 +298,7 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
       // COS 强交付是公司渠道的红线；外部网关按自己的可达地址交付
       const requiresCos = isCompanyCapability(capability)
         && companyCanvasModelRequiresCos(capability.modelAlias);
+      const preferCosOrigin = QINIU_IMAGE_26_MODELS.some(({ model }) => model === capability.modelAlias);
       const hasTailRole = mediaInputs.some((input) => input.role === 'last-frame');
       const isReferenceMode = context.generationMode === 'reference-to-video';
       const imageRatio = kling4CanvasAspectRatio(context.generationMode, context.parameters);
@@ -311,7 +332,7 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
             durationSec: input.durationSec,
             role: input.role,
             requireCos,
-            preferCosOrigin: capability.modelAlias === 'qiniuyun/gpt-image-2.6-sunburst' && input.kind === 'image',
+            preferCosOrigin: preferCosOrigin && input.kind === 'image',
             isFrameImage: input.kind === 'image' && isFrameRole(input.role),
           }, {
             modelAlias: capability.modelAlias,
@@ -354,6 +375,8 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
       const imageInputs = mediaInputs.filter((input) => input.kind === 'image');
       const imageRefs = imageInputs.map((input) => input.deliveryRef ?? '');
       const isQiniuKling4 = capability.modelAlias === QINIU_KLING_4_MODEL;
+      const isKling3Text = isKling3CanvasTextToVideo(capability, context);
+      if (isQiniuKling4 || isKling3Text) validateKlingCanvasInputs(capability, context);
       if ((nativeOutput || isQiniuKling4 ? mediaInputs : imageInputs).some((input) => !input.deliveryRef)) {
         throw new CanvasAdapterError('submit', '素材交付地址缺失，任务未提交。', { code: 'delivery_ref_missing' });
       }
@@ -390,12 +413,13 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
         // 无图输入时不发送 images：文生图不伪造占位底图
         if (bodyImageRefs.length > 0) body.images = bodyImageRefs;
       } else if (isQiniuKling4) {
-        validateKling4CanvasInputs(capability, context);
         if (lastFrameInput) await assertCompanyTailFrameTransport(route.baseUrl);
         const durationSec = Number(context.parameters.durationSec ?? 5);
         const resolution = typeof context.parameters.resolution === 'string' ? context.parameters.resolution : undefined;
         body.prompt = qiniuKling4VideoPrompt(String(body.prompt), kling4CanvasAspectRatio(context.generationMode, context.parameters), resolution);
-        if (context.generationMode === 'reference-to-video') {
+        if (context.generationMode === 'text-to-video') {
+          Object.assign(body, qiniuKling4TextFields(durationSec, String(context.parameters.textAspectRatio ?? '16:9'), resolution));
+        } else if (context.generationMode === 'reference-to-video') {
           const aspectRatio = String(context.parameters.aspectRatio ?? '16:9');
           Object.assign(body, qiniuKling4ReferenceFields(mediaInputs.flatMap(input => input.kind === 'text' ? [] : [{
             kind: input.kind, url: input.deliveryRef!,
@@ -454,7 +478,7 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
         const sourceDims = firstFrame?.absolutePath
           ? await probeImageDimensions(firstFrame.absolutePath)
           : ratioToSnapDims(context.parameters.aspectRatio ? String(context.parameters.aspectRatio) : undefined);
-        if (isQiniuKling && !sourceDims) {
+        if (isQiniuKling && !sourceDims && !isKling3Text) {
           throw new CanvasAdapterError(
             'submit',
             '无法确定七牛可灵输出比例（既没有首帧尺寸，也没有显式比例），任务未提交。',
@@ -494,7 +518,20 @@ export function createCompanyCanvasAdapter(options: CompanyCanvasAdapterOptions)
           body.generate_audio = context.parameters.withAudio === true;
         }
 
-        if (companyModel && companyCaps) {
+        if (isKling3Text) {
+          const legacyRatio = String(context.parameters.aspectRatio ?? '');
+          const aspectRatio = String(context.parameters.textAspectRatio
+            ?? (KLING3_TEXT_ASPECT_RATIOS.includes(legacyRatio) ? legacyRatio : '16:9'));
+          if (isQiniuKling) {
+            body.aspect_ratio = aspectRatio;
+            body.duration = body.seconds;
+          } else {
+            body.OutputConfig = {
+              Duration: durationSec, AspectRatio: aspectRatio,
+              Resolution: context.parameters.resolution === '4K' ? '4K' : '1080P',
+            };
+          }
+        } else if (companyModel && companyCaps) {
           if ((lastFrameRef && capability.modelAlias === 'kling-3.0') || capability.modelAlias === 'kling-2.5') {
             // 腾讯可灵尾帧分支：网关忽略 size，比例与时长走 OutputConfig
             const outputConfig: Record<string, unknown> = { Duration: durationSec, Resolution: '1080P' };

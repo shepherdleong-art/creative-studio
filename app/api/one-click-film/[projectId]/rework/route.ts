@@ -31,6 +31,10 @@ async function __teamRouteGET(
     if (access.kind === 'team') access.assertAccess('project', projectId, 'read');
     const run = getRunForProject(db, projectId);
     if (!run) return NextResponse.json({ candidates: [], hd: null });
+    if (request.nextUrl.searchParams.get('hd') === '1') {
+      syncHdConversions(db, run);
+      return NextResponse.json({ hd: currentHdPlan(db, run) });
+    }
     await syncRework(db, run);
     syncHdConversions(db, run);
     return NextResponse.json({

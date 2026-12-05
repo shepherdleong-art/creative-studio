@@ -480,12 +480,12 @@ export function markUsageCallBillable(db: Database.Database, eventKey: string, u
   }
 }
 
-function markUncertain(db: Database.Database, eventKey: string, error: string): void {
+export function markUsageCallUncertain(db: Database.Database, eventKey: string, error: string, expectedStatus: 'started' | 'billable'): void {
   db.prepare(`
     UPDATE usage_call_events
     SET status = 'uncertain', errorMessage = ?, updatedAt = ?
-    WHERE eventKey = ? AND status = 'billable'
-  `).run(error.slice(0, 240), new Date().toISOString(), eventKey);
+    WHERE eventKey = ? AND status = ?
+  `).run(error.slice(0, 240), new Date().toISOString(), eventKey, expectedStatus);
 }
 
 function parseUsageJson(value: string): UsageMeasurement | null {
@@ -529,7 +529,7 @@ function drainUsageRows(db: Database.Database, rows: UsageCallRow[]): UsageDrain
     const usage = parseUsageJson(row.usageJson);
     if (!parsed.ok || !usage) {
       try {
-        markUncertain(db, row.eventKey, parsed.ok ? 'usage evidence is invalid' : parsed.error);
+        markUsageCallUncertain(db, row.eventKey, parsed.ok ? 'usage evidence is invalid' : parsed.error, 'billable');
         uncertain += 1;
       } catch {
         failed += 1;

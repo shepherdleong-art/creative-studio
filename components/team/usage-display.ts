@@ -7,7 +7,32 @@
  *
  * 纯函数、零 React 依赖，浏览器与 Node 都能用。
  */
-import { TASK_STATUS_LABELS } from '@/lib/team-task-labels';
+import { TASK_MODULE_LABELS, TASK_STATUS_LABELS, taskStepLabel } from '@/lib/team-task-labels';
+import type { TeamProductionTaskView } from '@/lib/team-service/unified-usage';
+
+const SOURCE_LABELS: Record<string, string> = {
+  project_scene: '项目场景图',
+  project_shot: '项目分镜',
+  project_video: '项目视频',
+  project_apply_scene: '分镜应用场景',
+  project_regenerate: '项目重新生成',
+  canvas: '创作画布',
+  canvas_node: '创作画布',
+  rework: '局部返工',
+  team_film_rework: '团队实拍返工',
+};
+
+export function usageTaskSourceLabel(task: TeamProductionTaskView): string {
+  if (task.sourceType !== 'one_click_film' || task.mediaTaskId !== null) {
+    return SOURCE_LABELS[task.sourceType] ?? task.sourceType;
+  }
+  const script = /^script-(F\d+)$/.exec(task.step);
+  const step = script ? `生成脚本 ${script[1]}`
+    : task.step === 'select-cover-frame' ? '自动挑选封面'
+      : task.step === 'analyze' ? taskStepLabel(task.step, task.module)
+        : TASK_MODULE_LABELS[task.module] ?? task.module;
+  return `一键成片 · ${step}`;
+}
 
 export type UsageCostStatus = 'estimated' | 'settled' | 'released' | 'unpriced' | 'uncertain' | 'mixed';
 

@@ -126,11 +126,29 @@ export function canvasDurationSelection(
   };
 }
 
+export const CANVAS_RATIO_PARAMETER_KEYS = new Set(['aspectRatio', 'frameAspectRatio', 'textAspectRatio']);
+
 function parameterFor(
   capability: Pick<CanvasModelCapability, 'parameters'>,
   key: string,
 ): CanvasCapabilityParameter | undefined {
   return capability.parameters.find((parameter) => parameter.key === key);
+}
+
+export function canvasParametersWithTextAspectRatio(
+  capability: Pick<CanvasModelCapability, 'parameters'>,
+  mode: CanvasGenerationMode,
+  parameters: Record<string, string | number | boolean>,
+): Record<string, string | number | boolean> {
+  if (mode !== 'text-to-video' || parameters.textAspectRatio !== undefined) return parameters;
+  const ratio = parameterFor(capability, 'textAspectRatio');
+  if (ratio?.default === undefined) return parameters;
+  const previousRatio = parameters.aspectRatio;
+  return {
+    ...parameters,
+    textAspectRatio: typeof previousRatio === 'string' && ratio.options?.includes(previousRatio)
+      ? previousRatio : ratio.default,
+  };
 }
 
 function appliesToMode(
@@ -197,7 +215,7 @@ export function canvasGenerationSpecSummary(
   if (duration) tokens.push(`${duration.seconds}s`);
 
   const ratioCandidates = capability.parameters.filter((parameter) =>
-    (parameter.key === 'aspectRatio' || parameter.key === 'frameAspectRatio')
+    CANVAS_RATIO_PARAMETER_KEYS.has(parameter.key)
     && parameterAppliesToMode(parameter, mode),
   );
   const ratio = ratioCandidates.find((parameter) => next[parameter.key] !== undefined) ?? ratioCandidates[0];

@@ -6,7 +6,7 @@ import { SEEDANCE_20, SEEDANCE_25, SEEDANCE_FAST } from '../../video-providers/s
 import { directSeedanceCapability } from './seedance-capabilities.ts';
 import { UNIFIED_KLING3_ANCHOR_ID } from '../../media-core/unified-media/catalog.ts';
 import {
-  QINIU_KLING_4_CANVAS_ASPECT_RATIOS, QINIU_KLING_4_IMAGE_MAX_BYTES, QINIU_KLING_4_IMAGE_MIME_TYPES,
+  QINIU_KLING_4_ASPECT_RATIOS, QINIU_KLING_4_CANVAS_ASPECT_RATIOS, QINIU_KLING_4_IMAGE_MAX_BYTES, QINIU_KLING_4_IMAGE_MIME_TYPES,
   QINIU_KLING_4_MAX_MIDDLE_FRAMES, QINIU_KLING_4_MODEL, QINIU_KLING_4_PROVIDER_ID,
   QINIU_KLING_4_PROVIDER_NAME, QINIU_KLING_4_DEFAULT_RESOLUTION, QINIU_KLING_4_RESOLUTIONS,
 } from '../../company-qiniu-kling-4.ts';
@@ -17,6 +17,7 @@ const kling25: CanvasModelCapability = {
   ...COMPANY_CANVAS_KLING_3_0_CAPABILITY,
   key: 'company-kling-2-5', providerIdentity: 'company-kling-2-5',
   modelAlias: 'kling-2.5', displayName: '公司可灵 2.5',
+  inputs: COMPANY_CANVAS_KLING_3_0_CAPABILITY.inputs.map(rule => ({ ...rule, modes: undefined })),
   parameters: [
     { key: 'durationSec', label: '时长（秒）', type: 'enum', options: ['5', '10'], default: '5' },
     { key: 'resolution', label: '分辨率', type: 'enum', options: ['1080p'], default: '1080p' },
@@ -34,10 +35,11 @@ const kling4: CanvasModelCapability = {
   providerKind: 'company',
   modelAlias: QINIU_KLING_4_MODEL,
   mediaKind: 'video',
-  modes: ['image-to-video', 'frames-to-video', 'reference-to-video'],
+  modes: ['image-to-video', 'frames-to-video', 'reference-to-video', 'text-to-video'],
   mediaInputMinimums: [{ modes: ['reference-to-video'], min: 1 }],
   modeLabels: { 'frames-to-video': '多关键帧', 'reference-to-video': '全能参考' },
   modeHints: {
+    'text-to-video': '只填写提示词，并选择输出比例。',
     'image-to-video': '按顺序接入首帧及可选尾帧。自动跟随首帧，选定比例后居中裁切上传副本。',
     'frames-to-video': '按顺序接入 3–10 张图片。自动跟随首帧，选定比例后居中裁切上传副本。',
     'reference-to-video': '图片和视频可混用。选 3:4 时按 1080p 生成，目标尺寸为 1242×1656。参考图上传前居中裁成 3:4。仅用视频参考时，成片按需居中裁切。',
@@ -54,6 +56,7 @@ const kling4: CanvasModelCapability = {
   parameters: [
     { key: 'durationSec', label: '时长（秒）', type: 'enum', options: videoDurationOptions('openai-video', QINIU_KLING_4_MODEL).map(String), default: '5' },
     { key: 'resolution', label: '分辨率', type: 'enum', options: [...QINIU_KLING_4_RESOLUTIONS], default: QINIU_KLING_4_DEFAULT_RESOLUTION },
+    { key: 'textAspectRatio', label: '比例', type: 'enum', options: QINIU_KLING_4_ASPECT_RATIOS, default: '16:9', modes: ['text-to-video'] },
     { key: 'aspectRatio', label: '比例', type: 'enum', options: QINIU_KLING_4_CANVAS_ASPECT_RATIOS, default: '16:9', modes: ['reference-to-video'] },
     { key: 'frameAspectRatio', label: '比例', type: 'enum', options: QINIU_KLING_4_CANVAS_ASPECT_RATIOS, default: 'adaptive', modes: ['image-to-video', 'frames-to-video'] },
   ],

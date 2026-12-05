@@ -73,18 +73,21 @@ function parseVisionResult(value: unknown): VisionResult {
   };
 }
 
+export function listOneClickFilmVisionProviders() {
+  return getAvailableProviders().filter((provider) => provider.configured && provider.supportsVision);
+}
+
 export function pickVisionProvider(requestedProviderId?: string) {
-  const providers = getAvailableProviders();
-  const usable = providers.filter((provider) => provider.configured && provider.supportsVision);
   if (requestedProviderId) {
-    const requested = providers.find((provider) => provider.id === requestedProviderId);
+    const requested = getAvailableProviders().find((provider) => provider.id === requestedProviderId);
     if (!requested) throw new Error(`未知的脚本模型 ${requestedProviderId}`);
     if (!requested.configured) throw new Error(`${requested.name} 未配置完整：${(requested.missing ?? []).join(', ')}`);
     if (!requested.supportsVision) throw new Error(`${requested.name} 不支持图片识别`);
     return requested;
   }
-  if (usable.length === 0) throw new Error('没有已配置且支持图片识别的脚本模型，请先在设置里配置');
-  return usable[0]!;
+  const first = listOneClickFilmVisionProviders()[0];
+  if (!first) throw new Error('没有已配置且支持图片识别的脚本模型，请先在设置里配置');
+  return first;
 }
 
 export async function runOneClickFilmAnalysis(input: {
@@ -92,6 +95,7 @@ export async function runOneClickFilmAnalysis(input: {
   providerId?: string;
   signal?: AbortSignal;
   db?: Database.Database;
+  activate?: boolean;
 }): Promise<OneClickFilmAnalysis> {
   const db = input.db ?? getDb();
   const analysis = getAnalysis(db, input.analysisId);
@@ -113,6 +117,7 @@ export async function runOneClickFilmAnalysis(input: {
     const hasDetailPage = tileSet.pages.some((page) => sourceUsage.get(analysis.projectId, page.imageAssetId) === 'detail_page');
     const raw = await completeJson<unknown>({
       providerId: provider.id,
+      model: analysis.model || provider.model,
       systemPrompt: '你是电商种草素材分析器。只返回一个 JSON 对象，不输出解释。只写图片中能直接看到或可合理观察到的内容，不得编造参数、材质、认证或功效。',
       userPrompt: JSON.stringify({
         task: 'analyze_product_material_for_short_video',
@@ -139,7 +144,6 @@ export async function runOneClickFilmAnalysis(input: {
         },
       }),
       temperature: 0.4,
-      maxTokens: 4000,
       images: tiles,
       signal: input.signal,
       usageContext: {
@@ -187,7 +191,8 @@ export async function runOneClickFilmAnalysis(input: {
       points,
       raw,
       providerId: provider.id,
-      model: provider.model ?? '',
+      model: analysis.model || provider.model || '',
+      activate: input.activate,
     });
     return getAnalysis(db, analysis.id)!;
   } catch (error) {

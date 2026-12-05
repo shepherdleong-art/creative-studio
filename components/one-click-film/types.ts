@@ -26,6 +26,7 @@ export interface FilmAnalysis {
   versionNumber: number;
   status: 'queued' | 'running' | 'succeeded' | 'failed';
   sourceImageIds: string[];
+  providerId?: string;
   productName: string;
   appearance: string;
   sceneClues: string;
@@ -76,11 +77,18 @@ export interface FilmProject {
   createdAt: string;
 }
 
+export interface FilmAnalysisProvider {
+  id: string;
+  name: string;
+  model?: string;
+}
+
 export interface FilmState {
   project: FilmProject;
   /** 首次进入时还没有任何分析/脚本记录，后端返回 null。 */
   run: { id: string; currentAnalysisId: string | null } | null;
   images: FilmImage[];
+  analysisProviders?: FilmAnalysisProvider[];
   analyses: Array<{
     id: string;
     versionNumber: number;

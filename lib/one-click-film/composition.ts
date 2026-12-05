@@ -202,7 +202,9 @@ export function filmBodyPictureSegments(body: FilmBody, hd?: Map<string, string>
 }
 
 /** Use 24 fps source frames for every cut. Audio comes from one continuous input. */
-export async function renderFilmBody(body: FilmBody, output: string, hd?: Map<string, string>): Promise<void> {
+export async function renderFilmBody(
+  body: FilmBody, output: string, hd?: Map<string, string>, onProgressSec?: (seconds: number) => void,
+): Promise<void> {
   body = await playableFilmBody(body);
   const { segments, continuousSound, baseTrim } = filmBodyPictureSegments(body, hd);
   const soundProbe = await probeVideoMedia(continuousSound);
@@ -230,11 +232,12 @@ export async function renderFilmBody(body: FilmBody, output: string, hd?: Map<st
     filters.push(`[${paths.length}:a]aresample=48000,${audioLength}[narration];[sourceaudio][narration]amix=inputs=2:duration=first:normalize=0[audio]`);
   }
   await runFfmpeg([
-    '-y', '-filter_complex_threads', '1', ...paths.flatMap((file) => ['-i', file]), ...(narration ? ['-i', narration] : []),
+    '-y', ...(onProgressSec ? ['-progress', 'pipe:1'] : []),
+    '-filter_complex_threads', '1', ...paths.flatMap((file) => ['-i', file]), ...(narration ? ['-i', narration] : []),
     '-filter_complex', filters.join(';'), '-map', '[video]', '-map', narration ? '[audio]' : '[sourceaudio]',
     '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-r', String(FINAL_EDIT_FPS),
     '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output,
-  ], { timeoutMs: 180_000 });
+  ], { timeoutMs: 180_000, onProgressSec });
   const result = await probeVideoMedia(output);
   if (await countFilmFrames(output) !== body.frames || bodyFrame(result.durationUs) !== body.frames || !result.hasAudio) throw new Error('合成结果时长或音轨校验失败');
 }

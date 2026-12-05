@@ -1542,6 +1542,15 @@ async function mentionsSuite(page) {
   assert.equal(await video.locator('[data-testid="reference-list"]').count(), 0, '旧纵向参考列表必须移除');
   assert.equal(await video.locator('input[placeholder="说明（可选）"]').count(), 0, '常驻说明输入框必须移除');
   assert.equal(await video.locator('[data-testid^="attached-prompt-ref-"]').count(), 1, '提示词节点显示为胶囊');
+  const attachedText = prompt.locator('[data-testid="prompt-text"]');
+  await attachedText.fill('保留桌椅，换风格');
+  await attachedText.evaluate((element) => element.setSelectionRange(5, 5));
+  await attachedText.blur();
+  await video.locator('[data-reference="2"]').getByRole('button', { name: '在光标处插入 @参考2' }).click();
+  assert.equal(await attachedText.inputValue(), '保留桌椅，@参考2 换风格', '点参考图应写入连线接入的提示词节点');
+  assert.equal(await attachedText.evaluate((element) => document.activeElement === element && element.selectionStart === 10), true,
+    '插入后应把光标留在外部提示词节点中');
+  assert.equal(await video.locator('[data-testid="generation-prompt"]').inputValue(), '', '引用只写到目标提示词输入框');
   const kinds = page.locator('.react-flow__node[data-id="kinds-video"]');
   assert.deepEqual(
     await kinds.locator('[data-reference]').evaluateAll((cards) => cards.map((card) => card.getAttribute('data-reference-kind'))),
@@ -1703,6 +1712,15 @@ async function mentionsSuite(page) {
   await connect(page, 'image-c', 'video');
   await video.locator('[data-reference="1"]').waitFor();
   assert.equal(await video.locator('[data-reference]').count(), 1);
+  await connect(page, 'prompt', 'kinds-video');
+  await kinds.locator('[data-testid^="attached-prompt-ref-"]').waitFor();
+  await attachedText.fill('搭配 ');
+  await attachedText.blur();
+  await kinds.locator('[data-source-node="image-c"]').getByRole('button', { name: '在光标处插入 @参考3' }).click();
+  assert.equal(await attachedText.inputValue(), '搭配 @参考1 ', '共享提示词按素材身份使用自己的编号');
+  await waitSaved(page);
+  await page.reload();
+  assert.equal(await attachedText.inputValue(), '搭配 @参考1 ', '缩略图写入的共享提示词随画布保存');
   assert.equal(runPosts.length, 0, '选择引用不应触发生成');
   return { promptMentions: true, mouseAndKeyboard: true, persisted: true, continuousLabels: true, removedMentionsInvalid: true,
     menuChecks, screenshotRoot, generationRequests: 0 };

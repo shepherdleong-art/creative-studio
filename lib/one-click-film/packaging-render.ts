@@ -241,7 +241,12 @@ async function resolveRenderFonts(config: FinalEditPackagingConfig) {
   }
 }
 
-async function renderPackagingRevision(db: Database.Database, run: OneClickFilmRun, record: PackagingRecord, refreshSubtitles: boolean) {
+type RenderProgress = (ratio: number, stage: string) => void;
+
+async function renderPackagingRevision(
+  db: Database.Database, run: OneClickFilmRun, record: PackagingRecord, refreshSubtitles: boolean,
+  onProgress?: RenderProgress,
+) {
   const saved = readFilmBody(db, run, record.entryCode);
   if (!saved || !packagingEligibility(db, run, record.entryCode).ready) throw new Error('请先通过当前成片的审片');
   const body = await playableFilmBody(saved);
@@ -261,7 +266,10 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
   const finalCoverName = path.join(directory, `${record.entryCode}-${record.revision}-${randomUUID()}-cover.jpg`);
   try {
     const bodyFile = path.join(work, 'body.mp4');
-    await renderFilmBody(body, bodyFile, body.draft ? readyHdPaths(db, run, body) : undefined);
+    onProgress?.(0.03, '正在合成正文');
+    await renderFilmBody(body, bodyFile, body.draft ? readyHdPaths(db, run, body) : undefined,
+      onProgress && ((seconds) => onProgress(0.03 + 0.28 * Math.min(1, seconds * FINAL_EDIT_FPS / body.frames), '正在合成正文')));
+    onProgress?.(0.32, '正在准备封面与音轨');
     const offset = introFrames / FINAL_EDIT_FPS;
     const totalFrames = body.frames + introFrames;
     const totalSec = totalFrames / FINAL_EDIT_FPS;
@@ -289,24 +297,31 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
     if (bgm) audio.push(`[${introFrames ? 2 : 1}:a]aresample=48000,volume=${record.options.bgmVolume / 100},atrim=duration=${totalSec.toFixed(8)}[music]`,
       '[a0][music]amix=inputs=2:duration=first:normalize=0[audio]');
     const videoPath = path.join(work, 'final.mp4');
+    onProgress?.(0.4, '正在编码成片');
     await runFfmpeg([
-      '-y', '-filter_complex_threads', '1', '-i', bodyFile,
+      '-y', ...(onProgress ? ['-progress', 'pipe:1'] : []), '-filter_complex_threads', '1', '-i', bodyFile,
       ...(introFrames ? ['-loop', '1', '-framerate', String(FINAL_EDIT_FPS), '-i', coverPath] : []),
       ...(bgm ? ['-stream_loop', String(bgmStreamLoopCount(bgm.durationUs / 1e6, totalSec)), '-i', filmStoragePath(bgm.relativePath)] : []),
       '-filter_complex', `${intro}${video}[video];${audio.join(';')}`, '-map', '[video]', '-map', bgm ? '[audio]' : '[a0]',
       '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-r', String(FINAL_EDIT_FPS),
       '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoPath,
-    ], { timeoutMs: 180_000 });
+    ], {
+      timeoutMs: 180_000,
+      onProgressSec: onProgress && ((seconds) => onProgress(0.4 + 0.16 * Math.min(1, seconds / totalSec), '正在编码成片')),
+    });
     if (overlay.enabled) {
+      onProgress?.(0.57, '正在渲染花字包装');
       await resolveRenderFonts(overlay);
       await renderVideoPackaging({
         videoPath, coverPath, paletteImagePath: paletteCoverPath, totalSec, staticCover: true, coverEnabled: record.options.cover,
-        config: overlay,
+        config: overlay, onProgress: onProgress && ((ratio) => onProgress(0.57 + 0.27 * ratio, '正在渲染花字包装')),
       });
     }
+    if (subtitle.length) onProgress?.(0.85, '正在写入字幕');
     if (subtitle.length) await burnCaptions(videoPath, work, subtitle,
       resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames,
       !refreshSubtitles && record.options.subtitleCuesEdited === true);
+    onProgress?.(0.94, '正在校验成片');
     const result = await probeVideoMedia(videoPath);
     if (await countFilmFrames(videoPath) !== totalFrames || bodyFrame(result.durationUs) !== totalFrames || result.fps !== FINAL_EDIT_FPS || !result.hasAudio) {
       throw new Error('包装产物帧率、长度或音轨校验失败');
@@ -340,7 +355,10 @@ async function renderPackagingRevision(db: Database.Database, run: OneClickFilmR
   }
 }
 
-export async function renderFilmPackaging(db: Database.Database, run: OneClickFilmRun, code: string, refreshSubtitles: boolean, expectedRevision?: number): Promise<void> {
+export async function renderFilmPackaging(
+  db: Database.Database, run: OneClickFilmRun, code: string, refreshSubtitles: boolean,
+  expectedRevision?: number, onProgress?: RenderProgress,
+): Promise<void> {
   const record = listPackaging(db, run).find((item) => item.entryCode === code);
   if (!record) throw new Error('请先准备该条包装。');
   if (expectedRevision !== undefined && record.revision !== expectedRevision) {
@@ -371,7 +389,7 @@ export async function renderFilmPackaging(db: Database.Database, run: OneClickFi
   const key = `${run.id}/${record.id}/${record.revision}`;
   let work = pending.get(key);
   if (!work) {
-    work = renderPackagingRevision(db, run, record, refreshSubtitles).catch((error) => {
+    work = renderPackagingRevision(db, run, record, refreshSubtitles, onProgress).catch((error) => {
       const message = error instanceof Error ? error.message : String(error);
       if (!record.ready) {
         db.prepare("UPDATE one_click_film_packaging SET status='failed', errorMessage=? WHERE id=? AND revision=?")

@@ -27,7 +27,7 @@ import {
 } from '../media-core/unified-media/catalog.ts';
 import { resolveUnifiedImageOutput } from '../media-core/unified-media/requests.ts';
 import { freezeUnifiedKlingVideoRequest } from '../media-core/unified-media/video-requests.ts';
-import { canvasGenerationSubmitParameters } from './generation-spec.ts';
+import { canvasGenerationSubmitParameters, canvasParametersWithTextAspectRatio } from './generation-spec.ts';
 import {
   CanvasError,
 } from './errors.ts';
@@ -514,11 +514,17 @@ function buildTaskPlan(
   // 未知 key 保留，交给 validateCapabilityInputs 继续报 parameter_not_supported，不吞真实合同违例。
   const declaredParameters = new Map(capability.parameters.map((parameter) => [parameter.key, parameter]));
   const effectiveParameters: Record<string, string | number | boolean> = {};
-  for (const [key, value] of Object.entries(node.data.parameters ?? {})) {
+  const nodeParameters = canvasParametersWithTextAspectRatio(capability, node.data.generationMode, node.data.parameters ?? {});
+  for (const [key, value] of Object.entries(nodeParameters)) {
     const declared = declaredParameters.get(key);
     if (declared?.modes && !declared.modes.includes(node.data.generationMode)) continue;
     effectiveParameters[key] = normalizeCanvasParameterValue(declared, value);
   }
+  const prompt = [
+    node.data.prompt,
+    ...inputs.filter((input) => input.kind === 'text').map((input) => input.textContent ?? ''),
+  ].filter((part) => part.trim().length > 0).join('\n\n');
+  const textToVideo = node.data.generationMode === 'text-to-video';
 
   const portraitResolution = qiniuKling4PortraitResolution(
     capability,
@@ -528,6 +534,11 @@ function buildTaskPlan(
   if (portraitResolution) effectiveParameters.resolution = portraitResolution;
   const unifiedImage2 = capability.key === COMPANY_CANVAS_UNIFIED_IMAGE2_CAPABILITY.key;
   const unifiedKling3 = capability.key === COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.key;
+  if (textToVideo && declaredParameters.has('textAspectRatio') && !prompt && !unifiedKling3) {
+    context.problems.push({
+      code: 'capability_input_invalid', nodeId: node.id, message: '文生视频需要填写提示词。',
+    });
+  }
   if (capability.providerIdentity === 'jimeng-2-0'
     || capability.key.endsWith(':ark-v1')
     || unifiedImage2
@@ -583,23 +594,20 @@ function buildTaskPlan(
       && inputKindOfInput(context, input) === 'image');
     const sourceInput = imageInputs.find((input) => input.role === 'first-frame') ?? imageInputs[0];
     const tailInput = imageInputs.find((input) => input.role === 'last-frame') ?? null;
+    const aspectRatio = effectiveParameters[textToVideo ? 'textAspectRatio' : 'aspectRatio'];
     try {
       freezeUnifiedKlingVideoRequest({
-        sourceImageId: sourceInput?.assetId ?? (sourceInput ? `planned:${sourceInput.refId}` : ''),
+        sourceImageId: sourceInput?.assetId ?? (sourceInput ? `planned:${sourceInput.refId}` : null),
         tailImageId: tailInput?.assetId ?? (tailInput ? `planned:${tailInput.refId}` : null),
         referenceAssetIds: [],
-        prompt: [
-          node.data.prompt,
-          ...inputs.filter((input) => input.kind === 'text').map((input) => input.textContent ?? ''),
-        ].filter((part) => part.trim().length > 0).join('\n\n'),
+        prompt,
         durationSec: Number(effectiveParameters.durationSec ?? 5),
         generationMode: node.data.generationMode,
         multiShot: effectiveParameters.multiShot,
-        aspectRatio: typeof effectiveParameters.aspectRatio === 'string'
-          ? effectiveParameters.aspectRatio : null,
+        aspectRatio: typeof aspectRatio === 'string' ? aspectRatio : null,
         resolution: typeof effectiveParameters.resolution === 'string'
           ? effectiveParameters.resolution : null,
-      });
+      }, { allowTextToVideo: true });
     } catch (error) {
       context.problems.push({
         code: 'capability_input_invalid',
@@ -616,11 +624,6 @@ function buildTaskPlan(
       if (node.data.generationMode === 'video-edit' || node.data.generationMode === 'video-extend') effectiveParameters.aspectRatio = 'adaptive';
     }
   }
-
-  const promptParts = [
-    node.data.prompt,
-    ...inputs.filter((input) => input.kind === 'text').map((input) => input.textContent ?? ''),
-  ].filter((part) => part.trim().length > 0);
 
   void mentioned;
   return {
@@ -639,7 +642,7 @@ function buildTaskPlan(
       unifiedRuleVersion: UNIFIED_MEDIA_RULE_VERSION,
     } : {}),
     generationMode: node.data.generationMode,
-    prompt: promptParts.join('\n\n'),
+    prompt,
     parameters: { ...effectiveParameters },
     inputs,
   };

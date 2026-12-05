@@ -1,4 +1,4 @@
-import { BILLING_MODEL_PRICES } from './usage-pricing.ts';
+import { BILLING_MODEL_PRICES, DEEPSEEK_FLASH_USAGE_MODEL_KEY } from './usage-pricing.ts';
 import type Database from 'better-sqlite3';
 
 import type { CoreUsageCategory, CoreUsageModelKey } from './usage-pricing.ts';
@@ -7,6 +7,7 @@ const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const CORE_USAGE_MODEL_KEYS: readonly CoreUsageModelKey[] = [
+  DEEPSEEK_FLASH_USAGE_MODEL_KEY,
   ...BILLING_MODEL_PRICES.filter((entry) => entry.key !== 'company-gpt-5-6-luna').map((entry) => entry.key),
   'company-image2-medium',
   'company-qiniuyun-gpt-image-2-medium',
@@ -319,6 +320,7 @@ function uncertainCount(db: Database.Database, filters: UsageQueryFilters): numb
         CASE WHEN json_valid(usageJson) THEN json_extract(usageJson, '$.category') ELSE NULL END,
         CASE CASE WHEN json_valid(snapshotJson) THEN json_extract(snapshotJson, '$.coreModelKey') ELSE NULL END
           ${BILLING_MODEL_PRICES.map((entry) => `WHEN '${entry.key}' THEN '${entry.category}'`).join('\n')}
+          WHEN '${DEEPSEEK_FLASH_USAGE_MODEL_KEY}' THEN 'llm_text'
           WHEN 'company-image2-medium' THEN 'image'
           WHEN 'company-qiniuyun-gpt-image-2-medium' THEN 'image'
           WHEN 'company-kling-3-0' THEN 'video'

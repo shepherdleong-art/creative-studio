@@ -2,11 +2,11 @@
 
 import { Fragment, useEffect, useMemo, useState, type PointerEvent } from 'react';
 import { addUsageDays, usagePresetRange, USAGE_DATE_PRESETS, type UsageDatePreset } from '@/lib/usage-date-range';
-import { BILLING_MODEL_PRICES } from '@/lib/usage-pricing';
+import { BILLING_MODEL_PRICES, DEEPSEEK_FLASH_USAGE_MODEL_KEY } from '@/lib/usage-pricing';
 import { QINIU_KLING_4_PROVIDER_ID } from '@/lib/company-qiniu-kling-4';
 import { COMPANY_SEEDREAM_55 } from '@/lib/company-seedream-image';
 import type { CoreUsageCategory, CoreUsageModelKey } from '@/lib/usage-pricing';
-import { EmptyState, GroupHeading, Segmented, ToolbarButton } from '@/components/ui/Appearance';
+import { EmptyState, GroupHeading, ToolbarButton } from '@/components/ui/Appearance';
 import type {
   UsageDashboardResult,
   UsageRecord,
@@ -14,6 +14,7 @@ import type {
 } from '@/lib/usage-query';
 
 const MODEL_KEYS: readonly CoreUsageModelKey[] = [
+  DEEPSEEK_FLASH_USAGE_MODEL_KEY,
   ...BILLING_MODEL_PRICES.filter((entry) => entry.key !== 'company-gpt-5-6-luna').map((entry) => entry.key),
   'company-image2-medium',
   'company-qiniuyun-gpt-image-2-medium',
@@ -26,6 +27,7 @@ const MODEL_KEYS: readonly CoreUsageModelKey[] = [
 ];
 
 const MODEL_LABELS: Record<CoreUsageModelKey, string> = {
+  [DEEPSEEK_FLASH_USAGE_MODEL_KEY]: 'DeepSeek V4.1 Flash',
   [COMPANY_SEEDREAM_55.id]: 'Seedream 5.5',
   [QINIU_KLING_4_PROVIDER_ID]: '七牛可灵 4.0',
   'company-minimax-h3': 'minimax-h3',
@@ -49,6 +51,7 @@ const MODEL_LABELS: Record<CoreUsageModelKey, string> = {
 };
 
 const MODEL_COLORS: Record<CoreUsageModelKey, string> = {
+  [DEEPSEEK_FLASH_USAGE_MODEL_KEY]: 'var(--color-review-7)',
   [COMPANY_SEEDREAM_55.id]: 'var(--color-review-2)',
   [QINIU_KLING_4_PROVIDER_ID]: 'var(--color-review-5)',
   'company-minimax-h3': 'var(--color-run)',

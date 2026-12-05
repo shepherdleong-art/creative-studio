@@ -47,7 +47,7 @@ import { CanvasTaskDrawer } from './CanvasTaskDrawer';
 import { CanvasConnectionIntentStore } from './connection-intent-store';
 import { buildCanvasGraph, useCanvasEditor, type CanvasEditorController, type CanvasFlowNode } from './editor-store';
 import { canvasDisplayEdges } from './editor/edge-presentation';
-import { CanvasNodeContext, type CanvasModelCapabilityDto } from './node-context';
+import { CanvasNodeContext, type CanvasModelCapabilityDto, type CanvasPromptEditor } from './node-context';
 import { GenerationNode, MaterialNode, PromptNode } from './nodes';
 import { findOpenPosition } from './placement';
 import { CanvasToastProvider, useCanvasToasts } from './canvas-toasts';
@@ -127,6 +127,7 @@ function EditorInner({ canvasId }: { canvasId: string }) {
   const [menuLine, setMenuLine] = useState<{ source: CanvasPoint; target: CanvasPoint } | null>(null);
   const [connectRejectHint, setConnectRejectHint] = useState<{ message: string; x: number; y: number } | null>(null);
   const connectionIntent = useMemo(() => new CanvasConnectionIntentStore(), []);
+  const [promptEditors] = useState(() => new Map<string, CanvasPromptEditor>());
   const connectOriginRef = useRef<ConnectOrigin | null>(null);
   // 右键上下文菜单（pane／node／edge 三态）
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
@@ -752,6 +753,7 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     finishRenaming,
     capabilities,
     graph,
+    promptEditors,
     resolveSourceAssetId,
     connectionIntent,
     openCreateMenuFromPort,
@@ -761,6 +763,7 @@ function EditorInner({ canvasId }: { canvasId: string }) {
     controller,
     graph,
     openCreateMenuFromPort,
+    promptEditors,
     resolveSourceAssetId,
     renamingNodeId,
     finishRenaming,

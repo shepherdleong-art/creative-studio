@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import PageToolbar from '@/components/team/PageToolbar';
 import { EmptyState, Segmented, Tag } from '@/components/ui/Appearance';
@@ -30,8 +30,12 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
+  const [trialAnalysis, setTrialAnalysis] = useState<FilmState['analysis']>(null);
+  const [selectedAnalysisProviderId, setSelectedAnalysisProviderId] = useState<string>();
   const [scriptFocusCode, setScriptFocusCode] = useState<string>();
   const [reviewFocus, setReviewFocus] = useState<{ code: string; shotId?: string }>();
+  const leaveReview = useRef<(() => Promise<boolean>) | null>(null);
+  const switchingStage = useRef(false);
   const clearReviewFocus = useCallback(() => setReviewFocus(undefined), []);
 
   const reload = useCallback(async () => {
@@ -54,20 +58,32 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
     return () => clearTimeout(timer);
   }, [reload]);
 
-  const analyze = async (selectedImageIds?: string[]) => {
+  const analysisProviders = state?.analysisProviders ?? [];
+  const previousAnalysis = state?.latestFailedAnalysis ?? state?.analysis;
+  const preferredProviderId = selectedAnalysisProviderId ?? previousAnalysis?.providerId;
+  const analysisProviderId = analysisProviders.find(({ id }) => id === preferredProviderId)?.id ?? analysisProviders[0]?.id;
+
+  const analyze = async (selectedImageIds?: string[], trial = false) => {
     if (!state || analyzing) return;
     const imageIds = selectedImageIds ?? analysisSourceIds(state);
     if (imageIds.length === 0) return;
     setAnalyzing(true);
+    setTrialAnalysis(null);
     setError('');
+    const providerId = trial ? state.analysis?.providerId : analysisProviderId;
     try {
       const response = await fetch(`/api/one-click-film/${projectId}/analysis`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'analyze', imageIds }),
+        body: JSON.stringify({
+          action: trial ? 'trial' : 'analyze',
+          imageIds,
+          providerId: trial || providerId !== analysisProviders[0]?.id ? providerId : undefined,
+        }),
       });
       const body = await response.json() as { analysis?: FilmState['analysis']; message?: string; error?: string };
       await reload();
+      if (trial && body.analysis) setTrialAnalysis(body.analysis);
       setStage('analysis');
       if (!response.ok && body.analysis?.status !== 'failed') setError(body.message || body.error || '分析失败');
     } catch (cause) {
@@ -107,9 +123,14 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
       <span className={styles.createdStep}><span><Icon name="check" size={13} /></span>创建项目</span>
       <Segmented<'materials' | StageTabId>
         value={activeStep}
-        onChange={(step) => {
-          setReviewFocus(undefined);
-          setStage(step === 'materials' ? (inMaterials ? stage : 'upload') : step);
+        onChange={async (step) => {
+          if (switchingStage.current || step === activeStep) return;
+          switchingStage.current = true;
+          try {
+            if (stage === 'review' && leaveReview.current && !(await leaveReview.current())) return;
+            setReviewFocus(undefined);
+            setStage(step === 'materials' ? 'upload' : step);
+          } finally { switchingStage.current = false; }
         }}
         label="一键成片流程"
         options={PRODUCTION_STEPS.map((step, index) => ({
@@ -130,15 +151,20 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
     {stage === 'upload' ? <UploadStage
       state={state}
       busy={analyzing}
+      analysisProviderId={analysisProviderId}
+      onAnalysisProviderChange={setSelectedAnalysisProviderId}
       onChange={reload}
       onAnalyze={(imageIds) => void analyze(imageIds)}
       onOpenAnalysis={() => setStage('analysis')}
     /> : null}
 
     {stage === 'analysis' ? <AnalysisStage
-      state={state}
+      state={trialAnalysis ? { ...state, analysis: trialAnalysis } : state}
       busy={analyzing}
       onBack={() => setStage('upload')}
+      trial={Boolean(trialAnalysis)}
+      onTrial={() => void analyze(state.analysis?.sourceImageIds, true)}
+      onDismissTrial={() => setTrialAnalysis(null)}
       onReanalyze={(imageIds) => void analyze(imageIds)}
       onConfirmed={() => { void reload(); setStage('scripts'); }}
     /> : null}
@@ -156,7 +182,7 @@ export function OneClickFilmWorkspace({ projectId }: { projectId: string }) {
       onReview={(code, shotId) => { setReviewFocus({ code, shotId }); setStage('review'); }}
       onAdjustSound={(code) => { setScriptFocusCode(code); setStage('scripts'); }} /> : null}
 
-    {stage === 'review' ? <PackagingStage state={state} focus={reviewFocus} onClearFocus={clearReviewFocus}
+    {stage === 'review' ? <PackagingStage state={state} focus={reviewFocus} onClearFocus={clearReviewFocus} leaveGuard={leaveReview}
       onAdjustSound={(code) => { setScriptFocusCode(code); setStage('scripts'); }} /> : null}
   </div>;
 }

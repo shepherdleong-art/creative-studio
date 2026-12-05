@@ -13,7 +13,7 @@ import {
   listSellingPoints,
   replaceSellingPoints,
 } from '@/lib/one-click-film/store';
-import { runOneClickFilmAnalysis } from '@/lib/one-click-film/analysis';
+import { pickVisionProvider, runOneClickFilmAnalysis } from '@/lib/one-click-film/analysis';
 import { assertOneClickFilmApiReady, jsonError, readJsonBody } from '@/lib/one-click-film/http';
 import { OneClickFilmError } from '@/lib/one-click-film/errors';
 import { validateConfirmation } from '@/lib/one-click-film/selling-points';
@@ -23,7 +23,7 @@ import { oneClickFilmReferenceImageScopeSql } from '@/lib/one-click-film/referen
  * 分析：发起 / 确认。
  *
  * - POST { action: 'analyze', imageIds, providerId? }：换图后重新分析会追加新版本；
- *   同一组图片重复提交返回已有结果，不重复计费。
+ *   同一组图片和模型重复提交返回已有结果，不重复计费。
  * - POST { action: 'confirm', analysisId, productName, points }：写入选用文字与来源。
  */
 async function __teamRoutePOST(
@@ -90,13 +90,25 @@ async function __teamRoutePOST(
       throw new OneClickFilmError('invalid_input', '存在不属于当前项目的素材图片');
     }
 
+    const requestedProviderId = typeof body.providerId === 'string' ? body.providerId.trim() : '';
+    let provider: ReturnType<typeof pickVisionProvider>;
+    try {
+      provider = pickVisionProvider(requestedProviderId);
+    } catch (error) {
+      throw new OneClickFilmError('invalid_input', error instanceof Error ? error.message : '分析模型不可用');
+    }
+
+    const model = provider.model ?? '';
+    const trial = action === 'trial';
     const lock = await tryFilmRequestLock('analysis', [run.id, ...imageIds]);
     try {
       const previous = db.prepare(`
         SELECT id, status FROM one_click_film_analyses
-        WHERE runId=? AND status IN ('running','succeeded') AND sourceImageIdsJson=?
-        ORDER BY versionNumber DESC LIMIT 1
-      `).get(run.id, JSON.stringify(imageIds)) as { id: string; status: string } | undefined;
+        WHERE runId=? AND (status='running' OR (status='succeeded' AND ? = 0)) AND sourceImageIdsJson=?
+          AND ((providerId=? AND (model=? OR (model='' AND status='running')))
+            OR (? AND providerId='' AND model='' AND status='running'))
+        ORDER BY (status='running') DESC, (id IS ?) DESC, versionNumber DESC LIMIT 1
+      `).get(run.id, trial ? 1 : 0, JSON.stringify(imageIds), provider.id, model, requestedProviderId ? 0 : 1, run.currentAnalysisId) as { id: string; status: string } | undefined;
       if (!lock || previous?.status === 'succeeded') {
         if (!previous) throw new OneClickFilmError('conflict', '分析正在启动，请稍后刷新', 409);
         if (lock) activateAnalysisVersion(db, { runId: run.id, analysisId: previous.id });
@@ -104,10 +116,10 @@ async function __teamRoutePOST(
       }
       const analysis = previous ? getAnalysis(db, previous.id)! : createAnalysisVersion(db, {
         run, sourceImageIds: imageIds, status: 'running',
-        providerId: typeof body.providerId === 'string' ? body.providerId : '',
+        providerId: provider.id, model,
       });
       try {
-        const finished = await runOneClickFilmAnalysis({ analysisId: analysis.id, providerId: analysis.providerId || undefined, db });
+        const finished = await runOneClickFilmAnalysis({ analysisId: analysis.id, providerId: provider.id, db, activate: !trial });
         return NextResponse.json({ analysis: { ...finished, points: listSellingPoints(db, finished.id) } });
       } catch (error) {
         const failed = getAnalysis(db, analysis.id);

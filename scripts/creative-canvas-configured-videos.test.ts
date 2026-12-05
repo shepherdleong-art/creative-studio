@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import { configuredCanvasVideos } from '../lib/creative-canvas/adapters/configured-videos.ts';
 import { canvasModelOptions } from '../lib/creative-canvas/model-options.ts';
+import { canvasGenerationSpecSummary } from '../lib/creative-canvas/generation-spec.ts';
 
 const db = new Database(':memory:');
 try {
@@ -29,12 +30,14 @@ try {
   assert.equal(configuredCanvasVideos(db).find(model => model.providerIdentity === 'jimeng-2-0')?.selectionAliasOf, undefined);
   insert.run('company-qiniuyun-kling-4-0', '七牛可灵 4.0', 'qiniuyun/kling-4.0', 'http://127.0.0.1:4300', 'fixture-key');
   const kling4 = configuredCanvasVideos(db).find(model => model.modelAlias === 'qiniuyun/kling-4.0')!;
-  assert.deepEqual(kling4.modes, ['image-to-video', 'frames-to-video', 'reference-to-video']);
+  assert.deepEqual(kling4.modes, ['image-to-video', 'frames-to-video', 'reference-to-video', 'text-to-video']);
   for (const mode of kling4.modes) {
     const ratio = kling4.parameters.find(parameter => parameter.label === '比例' && parameter.modes?.includes(mode));
-    assert.deepEqual(ratio?.options, ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']);
-    assert.equal(ratio?.default, mode === 'reference-to-video' ? '16:9' : 'adaptive');
+    assert.deepEqual(ratio?.options, mode === 'text-to-video'
+      ? ['16:9', '9:16', '1:1'] : ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive']);
+    assert.equal(ratio?.default, mode === 'reference-to-video' || mode === 'text-to-video' ? '16:9' : 'adaptive');
   }
+  assert.equal(canvasGenerationSpecSummary(kling4, 'text-to-video', { textAspectRatio: '9:16' }, 1), '720P·5s·9:16·×1');
   assert.deepEqual(kling4.inputs.filter(rule => rule.kind === 'image' && rule.modes?.includes('image-to-video')).map(rule => [rule.roles, rule.min, rule.max]), [
     [['first-frame'], 1, 1], [['last-frame'], 0, 1],
   ]);

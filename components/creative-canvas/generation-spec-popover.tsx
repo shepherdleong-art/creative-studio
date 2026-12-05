@@ -16,6 +16,7 @@ import {
 } from '@/lib/company-qiniu-kling-4';
 import type { CanvasCapabilityParameter } from '@/lib/creative-canvas/capabilities';
 import {
+  CANVAS_RATIO_PARAMETER_KEYS,
   canvasAspectRatioLabel,
   canvasDurationSelection,
   canvasResolutionLabel,
@@ -31,13 +32,12 @@ import type { CanvasModelCapabilityDto } from './node-context';
 type ParameterValues = Record<string, string | number | boolean>;
 
 const INTERNAL_PARAMETER_KEYS = new Set(['draftAssetId', 'directResolution']);
-const RATIO_PARAMETER_KEYS = new Set(['aspectRatio', 'frameAspectRatio']);
 const BASIC_PARAMETER_KEYS = new Set([
   'durationSec',
   'resolution',
   'withAudio',
   'generationStage',
-  ...RATIO_PARAMETER_KEYS,
+  ...CANVAS_RATIO_PARAMETER_KEYS,
 ]);
 
 function parameterAppliesToMode(parameter: CanvasCapabilityParameter, mode: CanvasGenerationMode): boolean {
@@ -59,7 +59,7 @@ function ratioFrameSize(ratio: string): { width: number; height: number; dashed:
 function displayOptionLabel(parameter: CanvasCapabilityParameter, value: string): string {
   if (value === 'gateway-default') return '网关默认';
   if (parameter.key === 'resolution') return canvasResolutionLabel(value);
-  if (RATIO_PARAMETER_KEYS.has(parameter.key)) return canvasAspectRatioLabel(value);
+  if (CANVAS_RATIO_PARAMETER_KEYS.has(parameter.key)) return canvasAspectRatioLabel(value);
   if (parameter.key === 'outputFormat') return value.toUpperCase();
   return value;
 }
@@ -487,7 +487,7 @@ export function GenerationSpecPopover({
     if (capability.providerKind === 'company' && ['outputFormat', 'watermark'].includes(parameter.key)) return false;
     return true;
   });
-  const ratioParameter = visibleParameters.find((parameter) => RATIO_PARAMETER_KEYS.has(parameter.key));
+  const ratioParameter = visibleParameters.find((parameter) => CANVAS_RATIO_PARAMETER_KEYS.has(parameter.key));
   const resolutionParameter = visibleParameters.find((parameter) => parameter.key === 'resolution');
   const durationParameter = visibleParameters.find((parameter) => parameter.key === 'durationSec');
   const audioParameter = visibleParameters.find((parameter) => parameter.key === 'withAudio');

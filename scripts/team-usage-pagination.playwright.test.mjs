@@ -619,7 +619,7 @@ async function runAdminChecks(page, credentials) {
 
   // 7. 空结果：不渲染假数据，翻页按钮禁用。
   await page.getByLabel('结果筛选').selectOption('failed');
-  await page.getByTestId('usage-detail-list').getByText('当前范围没有统一模型制作任务', { exact: true }).waitFor({ timeout: 60_000 });
+  await page.getByTestId('usage-detail-list').getByText('当前范围没有制作任务', { exact: true }).waitFor({ timeout: 60_000 });
   assert.match((await pagerText(page)).total, /^共 0 个制作任务$/);
   assert.equal(await page.getByTestId('pagination').first().getByTestId('pagination-next').isDisabled(), true, '空结果必须禁用下一页');
   assert.equal(await page.getByTestId('pagination').first().getByTestId('pagination-prev').isDisabled(), true, '空结果必须禁用上一页');
@@ -634,7 +634,7 @@ async function runAdminChecks(page, credentials) {
   const listError = page.getByTestId('usage-list-error');
   await listError.waitFor({ timeout: 60_000 });
   assert.match(await listError.innerText(), /模拟读取明细失败/);
-  assert.equal(await page.getByTestId('usage-detail-list').getByText('当前范围没有统一模型制作任务', { exact: true }).count(), 0, '失败时不得渲染假「0 条」');
+  assert.equal(await page.getByTestId('usage-detail-list').getByText('当前范围没有制作任务', { exact: true }).count(), 0, '失败时不得渲染假「0 条」');
   const retryResponse = waitForUsage(page, (params) => params.get('section') === 'tasks');
   await listError.getByRole('button', { name: '重试读取明细' }).click();
   await retryResponse;

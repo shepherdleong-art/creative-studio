@@ -3,6 +3,7 @@ export const TASK_MODULE_LABELS: Record<string, string> = {
   image: '图片生成', video: '视频生成', llm: '脚本与文本生成', canvas: '创作画布',
   canvas_export: '画布导出', batch: '批量生产', script_studio: '详情页脚本',
   final_edit: '智能混剪', tts: '配音生成', alignment: '字幕对齐',
+  'one-click-film-cover': '全景封面生成',
 };
 export const TASK_STEP_LABELS: Record<string, string> = {
   submit: '生成请求', poll: '查询生成结果', download: '下载结果', render: '成片渲染',

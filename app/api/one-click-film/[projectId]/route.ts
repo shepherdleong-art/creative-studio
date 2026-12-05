@@ -11,6 +11,7 @@ import {
   listSellingPoints,
 } from '@/lib/one-click-film/store';
 import { assertOneClickFilmApiReady, jsonError } from '@/lib/one-click-film/http';
+import { listOneClickFilmVisionProviders } from '@/lib/one-click-film/analysis';
 
 /**
  * 一键成片项目上下文：返回 run、分析版本、当前卖点与脚本条目。
@@ -47,6 +48,8 @@ async function __teamRouteGET(
         url: `/api/images/${image.path.replace(/^.*storage[\\/]/, '').split(/[\\/]/).map(encodeURIComponent).join('/')}`,
       }));
 
+    const analysisProviders = listOneClickFilmVisionProviders().map(({ id, name, model }) => ({ id, name, model }));
+
     // 只读：已有记录直接返回；没有则返回空状态，由首次上传或分析时创建。
     const run = findRunForProject(db, projectId);
     if (!run) {
@@ -54,6 +57,7 @@ async function __teamRouteGET(
         project,
         run: null,
         images,
+        analysisProviders,
         analyses: [],
         analysis: null,
         latestFailedAnalysis: null,
@@ -74,6 +78,7 @@ async function __teamRouteGET(
       project,
       run: { id: run.id, currentAnalysisId: run.currentAnalysisId },
       images,
+      analysisProviders,
       analyses: analyses.map((analysis) => ({
         id: analysis.id,
         versionNumber: analysis.versionNumber,

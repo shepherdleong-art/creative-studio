@@ -5,9 +5,10 @@
  * 这里是把同一份口径翻译成 SQL 的**唯一**位置，供列表、计数与聚合共用，避免每个
  * section 各写一套含义。所有表达式都不拼接用户输入，筛选值一律由调用方绑定。
  *
- * 分类口径（功能方案第 7 节，三者互斥）：
+ * 分类口径（互斥）：
  * - `channels`：有真实统一制作任务父行（`execution_media_tasks`）的已关联尝试；
- * - `legacy`：既没有统一模型身份也没有 `mediaTaskId` 的旧非统一模型调用；
+ * - `standalone`：归属一键成片或创作画布的独立制作操作；
+ * - `legacy`：其余没有统一任务身份的调用；
  * - `unmapped`：声称统一任务身份（`mediaTaskId` 或统一模型）但父行不可用的记录。
  *
  * 父任务存在性只按数据库身份判断，与本页 ID 集合、父任务创建账期无关：父任务在
@@ -36,6 +37,7 @@ export interface UsageAttemptSqlSources {
   uncertainCount: string;
   /** 互斥分类条件（可直接放进 WHERE 或 CASE）。 */
   channels: string;
+  standalone: string;
   legacy: string;
   unmapped: string;
 }
@@ -94,6 +96,15 @@ export function attemptSqlSources(
   const parentJoin = options.parentScopedToAttemptActor
     ? 'LEFT JOIN execution_media_tasks pt ON pt.id = o.mediaTaskId AND pt.actorId = a.actorId'
     : 'LEFT JOIN execution_media_tasks pt ON pt.id = o.mediaTaskId';
+  const filmProject = tableHasColumn(db, 'projects', 'workflowType')
+    ? `EXISTS (SELECT 1 FROM projects p WHERE p.id = o.scopeId AND p.workflowType = 'one_click_film')`
+    : '0';
+  const standaloneSource = `((o.scopeType = 'canvas' AND o.module = 'canvas') OR
+    (o.scopeType = 'project' AND (${filmProject}
+      OR o.module = 'one-click-film-cover'
+      OR (o.module = 'alignment' AND o.step GLOB 'one-click-film-subtitles:*'))))`;
+  const noUnifiedIdentity = `o.mediaTaskId IS NULL AND ${unifiedModel} IS NULL`;
+  const productionOperation = `a.actorId = o.actorId AND ${standaloneSource}`;
   return {
     from: `FROM execution_attempts a
       JOIN execution_operations o ON o.id = a.operationId
@@ -111,7 +122,8 @@ export function attemptSqlSources(
     unpricedCount,
     uncertainCount,
     channels: 'pt.id IS NOT NULL',
-    legacy: `o.mediaTaskId IS NULL AND ${unifiedModel} IS NULL`,
+    standalone: `${noUnifiedIdentity} AND (${productionOperation})`,
+    legacy: `${noUnifiedIdentity} AND NOT (${productionOperation})`,
     unmapped: `pt.id IS NULL AND (o.mediaTaskId IS NOT NULL OR ${unifiedModel} IS NOT NULL)`,
   };
 }

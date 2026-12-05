@@ -38,6 +38,11 @@ export interface CanvasModelCapabilityDto {
   modeHints?: Partial<Record<CanvasGenerationMode, string>>;
 }
 
+export interface CanvasPromptEditor {
+  input: HTMLTextAreaElement;
+  insertReference: (sourceNodeId: string) => boolean;
+}
+
 export interface CanvasNodeContextValue {
   controller: CanvasEditorController;
   renamingNodeId: string | null;
@@ -45,6 +50,7 @@ export interface CanvasNodeContextValue {
   capabilities: CanvasModelCapabilityDto[];
   /** 当前本地图（含未保存草稿）的解析结果，用于连线与提及校验。 */
   graph: CanvasGraph;
+  promptEditors: Map<string, CanvasPromptEditor>;
   /** 某个来源节点当前可用的素材（素材节点取 assetId，生成节点取当前结果）。 */
   resolveSourceAssetId: (sourceNodeId: string) => string | null;
   /** 连接拖拽目标状态的定向订阅源。 */

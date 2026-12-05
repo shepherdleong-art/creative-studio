@@ -181,7 +181,7 @@ function mockProvider(media) {
         assert.match(body.prompt, /顶部约 30% 留白/);
         assert.match(body.prompt, /不要生成装饰文字/);
         assert.ok(body.prompt.includes(coverPreference));
-        assert.equal(body.images.length, 2);
+        assert.equal(body.images.length, 1);
         const referenceDigests = body.images.map(referenceDigest);
         const index = imageRequests.length;
         const id = `cover-fixture-${index + 1}`;
@@ -236,7 +236,9 @@ function mockProvider(media) {
             assert.ok(analysis.requirements.some((rule) => rule.startsWith('详情页可用于支撑具体功能主张')));
           }
           fixtureJson(req, res, { choices: [{ message: { content: JSON.stringify({
-            productName: '云朵床', appearance: '米白布艺靠背和卧室', sceneClues: '窗边卧室',
+            productName: '云朵床',
+            appearance: body.model === 'film-vision-alternate' ? '备用模型看到的布艺靠背' : '米白布艺靠背和卧室',
+            sceneClues: '窗边卧室',
             points: [{ text: '坐到床边放松', kind: 'usage', sourcePageIndex: 0, tileRefs: ['tile_1'] },
               { text: '软包靠背可倚靠', kind: 'claim', sourcePageIndex: analysis.imageCount - 1, tileRefs: ['tile_1'] }],
           }) } }] });
@@ -302,12 +304,19 @@ const rgb = hex => Buffer.from(hex.slice(1), 'hex');
 const dataImage = url => Buffer.from(url.split(',')[1], 'base64');
 async function assertCardThumbnail(url, preview) {
   assert.equal(new URL(url, 'http://localhost').searchParams.get('thumbnail'), '1');
-  const bytes = await responseBytes(url);
+  const response = await page.request.get(url);
+  assert.equal(response.status(), 200);
+  assert.match(response.headers()['cache-control'], /private, no-cache/);
+  const etag = response.headers().etag;
+  assert.ok(etag);
+  assert.equal((await page.request.get(url, { headers: { 'If-None-Match': etag } })).status(), 304);
+  const bytes = await response.body();
   const { width, height } = await sharp(bytes).metadata();
   assert.ok(Math.max(width, height) <= 240);
-  assert.deepEqual(bytes, await sharp(dataImage(preview)).resize({
-    width: 240, height: 240, fit: 'inside', withoutEnlargement: true,
-  }).jpeg().toBuffer());
+  const colors = image => sharp(image).resize(24, 24, { fit: 'fill' }).removeAlpha().raw().toBuffer();
+  const [thumbnail, original] = await Promise.all([colors(bytes), colors(dataImage(preview))]);
+  const difference = thumbnail.reduce((sum, value, index) => sum + Math.abs(value - original[index]), 0) / thumbnail.length;
+  assert.ok(difference < 8, '低清封面应保留原取景');
 }
 async function coverHasColor(bytes, expected) {
   const pixel = await sharp(bytes).removeAlpha().resize(1, 1).raw().toBuffer();
@@ -580,7 +589,8 @@ try {
     db.prepare(`INSERT INTO video_providers (id,name,type,baseUrlEnv,apiKeyEnv,modelEnv,defaultModel,baseUrl,apiKey)
       VALUES ('film-video','验收 Seedance 2.5','jimeng','','','','doubao-seedance-2-5-260628',?,'isolated-film-fixture')`).run(vendor);
     db.prepare(`INSERT INTO script_providers (id,name,type,apiStyle,baseUrl,apiKey,model,enabled,supportsVision,isBuiltin)
-      VALUES ('film-vision','00 验收识图与脚本','openai-compatible','openai-compatible',?,'isolated-film-fixture','film-vision',1,1,0)`).run(vendor);
+      VALUES ('film-vision','00 验收识图与脚本','openai-compatible','openai-compatible',?,'isolated-film-fixture','film-vision',1,1,0),
+             ('film-vision-alternate','01 验收备用识图','openai-compatible','openai-compatible',?,'isolated-film-fixture','film-vision-alternate',1,1,0)`).run(vendor, vendor);
     db.prepare(`INSERT INTO providers (id,name,type,baseUrl,apiKey,model,enabled)
       VALUES (?, '验收 GPT Image 2.6 Flare', 'gateway-task-image', ?, 'isolated-film-image', ?, 1)
       ON CONFLICT(id) DO UPDATE SET baseUrl=excluded.baseUrl, apiKey=excluded.apiKey, enabled=1`).run(coverChannel, vendor, coverModel);
@@ -723,6 +733,28 @@ try {
   const analysisResult = await analysisResponse.json();
   assert.equal(analysisResponse.ok(), true, analysisResult.message);
   assert.equal(analysisResult.analysis.sourceImageIds.length, 2, '重新分析必须使用当前全部素材');
+  await expect(page.getByText('分析 v3', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '回到上传素材', exact: true }).click();
+  await page.getByLabel('分析模型', { exact: true }).selectOption('film-vision-alternate');
+  const alternate = page.waitForResponse(analysisPost);
+  await page.getByRole('button', { name: /分析 2 份素材/ }).click();
+  const alternateResponse = await alternate;
+  assert.equal(alternateResponse.ok(), true);
+  const alternateAnalysis = (await alternateResponse.json()).analysis;
+  assert.equal(alternateAnalysis.model, 'film-vision-alternate');
+  assert.equal(alternateAnalysis.appearance, '备用模型看到的布艺靠背');
+  assert.notEqual(alternateAnalysis.id, analysisResult.analysis.id);
+  assert.deepEqual(alternateAnalysis.sourceImageIds, analysisResult.analysis.sourceImageIds);
+  await expect(page.getByText('分析 v4', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '回到上传素材', exact: true }).click();
+  await page.getByLabel('分析模型', { exact: true }).selectOption('film-vision');
+  const originalModel = page.waitForResponse(analysisPost);
+  await page.getByRole('button', { name: /分析 2 份素材/ }).click();
+  const originalModelResponse = await originalModel;
+  assert.equal(originalModelResponse.ok(), true);
+  const reusedAnalysis = await originalModelResponse.json();
+  assert.equal(reusedAnalysis.reused, true);
+  assert.equal(reusedAnalysis.analysis.id, analysisResult.analysis.id);
   await expect(page.getByText('分析 v3', { exact: true })).toBeVisible();
   await expect(page.getByText('坐到床边放松', { exact: true }).or(page.locator('input[value="坐到床边放松"]')).first()).toBeVisible();
   await page.getByTestId('one-click-film-confirm').click();
@@ -994,8 +1026,12 @@ try {
       await page.getByRole('tab', { name: '镜头', exact: true }).click();
     }
     await page.getByRole('button', { name: '标记审片通过', exact: true }).click();
+    const reviewActions = page.getByRole('group', { name: '审片工具栏操作' });
+    const startHd = reviewActions.getByRole('button', { name: '一键高清', exact: true });
     if (code === 'F02') {
-      await expect(page.getByRole('button', { name: '一键高清', exact: true })).toBeVisible();
+      await page.getByRole('tab', { name: '字幕', exact: true }).click();
+      await assertReachable(startHd);
+      await expect(reviewActions.getByRole('button', { name: '保存草稿', exact: true })).toHaveCount(0);
       const fixtureDb = new Database(path.join(root, 'data', 'workbench.db'));
       const key = fixtureDb.prepare("SELECT apiKey FROM video_providers WHERE id='film-video'").pluck().get();
       const change = fixtureDb.prepare("UPDATE video_providers SET apiKey=? WHERE id='film-video'");
@@ -1007,10 +1043,12 @@ try {
         assert.equal(submitted.filter((job) => job.draftId).length, 0);
       } finally { change.run(key); fixtureDb.close(); }
     }
-    await page.getByRole('button', { name: '一键高清', exact: true }).click();
-    await page.getByRole('button', { name: '确认转高清' }).click();
-    await page.getByRole('button', { name: '确认高清通过' }).click({ timeout: 180_000 });
-    await expect(page.getByRole('button', { name: '高清已复核' })).toBeVisible({ timeout: 120_000 });
+    await startHd.click();
+    const hdDialog = page.getByRole('dialog', { name: `${code} · 一键高清`, exact: true });
+    await expect(hdDialog.getByText('采用的样片来源', { exact: true })).toBeVisible();
+    await hdDialog.getByRole('button', { name: '确认转高清' }).click();
+    await reviewActions.getByRole('button', { name: '确认高清通过' }).click({ timeout: 180_000 });
+    await expect(reviewActions.getByRole('button', { name: '高清已复核' })).toBeVisible({ timeout: 120_000 });
     if (code === 'F02') {
       const hd = path.join(root, 'hd-f02-approved.mp4');
       fs.writeFileSync(hd, await responseBytes(await preview.getAttribute('src')));
@@ -1073,9 +1111,21 @@ try {
   await coverPanel.getByRole('button', { name: '恢复默认封面' }).click();
   await expect(coverLayer).toHaveAttribute('src', firstCover);
   await framePicker.getByRole('button', { name: '镜头 03', exact: true }).click();
+  const exitFrame = Number(await frameSlider.inputValue());
   await page.getByRole('button', { name: '返回成片卡片' }).click();
-  await page.getByRole('dialog', { name: '放弃未保存的修改？' }).getByRole('button', { name: '放弃修改' }).click();
-  assert.equal((await readPackaging()).find((item) => item.entryCode === 'F02').options.coverMedia, undefined);
+  await expect(page.getByText('成片卡片', { exact: true })).toBeVisible();
+  const exitCover = (await packagingState('F02')).options.coverMedia;
+  assert.equal(exitCover.kind, 'video_frame');
+  assert.equal(exitCover.frame, exitFrame);
+  await openPackaging('F02');
+  await coverTrack.getByRole('button', { name: '封面', exact: true }).click();
+  await expect(framePicker.getByRole('button', { name: '镜头 03', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await coverPanel.getByRole('button', { name: '恢复默认封面' }).click();
+  await page.getByRole('radio', { name: /极简高级/ }).click();
+  await page.getByRole('tab', { name: '生成视频', exact: true }).click();
+  await expect(page.getByRole('tab', { name: '生成视频', exact: true })).toHaveAttribute('aria-selected', 'true');
+  assert.equal((await packagingState('F02')).template, 'overlay-minimal');
+  await page.getByRole('tab', { name: '审片与导出', exact: true }).click();
   await openPackaging('F02');
   await expect(coverTrack).toBeVisible();
   assert.deepEqual(await page.locator('[data-packaging-track]').evaluateAll((rows) =>
@@ -1147,8 +1197,7 @@ try {
   await expect(page.getByRole('textbox', { name: '搜索贴纸名称' })).toBeVisible();
   await page.getByRole('button', { name: /^添加贴纸 / }).first().click();
   await expect(page.frameLocator('iframe[title="包装版式编辑"]').locator('.packaging-sticker').first()).toBeAttached();
-  await page.getByRole('button', { name: '保存草稿' }).click();
-  await expect(page.getByText('已保存草稿。')).toBeVisible();
+  await expect(page.getByText('已自动保存', { exact: true })).toBeVisible();
   const f02Draft = (await readPackaging()).find((item) => item.entryCode === 'F02');
   assert.equal(f02Draft.options.coverMedia.kind, 'video_frame');
   assert.ok(f02Draft.options.coverMedia.frame >= 144 && f02Draft.options.coverMedia.frame < 216);
@@ -1184,7 +1233,7 @@ try {
   const chooseGenerated = number => generator.getByRole('button', { name: `采用 AI 封面 ${number}` });
   await expect(generator.getByRole('combobox', { name: '生成通道' })).toHaveValue(coverChannel);
   await expect(generator.getByRole('checkbox', { name: '场景样图.png' })).toBeChecked();
-  await generator.getByRole('checkbox', { name: '详情样图.png' }).check();
+  await expect(generator.getByRole('checkbox', { name: '详情样图.png' })).toHaveCount(0);
   await expect(generator.getByText(/顶部约 30% 留白/)).toBeVisible();
   await generator.getByRole('textbox', { name: '构图偏好' }).fill(coverPreference);
   await assertReachable(aiTab, generateCover);
@@ -1192,22 +1241,27 @@ try {
   assert.equal(priorAuto.kind, 'auto_frame');
   assert.equal(imageRequests.length, 0);
   const readCandidates = () => api.json(member, `${packagingEndpoint}?coverCandidates=F01`).then(result => result.coverCandidates);
+  const coverStatus = generator.getByRole('group', { name: '全景封面候选' }).getByRole('status');
   for (const number of [1, 2]) {
     await generateCover.click();
-    await expect(generator.getByRole('group', { name: '全景封面候选' }).getByRole('status')).toBeVisible();
+    await expect(coverStatus).toContainText(/排队中|生成中/);
+    await expect(generator.getByRole('button', { name: /^(排队中|生成中)…$/ })).toBeDisabled();
     await expect.poll(async () => (await readCandidates())[number - 1]?.status ?? '',
       { timeout: 120_000 }).toMatch(/^(ready|failed)$/);
     const candidate = (await readCandidates())[number - 1];
     assert.equal(candidate.status, 'ready', candidate.message);
+    await expect(generator.getByText('封面已生成，点击缩略图采用。', { exact: true })).toBeVisible();
     await expect(chooseGenerated(number)).toBeEnabled();
   }
-  assert.deepEqual(imageRequests.map(item => item.referenceDigests), Array.from({ length: 2 }, () => [digest(sceneImage), digest(detailImage)]));
+  await assertReachable(chooseGenerated(1), chooseGenerated(2));
+  assert.deepEqual(imageRequests.map(item => item.referenceDigests), Array.from({ length: 2 }, () => [digest(sceneImage)]));
   assert.deepEqual((await packagingState('F01')).options.coverMedia, priorAuto, '生成候选不得改写草稿');
   const coverCandidates = await readCandidates();
   assert.equal(coverCandidates.length, 2);
   for (const [index, candidate] of coverCandidates.entries()) {
     await chooseGenerated(index + 1).click();
     await expect(chooseGenerated(index + 1)).toHaveAttribute('aria-pressed', 'true');
+    await expect(chooseGenerated(index + 1).getByText('已采用', { exact: true })).toBeVisible();
     await expect.poll(async () => coverHasColor(dataImage(await coverLayer.getAttribute('src')), coverColors[index])).toBe(true);
     assert.equal((await api.raw(stranger, candidate.imageUrl)).status, 403);
   }
@@ -1222,8 +1276,7 @@ try {
   const memberUsage = await api.json(member, '/api/team/usage?period=month');
   assert.equal(memberUsage.member.modules.find(item => item.module === usageModule)?.chargedMinor, 98);
   assert.equal(imageRequests.length, 2, '采用历史候选不得重复调用供应商');
-  await page.getByRole('button', { name: '保存草稿' }).click();
-  await expect(page.getByText('已保存草稿。')).toBeVisible();
+  await expect(page.getByText('已自动保存', { exact: true })).toBeVisible();
   const f01Draft = await packagingState('F01');
   assert.deepEqual(f01Draft.options.coverMedia, { kind: 'generated_image', assetId: f01Candidate.id });
   await page.getByRole('button', { name: '选入导出' }).click();
@@ -1257,7 +1310,11 @@ try {
   assert.ok((await readPackaging()).every((item) => !item.videoUrl));
   console.log('通过：外层只显示封面，编辑器六轨顺序正确，拖动及保存草稿不渲染。');
   await confirmExport();
+  const exportProgress = page.getByRole('progressbar', { name: '导出进度' });
+  await expect(exportProgress).toBeVisible();
   await expect.poll(async () => (await getExports()).length, { timeout: 300_000 }).toBe(2);
+  await expect(exportProgress).toHaveAttribute('value', '100');
+  await expect(page.getByTestId('one-click-film-export-progress')).toContainText('导出完成，共 2 条');
   assert.ok(fs.existsSync(portMarker), '首次本地渲染端口不可用后应自动恢复导出');
   const autoCaption = (await readPackaging()).find((item) => item.entryCode === 'F01');
   assert.equal(autoCaption.subtitlesPrepared, true);
@@ -1368,8 +1425,7 @@ try {
   await overlayMode.click();
   await expect(coverLayer).toHaveAttribute('src', projectPreview);
   const projectPalette = JSON.parse(await getPalette());
-  await page.getByRole('button', { name: '保存草稿' }).click();
-  await expect(page.getByText('已保存草稿。')).toBeVisible();
+  await expect(page.getByText('已自动保存', { exact: true })).toBeVisible();
   const projectDraft = await packagingState('F02');
   assert.equal(projectDraft.options.coverMedia.kind, 'project_image');
   assert.equal(projectDraft.options.coverMedia.framing, undefined);

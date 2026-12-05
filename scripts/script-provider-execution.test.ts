@@ -159,6 +159,25 @@ try {
     { businessAttemptNo: 3, status: 'succeeded', errorCode: null },
   ]);
 
+  db.prepare("UPDATE script_providers SET maxTokens=8192 WHERE id='qwen'").run();
+  const jsonRetryLimits: number[] = [];
+  globalThis.fetch = async (_url, init) => {
+    jsonRetryLimits.push(JSON.parse(String(init?.body)).max_tokens);
+    const content = jsonRetryLimits.length < 3 ? '{"draft":"unfinished' : '{"draft":"complete"}';
+    return Response.json({ choices: [{ message: { content } }] });
+  };
+  await assert.rejects(call('user-a', 'truncated-script', { maxTokens: 3600 }), /返回了无效 JSON/);
+  db.prepare("UPDATE execution_operations SET resultJson=NULL WHERE taskId='truncated-script'").run();
+  await assert.rejects(call('user-a', 'truncated-script'), /返回了无效 JSON/);
+  const retryInvalid = { retryAfterInvalidJson: true };
+  await assert.rejects(call('user-a', 'truncated-script', { ...retryInvalid, userPrompt: 'changed' }), { code: 'idempotency_conflict' });
+  assert.deepEqual(jsonRetryLimits, [3600], '未请求重试或输入发生变化时不能重提已有任务');
+  await assert.rejects(call('user-a', 'truncated-script', retryInvalid), /返回了无效 JSON/);
+  assert.deepEqual(jsonRetryLimits, [3600, 8192], '一次显式重试只提交一轮，采用当前供应商上限');
+  assert.deepEqual(await call('user-a', 'truncated-script', retryInvalid), { draft: 'complete' });
+  assert.deepEqual(await call('user-a', 'truncated-script', retryInvalid), { draft: 'complete' });
+  assert.deepEqual(jsonRetryLimits, [3600, 8192, 8192], '有效回复复用，避免重复提交');
+
   configureProvider('openai-responses');
   globalThis.fetch = async () => sse([
     'data: {"type":"response.output_text.delta","delta":"{\\"protocol\\":\\"responses\\"}"}\n\n',
@@ -196,7 +215,7 @@ try {
   const holding = call('user-a', 'holding');
   await started;
   let deferred: unknown;
-  const second = call('user-b', 'waiting').catch((error) => { deferred = error; });
+  const second = call('user-b', 'waiting', { maxTokens: 4000 }).catch((error) => { deferred = error; });
   await second;
   assert.ok(deferred instanceof LlmExecutionDeferredError);
   assert.equal(db.prepare(`
@@ -207,8 +226,15 @@ try {
   releaseHold();
   assert.deepEqual(await holding, { held: true });
 
-  globalThis.fetch = async () => Response.json({ choices: [{ message: { content: '{"resumed":true}' } }] });
+  db.prepare("UPDATE script_providers SET maxTokens=8192 WHERE id='qwen'").run();
+  const sentTokenLimits: number[] = [];
+  globalThis.fetch = async (_url, init) => {
+    sentTokenLimits.push(JSON.parse(String(init?.body)).max_tokens);
+    return Response.json({ choices: [{ message: { content: '{"resumed":true}' } }] });
+  };
   assert.deepEqual(await call('user-b', 'waiting'), { resumed: true });
+  assert.deepEqual(await call('user-b', 'new-configured-limit'), { resumed: true });
+  assert.deepEqual(sentTokenLimits, [4000, 8192], '续跑保留已冻结的上限，新任务采用供应商配置');
   assert.equal(db.prepare(`
     SELECT COUNT(*) FROM execution_attempts a JOIN execution_operations o ON o.id = a.operationId
     WHERE o.taskId = 'waiting'
@@ -257,7 +283,7 @@ try {
   const unknownOperationId = db.prepare("SELECT id FROM execution_operations WHERE taskId = 'network-unknown'").pluck().get();
   for (let repeat = 0; repeat < 2; repeat += 1) {
     await assert.rejects(
-      call('user-b', 'network-unknown', { temperature: 0.2, retryAfterBadRequest: true }),
+      call('user-b', 'network-unknown', { temperature: 0.2, retryAfterBadRequest: true, retryAfterInvalidJson: true }),
       (error: unknown) => error instanceof Error && error.message === 'LLM 调用结果尚未核清，未自动重提',
     );
   }
@@ -293,6 +319,57 @@ try {
   assert.equal(db.prepare('SELECT status FROM execution_operations WHERE id=?').pluck().get(unknownOperationId), 'unknown');
   assert.deepEqual(db.prepare('SELECT * FROM execution_attempts WHERE operationId=?').get(unknownOperationId), oldAttempt);
   assert.deepEqual(db.prepare('SELECT * FROM execution_reservations WHERE operationId=? ORDER BY id').all(unknownOperationId), oldReservations);
+
+  // DeepSeek 的团队费用按冻结费率和实际 token 回执结算。
+  fs.mkdirSync(path.join(dataRoot, 'storage', 'run'), { recursive: true });
+  fs.writeFileSync(path.join(dataRoot, 'config.yaml'), 'model_list: []\n');
+  fs.writeFileSync(path.join(dataRoot, 'storage', 'run', 'stack.json'), JSON.stringify({ litellmPid: process.pid, proxyPort: 4000 }));
+  const deepSeekAttempt = db.prepare(`
+    SELECT a.id, a.costState, a.actualMinor, a.pricingSnapshotJson
+    FROM execution_attempts a JOIN execution_operations o ON o.id = a.operationId
+    WHERE o.taskId = ?
+  `);
+  for (const [model, apiStyle] of [
+    ['DeepSeek-V4-1-Flash-OpenAi', 'openai-compatible'],
+    ['DeepSeek-V4-1-Flash', 'openai-compatible'],
+    ['DeepSeek-V4-1-Flash', 'anthropic-messages'],
+  ] as const) {
+    configureProvider(apiStyle, model);
+    db.prepare("UPDATE script_providers SET executionScope='company', baseUrl='http://127.0.0.1:4000/v1' WHERE id='qwen'").run();
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+      if (apiStyle === 'anthropic-messages') {
+        assert.equal(String(url), 'http://127.0.0.1:4000/v1/messages');
+        return sse([
+          { type: 'message_start', message: { usage: { input_tokens: 150_000, cache_creation_input_tokens: 10_000, cache_read_input_tokens: 40_000, output_tokens: 1 } } },
+          { type: 'content_block_delta', delta: { type: 'text_delta', text: '{"ok":true}' } },
+          { type: 'message_delta', usage: { output_tokens: 100_000 } },
+        ].map((event) => `data: ${JSON.stringify(event)}\n\n`));
+      }
+      assert.equal(String(url), 'http://127.0.0.1:4000/v1/chat/completions');
+      return Response.json({
+        choices: [{ message: { content: '{"ok":true}' } }],
+        usage: { prompt_tokens: 200_000, completion_tokens: 100_000, prompt_tokens_details: { cached_tokens: 40_000 } },
+      });
+    };
+    const taskId = `deepseek-pricing-${model}-${apiStyle}`;
+    assert.deepEqual(await call('user-b', taskId, apiStyle === 'anthropic-messages' ? { onTextDelta: () => {} } : {}), { ok: true });
+    const attempt = deepSeekAttempt.get(taskId) as { id: string; costState: string; actualMinor: number; pricingSnapshotJson: string };
+    assert.equal(attempt.costState, 'settled');
+    assert.equal(attempt.actualMinor, 49, '¥0.490 按人民币分入团队账本');
+    assert.deepEqual(JSON.parse(attempt.pricingSnapshotJson).priceComponents.map((item: { unitPriceMicros: number }) => item.unitPriceMicros), [840_000, 3_220_000]);
+    assert.equal(db.prepare('SELECT costMicros FROM usage_ledger WHERE executionAttemptId = ?').pluck().get(attempt.id), 490_000);
+  }
+  configureProvider('openai-compatible', 'DeepSeek-V4-1-Flash-OpenAi');
+  db.prepare("UPDATE script_providers SET executionScope='company', baseUrl='http://127.0.0.1:4000/v1' WHERE id='qwen'").run();
+  globalThis.fetch = async (url) => String(url).endsWith('/health/liveliness')
+    ? new Response('ok') : Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  assert.deepEqual(await call('user-b', 'deepseek-missing-usage'), { ok: true });
+  const missing = deepSeekAttempt.get('deepseek-missing-usage') as { id: string; costState: string; actualMinor: null };
+  assert.equal(missing.costState, 'unknown');
+  assert.equal(missing.actualMinor, null);
+  assert.equal(db.prepare('SELECT status FROM usage_call_events WHERE executionAttemptId = ?').pluck().get(missing.id), 'uncertain');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM usage_ledger WHERE executionAttemptId = ?').pluck().get(missing.id), 0);
 
   console.log('script provider execution tests passed');
 } finally {

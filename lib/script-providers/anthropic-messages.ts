@@ -76,8 +76,11 @@ export async function chatCompletion(
     timeoutMessage: (timeoutMs) => `${config.name} (anthropic-messages) 请求超时（${timeoutMs}ms）`,
   });
   try {
-    const perform = async () => {
-      const usageAttempt = runtime ? beginLlmUsageCall(runtime, model, options.usageContext) : null;
+    const transport = options.executionTransport;
+    const perform = async (attemptId?: string) => {
+      const context = options.usageContext;
+      const usageAttempt = runtime ? beginLlmUsageCall(runtime, model,
+        context && attemptId ? { ...context, executionAttemptId: attemptId } : context, transport?.quote) : null;
       const response = await fetch(buildMessagesUrl(baseUrl), {
         method: 'POST',
         headers: {
@@ -90,7 +93,7 @@ export async function chatCompletion(
         body: JSON.stringify(body),
         signal: requestControl.signal,
       });
-      if (!response.ok) return { response, errText: await response.text(), rawText: '' };
+      if (!response.ok) return { response, errText: await response.text(), rawText: '', usage: undefined };
       let rawText = '';
       let usage: unknown;
       if (streaming) {
@@ -121,18 +124,18 @@ export async function chatCompletion(
         hasImages: Boolean(options.images?.length),
       });
       if (!rawText.trim()) throw new Error(`${config.name} (anthropic-messages) 返回了空响应`);
-      return { response, errText: '', rawText };
+      return { response, errText: '', rawText, usage };
     };
-    const performed = options.executionTransport
-      ? await runLlmTransport(options.executionTransport, {
+    const performed = transport
+      ? await runLlmTransport(transport, {
           requestSnapshot: body,
-          send: async () => {
-            const value = await perform();
+          send: async (attemptId) => {
+            const value = await perform(attemptId);
             return {
               value,
               terminalState: value.response.ok ? 'succeeded' : 'failed',
               result: value.response.ok ? value.rawText : undefined,
-              actualCost: value.response.ok && runtime ? llmTransportActualCost(runtime, model) : null,
+              actualCost: value.response.ok && runtime ? llmTransportActualCost(runtime, model, value.usage, transport.quote) : null,
               remoteTerminal: true,
               errorCode: value.response.ok ? undefined : `http_${value.response.status}`,
             };
@@ -160,7 +163,7 @@ async function readAnthropicStream(
 ): Promise<{ text: string; usage: unknown }> {
   let text = '';
   let reasoning = '';
-  let usage: unknown;
+  const usage: Record<string, unknown> = {};
   await readSseStream(body, signal, {
     onLine(payload) {
       let event: Record<string, unknown>;
@@ -169,10 +172,11 @@ async function readAnthropicStream(
       } catch {
         throw new Error(`Anthropic Messages 返回了无效 SSE JSON: ${payload.slice(0, 300)}`);
       }
-      if (event.usage) usage = event.usage;
       if (event.message && typeof event.message === 'object' && 'usage' in event.message) {
-        usage = (event.message as { usage?: unknown }).usage;
+        const messageUsage = (event.message as { usage?: unknown }).usage;
+        if (messageUsage && typeof messageUsage === 'object') Object.assign(usage, messageUsage);
       }
+      if (event.usage && typeof event.usage === 'object') Object.assign(usage, event.usage);
       if (event.error) {
         const message = event.error && typeof event.error === 'object' && 'message' in event.error
           ? String((event.error as { message?: unknown }).message || 'unknown error')

@@ -3,6 +3,7 @@ import { QINIU_KLING_4_PROVIDER_ID } from './company-qiniu-kling-4.ts';
 import { QINIU_KLING_4_PRICING_VERSION } from './qiniu-kling-4-pricing.ts';
 import {
   BILLING_MODEL_PRICES,
+  DEEPSEEK_FLASH_USAGE_MODEL_KEY,
   resolveCoreUsagePlan,
   type CoreUsageCategory,
   type CoreUsagePriceComponentV1,
@@ -16,6 +17,7 @@ export interface ParsedSnapshot {
 
 const CORE_CATEGORIES: Readonly<Record<string, CoreUsageCategory>> = {
   ...Object.fromEntries(BILLING_MODEL_PRICES.map((entry) => [entry.key, entry.category])),
+  [DEEPSEEK_FLASH_USAGE_MODEL_KEY]: 'llm_text',
   'company-image2-medium': 'image',
   'company-qiniuyun-gpt-image-2-medium': 'image',
   'company-kling-3-0': 'video',
@@ -28,6 +30,7 @@ const CORE_CATEGORIES: Readonly<Record<string, CoreUsageCategory>> = {
 
 const COMPONENT_KEYS_BY_CORE_MODEL: Readonly<Record<string, readonly string[]>> = {
   ...Object.fromEntries(BILLING_MODEL_PRICES.map((entry) => [entry.key, [entry.category === 'image' ? 'image' : entry.category === 'video' ? 'second' : 'request']])),
+  [DEEPSEEK_FLASH_USAGE_MODEL_KEY]: ['input_token', 'output_token'],
   'company-image2-medium': ['image'],
   'company-qiniuyun-gpt-image-2-medium': ['image'],
   'company-kling-3-0': ['second'],

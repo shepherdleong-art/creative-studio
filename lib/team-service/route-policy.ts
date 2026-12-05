@@ -424,6 +424,7 @@ const PRIVATE_REVALIDATE_ROUTES = new Set([
   '/api/batch-production/assets/[assetId]/preview GET',
   '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
+  '/api/one-click-film/[projectId]/packaging GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
   '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',

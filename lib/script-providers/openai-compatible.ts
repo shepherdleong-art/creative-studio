@@ -71,7 +71,7 @@ export interface ChatOptions {
   onReasoningDelta?: (accumulated: string) => void;
   /** 非空时，user message 变成多模态 content 数组（文本在前、图片在后）。 */
   images?: ChatImagePart[];
-  /** 仅由脚本注册入口为精确公司 GPT 调用启用的内部 usage 记账标记。 */
+  /** 脚本注册入口启用公司模型用量记账。 */
   usageContext?: LlmUsageContext;
   /** server 统一执行传输；local 不注入，保留原适配器行为。 */
   executionTransport?: LlmExecutionTransport;
@@ -146,9 +146,11 @@ export async function chatCompletion(
     // 显式传其他值会被上游 400 拒绝。命中该特征错误时改传 temperature=1 重试一次，
     // 并记入进程内名单，后续调用直接固定 temperature=1。
     const serializedPrompt = JSON.stringify(body.messages);
-    const perform = async (requestBody: Record<string, unknown>) => {
+    const perform = async (requestBody: Record<string, unknown>, attemptId?: string) => {
+      const context = options.usageContext;
       const usageAttempt = runtime
-        ? beginLlmUsageCall(runtime, String(requestBody.model || model), options.usageContext)
+        ? beginLlmUsageCall(runtime, String(requestBody.model || model),
+          context && attemptId ? { ...context, executionAttemptId: attemptId } : context, options.executionTransport?.quote)
         : null;
       const response = await fetch(chatUrl, {
         method: 'POST',
@@ -159,7 +161,7 @@ export async function chatCompletion(
         body: JSON.stringify(requestBody),
         signal: requestControl.signal,
       });
-      if (!response.ok) return { response, errText: await response.text(), rawText: '' };
+      if (!response.ok) return { response, errText: await response.text(), rawText: '', usage: undefined };
       if (streaming) {
         if (!response.body) throw new ExecutionTransportFailure('llm_response_empty');
         const streamed = await readStreamingChatResponse(response.body, requestControl.signal, {
@@ -173,7 +175,7 @@ export async function chatCompletion(
           hasImages: Boolean(options.images?.length),
         });
         if (!streamed.text.trim()) throw new ExecutionTransportFailure('llm_response_empty');
-        return { response, errText: '', rawText: streamed.text };
+        return { response, errText: '', rawText: streamed.text, usage: streamed.usage };
       }
       const rawResponse = await response.text();
       let data: {
@@ -203,20 +205,21 @@ export async function chatCompletion(
         hasImages: Boolean(options.images?.length),
       });
       if (!rawText.trim()) throw new ExecutionTransportFailure('llm_response_empty');
-      return { response, errText: '', rawText };
+      return { response, errText: '', rawText, usage: data.usage };
     };
     const temperatureRejected = (requestBody: Record<string, unknown>, status: number, errText: string) => status === 400
       && 'temperature' in requestBody
       && /temperature/i.test(errText)
       && /does not support|unsupported value|not supported/i.test(errText);
     const send = async (requestBody: Record<string, unknown>, retryKind: 'initial' | 'protocol_fallback' = 'initial') => {
-      if (!options.executionTransport) return perform(requestBody);
-      return runLlmTransport(options.executionTransport, {
+      const transport = options.executionTransport;
+      if (!transport) return perform(requestBody);
+      return runLlmTransport(transport, {
         requestSnapshot: requestBody,
         signal: requestControl.signal,
         retryKind,
-        send: async () => {
-          const performed = await perform(requestBody);
+        send: async (attemptId) => {
+          const performed = await perform(requestBody, attemptId);
           const rejected = !performed.response.ok
             && temperatureRejected(requestBody, performed.response.status, performed.errText);
           let errorCode: string | undefined;
@@ -233,7 +236,7 @@ export async function chatCompletion(
             terminalState: performed.response.ok ? 'succeeded' : 'failed',
             result: performed.response.ok ? performed.rawText : undefined,
             actualCost: performed.response.ok
-              ? runtime ? llmTransportActualCost(runtime, String(requestBody.model || model)) : null
+              ? runtime ? llmTransportActualCost(runtime, String(requestBody.model || model), performed.usage, transport.quote) : null
               : rejected ? { currency: 'CNY', minor: 0 } : null,
             remoteTerminal: performed.response.ok || !rejected,
             errorCode,

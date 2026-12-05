@@ -379,6 +379,7 @@ export function markAnalysisSucceeded(db: Database.Database, input: {
   raw: unknown;
   providerId: string;
   model: string;
+  activate?: boolean;
 }): void {
   const now = new Date().toISOString();
   db.transaction(() => {
@@ -392,7 +393,7 @@ export function markAnalysisSucceeded(db: Database.Database, input: {
       input.providerId, input.model, JSON.stringify(input.raw ?? {}), now, input.analysisId,
     );
     replaceSellingPoints(db, input.analysisId, input.points);
-    db.prepare(`
+    if (input.activate !== false) db.prepare(`
       UPDATE one_click_film_runs SET currentAnalysisId = ?, updatedAt = ?
       WHERE id = (SELECT runId FROM one_click_film_analyses WHERE id = ?)
     `).run(input.analysisId, now, input.analysisId);

@@ -11,7 +11,7 @@ import type {
   TeamUsageSummary,
   TeamUsageTrendPoint,
 } from '@/lib/team-service/usage';
-import type { TeamUnifiedTaskView } from '@/lib/team-service/unified-usage';
+import type { TeamProductionTaskView } from '@/lib/team-service/unified-usage';
 import { DEFAULT_TEAM_PAGE_SIZE, type TeamPageSize, type TeamPagination } from '@/lib/team-service/pagination';
 import { isAdminOnlyUsageSection, type TeamUsageSection } from '@/lib/team-service/usage-sections';
 import PageToolbar from './PageToolbar';
@@ -19,7 +19,7 @@ import { useTeamRole } from './useTeamRole';
 import { EmptyState, GroupList, GroupRow, Segmented, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Pagination, type PaginationChange } from '@/components/ui/Pagination';
 import { AttemptUsageDetailDialog, TaskUsageDetailDialog } from './usage-detail-dialog';
-import { attemptCostLabel, attemptResultLabel, taskCostLabel, usageMoney, usageTaskStatusLabel } from './usage-display';
+import { attemptCostLabel, attemptResultLabel, taskCostLabel, usageMoney, usageTaskSourceLabel, usageTaskStatusLabel } from './usage-display';
 
 type Period = UsageDatePreset | 'custom';
 type DetailTab = 'tasks' | 'channels' | 'other';
@@ -39,7 +39,7 @@ type UsageSummaryResponse = TeamUsageSummary & {
 /** 四个明细 section 的统一响应形状（`items` 按 section 区分，见合同 2.2–2.5）。 */
 type UsageListResponse = {
   section: TeamUsageSection;
-  items: TeamUnifiedTaskView[] | TeamUsageAttempt[];
+  items: TeamProductionTaskView[] | TeamUsageAttempt[];
   pagination: TeamPagination;
   range: { from: string; to: string };
   scope: 'self' | 'team';
@@ -47,7 +47,7 @@ type UsageListResponse = {
 };
 
 type DetailState =
-  | { kind: 'task'; task: TeamUnifiedTaskView }
+  | { kind: 'task'; task: TeamProductionTaskView }
   | { kind: 'attempt'; item: TeamUsageAttempt; section: AttemptSection }
   | null;
 
@@ -60,23 +60,13 @@ const PERIODS: Array<{ key: Period; label: string }> = [
 ];
 const MODEL_COLORS = ['var(--color-accent)', 'var(--color-check)', 'var(--color-ok)', 'var(--color-warn)', 'var(--color-fail)', 'var(--color-ink-secondary)'];
 const WAITING_LABELS = WAITING_REASON_LABELS;
-const SOURCE_LABELS: Record<string, string> = {
-  project_scene: '项目场景图',
-  project_shot: '项目分镜',
-  project_video: '项目视频',
-  project_apply_scene: '分镜应用场景',
-  project_regenerate: '项目重新生成',
-  canvas: '创作画布',
-  rework: '局部返工',
-  team_film_rework: '团队实拍返工',
-};
 const DETAIL_NOTES: Record<TeamUsageSection, { title: string; note: string; emptyTitle: string; emptyDescription: string }> = {
   summary: { title: '用量明细', note: '', emptyTitle: '暂无记录', emptyDescription: '' },
   tasks: {
     title: '制作任务',
-    note: '一条统一模型制作任务一行；自动兜底仍是一条制作任务，真实通道调用计入「通道调用」。',
-    emptyTitle: '当前范围没有统一模型制作任务',
-    emptyDescription: '换个日期范围或清空模型筛选；旧的非统一模型调用在「其他记录」里单列。',
+    note: '查看制作任务及其费用，包含一键成片和创作画布。',
+    emptyTitle: '当前范围没有制作任务',
+    emptyDescription: '换个日期范围或清空筛选后重试。',
   },
   channels: {
     title: '通道调用',
@@ -86,7 +76,7 @@ const DETAIL_NOTES: Record<TeamUsageSection, { title: string; note: string; empt
   },
   legacy: {
     title: '其他记录',
-    note: '非统一模型记录：保留真实模型身份，不与统一模型任务混算。',
+    note: '未归入制作任务的非统一模型调用。',
     emptyTitle: '当前范围没有非统一模型记录',
     emptyDescription: '换个日期范围或清空筛选后重试。',
   },
@@ -238,7 +228,7 @@ function ModelAnalysis({ models, trend, totals, counts }: {
   return <section className="card p-5" aria-label="模型消耗排行与趋势">
     <SectionTitle
       title="模型消耗排行与趋势"
-      note="按统一模型汇总制作任务；通道调用次数与制作任务数分开统计。已计含已记录、估算与待核账费用"
+      note="按模型汇总费用。已计含已记录、估算与待核账费用。"
       aside={`${counts.generationTasks} 个制作任务 · ${counts.channelCalls} 次通道调用 · ${usageMoney(total)}`}
     />
     <div className="mt-4 grid min-w-0 gap-6 xl:grid-cols-[minmax(0,1.2fr)_minmax(360px,1fr)] xl:items-start">
@@ -247,7 +237,7 @@ function ModelAnalysis({ models, trend, totals, counts }: {
         <h3 className="mb-3 text-[13px] font-medium text-ink">模型费用统计</h3>
         <div className="overflow-x-auto">
           <table className="data-table min-w-[560px]">
-            <thead><tr><th>模型 / 模块</th><th>制作任务</th><th>通道调用</th><th className="num">已计费用</th><th className="num">占比</th></tr></thead>
+            <thead><tr><th>模型 / 模块</th><th>制作任务</th><th>调用次数</th><th className="num">已计费用</th><th className="num">占比</th></tr></thead>
             <tbody>{models.map(model => <tr key={model.model} className="align-top">
               <td className="max-w-56"><p className="break-all font-medium text-ink">{model.model}</p><p className="mt-1 text-[12px] text-ink-tertiary">{model.modules.map(module => TASK_MODULE_LABELS[module] ?? module).join('、')}</p></td>
               <td className="whitespace-nowrap text-ink-secondary">{model.taskCount} 个</td>
@@ -286,9 +276,9 @@ function MemberTable({ members, onOpen }: { members: TeamUsageMember[]; onOpen: 
 
 /** 制作任务表：只放短字段，长内容（远端 ID、长项目名、长错误）一律进详情对话框。 */
 function TaskUsageTable({ tasks, canViewTeam, onOpenDetail }: {
-  tasks: TeamUnifiedTaskView[];
+  tasks: TeamProductionTaskView[];
   canViewTeam: boolean;
-  onOpenDetail: (task: TeamUnifiedTaskView, trigger: HTMLButtonElement) => void;
+  onOpenDetail: (task: TeamProductionTaskView, trigger: HTMLButtonElement) => void;
 }) {
   return <div className="overflow-x-auto">
     <table className="data-table w-full min-w-[720px] table-fixed">
@@ -300,7 +290,7 @@ function TaskUsageTable({ tasks, canViewTeam, onOpenDetail }: {
         <th className="num w-[15%]">费用</th>
         <th className="w-[15%]">详情</th>
       </tr></thead>
-      <tbody>{tasks.map(task => <tr key={task.mediaTaskId} className="align-top" data-testid="usage-task-row" data-media-task-id={task.mediaTaskId}>
+      <tbody>{tasks.map(task => <tr key={task.mediaTaskId === null ? `operation-${task.operationId}` : `media-${task.mediaTaskId}`} className="align-top" data-testid="usage-task-row" data-media-task-id={task.mediaTaskId ?? undefined}>
         <td className="text-ink-secondary">
           <div className="tnum whitespace-nowrap">{formatTime(task.createdAt)}</div>
           {canViewTeam ? <div className="mt-1 truncate text-[12px]" title={`${task.actorDisplayName} · ${task.employeeId}`}>{task.actorDisplayName} · {task.employeeId}</div> : null}
@@ -310,14 +300,19 @@ function TaskUsageTable({ tasks, canViewTeam, onOpenDetail }: {
           <p className="mt-1 truncate text-[12px] text-ink-tertiary" title={`${TASK_MODULE_LABELS[task.module] ?? task.module} · ${task.scopeName}`}>
             {TASK_MODULE_LABELS[task.module] ?? task.module} · {task.scopeName}
           </p>
-          <p className="mt-0.5 truncate text-[11px] text-ink-tertiary">{SOURCE_LABELS[task.sourceType] ?? task.sourceType} · 规则 {task.ruleVersion}</p>
+          <p className="mt-0.5 truncate text-[12px] text-ink-tertiary">
+            {usageTaskSourceLabel(task)}{task.mediaTaskId !== null ? ` · 规则 ${task.ruleVersion}` : ''}
+          </p>
         </td>
         <td className="text-ink-secondary">{usageTaskStatusLabel(task)}
           {task.cancelRequestedAt ? <p className="mt-1 text-[11px] text-warn">已保留取消前已提交结果与费用</p> : null}
         </td>
         <td className="text-ink-secondary">
-          <span className="tnum">{task.channelCallCount}</span> 次通道调用
-          {canViewTeam ? <p className="mt-1 text-[12px] text-ink-tertiary">已提交 {task.submissionCount} · 通道 {task.usedChannelCount}</p> : null}
+          {task.mediaTaskId === null
+            ? <><span className="tnum">{task.attemptCount}</span> 次调用</>
+            : <><span className="tnum">{task.channelCallCount}</span> 次通道调用
+              {canViewTeam ? <p className="mt-1 text-[12px] text-ink-tertiary">已提交 {task.submissionCount} · 通道 {task.usedChannelCount}</p> : null}
+            </>}
         </td>
         <td className="num whitespace-nowrap font-medium text-ink">{taskCostLabel(task)}
           {task.costStatus === 'mixed' ? <p className="mt-1 text-[11px] font-normal text-warn">含待核账或未定价</p> : null}
@@ -496,7 +491,7 @@ export default function TeamUsagePanel() {
   // 手动刷新保留当前有效页；越界时由响应 pagination.page 收敛。
   const refresh = () => { setSummaryNonce(value => value + 1); setListNonce(value => value + 1); };
 
-  const openTaskDetail = (task: TeamUnifiedTaskView, trigger: HTMLButtonElement) => {
+  const openTaskDetail = (task: TeamProductionTaskView, trigger: HTMLButtonElement) => {
     detailTrigger.current = trigger;
     setDetail({ kind: 'task', task });
   };
@@ -639,7 +634,7 @@ export default function TeamUsagePanel() {
               : Array.isArray(readyList.items) && readyList.items.length === 0
                 ? <EmptyState icon="logs" title={detailInfo.emptyTitle} description={detailInfo.emptyDescription} />
                 : section === 'tasks'
-                  ? <TaskUsageTable tasks={readyList.items as TeamUnifiedTaskView[]} canViewTeam={canViewTeam} onOpenDetail={openTaskDetail} />
+                  ? <TaskUsageTable tasks={readyList.items as TeamProductionTaskView[]} canViewTeam={canViewTeam} onOpenDetail={openTaskDetail} />
                   : <AttemptUsageTable items={readyList.items as TeamUsageAttempt[]} canViewTeam={canViewTeam} onOpenDetail={openAttemptDetail} />}
           </div>
           {readyList ? <div className="mt-3 border-t border-hairline pt-2">

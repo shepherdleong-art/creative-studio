@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FilmVersion, ReworkCandidate, ReworkPurpose, ReworkReference } from '@/lib/one-click-film/rework';
-import type { HdPlan } from '@/lib/one-click-film/hd';
 import type { getRedrawQuote } from '@/lib/one-click-film/rework-generation';
 import { REWORK_VIDEO_PROMPT_LIMIT } from '@/lib/one-click-film/contract';
 import { FINAL_EDIT_FPS, sourceFrameLimit } from '@/lib/media-core/render-contract';
@@ -19,8 +18,7 @@ const PURPOSES: Record<ReworkPurpose, string> = {
 export function ReworkPanel({ projectId, images, review, shot, reload, onCompare, onAdjustSound }: {
   projectId: string;
   images: FilmImage[];
-  review: { jobId: string; entryId: string; entryCode: string; durationUs: number; approved: boolean;
-    draft: boolean; hdApproved: boolean; hdVideoUrl: string | null; reviewSourceId: string | null };
+  review: { jobId: string; entryId: string; entryCode: string; durationUs: number; reviewSourceId: string | null };
   shot: { id: string; startUs: number; endUs: number } | null;
   reload: () => Promise<void>;
   onCompare: (candidate: ReworkCandidate | null, seamUrl: string) => void;
@@ -29,7 +27,6 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
   const [candidates, setCandidates] = useState<ReworkCandidate[]>([]);
   const [versions, setVersions] = useState<FilmVersion[]>([]);
   const [restoreId, setRestoreId] = useState('');
-  const [hd, setHd] = useState<HdPlan | null>(null);
   const [selected, setSelected] = useState('');
   const [prompt, setPrompt] = useState('');
   const [referenceId, setReferenceId] = useState('');
@@ -41,7 +38,6 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [seam, setSeam] = useState('');
-  const [confirmHd, setConfirmHd] = useState(false);
   const [confirmRedraw, setConfirmRedraw] = useState<{ requestKey: string; prompt: string | null } | null>(null);
   const [redrawEdit, setRedrawEdit] = useState<string | null>(null);
   const closeRedrawEditor = useCallback(() => setRedrawEdit(null), []);
@@ -53,27 +49,24 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
     const revision = loadRevision.current;
     const params = new URLSearchParams({ entryId: review.entryId, reviewJobId: review.jobId });
     const response = await fetch(`${endpoint}?${params}`, { cache: 'no-store' });
-    const payload = await response.json() as { candidates?: ReworkCandidate[]; hd?: HdPlan; versions?: FilmVersion[];
+    const payload = await response.json() as { candidates?: ReworkCandidate[]; versions?: FilmVersion[];
       redraw?: ReturnType<typeof getRedrawQuote>; message?: string; error?: string };
     if (!response.ok) throw new Error(payload.message || payload.error || '读取候选和高清任务失败');
     if (revision !== loadRevision.current) return;
     setCandidates(payload.candidates ?? []);
     setVersions(payload.versions ?? []);
     setRedraw(payload.redraw ?? null);
-    setHd(payload.hd ?? null);
   }, [endpoint, review.entryId, review.jobId]);
 
   useEffect(() => {
     const timer = setTimeout(() => void load().catch((cause: Error) => setError(cause.message)), 0);
     return () => clearTimeout(timer);
-  }, [load, review.approved]);
+  }, [load]);
 
   const visible = candidates.filter((item) => item.reviewJobId === review.jobId &&
     (item.shotId === 'whole' || (item.shotId === shot?.id && item.reviewSourceId === review.reviewSourceId)));
   const candidate = visible.find((item) => item.id === selected) ?? visible.at(-1) ?? null;
-  const hdSources = hd?.sources.filter((item) => item.entryCode === review.entryCode) ?? [];
-  const hdPending = hdSources.some((item) => item.status === 'pending' && item.id !== item.sourceVideoJobId);
-  const waiting = hdPending || visible.some((item) => ['queued', 'running', 'needs_check'].includes(item.status));
+  const waiting = visible.some((item) => ['queued', 'running', 'needs_check'].includes(item.status));
   useEffect(() => {
     if (!waiting || working) return;
     let stopped = false;
@@ -305,24 +298,5 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
       })}>恢复该版本</button>
       </div>
     </details> : null}
-    {review.approved && review.draft ? <>
-      {hd?.blocked.filter((item) => item.entryCode === review.entryCode).map((item) => <p className={styles.hintFail} key={item.reason}>{item.reason}</p>)}
-      {hdSources.filter((item) => item.errorMessage).map((item) => <p className={styles.hintFail} key={item.sourceVideoJobId}>{item.errorMessage}</p>)}
-      {review.hdVideoUrl ? <button type="button" className="cap cap-primary" disabled={review.hdApproved || working}
-        onClick={() => void post({ action: 'approve-hd', entryCode: review.entryCode })}>
-        {review.hdApproved ? '高清已复核' : '确认高清通过'}
-      </button> : <button type="button" className="cap" disabled={working || hdPending}
-        onClick={() => setConfirmHd(true)}>{hdSources.some((item) => item.needsCheck) ? '高清任务待核对' : hdPending ? '转高清中…' : '一键高清'}</button>}
-      {confirmHd && !review.hdVideoUrl ? <div className={styles.editBox}>
-        <b>采用的样片来源</b>
-        {hdSources.map((item) => <p key={item.sourceVideoJobId} className={styles.hint}>
-          {item.sourceVideoJobId.slice(0, 8)} · {item.model} · {item.accountRef} · {item.reusable ? '已有高清'
-            : item.estimatedCostMicros === null ? '通道暂无可用费率' : `约 ¥${(item.estimatedCostMicros / 1e6).toFixed(2)}`}
-        </p>)}
-        <button type="button" className="cap cap-primary" disabled={working || hdPending} onClick={() => {
-          setConfirmHd(false); void post({ action: 'convert-hd', entryCode: review.entryCode });
-        }}>确认转高清</button>
-      </div> : null}
-    </> : null}
   </>;
 }
