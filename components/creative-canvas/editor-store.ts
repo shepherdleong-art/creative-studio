@@ -24,8 +24,13 @@ import {
   type NodeChange,
   type XYPosition,
 } from '@xyflow/react';
-import { CANVAS_DRAFT_FINAL_HANDLE, checkCanvasConnection, reconcileCanvasGraph } from '@/lib/creative-canvas/graph';
-import { nodeKindSpec } from '@/lib/creative-canvas/node-kinds';
+import {
+  CANVAS_DRAFT_FINAL_HANDLE,
+  checkCanvasConnection,
+  reconcileCanvasGraph,
+  reorderCanvasReferenceSlots,
+} from '@/lib/creative-canvas/graph';
+import { nodeKindSpec, nodeKindWidth } from '@/lib/creative-canvas/node-kinds';
 import type {
   CanvasGenerationMode,
   CanvasGraph,
@@ -100,7 +105,6 @@ export interface CanvasEditorController {
   onEdgesChange: (changes: EdgeChange[]) => void;
   onConnect: (connection: Connection) => void;
   onNodeDragStart: () => void;
-  onNodeResizeStart: () => void;
   onSelectionChange: (nodeIds: string[]) => void;
   addNode: (kind: CanvasNodeKind, position: XYPosition, options?: { connectFrom?: string }) => Promise<string | null>;
   uploadMaterial: (file: File, position: XYPosition) => Promise<void>;
@@ -114,8 +118,7 @@ export interface CanvasEditorController {
    * 已存在连线时不重复建边、直接返回既有编号；其余校验失败 toast 并返回 null。
    */
   connectReference: (targetNodeId: string, sourceNodeId: string) => number | null;
-  moveReference: (nodeId: string, refId: string, direction: -1 | 1) => void;
-  updateReference: (nodeId: string, refId: string, patch: Partial<Pick<CanvasReferenceSlot, 'role' | 'note'>>) => void;
+  reorderReference: (nodeId: string, refId: string, targetIndex: number) => void;
   copySelection: () => void;
   pasteClipboard: () => Promise<void>;
   undo: () => void;
@@ -259,7 +262,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
       nextNodes.push({
         id,
         type: 'material',
-        style: { width: nodeKindSpec('material').defaultWidth },
+        style: { width: nodeKindWidth('material', { mediaKind }) },
         position: findOpenPosition(desired, nextNodes, 'material'),
         data: {
           title,
@@ -356,25 +359,14 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   const onNodesChange = useCallback((changes: NodeChange<CanvasFlowNode>[]) => {
     const dragging = changes.some((change) => change.type === 'position' && change.dragging === true);
     const dragEnded = changes.some((change) => change.type === 'position' && change.dragging === false);
-    const resizing = changes.some((change) => change.type === 'dimensions' && change.resizing === true);
-    const resizeEnded = changes.some((change) => change.type === 'dimensions' && change.resizing === false);
-    // 拖拽与缩放共用同一份「操作前」快照：撤销要回到操作前，而不是操作后的中间态
-    if ((dragEnded || resizeEnded) && dragSnapshotRef.current) {
+    if (dragEnded && dragSnapshotRef.current) {
       pushHistorySnapshot(dragSnapshotRef.current);
       dragSnapshotRef.current = null;
     }
-    // Material resize gestures scale width; its rendered media determines the height.
-    // Do not freeze a measured/dragged height into the wrapper and leave blank space.
-    const sizeChanges = changes.map((change) => (
-      change.type === 'dimensions' && change.setAttributes
-      && nodesRef.current.some((node) => node.id === change.id && node.type === 'material')
-        ? { ...change, setAttributes: 'width' as const }
-        : change
-    ));
-    const next = applyNodeChanges(sizeChanges, nodesRef.current);
+    const next = applyNodeChanges(changes, nodesRef.current);
     nodesRef.current = next;
     setNodes(next);
-    if (dragging || dragEnded || resizing || resizeEnded) {
+    if (dragging || dragEnded) {
       markDirty();
       scheduleSave();
     }
@@ -390,11 +382,6 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     dragSnapshotRef.current = { nodes: cloneNodes(nodesRef.current), edges: cloneEdges(edgesRef.current) };
   }, []);
 
-  /** 右缘缩放开始：与节点拖拽同一套路由，缩放结束在 onNodesChange 里入历史栈。 */
-  const onNodeResizeStart = useCallback(() => {
-    dragSnapshotRef.current = { nodes: cloneNodes(nodesRef.current), edges: cloneEdges(edgesRef.current) };
-  }, []);
-
   const addNode = useCallback(async (
     kind: CanvasNodeKind,
     position: XYPosition,
@@ -403,7 +390,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     const id = `n-${crypto.randomUUID()}`;
     // 默认 data 来自注册表（node-kinds.ts 单一事实源）
     const data = nodeKindSpec(kind).defaultData() as CanvasFlowNodeData;
-    const node: CanvasFlowNode = { id, type: kind, position, data, style: { width: nodeKindSpec(kind).defaultWidth } };
+    const node: CanvasFlowNode = { id, type: kind, position, data, style: { width: nodeKindWidth(kind, data) } };
     let nextEdges = edgesRef.current;
     if (options?.connectFrom) {
       const edgeId = `e-${crypto.randomUUID()}`;
@@ -440,6 +427,9 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
         node.id === nodeId
           ? {
             ...node,
+            ...(node.type === 'material' ? {
+              style: { ...node.style, width: nodeKindWidth('material', { mediaKind: asset.mediaKind }) },
+            } : {}),
             data: {
               ...node.data,
               title: node.type === 'material' && !node.data.assetId ? file.name : node.data.title,
@@ -482,7 +472,11 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   }, [commit, toasts]);
 
   const deleteEdgesInternal = useCallback((edgeIds: string[]) => {
-    const removing = new Set(edgeIds);
+    const protectedIds = new Set(
+      edgesRef.current.filter((edge) => edge.deletable === false).map((edge) => edge.id),
+    );
+    const removing = new Set(edgeIds.filter((edgeId) => !protectedIds.has(edgeId)));
+    if (removing.size === 0) return;
     const nextEdges = edgesRef.current.filter((edge) => !removing.has(edge.id));
     // 节点与当前结果保留；生成节点上失去来源的参考槽位随对账移除
     commit(nodesRef.current, nextEdges);
@@ -490,13 +484,15 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
 
   const deleteSelection = useCallback(() => {
     const selectedNodeIds = new Set(nodesRef.current.filter((node) => node.selected).map((node) => node.id));
-    const selectedEdgeIds = edgesRef.current.filter((edge) => edge.selected).map((edge) => edge.id);
+    const selectedEdgeIds = edgesRef.current
+      .filter((edge) => edge.selected && edge.deletable !== false)
+      .map((edge) => edge.id);
     if (selectedNodeIds.size === 0 && selectedEdgeIds.length === 0) return;
-    const nextEdges = edgesRef.current.filter((edge) => (
-      !selectedEdgeIds.includes(edge.id)
-      && !selectedNodeIds.has(edge.source)
-      && !selectedNodeIds.has(edge.target)
-    ));
+    const selectedEdgeSet = new Set(selectedEdgeIds);
+    const nextEdges = edgesRef.current.filter((edge) => {
+      if (selectedNodeIds.has(edge.source) || selectedNodeIds.has(edge.target)) return false;
+      return !(edge.deletable !== false && selectedEdgeSet.has(edge.id));
+    });
     const nextNodes = nodesRef.current.filter((node) => !selectedNodeIds.has(node.id));
     commit(nextNodes, nextEdges);
   }, [commit]);
@@ -552,29 +548,13 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     return slot?.label ?? null;
   }, [commit, toasts]);
 
-  const moveReference = useCallback((nodeId: string, refId: string, direction: -1 | 1) => {
+  const reorderReference = useCallback((nodeId: string, refId: string, targetIndex: number) => {
     const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
     const references = node?.data.references;
     if (!references) return;
-    const index = references.findIndex((slot) => slot.refId === refId);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= references.length) return;
-    const next = [...references];
-    [next[index], next[target]] = [next[target], next[index]];
+    const next = reorderCanvasReferenceSlots(references, refId, targetIndex);
+    if (next === references) return;
     updateNodeData(nodeId, { references: next });
-  }, [updateNodeData]);
-
-  const updateReference = useCallback((
-    nodeId: string,
-    refId: string,
-    patch: Partial<Pick<CanvasReferenceSlot, 'role' | 'note'>>,
-  ) => {
-    const node = nodesRef.current.find((candidate) => candidate.id === nodeId);
-    const references = node?.data.references;
-    if (!references) return;
-    updateNodeData(nodeId, {
-      references: references.map((slot) => (slot.refId === refId ? { ...slot, ...patch } : slot)),
-    }, { coalesce: `ref:${nodeId}:${refId}` });
   }, [updateNodeData]);
 
   const runNode = useCallback(async (nodeId: string, options?: { variantCount?: number }) => {
@@ -692,7 +672,6 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     onEdgesChange,
     onConnect,
     onNodeDragStart,
-    onNodeResizeStart,
     onSelectionChange,
     addNode,
     uploadMaterial,
@@ -702,8 +681,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     deleteEdge: (edgeId: string) => deleteEdgesInternal([edgeId]),
     disconnectReference,
     connectReference,
-    moveReference,
-    updateReference,
+    reorderReference,
     copySelection,
     pasteClipboard,
     undo: history.undo,

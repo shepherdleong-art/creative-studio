@@ -250,7 +250,7 @@ try {
   await rejectedScheduler.tick();
   await rejectedScheduler.drain();
   assert.equal(rejected.readTask()?.phase, 'failed');
-  assert.equal(rejected.readTask()?.errorCode, 'provider_http_400');
+  assert.equal(rejected.readTask()?.errorCode, 'provider_reference_image_content_rejected');
   assert.match(rejected.readTask()?.errorMessage ?? '', /may contain real person|可能包含真人/,
     '画布节点必须显示上游拒绝的具体原因');
   assert.match(rejected.readTask()?.errorMessage ?? '', /InputImageSensitiveContentDetected\.PrivacyInformation/);
@@ -269,7 +269,7 @@ try {
   assert.equal(rejected.readTask()?.phase, 'failed');
   assert.match(rejected.readTask()?.errorMessage ?? '', /PrivacyInformation/,
     '按 not_created 回执恢复后必须保留已落库的上游原因');
-  assert.equal(rejected.readTask()?.errorCode, 'provider_http_400');
+  assert.equal(rejected.readTask()?.errorCode, 'provider_reference_image_content_rejected');
 
   const remoteRejected = createSingleImageTask('远端失败原因画布', 'remote-rejected-node', 'remote-rejected-run');
   const remoteRejectedScheduler = createCanvasScheduler({

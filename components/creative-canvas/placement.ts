@@ -6,6 +6,7 @@
  */
 
 import type { Node, XYPosition } from '@xyflow/react';
+import { canvasNodeFallbackSize } from '@/lib/creative-canvas/node-kinds';
 
 interface Rect {
   x: number;
@@ -14,21 +15,12 @@ interface Rect {
   height: number;
 }
 
-/** 与 nodes.tsx 的卡片宽度对齐；measured 缺失时的兜底估算。 */
-const FALLBACK_SIZE: Record<string, { width: number; height: number }> = {
-  material: { width: 200, height: 200 },
-  prompt: { width: 220, height: 170 },
-  'image-generation': { width: 300, height: 420 },
-  'video-generation': { width: 300, height: 440 },
-};
-
-const DEFAULT_SIZE = { width: 280, height: 260 };
 const SPACING = 24;
 const STEP = 80;
 const MAX_STEPS = 40;
 
 function nodeRect(node: Node): Rect {
-  const fallback = FALLBACK_SIZE[node.type ?? ''] ?? DEFAULT_SIZE;
+  const fallback = canvasNodeFallbackSize(node.type, node.data);
   return {
     x: node.position.x,
     y: node.position.y,
@@ -45,7 +37,7 @@ function overlaps(a: Rect, b: Rect): boolean {
 }
 
 export function findOpenPosition(desired: XYPosition, nodes: Node[], kind: string): XYPosition {
-  const size = FALLBACK_SIZE[kind] ?? DEFAULT_SIZE;
+  const size = canvasNodeFallbackSize(kind);
   const rects = nodes.map(nodeRect);
   const candidate = (position: XYPosition): Rect => ({ ...size, x: position.x, y: position.y });
   if (!rects.some((rect) => overlaps(candidate(desired), rect))) return desired;

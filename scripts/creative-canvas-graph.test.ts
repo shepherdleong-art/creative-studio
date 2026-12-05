@@ -10,6 +10,7 @@ import {
   parseCanvasGraph,
   planCanvasCopy,
   reconcileCanvasGraph,
+  reorderCanvasReferenceSlots,
   removeEdge,
   removeNode,
   resolveCanvasMentions,
@@ -298,6 +299,31 @@ function generationNode(graphValue: CanvasGraph, id: string): CanvasGenerationNo
   const slot = generationNode(current, 'g1').data.references[0];
   assert.equal(slot.sourceKind, 'text');
   assert.equal(slot.role, 'reference');
+}
+
+{
+  // 横向拖拽只改变提交顺序：每个来源的 label 与 @参考N 指向保持稳定。
+  let current = graph([material('m1'), material('m2'), promptNode('p1'), imageNode('g1')]);
+  current = appendEdge(current, edge('e1', 'm1', 'g1'));
+  current = appendEdge(current, edge('e2', 'm2', 'g1'));
+  current = appendEdge(current, edge('e3', 'p1', 'g1'));
+  const references = generationNode(current, 'g1').data.references;
+  const moved = reorderCanvasReferenceSlots(references, 'ref-m2', 0);
+  assert.deepEqual(moved.map((slot) => [slot.sourceNodeId, slot.label]), [
+    ['m2', 2], ['m1', 1], ['p1', 3],
+  ]);
+  assert.deepEqual(reorderCanvasReferenceSlots(references, 'missing', 0), references);
+
+  const reordered: CanvasGenerationNode = {
+    ...generationNode(current, 'g1'),
+    data: { ...generationNode(current, 'g1').data, references: moved },
+  };
+  const reconciled = reconcileCanvasGraph({ ...current, nodes: current.nodes.map((node) => node.id === 'g1' ? reordered : node) });
+  assert.deepEqual(
+    generationNode(reconciled, 'g1').data.references.map((slot) => [slot.sourceNodeId, slot.label]),
+    [['m2', 2], ['m1', 1], ['p1', 3]],
+    '调序后对账不能改回编号或数组顺序',
+  );
 }
 
 // --- 溯源连线（生成 → 素材） ---------------------------------------------------

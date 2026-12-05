@@ -1,9 +1,10 @@
 'use client';
 
 import { createContext } from 'react';
-import type { CanvasGenerationMode, CanvasGraph, CanvasMediaKind, CanvasReferenceRole } from '@/lib/creative-canvas/types';
+import type { CanvasGenerationMode, CanvasGraph, CanvasMediaKind, CanvasPoint, CanvasReferenceRole } from '@/lib/creative-canvas/types';
 import type { CanvasImageCombination } from '@/lib/creative-canvas/capabilities';
 import type { CanvasEditorController } from './editor-store';
+import type { CanvasConnectionIntentStore } from './connection-intent-store';
 
 export interface CanvasCapabilityParameterDto {
   key: string;
@@ -46,6 +47,10 @@ export interface CanvasNodeContextValue {
   graph: CanvasGraph;
   /** 某个来源节点当前可用的素材（素材节点取 assetId，生成节点取当前结果）。 */
   resolveSourceAssetId: (sourceNodeId: string) => string | null;
+  /** 连接拖拽目标状态的定向订阅源。 */
+  connectionIntent: CanvasConnectionIntentStore;
+  /** 单击右侧 + 未拖动时，按来源节点打开下游新建菜单。 */
+  openCreateMenuFromPort: (nodeId: string, point: CanvasPoint) => void;
 }
 
 export const CanvasNodeContext = createContext<CanvasNodeContextValue | null>(null);

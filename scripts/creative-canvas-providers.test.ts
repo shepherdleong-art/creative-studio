@@ -1165,7 +1165,8 @@ async function makeAudioAsset(name: string, seconds: number): Promise<string> {
     const result = await runOnce(node.id);
     assert.equal(result.phase, 'succeeded', `${mode}: ${result.errorMessage}`);
     assert.equal(result.posts, 1); assert.equal(result.body?.draft, true); assert.equal(result.body?.resolution, '480p');
-    assert.equal(result.body?.generate_audio, false); assert.equal(result.body?.duration, -1);
+    assert.equal(result.body?.generate_audio, false);
+    assert.equal(result.body?.duration, mode === 'video-edit' ? -1 : 5);
   }
 }
 
@@ -1177,7 +1178,7 @@ async function makeAudioAsset(name: string, seconds: number): Promise<string> {
   assert.equal(draft.phase, 'succeeded', draft.errorMessage ?? '');
   assert.equal(draft.body?.draft, true);
   assert.equal(draft.body?.resolution, '480p');
-  assert.equal(draft.body?.duration, -1);
+  assert.equal(draft.body?.duration, 5);
   assert.equal(draft.body?.generate_audio, false);
   const task = listCanvasTasks(db, { canvasId: canvas.id }).find((task) => task.nodeId === 'draft-source')!;
   const source = requireCanvasDraftSource(db, canvas.id, task.outputAssetId!);
@@ -1318,8 +1319,9 @@ for (const alias of ['doubao-seedance-2-0-260128', 'doubao-seedance-2-0-fast-260
     assert.equal(result.phase, 'succeeded', `${alias}/${mode}: ${result.errorMessage}`);
     assert.equal(result.posts, 1);
     assert.equal(captured.filter((entry) => entry.method === 'POST').at(-1)?.url, '/v1/videos');
-    assert.equal(result.body?.duration, -1);
-    assert.equal(result.body?.seconds, '-1');
+    const expectedDuration = mode === 'video-edit' ? -1 : 5;
+    assert.equal(result.body?.duration, expectedDuration);
+    assert.equal(result.body?.seconds, String(expectedDuration));
     assert.equal(result.body?.generate_audio, false);
     assert.equal(result.body?.resolution, alias.includes('fast') ? '720p' : '1080p');
     const content = result.body?.content as Array<{ type: string; role?: string; image_url?: { url: string }; video_url?: { url: string }; audio_url?: { url: string } }>;

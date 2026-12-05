@@ -6,10 +6,14 @@
  */
 
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Handle, NodeResizeControl, Position, ResizeControlVariant, useOnViewportChange, type NodeProps } from '@xyflow/react';
+import { Handle, Position, useOnViewportChange, type NodeProps } from '@xyflow/react';
 import { CANVAS_DRAFT_FINAL_HANDLE, resolveCanvasMentions } from '@/lib/creative-canvas/graph';
 import { normalizeCanvasParameterValue } from '@/lib/creative-canvas/capabilities';
-import { kling4CanvasAspectRatio, QINIU_KLING_4_PROVIDER_ID, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
+import { qiniuKling4PortraitResolution, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
+import {
+  canvasGenerationSpecSummary,
+  canvasGenerationSubmitParameters,
+} from '@/lib/creative-canvas/generation-spec';
 import {
   filterMentionCandidates,
   findActiveMentionQuery,
@@ -17,21 +21,22 @@ import {
   type MentionCandidate,
   type MentionQuery,
 } from '@/lib/creative-canvas/mention-completion';
-import { nodeKindSpec } from '@/lib/creative-canvas/node-kinds';
 import { canvasModelOptions } from '@/lib/creative-canvas/model-options';
-import {
-  canvasParameterOptions,
-  updateCanvasParameter,
-} from '@/lib/creative-canvas/unified-image-options';
-import type { CanvasGenerationMode, CanvasNodeKind, CanvasReferenceSlot } from '@/lib/creative-canvas/types';
+import type { CanvasGenerationMode, CanvasReferenceSlot } from '@/lib/creative-canvas/types';
 import { canvasApi, canvasAssetThumbnailUrl, canvasAssetUrl } from './api';
 import type { CanvasFlowNode, CanvasEditorController } from './editor-store';
 import { useNodeRuntime } from './runtime-store';
 import { CanvasNodeContext } from './node-context';
+import {
+  useCanvasConnectionIntentForNode,
+  type CanvasConnectionIntent,
+} from './connection-intent-store';
 import { useNodeTextField } from './use-node-text-field';
 import { DraftActions } from './DraftActions';
 import { AssetLightbox } from './AssetLightbox';
+import { GenerationSpecPopover } from './generation-spec-popover';
 import { pauseAllMediaExcept, registerMedia, unregisterMedia } from './media-registry';
+import { Icon } from '@/components/ui/Icon';
 
 export const CANVAS_NODE_TYPES = {
   material: 'material',
@@ -46,6 +51,69 @@ function useController(): CanvasEditorController {
   return context.controller;
 }
 
+function useConnectionIntent(nodeId: string): CanvasConnectionIntent | null {
+  const context = useContext(CanvasNodeContext);
+  if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
+  return useCanvasConnectionIntentForNode(context.connectionIntent, nodeId);
+}
+
+function ConnectPort({
+  nodeId,
+  type,
+  position,
+}: {
+  nodeId: string;
+  type: 'source' | 'target';
+  position: Position;
+}) {
+  const context = useContext(CanvasNodeContext);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const pointerMovedRef = useRef(false);
+  return (
+    <Handle
+      type={type}
+      position={position}
+      className={`sc-canvas-port sc-canvas-port-${type}`}
+      data-connect-port={type}
+      data-testid={`connection-handle-${type}`}
+      onPointerDown={(event) => {
+        pointerStartRef.current = { x: event.clientX, y: event.clientY };
+        pointerMovedRef.current = false;
+      }}
+      onPointerMove={(event) => {
+        const start = pointerStartRef.current;
+        if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 6) {
+          pointerMovedRef.current = true;
+        }
+      }}
+      onClickCapture={(event) => {
+        if (type !== 'source' || pointerMovedRef.current) return;
+        event.stopPropagation();
+        event.nativeEvent.stopImmediatePropagation();
+        context?.openCreateMenuFromPort(nodeId, { x: event.clientX, y: event.clientY });
+      }}
+    >
+      <span className="sc-canvas-port-glyph" aria-hidden="true">+</span>
+    </Handle>
+  );
+}
+
+function ConnectionIntentBadge({ intent }: { intent: CanvasConnectionIntent | null }) {
+  if (!intent || intent.status !== 'valid') return null;
+  return (
+    <span className="sc-canvas-connect-badge" data-testid="connect-target-hint">
+      {intent.hint}
+    </span>
+  );
+}
+
+function connectionIntentClasses(intent: CanvasConnectionIntent | null): string[] {
+  return [
+    intent?.status === 'valid' ? 'sc-canvas-connect-valid' : '',
+    intent?.status === 'invalid' ? 'sc-canvas-connect-invalid' : '',
+  ].filter(Boolean);
+}
+
 /**
  * 节点文本输入统一走 useNodeTextField：聚焦期间本地草稿驱动，不经受控往返，
  * 中文组合输入与逐键性能问题在 hook 内根治（见 use-node-text-field.ts）。
@@ -54,55 +122,6 @@ function useController(): CanvasEditorController {
 function DragHandle() {
   return (
     <span className="sc-canvas-drag-handle" data-testid="node-drag-handle" aria-hidden="true">⠿</span>
-  );
-}
-
-/** 节点自由调整宽高：四角双轴拉伸，右缘改宽、底缘改高；尺寸随图保存。 */
-const RESIZE_CORNERS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
-
-function NodeSizeControls({ kind, selected }: { kind: CanvasNodeKind; selected?: boolean }) {
-  const controller = useController();
-  if (!selected) return null;
-  const minWidth = nodeKindSpec(kind).defaultWidth;
-  return (
-    <>
-      {RESIZE_CORNERS.map((position) => (
-        <NodeResizeControl
-          key={position}
-          position={position}
-          variant={ResizeControlVariant.Handle}
-          keepAspectRatio={kind === 'material'}
-          minHeight={120}
-          maxHeight={2000}
-          minWidth={minWidth}
-          maxWidth={720}
-          onResizeStart={controller.onNodeResizeStart}
-          style={{ width: 14, height: 14 }}
-        />
-      ))}
-      <NodeResizeControl
-        position="right"
-        variant={ResizeControlVariant.Line}
-        resizeDirection="horizontal"
-        minWidth={minWidth}
-        maxWidth={720}
-        onResizeStart={controller.onNodeResizeStart}
-        /* 拖条整体放在节点外侧（left:100% 起向外），加宽热区也不遮挡节点内按钮 */
-        style={{ border: 'none', width: 10, transform: 'translate(0, 0)', cursor: 'ew-resize' }}
-      />
-      <NodeResizeControl
-        position="bottom"
-        variant={ResizeControlVariant.Line}
-        resizeDirection={kind === 'material' ? undefined : 'vertical'}
-        keepAspectRatio={kind === 'material'}
-        minWidth={minWidth}
-        maxWidth={720}
-        minHeight={120}
-        maxHeight={2000}
-        onResizeStart={controller.onNodeResizeStart}
-        style={{ border: 'none', height: 10, transform: 'translate(0, 0)', cursor: 'ns-resize' }}
-      />
-    </>
   );
 }
 
@@ -164,7 +183,7 @@ function TitleEditor({ value, placeholder, onSave, onCancel }: {
   return (
     <input
       ref={inputRef}
-      className="nodrag sc-canvas-input min-w-0 w-full bg-transparent text-[13px] font-medium outline-none"
+      className="nodrag sc-canvas-input min-w-0 w-full bg-transparent text-input font-medium outline-none"
       {...ime}
       placeholder={placeholder}
       aria-label="节点名称"
@@ -199,7 +218,7 @@ function NodeTitle({ nodeId, value, placeholder }: { nodeId: string; value: stri
       context.finishRenaming();
     }} />;
   }
-  return <span className="sc-canvas-input min-w-0 w-full select-none truncate text-[13px] font-medium" title={value || placeholder} data-testid="node-title">{value || placeholder}</span>;
+  return <span className="sc-canvas-input min-w-0 w-full select-none truncate text-input font-medium" title={value || placeholder} data-testid="node-title">{value || placeholder}</span>;
 }
 
 const STATUS_TEXT: Record<string, string> = {
@@ -281,14 +300,14 @@ function NodeStatus({ nodeId }: { nodeId: string }) {
   };
 
   return (
-    <div className={`mt-2 text-[11px] ${tone}`} data-canvas-status={phase}>
+    <div className={`mt-2 text-label ${tone}`} data-canvas-status={phase}>
       {STATUS_TEXT[phase] ?? phase}
       {runtime.activeTaskError ? `：${runtime.activeTaskError}` : ''}
       {/* 并发多变体：多任务并存时按变体逐个显示阶段 */}
       {runtime.activeTasks.length > 1 ? (
         <div className="mt-1 flex flex-wrap items-center gap-1" data-testid="variant-status-row">
           {runtime.activeTasks.map((task) => (
-            <span key={task.taskId} className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px]">
+            <span key={task.taskId} className="tnum rounded bg-surface-subtle px-1.5 py-0.5 text-label">
               #{task.variantIndex + 1} {STATUS_TEXT[task.phase] ?? task.phase}
             </span>
           ))}
@@ -330,7 +349,7 @@ function NodeStatus({ nodeId }: { nodeId: string }) {
               {remoteIdInput !== null ? (
                 <span className="flex items-center gap-1">
                   <input
-                    className="nodrag sc-canvas-input w-36 text-[11px]"
+                    className="nodrag sc-canvas-input w-36 text-input"
                     placeholder="粘贴远端任务 ID"
                     value={remoteIdInput}
                     data-testid="reconcile-remote-id-input"
@@ -384,6 +403,7 @@ function NodeStatus({ nodeId }: { nodeId: string }) {
 
 export const MaterialNode = memo(function MaterialNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }: NodeProps<CanvasFlowNode>) {
   const controller = useController();
+  const connectIntent = useConnectionIntent(id);
   const inputRef = useRef<HTMLInputElement>(null);
   const assetId = data.assetId ?? null;
   const mediaKind = data.mediaKind ?? 'image';
@@ -397,77 +417,112 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
     setBusy(false);
   }, [controller, id]);
 
+  const actions = assetId ? (
+    <div className="sc-canvas-material-actions" data-testid="material-actions">
+      {mediaKind === 'image' ? (
+        <button
+          type="button"
+          className="nodrag sc-canvas-material-action"
+          aria-label="全屏预览"
+          title="全屏预览"
+          data-testid="preview-material"
+          onClick={() => setZoomed(true)}
+        >
+          <Icon name="maximize" size={13} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="nodrag sc-canvas-material-action"
+        aria-label="替换素材"
+        title="替换素材"
+        data-testid="material-upload"
+        disabled={busy}
+        onClick={() => inputRef.current?.click()}
+      >
+        <Icon name="upload" size={13} />
+      </button>
+      <a
+        className="nodrag sc-canvas-material-action"
+        href={`${canvasAssetUrl(assetId)}?download=1`}
+        aria-label="下载原件"
+        title="下载原件"
+        data-testid="download-material"
+        download
+      >
+        <Icon name="download" size={13} />
+      </a>
+    </div>
+  ) : null;
+
   return (
     <div
-      className={`sc-canvas-node w-full ${selected ? 'sc-canvas-node-selected' : ''}`}
+      className={[
+        'sc-canvas-node',
+        'w-full',
+        selected ? 'sc-canvas-node-selected' : '',
+        ...connectionIntentClasses(connectIntent),
+      ].filter(Boolean).join(' ')}
       data-node-kind="material"
       data-node-position={`${Math.round(positionAbsoluteX)},${Math.round(positionAbsoluteY)}`}
+      data-connect-status={connectIntent?.status}
     >
-      <NodeSizeControls kind="material" selected={selected} />
-      <div className="sc-canvas-node-body nowheel">
-        <div className="flex items-center justify-between gap-2">
+      <ConnectionIntentBadge intent={connectIntent} />
+      <div className="sc-canvas-node-body nowheel sc-canvas-material-body">
+        <div className="sc-canvas-material-header">
           <DragHandle />
           <KindIcon iconKey="material" />
           <NodeTitle nodeId={id} value={String(data.title ?? '')} placeholder="素材名称" />
-          {assetId ? (
-            <span className="shrink-0 whitespace-nowrap rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-ink-tertiary">
-              {mediaKind === 'image' ? '图片' : mediaKind === 'video' ? '视频' : '音频'}
-            </span>
-          ) : null}
         </div>
-        <div className="mt-2">
+        <div className="mt-2" data-testid="material-media">
           {assetId ? (
             mediaKind === 'image' ? (
-              <button
-                type="button"
-                aria-label="全屏查看图片"
-                className="nodrag mx-auto block max-w-full cursor-zoom-in rounded-lg"
-                onClick={() => setZoomed(true)}
-              >
-                <img
-                  src={canvasAssetUrl(assetId)}
-                  alt="素材"
-                  loading="lazy"
-                  decoding="async"
-                  className="block h-auto max-h-80 w-auto max-w-full rounded-lg"
-                  data-testid="material-image"
-                />
-              </button>
+              <div className="sc-canvas-material-media">
+                <button
+                  type="button"
+                  aria-label="全屏查看图片"
+                  className="nodrag sc-canvas-material-preview"
+                  onClick={() => setZoomed(true)}
+                >
+                  <img
+                    src={canvasAssetUrl(assetId)}
+                    alt="素材"
+                    loading="lazy"
+                    decoding="async"
+                    className="sc-canvas-material-image"
+                    data-testid="material-image"
+                  />
+                </button>
+                {actions}
+              </div>
             ) : mediaKind === 'video' ? (
-              <RegisteredVideo
-                nodeId={id}
-                src={canvasAssetUrl(assetId)}
-                className="nodrag block w-full rounded-lg"
-              />
+              <div className="sc-canvas-material-media">
+                <RegisteredVideo
+                  nodeId={id}
+                  src={canvasAssetUrl(assetId)}
+                  className="nodrag sc-canvas-material-video"
+                />
+                {actions}
+              </div>
             ) : (
-              <audio src={canvasAssetUrl(assetId)} controls className="nodrag block w-full" />
+              <div className="sc-canvas-material-media sc-canvas-material-audio-frame">
+                <audio src={canvasAssetUrl(assetId)} controls className="nodrag sc-canvas-material-audio" />
+                {actions}
+              </div>
             )
           ) : (
-            <div className="flex h-20 items-center justify-center rounded-lg bg-surface-subtle px-2 text-center text-[11px] text-ink-tertiary">
-              尚未导入素材（图片 / 视频 / 音频）
-            </div>
-          )}
-        </div>
-        <div className="mt-2 flex gap-2">
-          <button
-            type="button"
-            className="nodrag sc-canvas-button flex-1"
-            disabled={busy}
-            onClick={() => inputRef.current?.click()}
-            data-testid="material-upload"
-          >
-            {busy ? '导入中…' : assetId ? '替换素材' : '选择本地文件'}
-          </button>
-          {assetId ? (
-            <a
-              className="nodrag sc-canvas-button"
-              href={`${canvasAssetUrl(assetId)}?download=1`}
-              data-testid="download-material"
-              download
+            <button
+              type="button"
+              className="nodrag sc-canvas-material-empty"
+              data-testid="material-upload"
+              aria-label="选择本地文件"
+              disabled={busy}
+              onClick={() => inputRef.current?.click()}
             >
-              下载
-            </a>
-          ) : null}
+              <Icon name="upload" size={16} />
+              <span>{busy ? '导入中…' : '尚未导入素材，点击选择本地文件'}</span>
+            </button>
+          )}
         </div>
         {mediaKind === 'video' && assetId ? <DraftActions nodeId={id} assetId={assetId} controller={controller} position={{ x: positionAbsoluteX + 340, y: positionAbsoluteY }} /> : null}
         {mediaKind === 'video' ? <NodeStatus nodeId={id} /> : null}
@@ -483,10 +538,10 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
           }}
         />
       </div>
-      <Handle type="source" position={Position.Right} />
-      <Handle type="source" id={CANVAS_DRAFT_FINAL_HANDLE} position={Position.Right} isConnectable={false} style={{ opacity: 0, pointerEvents: 'none' }} />
+      <ConnectPort nodeId={id} type="source" position={Position.Right} />
+      <Handle type="source" id={CANVAS_DRAFT_FINAL_HANDLE} position={Position.Right} isConnectable={false} className="sc-canvas-port-hidden" style={{ opacity: 0, pointerEvents: 'none' }} />
       {/* 溯源连线的入口：生成节点物化结果时自动连到这里；素材节点本身不产生参考槽位 */}
-      <Handle type="target" position={Position.Left} />
+      <ConnectPort nodeId={id} type="target" position={Position.Left} />
       {zoomed && assetId ? (
         <AssetLightbox
           assetId={assetId}
@@ -500,13 +555,20 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
 });
 
 export const PromptNode = memo(function PromptNode({ id, data, selected, positionAbsoluteX, positionAbsoluteY }: NodeProps<CanvasFlowNode>) {
+  const connectIntent = useConnectionIntent(id);
   return (
     <div
-      className={`sc-canvas-node w-full ${selected ? 'sc-canvas-node-selected' : ''}`}
+      className={[
+        'sc-canvas-node',
+        'w-full',
+        selected ? 'sc-canvas-node-selected' : '',
+        ...connectionIntentClasses(connectIntent),
+      ].filter(Boolean).join(' ')}
       data-node-kind="prompt"
       data-node-position={`${Math.round(positionAbsoluteX)},${Math.round(positionAbsoluteY)}`}
+      data-connect-status={connectIntent?.status}
     >
-      <NodeSizeControls kind="prompt" selected={selected} />
+      <ConnectionIntentBadge intent={connectIntent} />
       <div className="sc-canvas-node-body nowheel">
         <div className="flex items-center gap-2">
           <DragHandle />
@@ -515,7 +577,7 @@ export const PromptNode = memo(function PromptNode({ id, data, selected, positio
         </div>
         <CanvasPromptInput nodeId={id} data={data} field="text" />
       </div>
-      <Handle type="source" position={Position.Right} />
+      <ConnectPort nodeId={id} type="source" position={Position.Right} />
     </div>
   );
 });
@@ -601,6 +663,19 @@ function CanvasPromptInput({ nodeId, data, field }: {
     [controller, nodeId, field],
   ));
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const computed = window.getComputedStyle(input);
+    const lineHeight = Number.parseFloat(computed.lineHeight) || 18;
+    const padding = Number.parseFloat(computed.paddingTop) + Number.parseFloat(computed.paddingBottom);
+    const border = Number.parseFloat(computed.borderTopWidth) + Number.parseFloat(computed.borderBottomWidth);
+    const maxHeight = lineHeight * 8 + padding + border;
+    input.style.height = 'auto';
+    const naturalHeight = input.scrollHeight;
+    input.style.height = `${Math.min(naturalHeight, maxHeight)}px`;
+    input.style.overflowY = naturalHeight > maxHeight + 1 ? 'auto' : 'hidden';
+  }, [ime.value, nodeId]);
   const selectionAfterMention = useRef<number | null>(null);
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -612,7 +687,21 @@ function CanvasPromptInput({ nodeId, data, field }: {
   });
   const [mention, setMention] = useState<MentionQuery | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
-  const options = useMemo<MentionOption[]>(() => (data.references ?? []).flatMap((slot) => {
+  const mediaReferences = useMemo(
+    () => field === 'prompt' ? (data.references ?? []).filter((slot) => slot.sourceKind !== 'text') : [],
+    [data.references, field],
+  );
+  const attachedPromptReferences = useMemo(
+    () => field === 'prompt' ? (data.references ?? []).filter((slot) => slot.sourceKind === 'text') : [],
+    [data.references, field],
+  );
+  const mentionReferences = useMemo(
+    () => field === 'prompt'
+      ? (data.references ?? []).filter((slot) => slot.sourceKind !== 'text')
+      : (data.references ?? []),
+    [data.references, field],
+  );
+  const options = useMemo<MentionOption[]>(() => mentionReferences.flatMap((slot) => {
     const source = controller.nodes.find((candidate) => candidate.id === slot.sourceNodeId);
     if (!source) return [];
     const mediaKind = source.type === 'prompt' ? 'text'
@@ -622,7 +711,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
       assetId: resolveSourceAssetId(source.id), mediaKind,
       kindLabel: mediaKind === 'text' ? '文本' : mediaKind === 'video' ? '视频' : mediaKind === 'audio' ? '音频' : '图片',
       label: slot.label }];
-  }), [controller.nodes, data.references, resolveSourceAssetId]);
+  }), [controller.nodes, mentionReferences, resolveSourceAssetId]);
   const filtered = useMemo(() => mention ? filterMentionCandidates(options, mention.query) : [], [mention, options]);
   const activeIndex = Math.min(mentionIndex, Math.max(filtered.length - 1, 0));
   const syncMention = useCallback(() => {
@@ -645,6 +734,17 @@ function CanvasPromptInput({ nodeId, data, field }: {
     selectionAfterMention.current = replaced.caret;
     setValue(replaced.text);
   }, [controller, nodeId, field, setValue]);
+  const insertReferenceMention = useCallback((label: number) => {
+    const input = inputRef.current;
+    if (!input) return;
+    const caret = input.selectionStart ?? input.value.length;
+    const selectionEnd = input.selectionEnd ?? caret;
+    const replaced = replaceMentionWithLabel(input.value, caret, selectionEnd, label);
+    setMention(null);
+    setMentionIndex(0);
+    selectionAfterMention.current = replaced.caret;
+    setValue(replaced.text);
+  }, [setValue]);
   const onKeyDown = useCallback((event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.nativeEvent.isComposing || !mention) return;
     if (event.key === 'Escape') {
@@ -662,12 +762,23 @@ function CanvasPromptInput({ nodeId, data, field }: {
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   const unknownLabels = field === 'text' && node?.kind === 'prompt'
     ? resolveCanvasMentions(graph, node, String(data.text ?? '')).unknownLabels : [];
+  const referenceMode = ['image-to-image', 'image-to-video', 'video-to-video', 'reference-to-video',
+    'frames-to-video', 'video-edit', 'video-extend'].includes(String(data.generationMode));
   return <>
+    {field === 'prompt' && (mediaReferences.length > 0 || referenceMode) ? (
+      <GenerationReferenceStrip
+        nodeId={nodeId}
+        references={mediaReferences}
+        mode={String(data.generationMode ?? '')}
+        onInsert={insertReferenceMention}
+      />
+    ) : null}
     <div className="sc-canvas-prompt-area relative">
       <textarea
         ref={inputRef}
+        rows={2}
         disabled={field === 'prompt' && data.parameters?.generationStage === 'final-from-draft'}
-        className="nodrag nowheel sc-canvas-prompt-text sc-canvas-input w-full resize-none bg-transparent text-[12px] outline-none"
+        className="nodrag nowheel sc-canvas-prompt-text sc-canvas-input w-full resize-none bg-transparent text-input outline-none"
         placeholder={field === 'text' ? '可复用的文本，输入 @ 选择素材' : '提示词，输入 @ 选择素材'}
         {...ime}
         onChange={(event) => {
@@ -702,69 +813,161 @@ function CanvasPromptInput({ nodeId, data, field }: {
         </button>)}
       </CanvasMentionMenu> : null}
     </div>
-    {unknownLabels.length > 0 ? <div className="mt-2 text-[11px] text-[var(--color-fail)]" data-testid="mention-unknown">
+    {field === 'prompt' ? <AttachedPromptCapsules nodeId={nodeId} references={attachedPromptReferences} /> : null}
+    {unknownLabels.length > 0 ? <div className="mt-2 text-label text-[var(--color-fail)]" data-testid="mention-unknown">
       提示词中的参考已移除或不存在：@参考{unknownLabels.join('、@参考')}
     </div> : null}
   </>;
 }
 
-function ReferenceRow({
+type VisualMediaKind = 'image' | 'video' | 'audio';
+
+function visualMediaKindOf(source: CanvasFlowNode | undefined, slot: CanvasReferenceSlot): VisualMediaKind {
+  if (source?.type === 'video-generation') return 'video';
+  if (source?.data.mediaKind === 'video' || source?.data.mediaKind === 'audio') return source.data.mediaKind;
+  return slot.sourceKind === 'text' ? 'image' : 'image';
+}
+
+function AudioWaveIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.7"
+      strokeLinecap="round" aria-hidden="true">
+      <path d="M3 12h2M7 8v8M11 5v14M15 8v8M19 10v4M22 12h-1" />
+    </svg>
+  );
+}
+
+function GenerationReferenceStrip({
   nodeId,
-  slot,
-  index,
-  total,
-  assetId,
+  references,
+  mode,
+  onInsert,
 }: {
   nodeId: string;
-  slot: CanvasReferenceSlot;
-  index: number;
-  total: number;
-  assetId: string | null;
+  references: CanvasReferenceSlot[];
+  mode: string;
+  onInsert: (label: number) => void;
 }) {
   const controller = useController();
-  const { field: noteField } = useNodeTextField(String(slot.note ?? ''), useCallback(
-    (next) => controller.updateReference(nodeId, slot.refId, { note: next }),
-    [controller, nodeId, slot.refId],
-  ));
-  const isAudio = controller.nodes.find((node) => node.id === slot.sourceNodeId)?.data.mediaKind === 'audio';
+  const [draggingRefId, setDraggingRefId] = useState<string | null>(null);
+  const pointerDragRef = useRef<{
+    refId: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressInsertRef = useRef(false);
+  const cards = references.map((slot, index) => {
+    const source = controller.nodes.find((node) => node.id === slot.sourceNodeId);
+    const kind = visualMediaKindOf(source, slot);
+    const imageOrdinal = kind === 'image'
+      ? references.slice(0, index).filter((candidate) => {
+        const predecessor = controller.nodes.find((node) => node.id === candidate.sourceNodeId);
+        return visualMediaKindOf(predecessor, candidate) === 'image';
+      }).length
+      : -1;
+    const assetId = source
+      ? source.type === 'material' ? (source.data.assetId as string | null) : controller.runtime.get(source.id)?.currentAssetId ?? null
+      : null;
+    const frameRole = mode === 'image-to-video' && kind === 'image'
+      ? imageOrdinal === 0 ? 'first' : imageOrdinal === 1 ? 'last' : null
+      : null;
+    return {
+      slot,
+      source,
+      kind,
+      assetId,
+      frameRole,
+      title: String(source?.data.title ?? '') || '未命名素材',
+    };
+  });
   return (
-    <div className="sc-canvas-reference" data-reference={slot.label}>
-      <div className="flex items-center gap-2">
-        <span className="sc-canvas-mention">@参考{slot.label}</span>
-        {assetId && !isAudio ? (
-          <img src={canvasAssetThumbnailUrl(assetId)} alt="" loading="lazy" decoding="async" className="h-8 w-8 rounded object-cover" />
-        ) : (
-          <span className="flex h-8 w-8 items-center justify-center rounded bg-surface-subtle text-[10px] text-ink-tertiary">
-            {isAudio ? '音频' : slot.sourceKind === 'text' ? '文本' : '—'}
-          </span>
-        )}
-        <input
-          className="nodrag sc-canvas-input flex-1 bg-transparent text-[11px] outline-none"
-          placeholder="说明（可选）"
-          {...noteField}
-        />
-        <div className="ml-auto flex items-center gap-1">
+    <div className="sc-canvas-reference-strip" data-testid="reference-strip" data-reference-strip-node={nodeId}>
+      {cards.map(({ slot, kind, assetId, frameRole, title }, index) => (
+        <div
+          key={slot.refId}
+          className={`sc-canvas-reference-card nodrag nowheel ${draggingRefId === slot.refId ? 'sc-canvas-reference-card-dragging' : ''}`}
+          data-reference={slot.label}
+          data-reference-index={index}
+          data-reference-kind={kind}
+          data-source-node={slot.sourceNodeId}
+          {...(frameRole ? { 'data-frame-role': frameRole } : {})}
+          title={`@参考${slot.label} · ${title}`}
+          onPointerDown={(event) => {
+            if (event.button !== 0 || (event.target as Element).closest('.sc-canvas-reference-remove')) return;
+            pointerDragRef.current = {
+              refId: slot.refId,
+              pointerId: event.pointerId,
+              startX: event.clientX,
+              startY: event.clientY,
+              moved: false,
+            };
+          }}
+          onPointerMove={(event) => {
+            const drag = pointerDragRef.current;
+            if (!drag || drag.pointerId !== event.pointerId || drag.moved) return;
+            if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
+            drag.moved = true;
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            setDraggingRefId(drag.refId);
+          }}
+          onPointerUp={(event) => {
+            const drag = pointerDragRef.current;
+            if (!drag || drag.pointerId !== event.pointerId) return;
+            pointerDragRef.current = null;
+            setDraggingRefId(null);
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              event.currentTarget.releasePointerCapture(event.pointerId);
+            }
+            if (!drag.moved) return;
+            suppressInsertRef.current = true;
+            window.setTimeout(() => { suppressInsertRef.current = false; }, 0);
+            const target = document.elementFromPoint(event.clientX, event.clientY)
+              ?.closest<HTMLElement>('[data-reference-index]');
+            const targetStrip = target?.closest<HTMLElement>('[data-reference-strip-node]');
+            if (!target || targetStrip?.dataset.referenceStripNode !== nodeId) return;
+            const targetIndex = Number(target?.dataset.referenceIndex);
+            if (Number.isInteger(targetIndex)) controller.reorderReference(nodeId, drag.refId, targetIndex);
+          }}
+          onPointerCancel={(event) => {
+            if (pointerDragRef.current?.pointerId !== event.pointerId) return;
+            pointerDragRef.current = null;
+            setDraggingRefId(null);
+          }}
+        >
           <button
             type="button"
-            className="nodrag sc-canvas-icon-button"
-            aria-label="上移"
-            disabled={index === 0}
-            onClick={() => controller.moveReference(nodeId, slot.refId, -1)}
+            className="sc-canvas-reference-hit"
+            aria-label={`在光标处插入 @参考${slot.label}`}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              if (suppressInsertRef.current) return;
+              onInsert(slot.label);
+            }}
           >
-            ↑
+            {kind === 'audio' ? (
+              <span className="sc-canvas-reference-audio">
+                <AudioWaveIcon />
+                <span className="truncate">{title}</span>
+              </span>
+            ) : assetId && (kind === 'image' || kind === 'video') ? (
+              <img src={canvasAssetThumbnailUrl(assetId)} alt="" loading="lazy" decoding="async" />
+            ) : (
+              <span className="sc-canvas-reference-placeholder">{kind === 'video' ? '视频' : '图片'}</span>
+            )}
+            {kind === 'video' ? <span className="sc-canvas-reference-play" aria-hidden="true">▶</span> : null}
+            <span className="sc-canvas-reference-badge tnum" data-testid={`reference-badge-${slot.label}`}>{slot.label}</span>
+            {frameRole ? (
+              <span className="sc-canvas-reference-frame">
+                {frameRole === 'first' ? '首帧' : '尾帧'}
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
-            className="nodrag sc-canvas-icon-button"
-            aria-label="下移"
-            disabled={index === total - 1}
-            onClick={() => controller.moveReference(nodeId, slot.refId, 1)}
-          >
-            ↓
-          </button>
-          <button
-            type="button"
-            className="nodrag sc-canvas-icon-button"
+            className="sc-canvas-reference-remove nodrag"
             aria-label={`移除 @参考${slot.label}`}
             data-testid={`detach-ref-${slot.label}`}
             onClick={() => controller.disconnectReference(nodeId, slot.refId)}
@@ -772,7 +975,50 @@ function ReferenceRow({
             ×
           </button>
         </div>
+      ))}
+      <div className="sc-canvas-reference-add" data-testid="reference-add-slot"
+        aria-label="从素材节点拖线到本节点以添加参考">
+        +
       </div>
+    </div>
+  );
+}
+
+function AttachedPromptCapsules({
+  nodeId,
+  references,
+}: {
+  nodeId: string;
+  references: CanvasReferenceSlot[];
+}) {
+  const controller = useController();
+  if (references.length === 0) return null;
+  return (
+    <div className="sc-canvas-attached-prompts" data-testid="attached-prompts">
+      {references.map((slot) => {
+        const source = controller.nodes.find((node) => node.id === slot.sourceNodeId);
+        const title = String(source?.data.title ?? '') || '提示词';
+        const text = String(source?.data.text ?? '');
+        return (
+          <span
+            key={slot.refId}
+            className="sc-canvas-attached-prompt nodrag"
+            data-testid={`attached-prompt-ref-${slot.label}`}
+            title={text || title}
+          >
+            <span aria-hidden="true">T</span>
+            <span className="max-w-[180px] truncate">{title}</span>
+            <button
+              type="button"
+              className="sc-canvas-attached-prompt-remove"
+              aria-label={`解除提示词 @参考${slot.label}`}
+              onClick={() => controller.disconnectReference(nodeId, slot.refId)}
+            >
+              ×
+            </button>
+          </span>
+        );
+      })}
     </div>
   );
 }
@@ -787,14 +1033,14 @@ export const GenerationNode = memo(function GenerationNode({
 }: NodeProps<CanvasFlowNode>) {
   const context = useContext(CanvasNodeContext);
   if (!context) throw new Error('画布节点必须在 CanvasNodeContext 内使用');
-  const { controller, capabilities, graph, resolveSourceAssetId } = context;
+  const { controller, capabilities, graph } = context;
+  const connectIntent = useConnectionIntent(id);
   // 媒体类型由节点种类决定，不能由当前模式推断（否则切模式会换掉整个能力列表）
   const mediaKind = type === 'video-generation' ? 'video' : 'image';
   const available = capabilities.filter((capability) => capability.mediaKind === mediaKind);
   const capability = available.find((candidate) => candidate.key === data.modelKey) ?? null;
   const [modelChangeNote, setModelChangeNote] = useState('');
 
-  const references = useMemo(() => data.references ?? [], [data.references]);
   const mentionIssues = useMemo(() => {
     const node = graph.nodes.find((candidate) => candidate.id === id);
     if (!node || (node.kind !== 'image-generation' && node.kind !== 'video-generation')) {
@@ -805,8 +1051,8 @@ export const GenerationNode = memo(function GenerationNode({
   }, [graph, id, data.prompt]);
 
   const [variantCount, setVariantCount] = useState<1 | 2 | 4>(1);
-  const onRun = useCallback(() => { void controller.runNode(id, { variantCount }); }, [controller, id, variantCount]);
-  const onBranch = useCallback(() => { void controller.previewBranch(id, true); }, [controller, id]);
+  const [specOpen, setSpecOpen] = useState(false);
+  const specTriggerRef = useRef<HTMLButtonElement>(null);
   const runtime = useNodeRuntime(controller.runtime, id);
   // 并发多变体（v2）：有活跃任务时可追加变体（上限护栏在服务端）
   const activePhase = runtime?.activeTaskId ? (runtime.activeTaskPhase ?? 'queued') : null;
@@ -818,9 +1064,43 @@ export const GenerationNode = memo(function GenerationNode({
     ? ['text-to-video', 'image-to-video']
     : ['text-to-image', 'image-to-image']);
   const currentMode = (data.generationMode ?? modeOptions[0]) as CanvasGenerationMode;
-  const kling4Portrait = capability?.key.split(':provider:')[0] === QINIU_KLING_4_PROVIDER_ID
-    && kling4CanvasAspectRatio(currentMode, data.parameters ?? {}) === '3:4';
+  const portraitResolutionLocked = Boolean(capability && qiniuKling4PortraitResolution(
+    capability,
+    currentMode,
+    data.parameters ?? {},
+  ));
   const modeHint = capability?.modeHints?.[currentMode] ?? REFERENCE_MODE_HINTS[currentMode];
+  const evidenceLabel = capability?.evidence === 'verified'
+    ? '能力状态：已通过真实链路验证'
+    : capability?.evidence === 'mapped'
+      ? '能力状态：请求映射已验证，画布真实样例待补'
+      : '能力状态：仅平台资料，公司转发未核对';
+  const evidenceTitle = capability ? `${evidenceLabel}。${capability.evidenceNote}` : '';
+  const rawParameters = data.parameters ?? {};
+  const specParameters = portraitResolutionLocked
+    ? { ...rawParameters, resolution: QINIU_KLING_4_PORTRAIT.resolution }
+    : rawParameters;
+  const specSummary = canvasGenerationSpecSummary(
+    capability ?? { parameters: [] },
+    currentMode,
+    specParameters,
+    variantCount,
+  );
+  const onChangeParameters = useCallback((parameters: Record<string, string | number | boolean>) => {
+    controller.updateNodeData(id, { parameters });
+  }, [controller, id]);
+  const onConvertLegacyMode = useCallback(() => {
+    controller.updateNodeData(id, { generationMode: 'reference-to-video' });
+  }, [controller, id]);
+  const onRun = () => {
+    if (capability) {
+      const parameters = canvasGenerationSubmitParameters(capability, currentMode, specParameters);
+      if (JSON.stringify(parameters) !== JSON.stringify(rawParameters)) {
+        controller.updateNodeData(id, { parameters });
+      }
+    }
+    void controller.runNode(id, { variantCount });
+  };
 
   return (
     <div
@@ -828,303 +1108,180 @@ export const GenerationNode = memo(function GenerationNode({
         'sc-canvas-node w-full',
         selected ? 'sc-canvas-node-selected' : '',
         activePhase ? 'sc-canvas-node-running' : '',
+        ...connectionIntentClasses(connectIntent),
       ].filter(Boolean).join(' ')}
       data-node-kind={mediaKind === 'video' ? 'video-generation' : 'image-generation'}
       data-node-position={`${Math.round(positionAbsoluteX)},${Math.round(positionAbsoluteY)}`}
+      data-connect-status={connectIntent?.status}
       {...(runtime?.currentAssetId ? { 'data-canvas-result': runtime.currentAssetId } : {})}
     >
-      <NodeSizeControls kind={mediaKind === 'video' ? 'video-generation' : 'image-generation'} selected={selected} />
-      <Handle type="target" position={Position.Left} />
+      <ConnectionIntentBadge intent={connectIntent} />
+      <ConnectPort nodeId={id} type="target" position={Position.Left} />
       <div className="sc-canvas-node-body nowheel">
-        <div className="flex items-center gap-2">
+        <div className="sc-canvas-generation-header">
           <DragHandle />
           <KindIcon iconKey={mediaKind === 'video' ? 'video' : 'image'} />
           <NodeTitle nodeId={id} value={String(data.title ?? '')} placeholder="节点名称" />
+          {capability ? (
+            <span
+              className={`sc-canvas-evidence-dot sc-canvas-evidence-dot-${capability.evidence}`}
+              data-testid="capability-evidence"
+              role="img"
+              aria-label={evidenceTitle}
+              title={evidenceTitle}
+            />
+          ) : null}
         </div>
 
-        <label className="mt-2 block text-[11px] text-ink-secondary">模型</label>
-        <select
-          className="nodrag sc-canvas-select w-full"
-          value={data.modelKey ?? ''}
-          data-testid="model-select"
-          onChange={(event) => {
-            const next = available.find((candidate) => candidate.key === event.target.value);
-            const parameters: Record<string, string | number | boolean> = {};
-            const changes: string[] = [];
-            for (const parameter of next?.parameters ?? []) {
-              const old = data.parameters?.[parameter.key];
-              if (old === undefined) continue;
-              const value = normalizeCanvasParameterValue(parameter, old);
-              const invalid = (parameter.options && !parameter.options.includes(String(value)))
-                || (parameter.type === 'integer' && !Number.isInteger(value))
-                || (typeof value === 'number' && !parameter.specialValues?.includes(value) && ((parameter.min !== undefined && value < parameter.min) || (parameter.max !== undefined && value > parameter.max)));
-              if (invalid) {
-                if (parameter.default !== undefined) parameters[parameter.key] = parameter.default;
-                const label = parameter.default === 'gateway-default' ? '网关默认（待验证）' : String(parameter.default ?? '默认');
-                changes.push(`${parameter.label}调整为 ${label}`);
-              }
-              else parameters[parameter.key] = value;
-            }
-            if (!data.modelKey && next?.parameters.some((parameter) => parameter.key === 'withAudio')) parameters.withAudio = true;
-            if (data.parameters?.generationStage === 'draft' && next && !next.parameters.some((parameter) => parameter.key === 'generationStage')) {
-              const resolution = next.parameters.find((parameter) => parameter.key === 'resolution');
-              const previous = String(data.parameters.directResolution ?? '');
-              if (resolution) parameters.resolution = resolution.options?.includes(previous) ? previous : resolution.default ?? '1080p';
-              changes.push('当前模型不支持样片，已切换为直接生成');
-            }
-            let generationMode = data.generationMode;
-            if (next && !next.modes.includes(currentMode) && data.parameters?.generationStage !== 'final-from-draft') {
-              generationMode = next.modes.find((mode) => !next.legacyModes?.includes(mode));
-              if (generationMode) changes.push(`模式调整为 ${next.modeLabels?.[generationMode] ?? MODE_LABELS[generationMode] ?? generationMode}，请检查参考素材`);
-            }
-            // A bound final retains its source so a channel switch cannot silently become an ordinary generation.
-            if (data.parameters?.generationStage === 'final-from-draft') {
-              parameters.generationStage = 'final-from-draft'; parameters.draftAssetId = String(data.parameters.draftAssetId ?? '');
-              changes.push('固定样片只可在原模型和渠道转正式');
-            }
-            setModelChangeNote(changes.join('；'));
-            controller.updateNodeData(id, { modelKey: event.target.value || null, parameters, generationMode });
-          }}
-        >
-          <option value="">未选择</option>
-          {data.modelKey && !available.some((candidate) => candidate.key === data.modelKey) ? (
-            <option value={data.modelKey}>原模型配置已更新，请重新选择模型</option>
-          ) : null}
-          {canvasModelOptions(available, data.modelKey).map((candidate) => (
-            <option key={candidate.key} value={candidate.key}>
-              {candidate.displayName}
-              {candidate.evidence === 'verified' ? ' · 已验证' : candidate.evidence === 'mapped' ? ' · 已映射' : ''}
-            </option>
-          ))}
-        </select>
-
-        {modelChangeNote ? <div role="status" className="mt-1 text-[11px] text-ink-secondary">{modelChangeNote}</div> : null}
-        {capability ? (
-          <div className="mt-1 text-[10px] text-ink-tertiary" data-testid="capability-evidence">
-            {capability.evidence === 'verified'
-              ? '能力状态：已通过真实链路验证'
-              : capability.evidence === 'mapped'
-                ? '能力状态：请求映射已验证，画布真实样例待补'
-                : '能力状态：仅平台资料，公司转发未核对'}
-          </div>
-        ) : null}
-
-        {capability?.parameters.some((parameter) => parameter.key === 'generationStage') ? <>
-          <label className="mt-2 block text-[11px] text-ink-secondary">生成阶段</label>
-          <select className="nodrag sc-canvas-select w-full" aria-label="生成阶段" value={String(data.parameters?.generationStage ?? 'direct')}
-            onChange={(event) => {
-              const previous = data.parameters?.generationStage ?? 'direct';
-              const next = event.target.value;
-              const parameters: Record<string, string | number | boolean> = { ...(data.parameters ?? {}), generationStage: next };
-              if (previous === 'direct') parameters.directResolution = String(data.parameters?.resolution ?? '1080p');
-              parameters.resolution = next === 'draft' ? '480p' : String(data.parameters?.directResolution ?? '1080p');
-              delete parameters.draftAssetId;
-              controller.updateNodeData(id, { parameters });
-            }}>
-            <option value="direct">直接生成正式视频</option><option value="draft">先生成样片 · 480p</option>
-            {data.parameters?.generationStage === 'final-from-draft' ? <option value="final-from-draft">基于选中样片转正式 · 1080p</option> : null}
-          </select>
-        </> : null}
-        <label className="mt-2 block text-[11px] text-ink-secondary">模式</label>
-        <select
-          className="nodrag sc-canvas-select w-full"
-          value={currentMode}
-          data-testid="mode-select"
-          disabled={data.parameters?.generationStage === 'final-from-draft'}
-          onChange={(event) => {
-            const nextMode = event.target.value as CanvasGenerationMode;
-            // 切模式时清掉新模式不接受的参数键（界面同步隐藏，残留值也不进计划）
-            const remainingParameters = Object.fromEntries(
-              Object.entries(data.parameters ?? {}).filter(([key]) => {
-                const declared = capability?.parameters.find((parameter) => parameter.key === key);
-                return !declared?.modes || declared.modes.includes(nextMode);
-              }),
-            );
-            controller.updateNodeData(id, {
-              generationMode: nextMode,
-              parameters: remainingParameters,
-            });
-          }}
-        >
-          {(modeOptions as string[]).map((mode) => (
-            <option key={mode} value={mode}>
-              {capability?.modeLabels?.[mode as CanvasGenerationMode] ?? MODE_LABELS[mode] ?? mode}
-            </option>
-          ))}
-        </select>
-
-        {capability?.legacyModes?.includes(currentMode) ? (
-          <button type="button" className="nodrag sc-canvas-button mt-1" onClick={(event) => {
-            event.currentTarget.blur();
-            controller.updateNodeData(id, { generationMode: 'reference-to-video' });
-          }}>转换为全能参考（保留素材与提示词）</button>
-        ) : null}
-
-        {modeHint ? (
-          <div className="mt-1 text-[10px] text-ink-tertiary" data-testid="mode-hint">
-            {modeHint}
-          </div>
-        ) : null}
-
-        {capability && capability.parameters.length > 0 ? (
-          <div className="mt-2 space-y-1">
-            {capability.parameters
-              .filter((parameter) => !['generationStage', 'draftAssetId', 'directResolution'].includes(parameter.key))
-              .filter((parameter) => data.parameters?.generationStage !== 'final-from-draft' || ['resolution', ...(capability.providerKind === 'company' ? [] : ['outputFormat', 'watermark'])].includes(parameter.key))
-              .filter((parameter) => !parameter.modes || parameter.modes.includes(currentMode))
-              .map((parameter) => {
-                const fixedPortraitResolution = kling4Portrait && parameter.key === 'resolution';
-                const options = fixedPortraitResolution ? [QINIU_KLING_4_PORTRAIT.resolution] : canvasParameterOptions(
-                  capability?.key,
-                  parameter.key,
-                  parameter.options,
-                  data.parameters ?? {},
-                  capability,
-                );
-                const rawValue = String(
-                  parameter.key === 'resolution' && data.parameters?.generationStage === 'draft'
-                    ? '480p'
-                    : data.parameters?.[parameter.key] ?? parameter.default ?? '',
-                );
-                const selectedValue = options.includes(rawValue) ? rawValue : options[0] ?? rawValue;
-                return <div key={parameter.key} className="flex items-center gap-2">
-                <span className="text-[11px] text-ink-secondary">{parameter.label}</span>
-                {parameter.type === 'enum' ? (
-                  <select
-                    className="nodrag sc-canvas-select flex-1"
-                    disabled={fixedPortraitResolution || (parameter.key === 'resolution' && ['draft', 'final-from-draft'].includes(String(data.parameters?.generationStage)))}
-                    value={selectedValue}
-                    aria-label={parameter.label}
-                    onChange={(event) => controller.updateNodeData(id, {
-                      parameters: parameter.key === 'aspectRatio' || parameter.key === 'resolution'
-                        ? updateCanvasParameter(
-                          capability?.key,
-                          data.parameters ?? {},
-                          parameter.key,
-                          event.target.value,
-                          capability,
-                        )
-                        : { ...(data.parameters ?? {}), [parameter.key]: event.target.value },
-                    })}
-                  >
-                    {options.map((option) => (
-                      <option key={option} value={option}>{option === 'gateway-default' ? '网关默认（待验证）' : option === 'adaptive' ? '自动' : option === '4k' ? '4K' : option}</option>
-                    ))}
-                  </select>
-                ) : (parameter.specialValues?.includes(-1) || (parameter.key === 'durationSec' && parameter.type === 'integer' && parameter.min !== undefined && parameter.max !== undefined)) ? (
-                  <select className="nodrag sc-canvas-select flex-1" aria-label={parameter.label}
-                    value={Number(data.parameters?.[parameter.key] ?? parameter.default ?? 5)}
-                    onChange={(event) => controller.updateNodeData(id, {
-                      parameters: { ...(data.parameters ?? {}), [parameter.key]: Number(event.target.value) },
-                    })}>
-                    {parameter.specialValues?.includes(-1) ? <option value={-1}>自动</option> : null}
-                    {Array.from({ length: (parameter.max ?? 15) - (parameter.min ?? 4) + 1 }, (_, index) => (parameter.min ?? 4) + index)
-                      .map((seconds) => <option key={seconds} value={seconds}>{seconds} 秒</option>)}
-                  </select>
-                ) : parameter.type === 'boolean' ? (
-                  <input
-                    type="checkbox"
-                    aria-label={parameter.label}
-                    checked={Boolean(data.parameters?.[parameter.key] ?? parameter.default ?? false)}
-                    onChange={(event) => controller.updateNodeData(id, {
-                      parameters: { ...(data.parameters ?? {}), [parameter.key]: event.target.checked },
-                    })}
-                  />
-                ) : (
-                  <input
-                    className="nodrag sc-canvas-input flex-1 bg-transparent text-[11px] outline-none"
-                    type="number"
-                    aria-label={parameter.label}
-                    min={parameter.min}
-                    max={parameter.max}
-                    step={parameter.type === 'integer' ? 1 : 'any'}
-                    value={Number(data.parameters?.[parameter.key] ?? parameter.default ?? 0)}
-                    /* 输入中只夹上限（不打断多位数录入），失焦再夹下限、取整并兜底默认值 */
-                    onChange={(event) => {
-                      const raw = Number(event.target.value);
-                      if (!Number.isFinite(raw)) return;
-                      const value = parameter.max !== undefined ? Math.min(parameter.max, raw) : raw;
-                      controller.updateNodeData(id, {
-                        parameters: { ...(data.parameters ?? {}), [parameter.key]: value },
-                      }, { coalesce: `param:${id}:${parameter.key}` });
-                    }}
-                    onBlur={(event) => {
-                      const fallback = Number(parameter.default ?? parameter.min ?? 0);
-                      const raw = event.target.value.trim() === '' ? fallback : Number(event.target.value);
-                      let value = Number.isFinite(raw) ? raw : fallback;
-                      if (parameter.min !== undefined) value = Math.max(parameter.min, value);
-                      if (parameter.max !== undefined) value = Math.min(parameter.max, value);
-                      if (parameter.type === 'integer') value = Math.round(value);
-                      if (value !== Number(data.parameters?.[parameter.key] ?? parameter.default ?? 0)) {
-                        controller.updateNodeData(id, {
-                          parameters: { ...(data.parameters ?? {}), [parameter.key]: value },
-                        });
-                      }
-                    }}
-                  />
-                )}
-              </div>;
-              })}
-          </div>
+        {modelChangeNote ? (
+          <div role="status" className="mt-1 text-label leading-4 text-ink-secondary">{modelChangeNote}</div>
         ) : null}
 
         <CanvasPromptInput nodeId={id} data={data} field="prompt" />
 
-        {references.length > 0 ? (
-          <div className="mt-2 space-y-1" data-testid="reference-list">
-            {references.map((slot, index) => (
-              <ReferenceRow
-                key={slot.refId}
-                nodeId={id}
-                slot={slot}
-                index={index}
-                total={references.length}
-                assetId={resolveSourceAssetId(slot.sourceNodeId)}
-              />
-            ))}
-          </div>
-        ) : null}
-
         {mentionIssues.unknownLabels.length > 0 ? (
-          <div className="mt-2 text-[11px] text-[var(--color-fail)]" data-testid="mention-unknown">
+          <div className="mt-2 text-label text-[var(--color-fail)]" data-testid="mention-unknown">
             提示词中的参考已移除或不存在：@参考{mentionIssues.unknownLabels.join('、@参考')}
           </div>
         ) : null}
 
-        <div className="mt-3 flex items-center gap-2">
-          <div className="nodrag flex items-center rounded-full border border-[var(--color-hairline)]" data-testid="variant-count">
-            {([1, 2, 4] as const).map((count) => (
-              <button
-                key={count}
-                type="button"
-                className={`sc-canvas-variant-option ${variantCount === count ? 'sc-canvas-variant-option-active' : ''}`}
-                aria-label={`生成 ${count} 个变体`}
-                aria-pressed={variantCount === count}
-                onClick={() => setVariantCount(count)}
-              >
-                ×{count}
-              </button>
-            ))}
+        <NodeStatus nodeId={id} />
+
+        <div className="sc-canvas-generation-footer">
+          <div className="sc-canvas-generation-footer-row">
+            <select
+              className="nodrag sc-canvas-footer-select"
+              aria-label="模型"
+              title={available.find((candidate) => candidate.key === data.modelKey)?.displayName ?? '未选择模型'}
+              value={data.modelKey ?? ''}
+              data-testid="model-select"
+              onChange={(event) => {
+                const next = available.find((candidate) => candidate.key === event.target.value);
+                const parameters: Record<string, string | number | boolean> = {};
+                const changes: string[] = [];
+                for (const parameter of next?.parameters ?? []) {
+                  const old = data.parameters?.[parameter.key];
+                  if (old === undefined) continue;
+                  const value = normalizeCanvasParameterValue(parameter, old);
+                  const invalid = (parameter.options && !parameter.options.includes(String(value)))
+                    || (parameter.type === 'integer' && !Number.isInteger(value))
+                    || (typeof value === 'number' && !parameter.specialValues?.includes(value) && ((parameter.min !== undefined && value < parameter.min) || (parameter.max !== undefined && value > parameter.max)));
+                  if (invalid) {
+                    if (parameter.default !== undefined) parameters[parameter.key] = parameter.default;
+                    const label = parameter.default === 'gateway-default' ? '网关默认（待验证）' : String(parameter.default ?? '默认');
+                    changes.push(`${parameter.label}调整为 ${label}`);
+                  }
+                  else parameters[parameter.key] = value;
+                }
+                if (!data.modelKey && next?.parameters.some((parameter) => parameter.key === 'withAudio')) parameters.withAudio = true;
+                if (data.parameters?.generationStage === 'draft' && next && !next.parameters.some((parameter) => parameter.key === 'generationStage')) {
+                  const resolution = next.parameters.find((parameter) => parameter.key === 'resolution');
+                  const previous = String(data.parameters.directResolution ?? '');
+                  if (resolution) parameters.resolution = resolution.options?.includes(previous) ? previous : resolution.default ?? '1080p';
+                  changes.push('当前模型不支持样片，已切换为直接生成');
+                }
+                let generationMode = data.generationMode;
+                if (next && !next.modes.includes(currentMode) && data.parameters?.generationStage !== 'final-from-draft') {
+                  generationMode = next.modes.find((mode) => !next.legacyModes?.includes(mode));
+                  if (generationMode) changes.push(`模式调整为 ${next.modeLabels?.[generationMode] ?? MODE_LABELS[generationMode] ?? generationMode}，请检查参考素材`);
+                }
+                // A bound final retains its source so a channel switch cannot silently become an ordinary generation.
+                if (data.parameters?.generationStage === 'final-from-draft') {
+                  parameters.generationStage = 'final-from-draft'; parameters.draftAssetId = String(data.parameters.draftAssetId ?? '');
+                  changes.push('固定样片只可在原模型和渠道转正式');
+                }
+                setModelChangeNote(changes.join('；'));
+                controller.updateNodeData(id, { modelKey: event.target.value || null, parameters, generationMode });
+              }}
+            >
+              <option value="">未选择模型</option>
+              {data.modelKey && !available.some((candidate) => candidate.key === data.modelKey) ? (
+                <option value={data.modelKey}>原模型配置已更新，请重新选择模型</option>
+              ) : null}
+              {canvasModelOptions(available, data.modelKey).map((candidate) => (
+                <option key={candidate.key} value={candidate.key}>{candidate.displayName}</option>
+              ))}
+            </select>
+            <select
+              className="nodrag sc-canvas-footer-select"
+              aria-label="模式"
+              title={capability?.modeLabels?.[currentMode] ?? MODE_LABELS[currentMode] ?? currentMode}
+              value={currentMode}
+              data-testid="mode-select"
+              disabled={data.parameters?.generationStage === 'final-from-draft'}
+              onChange={(event) => {
+                const nextMode = event.target.value as CanvasGenerationMode;
+                // 切模式时清掉新模式不接受的参数键（界面同步隐藏，残留值也不进计划）
+                const remainingParameters = Object.fromEntries(
+                  Object.entries(data.parameters ?? {}).filter(([key]) => {
+                    const declared = capability?.parameters.find((parameter) => parameter.key === key);
+                    return !declared?.modes || declared.modes.includes(nextMode);
+                  }),
+                );
+                controller.updateNodeData(id, {
+                  generationMode: nextMode,
+                  parameters: remainingParameters,
+                });
+              }}
+            >
+              {(modeOptions as string[]).map((mode) => (
+                <option key={mode} value={mode}>
+                  {capability?.modeLabels?.[mode as CanvasGenerationMode] ?? MODE_LABELS[mode] ?? mode}
+                </option>
+              ))}
+            </select>
           </div>
+          <div className="sc-canvas-generation-footer-row sc-canvas-generation-footer-main">
+            <button
+              ref={specTriggerRef}
+              type="button"
+              className="nodrag sc-canvas-spec-summary tnum"
+              data-testid="spec-summary"
+              aria-haspopup="dialog"
+              aria-expanded={specOpen}
+              disabled={!capability}
+              title="打开生成规格"
+              onClick={(event) => {
+                event.currentTarget.blur();
+                setSpecOpen((open) => !open);
+              }}
+            >
+              <span className="sc-canvas-spec-summary-text">{capability ? specSummary : '选择模型后配置'}</span>
+              <span className="sc-canvas-spec-summary-caret" aria-hidden="true">▾</span>
+            </button>
           <button
             type="button"
-            className="nodrag sc-canvas-button sc-canvas-button-primary flex-1"
+              className="nodrag sc-canvas-button sc-canvas-button-primary tnum"
             data-testid="run-node"
             title={activePhase
               ? `已有 ${activeCount} 个任务进行中（${STATUS_TEXT[activePhase] ?? activePhase}），新变体将并行排队。`
               : undefined}
-            onClick={onRun}
+              onClick={(event) => {
+                event.currentTarget.blur();
+                onRun();
+              }}
           >
             {runLabel}
           </button>
-          <button type="button" className="nodrag sc-canvas-button" data-testid="run-branch" onClick={onBranch}>
-            运行分支
-          </button>
+          </div>
         </div>
-
-        <NodeStatus nodeId={id} />
       </div>
-      <Handle type="source" position={Position.Right} />
+      <ConnectPort nodeId={id} type="source" position={Position.Right} />
+      {capability ? (
+        <GenerationSpecPopover
+          capability={capability}
+          mode={currentMode}
+          parameters={rawParameters}
+          variantCount={variantCount}
+          modeHint={modeHint}
+          open={specOpen}
+          triggerRef={specTriggerRef}
+          onClose={() => setSpecOpen(false)}
+          onChangeParameters={onChangeParameters}
+          onChangeVariantCount={setVariantCount}
+          onConvertLegacyMode={onConvertLegacyMode}
+        />
+      ) : null}
     </div>
   );
 });

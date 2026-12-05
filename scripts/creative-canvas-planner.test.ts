@@ -63,6 +63,23 @@ const VIDEO_CAP: CanvasModelCapability = {
   evidence: 'candidate',
   evidenceNote: '本地 fixture 能力，只用于测试。',
 };
+const VIDEO_EDIT_CAP: CanvasModelCapability = {
+  key: 'fixture-video-edit',
+  displayName: '测试视频编辑模型',
+  providerKind: 'external',
+  providerIdentity: 'fixture-provider',
+  modelAlias: 'fixture/video-edit',
+  mediaKind: 'video',
+  modes: ['video-edit'],
+  inputs: [],
+  parameters: [{
+    key: 'durationSec', label: '时长', type: 'integer', min: 3, max: 15, default: 5,
+    modes: ['text-to-video', 'image-to-video'],
+  }],
+  cancellation: false,
+  evidence: 'candidate',
+  evidenceNote: '本地 fixture 能力，只用于验证编辑模式时长锁定。',
+};
 registerCanvasCapability(IMAGE_CAP);
 registerCanvasCapability(VIDEO_CAP);
 
@@ -93,7 +110,12 @@ function imageNode(id: string, modelKey: string | null, prompt = ''): CanvasGrap
   };
 }
 
-function videoNode(id: string, modelKey: string | null, prompt = ''): Extract<CanvasGraphNode, { kind: 'video-generation' }> {
+function videoNode(
+  id: string,
+  modelKey: string | null,
+  prompt = '',
+  parameters: Record<string, string | number | boolean> = {},
+): Extract<CanvasGraphNode, { kind: 'video-generation' }> {
   return {
     id,
     kind: 'video-generation',
@@ -103,7 +125,7 @@ function videoNode(id: string, modelKey: string | null, prompt = ''): Extract<Ca
       modelKey,
       generationMode: 'image-to-video',
       prompt,
-      parameters: {},
+      parameters,
       references: [],
       referenceLabelCounter: 0,
     },
@@ -519,6 +541,7 @@ let revision = 0;
   clearCanvasCapabilities();
   registerCanvasCapability(IMAGE_CAP);
   registerCanvasCapability(VIDEO_CAP);
+  registerCanvasCapability(VIDEO_EDIT_CAP);
 
   const created = createCanvas(db, { name: '分支画布' });
   const branchCanvas = created.id;
@@ -530,7 +553,7 @@ let revision = 0;
       material('m1', 'image', branchAssetA),
       imageNode('start', IMAGE_CAP.key, '起点'),
       imageNode('mid', IMAGE_CAP.key, '中段'),
-      videoNode('leaf', VIDEO_CAP.key, '末段'),
+      videoNode('leaf', VIDEO_CAP.key, '末段', { durationSec: -1 }),
       material('out', 'image', branchAssetB),
       imageNode('outside', IMAGE_CAP.key, '范围外'),
     ],
@@ -570,6 +593,7 @@ let revision = 0;
   // 范围内依赖绑定本次上游，范围外输入固定已有素材
   assert.equal(leafTask?.inputs.find((input) => input.sourceNodeId === 'mid')?.upstreamNodeId, 'mid');
   assert.equal(leafTask?.inputs.find((input) => input.sourceNodeId === 'out')?.assetId, branchAssetB);
+  assert.equal(leafTask?.parameters.durationSec, 5, '分支重规划必须把历史 -1 归一为模型默认秒数');
 
   // 起点已有结果 → 默认复用，不重新生成起点
   publishResultFor(branchCanvas, 'start', branchAssetA);
@@ -638,6 +662,26 @@ let revision = 0;
   });
   assert.ok(after.ok);
   assert.notEqual(after.plan.fingerprint, before.plan.fingerprint);
+
+  const editCanvas = createCanvas(db, { name: '视频编辑时长画布' });
+  const editNode = videoNode('edit', VIDEO_EDIT_CAP.key, '替换产品');
+  editNode.data.generationMode = 'video-edit';
+  editNode.data.parameters = { durationSec: 12 };
+  saveCanvasGraph({
+    db,
+    canvasId: editCanvas.id,
+    expectedGraphRevision: 0,
+    graph: { schemaVersion: 1, nodes: [editNode], edges: [] },
+  });
+  const editPlan = planCanvasRun(db, {
+    canvasId: editCanvas.id,
+    mode: 'single',
+    targetNodeId: 'edit',
+    requestKey: 'video-edit-duration',
+  });
+  assert.equal(editPlan.ok, true, JSON.stringify(editPlan.ok ? null : editPlan.problems));
+  assert.ok(editPlan.ok);
+  assert.equal(editPlan.plan.tasks[0].parameters.durationSec, -1, 'video-edit 必须继续提交 -1');
 }
 
 function publishResultFor(canvasId: string, nodeId: string, assetId: string): void {
@@ -998,6 +1042,16 @@ function publishResultFor(canvasId: string, nodeId: string, assetId: string): vo
   assert.ok(!bogusPlan.ok);
   assert.equal(bogusPlan.problems[0].code, 'capability_input_invalid');
   assert.match(bogusPlan.problems[0].message, /bogusParam/);
+
+  for (const durationSec of [60, 'abc', 4.5]) {
+    const invalid = videoNode('v-invalid', 'fixture-video-mode-params', '测试时长', { durationSec });
+    revision = save({ nodes: [invalid], edges: [] }, revision).graphRevision;
+    const plan = planCanvasRun(db, {
+      canvasId: canvas.id, mode: 'single', targetNodeId: invalid.id, requestKey: `invalid-duration-${durationSec}`,
+    });
+    assert.ok(!plan.ok, `不合法的时长 ${durationSec} 应阻止创建任务`);
+    assert.ok(plan.problems.some((problem) => problem.code === 'capability_input_invalid' && problem.message.includes('durationSec')));
+  }
 }
 
 // 一份外接提示词连接多个生成节点时，各自按素材身份转换编号并校验缺失引用。
@@ -1020,8 +1074,8 @@ function publishResultFor(canvasId: string, nodeId: string, assetId: string): vo
   assert.ok(image.ok);
   assert.ok(video.ok);
   assert.equal(image.plan.tasks[0].prompt, '用 @参考1 主体，@参考2 色调');
-  assert.equal(video.plan.tasks[0].prompt, '用 @参考3 主体，@参考2 色调');
-  assert.equal(video.plan.tasks[0].inputs.find((input) => input.kind === 'text')?.textContent, '用 @参考3 主体，@参考2 色调');
+  assert.equal(video.plan.tasks[0].prompt, '用 @参考2 主体，@参考1 色调');
+  assert.equal(video.plan.tasks[0].inputs.find((input) => input.kind === 'text')?.textContent, '用 @参考2 主体，@参考1 色调');
   const deleted = saveCanvasGraph({ db, canvasId: shared.id, expectedGraphRevision: saved.graphRevision,
     graph: { ...saved.graph, edges: saved.graph.edges.filter((edge) => edge.id !== 'a-image') } });
   const missing = planCanvasRun(db, { canvasId: shared.id, mode: 'single', targetNodeId: 'image', requestKey: 'shared-missing' });
@@ -1034,6 +1088,44 @@ function publishResultFor(canvasId: string, nodeId: string, assetId: string): vo
   } });
   const unknown = planCanvasRun(db, { canvasId: shared.id, mode: 'single', targetNodeId: 'image', requestKey: 'shared-unknown' });
   assert.equal(unknown.ok, false, '提示词本地的未知编号不能碰巧解析为下游的同号文本槽位');
+}
+
+// 先连提示词再连媒体：媒体仍从 1 开始，提示词继续参与最终拼接；
+// 历史 note 字段不因界面移除输入框而丢失。
+{
+  const seeded = createCanvas(db, { name: '提示词后置媒体' });
+  const imageAsset = await makeAsset(seeded.id, '主体.png');
+  const image = imageNode('image', IMAGE_CAP.key, '把 @参考2 放到客厅') as Extract<CanvasGraphNode, { kind: 'image-generation' }>;
+  image.data.references = [
+    { refId: 'ref-image', label: 2, role: 'subject', note: '历史主体说明', sourceNodeId: 'image-source', sourceKind: 'asset' },
+    { refId: 'ref-prompt', label: 1, role: 'reference', note: '旧文本说明', sourceNodeId: 'prompt-first', sourceKind: 'text' },
+  ];
+  image.data.referenceLabelCounter = 2;
+  const saved = saveCanvasGraph({ db, canvasId: seeded.id, expectedGraphRevision: 0, graph: {
+    schemaVersion: 1,
+    nodes: [
+      material('image-source', 'image', imageAsset),
+      promptNode('prompt-first', '暖色调'),
+      image,
+    ],
+    edges: [
+      { id: 'prompt-image', source: 'prompt-first', target: 'image' },
+      { id: 'asset-image', source: 'image-source', target: 'image' },
+    ],
+  } });
+  const generation = saved.graph.nodes.find((node) => node.id === 'image');
+  assert.ok(generation?.kind === 'image-generation');
+  assert.deepEqual(
+    generation.data.references.map((slot) => [slot.sourceNodeId, slot.label, slot.note]),
+    [['image-source', 1, '历史主体说明'], ['prompt-first', 2, '旧文本说明']],
+  );
+  assert.equal(generation.data.prompt, '把 @参考1 放到客厅');
+  const outcome = planCanvasRun(db, { canvasId: seeded.id, mode: 'single', targetNodeId: 'image', requestKey: 'prompt-first-media' });
+  assert.ok(outcome.ok);
+  assert.deepEqual(outcome.plan.tasks[0].inputs.map((input) => input.kind), ['asset', 'text']);
+  assert.equal(outcome.plan.tasks[0].inputs[0].note, '历史主体说明');
+  assert.equal(outcome.plan.tasks[0].inputs[1].note, '旧文本说明');
+  assert.equal(outcome.plan.tasks[0].prompt, '把 @参考1 放到客厅\n\n暖色调');
 }
 
 // 切换自时长下拉使用字符串枚举的模型后，旧节点仍可生成，任务冻结整数秒数。

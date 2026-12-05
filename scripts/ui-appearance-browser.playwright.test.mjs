@@ -179,7 +179,7 @@ for (const [name, launcher] of [['chromium', chromium], ['webkit', webkit]]) {
     assert.equal(accountResponse?.ok(), true, `${name}: 修改密码页必须能打开`);
     assert.equal(page.url().includes('/team/login'), false, `${name}: 修改密码页不应被重定向回登录页`);
     // 共用部件必须真的出现在页面上。
-    await page.getByRole('heading', { name: '修改密码' }).waitFor({ timeout: 30_000 });
+    await page.getByRole('heading', { name: '修改密码' }).first().waitFor({ timeout: 30_000 });
     assert.ok(await page.locator('.page-toolbar').count() >= 1, `${name}: 必须用上页面工具栏部件`);
     assert.ok(await page.locator('.group-list .group-row').count() >= 3, `${name}: 必须用上分组列表部件`);
     assert.ok(await page.locator('.seg').count() >= 1, `${name}: 必须用上分段按钮部件`);

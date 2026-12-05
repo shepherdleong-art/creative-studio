@@ -1,7 +1,7 @@
 'use client';
 
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, type EdgeProps } from '@xyflow/react';
-import { useContext } from 'react';
+import { useContext, useState } from 'react';
 import { CanvasNodeContext } from './node-context';
 import { CanvasRuntimeStore, useNodeRuntime } from './runtime-store';
 
@@ -24,10 +24,15 @@ export function CanvasEdge({
   targetPosition,
   selected,
   markerEnd,
+  deletable = true,
+  data,
 }: EdgeProps) {
   const context = useContext(CanvasNodeContext);
   const downstream = useNodeRuntime(context?.controller.runtime ?? FALLBACK_RUNTIME_STORE, target);
   const running = Boolean(downstream?.activeTaskId);
+  const [hovered, setHovered] = useState(false);
+  const edgeHovered = hovered || data?.canvasEdgeHovered === true;
+  const protectedEdge = deletable === false || data?.canvasProtected === true;
   const [path, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
@@ -42,32 +47,42 @@ export function CanvasEdge({
         id={id}
         path={path}
         markerEnd={markerEnd}
+        interactionWidth={36}
+        data-testid={`edge-path-${id}`}
+        data-hovered={edgeHovered ? 'true' : undefined}
+        data-protected={protectedEdge ? 'true' : undefined}
         className={[
           'sc-canvas-edge',
           selected ? 'sc-canvas-edge-selected' : '',
           running ? 'sc-canvas-edge-flowing' : '',
+          edgeHovered ? 'sc-canvas-edge-hovered' : '',
+          protectedEdge ? 'sc-canvas-edge-protected' : '',
         ].filter(Boolean).join(' ')}
       />
-      <EdgeLabelRenderer>
-        <div
-          className="sc-canvas-edge-delete-anchor nodrag nopan"
-          data-testid={`edge-hit-area-${id}`}
-          style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
-        >
-          <button
-            type="button"
-            aria-label="断开连线"
-            data-testid={`edge-delete-${id}`}
-            className="sc-canvas-edge-delete"
-            onClick={(event) => {
-              event.stopPropagation();
-              context?.controller.deleteEdge(id);
-            }}
+      {protectedEdge ? null : (
+        <EdgeLabelRenderer>
+          <div
+            className={`sc-canvas-edge-delete-anchor nodrag nopan${edgeHovered ? ' sc-canvas-edge-delete-anchor-visible' : ''}`}
+            data-testid={`edge-hit-area-${id}`}
+            style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
+            onMouseEnter={() => setHovered(true)}
+            onMouseLeave={() => setHovered(false)}
           >
-            ×
-          </button>
-        </div>
-      </EdgeLabelRenderer>
+            <button
+              type="button"
+              aria-label="断开连线"
+              data-testid={`edge-delete-${id}`}
+              className="sc-canvas-edge-delete"
+              onClick={(event) => {
+                event.stopPropagation();
+                context?.controller.deleteEdge(id);
+              }}
+            >
+              ×
+            </button>
+          </div>
+        </EdgeLabelRenderer>
+      )}
     </>
   );
 }

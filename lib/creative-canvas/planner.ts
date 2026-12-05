@@ -13,7 +13,7 @@ import { assertDraftSourceMatches, generationStage, requireCanvasDraftSource } f
  */
 
 import { createHash } from 'node:crypto';
-import { kling4CanvasAspectRatio, QINIU_KLING_4_MODEL, QINIU_KLING_4_PORTRAIT } from '../company-qiniu-kling-4.ts';
+import { qiniuKling4PortraitResolution } from '../company-qiniu-kling-4.ts';
 import type Database from 'better-sqlite3';
 import { findCanvasCapability, normalizeCanvasParameterValue, validateCapabilityInputs, type CanvasModelCapability } from './capabilities.ts';
 import {
@@ -27,6 +27,7 @@ import {
 } from '../media-core/unified-media/catalog.ts';
 import { resolveUnifiedImageOutput } from '../media-core/unified-media/requests.ts';
 import { freezeUnifiedKlingVideoRequest } from '../media-core/unified-media/video-requests.ts';
+import { canvasGenerationSubmitParameters } from './generation-spec.ts';
 import {
   CanvasError,
 } from './errors.ts';
@@ -519,9 +520,12 @@ function buildTaskPlan(
     effectiveParameters[key] = normalizeCanvasParameterValue(declared, value);
   }
 
-  if (capability.modelAlias === QINIU_KLING_4_MODEL && kling4CanvasAspectRatio(node.data.generationMode, effectiveParameters) === '3:4') {
-    effectiveParameters.resolution = QINIU_KLING_4_PORTRAIT.resolution;
-  }
+  const portraitResolution = qiniuKling4PortraitResolution(
+    capability,
+    node.data.generationMode,
+    effectiveParameters,
+  );
+  if (portraitResolution) effectiveParameters.resolution = portraitResolution;
   const unifiedImage2 = capability.key === COMPANY_CANVAS_UNIFIED_IMAGE2_CAPABILITY.key;
   const unifiedKling3 = capability.key === COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY.key;
   if (capability.providerIdentity === 'jimeng-2-0'
@@ -533,6 +537,14 @@ function buildTaskPlan(
     }
   }
   if (stage === 'draft' && capability.parameters.some((parameter) => parameter.key === 'generationStage')) effectiveParameters.resolution = '480p';
+  // video-edit 的时长参数按能力表对编辑模式隐藏，先过校验再固定 -1；
+  // 其余模式在规划入口统一把历史 -1 归一到模型默认秒数。
+  if (node.data.generationMode !== 'video-edit') {
+    Object.assign(
+      effectiveParameters,
+      canvasGenerationSubmitParameters(capability, node.data.generationMode, effectiveParameters),
+    );
+  }
   const capabilityProblems = validateCapabilityInputs({
     capability,
     mode: node.data.generationMode,
@@ -550,6 +562,9 @@ function buildTaskPlan(
       ...(problem.refId ? { refId: problem.refId } : {}),
       message: problem.message,
     });
+  }
+  if (node.data.generationMode === 'video-edit' && declaredParameters.has('durationSec')) {
+    effectiveParameters.durationSec = -1;
   }
 
   if (unifiedImage2) {
