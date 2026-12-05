@@ -133,7 +133,10 @@ async function stopServer() {
  * 全局看门狗：性能套件要跑几分钟，任何一步卡住都必须能让进程退出并留下证据，
  * 不能像上一次那样挂住两小时。
  */
-const WATCHDOG_MS = Number(process.env.CANVAS_SUITE_TIMEOUT_MS ?? String((Number(process.env.CANVAS_PERF_SECONDS ?? '300') + 600) * 1000));
+const suiteTimeoutMs = (Number(process.env.CANVAS_PERF_SECONDS ?? '300') + 600) * 1000;
+// `--suite all` runs the long performance observation after every other suite;
+// its watchdog must cover the whole process, not just the performance window.
+const WATCHDOG_MS = Number(process.env.CANVAS_SUITE_TIMEOUT_MS ?? String(suite === 'all' ? 3_600_000 : suiteTimeoutMs));
 const watchdog = setTimeout(() => {
   console.error(`看门狗触发：${Math.round(WATCHDOG_MS / 1000)} 秒内没有结束，强制退出。`);
   console.error(serverOutput.join('').split('\n').slice(-20).join('\n'));
@@ -2334,7 +2337,9 @@ async function executionSuite(page) {
     return image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0;
   }, tailAssetId, { timeout: 15_000 });
   await page.unroute(canvasUrl);
-  await page.unroute('**/api/canvas/assets/execution-tail-frame*');
+  // Keep the synthetic tail asset route alive for the page lifetime: React Flow may
+  // re-request its thumbnail during later suites, and unregistering it produces a
+  // cross-suite 404 that the global browser-error guard correctly rejects.
   return { canvasId, initialTheme, automaticTail: true };
 }
 
@@ -3105,13 +3110,22 @@ let page;
 let failure = null;
 let pageDump = null;
 const browserErrors = [];
-try {
-  await startServer();
-  browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
+
+async function openTestPage(context) {
+  if (page) {
+    await page.close().catch(() => undefined);
+    page = null;
+  }
+  // Each suite gets a clean document and error ledger. A previous canvas may
+  // still have a slow thumbnail request in flight when the next suite begins;
+  // closing its page prevents that response from being attributed to the next suite.
+  browserErrors.length = 0;
+  expectedHttpErrors.length = 0;
   page = await context.newPage();
-  trackRunRequests(page);
-  page.on('response', (response) => {
+  const ownedPage = page;
+  trackRunRequests(ownedPage);
+  ownedPage.on('response', (response) => {
+    if (page !== ownedPage) return;
     const request = response.request();
     const expectation = expectedHttpErrors.find((candidate) => (
       candidate.url === response.url()
@@ -3127,8 +3141,12 @@ try {
       }
     }).catch(() => undefined);
   });
-  page.on('pageerror', (error) => browserErrors.push(String(error)));
-  page.on('console', (message) => {
+  ownedPage.on('pageerror', (error) => {
+    if (page !== ownedPage) return;
+    browserErrors.push(String(error));
+  });
+  ownedPage.on('console', (message) => {
+    if (page !== ownedPage) return;
     if (message.type() !== 'error') return;
     const text = message.text();
     // 触发下载（window.location.href → 附件响应）会中止在途请求，
@@ -3144,9 +3162,30 @@ try {
     const location = message.location();
     browserErrors.push(`console: ${text}${location.url ? ` @ ${location.url}` : ''}`);
   });
+}
+
+try {
+  await startServer();
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
+  const syntheticThumbnail = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9pNwUYQAAAAASUVORK5CYII=',
+    'base64',
+  );
+  // Synthetic assets only exist to exercise malformed source/draft metadata.
+  // Keep their thumbnail endpoint valid at the context level so a slow request
+  // cannot escape a suite-local page route and poison the next suite's error guard.
+  await context.route('**/api/canvas/assets/missing-draft-asset**', async (route) => {
+    if (!new URL(route.request().url()).searchParams.has('thumbnail')) return route.continue();
+    await route.fulfill({ status: 200, contentType: 'image/png', body: syntheticThumbnail });
+  });
+  await context.route('**/api/canvas/assets/execution-tail-frame**', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'image/png', body: syntheticThumbnail });
+  });
 
   const evidence = {};
   for (const name of requested) {
+    await openTestPage(context);
     runPosts.length = 0;
     if (name === 'assets') evidence.assets = await assetsSuite(page);
     if (name === 'interaction') evidence.interaction = await interactionSuite(page);
@@ -3175,7 +3214,9 @@ try {
       // 性能观察需要任务长时间在跑：把 fixture 放慢
       await startServer({
         CREATIVE_STUDIO_CANVAS_FIXTURE_DELAY_MS: '2000',
-        CREATIVE_STUDIO_CANVAS_FIXTURE_POLLS: '20',
+        // The scheduler polls every 30s. Three fixture polls keep 25 tasks active
+        // across roughly three 90s concurrency waves, matching the 5-minute UI window.
+        CREATIVE_STUDIO_CANVAS_FIXTURE_POLLS: '3',
       });
       evidence.performance = await performanceSuite(page);
     }
