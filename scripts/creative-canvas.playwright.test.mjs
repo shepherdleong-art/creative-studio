@@ -640,12 +640,12 @@ async function edgeInteractionSuite(page) {
     assert.equal(await page.locator('.react-flow__edge').count(), 4, `${id} 必须保持只读`);
   }
   assert.equal(await page.locator('[data-testid="context-delete-edge"]').count(), 0, '受保护连线不提供右键删除');
-  await page.unroute('**/api/canvas/assets/missing-draft-asset**');
 
   await page.click('[data-testid="fit-view"]');
   await page.waitForTimeout(250);
   const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', 'edge-cut-interaction.png');
   await page.screenshot({ path: screenshot });
+  await page.unroute('**/api/canvas/assets/missing-draft-asset**');
   return {
     hitAreaPx: beforeHover.hitWidth,
     doubleClickCut: true,
@@ -658,20 +658,44 @@ async function edgeInteractionSuite(page) {
 async function assetsSuite(page) {
   const png = path.join(fixtureDir, '大尺寸产品图.png');
   const tall = path.join(fixtureDir, '超长详情图.png');
+  const audio = path.join(fixtureDir, '环境声.wav');
   fs.writeFileSync(png, await sharp({ create: { width: 4096, height: 3072, channels: 3, background: '#8a6f4e' } }).png().toBuffer());
   fs.writeFileSync(tall, await sharp({ create: { width: 600, height: 9000, channels: 3, background: '#4e6f8a' } }).png().toBuffer());
+  await runFfmpeg(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', audio], { timeoutMs: 60_000 });
   await createCanvas(page, '素材尺寸与下载命名');
   await page.click('[data-testid="add-material"]');
   await page.waitForSelector('.react-flow__node:has([data-node-kind="material"])');
   const id = await soleNodeId(page, 'material');
   const viewport = await readViewportTransform(page);
   const material = page.locator(`.react-flow__node[data-id="${id}"]`);
-  await material.locator('[data-testid="material-file-input"]').setInputFiles(png);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    material.locator('[data-testid="material-upload"]').click(),
+  ]);
+  await chooser.setFiles(png);
   await page.waitForFunction((id) => document.querySelector(`.react-flow__node[data-id="${id}"] img`)?.naturalWidth === 4096, id);
-  assert.equal(await material.evaluate((node) => node.offsetWidth), 200, '刚导入的 4K 图片必须使用默认卡片宽度，无需刷新或手动缩放');
+  assert.equal(await material.evaluate((node) => node.offsetWidth), 260, '刚导入的 4K 图片必须使用系统宽度，无需刷新');
   assertViewportClose(await readViewportTransform(page), viewport, '导入不改变用户视口');
+  const actions = material.locator('[data-testid="material-actions"]');
+  await page.mouse.move(2, 2);
+  await page.waitForFunction((id) => {
+    const element = document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="material-actions"]`);
+    return element instanceof HTMLElement && getComputedStyle(element).opacity === '0';
+  }, id);
+  assert.equal(await actions.evaluate((element) => getComputedStyle(element).opacity), '0', '素材操作条默认应收起');
+  await material.locator('[data-testid="material-media"]').hover();
+  await page.waitForFunction((id) => {
+    const element = document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="material-actions"]`);
+    return element instanceof HTMLElement && getComputedStyle(element).opacity === '1';
+  }, id);
+  assert.equal(await actions.locator('button, a').count(), 3, '图片悬停操作条应包含预览、替换、下载');
+  await actions.locator('[data-testid="preview-material"]').click();
+  await page.getByRole('dialog', { name: '图片全屏预览' }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog', { name: '图片全屏预览' }).waitFor({ state: 'detached' });
   const downloading = page.waitForEvent('download');
-  await material.locator('[data-testid="download-material"]').evaluate((a) => a.click());
+  await material.locator('[data-testid="material-media"]').hover();
+  await actions.locator('[data-testid="download-material"]').click();
   const download = await downloading;
   assert.ok(download.suggestedFilename().startsWith('大尺寸产品图_'), download.suggestedFilename());
   const downloaded = await download.path();
@@ -680,31 +704,48 @@ async function assetsSuite(page) {
   await page.waitForFunction((id) => document.querySelector(`.react-flow__node[data-id="${id}"] img`)?.naturalHeight === 9000, id);
   const metrics = await material.evaluate((node) => {
     const img = node.querySelector('img');
-    return { width: node.offsetWidth, height: img.clientHeight, ratio: img.clientWidth / img.clientHeight };
+    return {
+      width: node.offsetWidth,
+      mediaWidth: img.clientWidth,
+      height: img.clientHeight,
+      ratio: img.clientWidth / img.clientHeight,
+    };
   });
-  assert.equal(metrics.width, 200);
+  assert.equal(metrics.width, 260);
+  assert.ok(metrics.mediaWidth <= 260, `素材预览宽度不得超过 260px：${JSON.stringify(metrics)}`);
   assert.ok(metrics.height <= 320, `长图预览不能撑满画布：${JSON.stringify(metrics)}`);
   assert.ok(Math.abs(metrics.ratio - 600 / 9000) < 0.01, '长图完整等比缩小');
   await waitSaved(page);
   await page.reload();
   await material.locator('img').waitFor();
-  assert.equal(await material.evaluate((node) => node.offsetWidth), 200, '刷新前后宽度一致');
+  assert.equal(await material.evaluate((node) => node.offsetWidth), 260, '刷新前后宽度一致');
   const generation = await addNode(page, 'image-generation');
   await selectModel(page, generation, 'fixture-image-edit');
   await page.selectOption(`.react-flow__node[data-id="${generation}"] [data-testid="mode-select"]`, 'text-to-image');
   await fillPrompt(page, generation, '暖光卧室里的孩子');
   await page.locator(`.react-flow__node[data-id="${generation}"] [data-testid="run-node"]`)
     .evaluate((button) => button.click());
-  await waitForResult(page, generation);
+  await waitForResult(page, generation, 'image', 140_000);
   const resultAssetId = await nodeAttribute(page, generation, 'data-canvas-result');
   const resultNode = page.locator(`.react-flow__node:has(img[src*="${resultAssetId}"])`);
-  assert.equal(await resultNode.evaluate((node) => node.offsetWidth), 200, '自动生成的结果节点也不能按图片原尺寸撑开');
+  assert.equal(await resultNode.evaluate((node) => node.offsetWidth), 260, '自动生成的结果节点也不能按图片原尺寸撑开');
+  const dismissResults = page.locator('button[aria-label="关闭生成成功提醒"]');
+  if (await dismissResults.count()) await dismissResults.click();
   const resultDownload = page.waitForEvent('download');
-  await resultNode.locator('[data-testid="download-material"]').evaluate((a) => a.click());
+  await resultNode.locator('[data-testid="material-media"]').hover();
+  await resultNode.locator('[data-testid="download-material"]').click();
   assert.ok((await resultDownload).suggestedFilename().startsWith('暖光卧室里的孩子_'));
+  const audioId = await addNode(page, 'material');
+  const audioNode = page.locator(`.react-flow__node[data-id="${audioId}"]`);
+  await audioNode.locator('[data-testid="material-file-input"]').setInputFiles(audio);
+  await audioNode.locator('audio').waitFor();
+  assert.equal(await audioNode.evaluate((node) => node.offsetWidth), 240, '音频素材节点固定宽 240px');
+  assert.equal(await audioNode.locator('[data-testid="preview-material"]').count(), 0, '音频不提供图片全屏入口');
+  await audioNode.locator('[data-testid="material-media"]').hover();
+  assert.equal(await audioNode.locator('[data-testid="material-actions"] button, [data-testid="material-actions"] a').count(), 2, '音频悬停操作条应包含替换、下载');
   const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', 'assets.png');
   await page.screenshot({ path: screenshot });
-  return { screenshot, metrics };
+  return { screenshot, metrics, materialActions: true, audioWidth: true };
 }
 
 async function fillPrompt(page, nodeId, text) {
@@ -960,15 +1001,40 @@ async function interactionSuite(page) {
 
   const results = [];
   for (const kind of ['prompt', 'image-generation', 'video-generation']) {
-    const canvasId = await createCanvas(page, `滚动与拉伸-${kind}`);
+    const canvasId = await createCanvas(page, `系统尺寸-${kind}`);
     const id = await addNode(page, kind);
     const node = page.locator(`.react-flow__node[data-id="${id}"]`);
     if (kind !== 'prompt') await selectModel(page, id, kind === 'image-generation' ? 'fixture-image-edit' : 'fixture-video');
     await page.click('[data-testid="fit-view"]');
     await page.waitForTimeout(300);
     const input = node.locator('textarea');
+    await selectNode(page, id);
+    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${kind} 选中后不得出现缩放手柄`);
+    assert.equal(
+      await node.evaluate((element) => element.offsetWidth),
+      kind === 'prompt' ? 260 : 360,
+      `${kind} 必须使用系统宽度`,
+    );
     await input.fill(Array.from({ length: 80 }, (_, index) => `第 ${index + 1} 行：查看完整提示词内容`).join('\n'));
     await input.blur();
+    const textareaLayout = await input.evaluate((element) => {
+      const style = getComputedStyle(element);
+      const lineHeight = Number.parseFloat(style.lineHeight) || 18;
+      const padding = Number.parseFloat(style.paddingTop) + Number.parseFloat(style.paddingBottom);
+      return {
+        height: element.clientHeight,
+        lineHeight,
+        padding,
+        overflowY: style.overflowY,
+        scrollHeight: element.scrollHeight,
+      };
+    });
+    assert.ok(textareaLayout.height > textareaLayout.lineHeight * 4, '多行提示词必须自动增高');
+    assert.ok(
+      textareaLayout.height <= textareaLayout.lineHeight * 8 + textareaLayout.padding + 2,
+      `提示词高度上限约为 8 行：${JSON.stringify(textareaLayout)}`,
+    );
+    assert.equal(textareaLayout.overflowY, 'auto', '超过上限后必须在文本框内滚动');
     await input.evaluate((element) => { element.scrollTop = 0; });
     const viewport = await readViewportTransform(page);
     await input.hover();
@@ -982,43 +1048,8 @@ async function interactionSuite(page) {
       await page.waitForTimeout(250);
       assertViewportClose(await readViewportTransform(page), viewport, '滚到文字边界也不得误缩放');
     }
-    // Select by the header, then use actual pointer drags (not synthetic dimensions).
-    await node.locator('[data-testid="node-drag-handle"]').click();
-    const before = await node.boundingBox();
-    const textBefore = await input.boundingBox();
-    const corner = await node.locator('.react-flow__resize-control.bottom.right.handle').boundingBox();
-    assert.ok(corner);
-    await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(corner.x + corner.width / 2 + 90, corner.y + corner.height / 2 + 110, { steps: 12 });
-    await page.mouse.up();
-    const after = await node.boundingBox();
-    const textAfter = await input.boundingBox();
-    assert.ok(after.width > before.width + 60 && after.height > before.height + 80, '四角必须同时改变宽高');
-    assert.ok(textAfter.height > textBefore.height + 70, '增加的高度必须用于展示提示词');
-    // Bottom edge adjusts height without changing width.
-    const bottom = await node.locator('.react-flow__resize-control.bottom.line').boundingBox();
-    await page.mouse.move(bottom.x + bottom.width / 2, bottom.y + bottom.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(bottom.x + bottom.width / 2, bottom.y + bottom.height / 2 + 45, { steps: 8 });
-    await page.mouse.up();
-    const taller = await node.boundingBox();
-    assert.ok(taller.height > after.height + 30);
-    assert.ok(Math.abs(taller.width - after.width) < 2);
-    await page.click('[data-testid="undo"]');
-    const undone = await node.boundingBox();
-    assert.ok(Math.abs(undone.height - after.height) < 2, '撤销恢复上一次高度');
-    await page.click('[data-testid="redo"]');
-    const redone = await node.boundingBox();
-    assert.ok(Math.abs(redone.height - taller.height) < 2, '重做恢复拉伸高度');
-    await waitSaved(page);
-    const graph = (await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json()).canvas.graph;
-    const saved = graph.nodes.find((node) => node.id === id).size;
-    assert.ok(saved?.height > 120);
-    await page.reload();
-    await node.waitFor();
-    const restored = await node.boundingBox();
-    assert.ok(Math.abs(restored.height - taller.height) < 2 && Math.abs(restored.width - taller.width) < 2, '刷新后恢复宽高');
+    await selectNode(page, id);
+    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${kind} 仍不得出现任何缩放控制`);
     // Trackpad scrolling pans in both axes without changing zoom.
     const surface = await surfaceBox(page);
     const beforePan = await readViewportTransform(page);
@@ -1038,15 +1069,8 @@ async function interactionSuite(page) {
     }
     await page.waitForTimeout(300);
     assert.ok((await readViewportTransform(page)).zoom < beforeZoom.zoom, '双指捏合应继续缩放');
-    // Shrinking a configured node must leave its actions directly visible.
     await page.click('[data-testid="fit-view"]');
     await page.waitForTimeout(300);
-    await node.locator('[data-testid="node-drag-handle"]').click();
-    const shrink = await node.locator('.react-flow__resize-control.bottom.line').boundingBox();
-    await page.mouse.move(shrink.x + shrink.width / 2, shrink.y + shrink.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(shrink.x + shrink.width / 2, shrink.y - 600, { steps: 12 });
-    await page.mouse.up();
     if (kind !== 'prompt') {
       await assertActionsVisible(node);
       if (kind === 'video-generation') {
@@ -1054,34 +1078,56 @@ async function interactionSuite(page) {
         await page.waitForTimeout(100);
         await assertActionsVisible(node);
       }
-      await waitSaved(page);
-      await page.reload();
+    }
+    await waitSaved(page);
+    const graph = (await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json()).canvas.graph;
+    const saved = graph.nodes.find((candidate) => candidate.id === id);
+    assert.equal(saved.size, undefined, `${kind} 新保存不得再写 size`);
+    await page.reload();
+    await node.waitFor();
+    assert.equal(
+      await node.evaluate((element) => element.offsetWidth),
+      kind === 'prompt' ? 260 : 360,
+      `${kind} 刷新后仍由系统控制宽度`,
+    );
+    assert.equal(await node.evaluate((element) => element.style.height), '', `${kind} 不得保存固定高度`);
+    await selectNode(page, id);
+    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${kind} 刷新后仍不得出现缩放控制`);
+    if (kind !== 'prompt') {
       await node.locator('[data-testid="run-node"]').waitFor();
       const restoredModel = kind === 'video-generation' ? 'external-jimeng-seedance-2-5' : 'fixture-image-edit';
       await node.locator(`[data-testid="model-select"] option[value="${restoredModel}"]`).waitFor({ state: 'attached' });
       await assertActionsVisible(node);
-      await page.click('[data-testid="fit-view"]');
-      await page.waitForTimeout(350);
-      const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', `minimum-height-${kind}.png`);
-      await page.screenshot({ path: screenshot });
     }
-    results.push({ kind, saved });
+    await page.click('[data-testid="fit-view"]');
+    await page.waitForTimeout(350);
+    const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', `system-sizing-${kind}.png`);
+    await page.screenshot({ path: screenshot });
+    results.push({ kind, width: kind === 'prompt' ? 260 : 360, savedSize: saved.size });
   }
-  // Material cards saved by the earlier free-height implementation must recover automatically.
+
+  // Historical size fields stay readable by the server, but the editor ignores them on load
+  // and the next save drops them for every node kind.
   const portrait = path.join(fixtureDir, 'portrait.png');
   const landscape = path.join(fixtureDir, 'landscape.png');
   fs.writeFileSync(portrait, await sharp({ create: { width: 300, height: 400, channels: 3, background: '#8a6f4e' } }).png().toBuffer());
   fs.writeFileSync(landscape, await sharp({ create: { width: 400, height: 300, channels: 3, background: '#4e6f8a' } }).png().toBuffer());
-  const materialCanvasId = await createCanvas(page, '素材卡片高度回归');
+  const materialCanvasId = await createCanvas(page, '历史尺寸兼容');
   const materialId = await addMaterialWithImage(page, portrait);
+  const promptId = await addNode(page, 'prompt');
+  const imageId = await addNode(page, 'image-generation');
+  const videoId = await addNode(page, 'video-generation');
   await waitSaved(page);
   const current = (await (await page.request.get(`${baseUrl}/api/canvas/${materialCanvasId}`)).json()).canvas;
-  current.graph.nodes[0].size = { width: 320, height: 1100 };
-  current.graph.nodes[0].data.title = 'RQ5A-A1组合-普通床-LH163B1-超长素材标题';
+  for (const node of current.graph.nodes) {
+    node.size = node.id === materialId
+      ? { width: 320, height: 1100 }
+      : { width: 500, height: 820 };
+  }
   const patched = await page.request.patch(`${baseUrl}/api/canvas/${materialCanvasId}`, {
     data: { expectedGraphRevision: current.graphRevision, graph: current.graph },
   });
-  assert.equal(patched.status(), 200);
+  assert.equal(patched.status(), 200, '服务端必须继续接受历史 size 字段');
   await page.reload();
   const material = page.locator(`.react-flow__node[data-id="${materialId}"]`);
   await material.locator('img').waitFor();
@@ -1090,33 +1136,39 @@ async function interactionSuite(page) {
   const assertMaterialFits = async () => {
     const metrics = await material.evaluate((node) => {
       const card = node.getBoundingClientRect();
-      const button = node.querySelector('[data-testid="material-upload"]').getBoundingClientRect();
+      const media = node.querySelector('[data-testid="material-media"]').getBoundingClientRect();
       const img = node.querySelector('img');
-      return { gap: (card.bottom - button.bottom) / card.width, renderedRatio: img.clientHeight / img.clientWidth, mediaRatio: img.naturalHeight / img.naturalWidth };
+      return {
+        gap: (card.bottom - media.bottom) / card.width,
+        width: node.offsetWidth,
+        mediaHeight: img.clientHeight,
+        renderedRatio: img.clientHeight / img.clientWidth,
+        mediaRatio: img.naturalHeight / img.naturalWidth,
+      };
     });
     assert.ok(metrics.gap < 0.08, `素材按钮下方不应有大块空白：${JSON.stringify(metrics)}`);
+    assert.equal(metrics.width, 260, '历史 size.width 必须忽略');
+    assert.ok(metrics.mediaHeight <= 320, `历史 size.height 必须忽略：${JSON.stringify(metrics)}`);
     assert.ok(Math.abs(metrics.renderedRatio - metrics.mediaRatio) < 0.02, '素材必须保持原始比例');
   };
   await assertMaterialFits();
-  await material.locator('[data-testid="node-drag-handle"]').click();
-  const beforeScale = await material.boundingBox();
-  const bottom = await material.locator('.react-flow__resize-control.bottom.line').boundingBox();
-  await page.mouse.move(bottom.x + bottom.width / 2, bottom.y + bottom.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(bottom.x + bottom.width / 2, bottom.y + bottom.height / 2 + 70, { steps: 12 });
-  await page.mouse.up();
-  await page.waitForTimeout(200);
-  assert.ok((await material.boundingBox()).width > beforeScale.width + 20, '竖向拖动素材边缘应带动等比缩放');
-  await assertMaterialFits();
+  for (const [nodeId, width] of [[materialId, 260], [promptId, 260], [imageId, 360], [videoId, 360]]) {
+    await selectNode(page, nodeId);
+    const node = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+    assert.equal(await node.evaluate((element) => element.offsetWidth), width, `${nodeId} 必须忽略历史尺寸`);
+    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${nodeId} 不得渲染缩放控制`);
+    assert.ok((await node.boundingBox()).height < 900, `${nodeId} 不得保留历史高度空白`);
+  }
   await material.locator('[data-testid="material-file-input"]').setInputFiles(landscape);
   await page.waitForFunction((id) => {
     const img = document.querySelector(`.react-flow__node[data-id="${id}"] img`);
     return img?.naturalWidth === 400 && img?.naturalHeight === 300;
   }, materialId);
   await assertMaterialFits();
+  await moveNode(page, promptId, { x: 760, y: 520 });
   await waitSaved(page);
-  const materialSaved = (await (await page.request.get(`${baseUrl}/api/canvas/${materialCanvasId}`)).json()).canvas.graph.nodes[0];
-  assert.equal(materialSaved.size?.height, undefined, '素材保存不得重新写入固定高度');
+  const savedGraph = (await (await page.request.get(`${baseUrl}/api/canvas/${materialCanvasId}`)).json()).canvas.graph;
+  assert.ok(savedGraph.nodes.every((node) => node.size === undefined), '任意节点重新保存都不得写 size');
   await page.reload();
   await material.locator('img').waitFor();
   await page.waitForFunction((id) => document.querySelector(`.react-flow__node[data-id="${id}"] img`)?.naturalWidth === 400, materialId);
@@ -1127,7 +1179,15 @@ async function interactionSuite(page) {
   const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', 'interaction.png');
   await page.screenshot({ path: screenshot });
   await page.unroute('**/api/canvas/models');
-  return { results, scrollIsolated: true, edgeScrollIsolated: true, promptGrows: true, reloadPreservesSize: true, screenshot };
+  return {
+    results,
+    scrollIsolated: true,
+    edgeScrollIsolated: true,
+    promptGrows: true,
+    noResizeControls: true,
+    legacySizeCompatible: true,
+    screenshot,
+  };
 }
 
 async function seedanceSuite(page) {
@@ -1286,11 +1346,32 @@ async function seedanceSuite(page) {
       capabilityKey: sourceCapability.key, providerIdentity: sourceCapability.providerIdentity, model: SEEDANCE_25,
       remoteCreatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 86400_000).toISOString(), expired: false,
       generationMode: 'text-to-video', prompt: '固定样片', parameters: { durationSec: 5, aspectRatio: '3:4', withAudio: false },
-    }, metadata: { stage: 'draft' } } });
+    }, metadata: { stage: 'draft', tailAssetId: 'missing-tail-asset' } } });
   });
   await material.locator('[data-testid="material-file-input"]').setInputFiles(movPath);
   const video = material.locator('video');
   await video.waitFor();
+  await page.waitForFunction((id) => {
+    const element = document.querySelector(`.react-flow__node[data-id="${id}"] video`);
+    return element instanceof HTMLVideoElement && element.videoWidth === 640 && element.videoHeight === 640;
+  }, materialId);
+  const videoMetrics = await material.evaluate((node) => {
+    const element = node.querySelector('video');
+    return {
+      width: node.offsetWidth,
+      mediaWidth: element.clientWidth,
+      mediaHeight: element.clientHeight,
+      ratio: element.clientWidth / element.clientHeight,
+    };
+  });
+  assert.equal(videoMetrics.width, 260, '视频素材节点固定宽 260px');
+  assert.ok(videoMetrics.mediaWidth <= 260 && videoMetrics.mediaHeight <= 320, `视频素材超出统一边界：${JSON.stringify(videoMetrics)}`);
+  assert.ok(Math.abs(videoMetrics.ratio - 1) < 0.02, `视频素材必须保持原始比例：${JSON.stringify(videoMetrics)}`);
+  await material.locator('[data-testid="draft-source"]').waitFor();
+  const validity = material.locator('[data-testid="draft-validity"]');
+  await validity.waitFor();
+  assert.match(await validity.textContent(), /有效至/, '未过期样片必须显示紧凑有效期');
+  assert.equal(await material.locator('[data-testid="add-tail-frame"]').count(), 1, '有附属尾帧时保留轻量展开入口');
   await video.evaluate(async (element) => { element.muted = true; await element.play(); });
   await page.waitForFunction((id) => { const video = document.querySelector(`.react-flow__node[data-id="${id}"] video`); return video?.readyState >= 2 && video.currentTime > 0.1; }, materialId);
   await video.evaluate((element) => element.pause());
@@ -1313,10 +1394,27 @@ async function seedanceSuite(page) {
   await waitSaved(page);
   await page.reload();
   await page.locator('[data-testid="draft-source"]').waitFor();
+  await page.locator('[data-testid="draft-validity"]').waitFor();
   assert.equal(runPosts.length, 1, '刷新不重复提交');
   await page.unroute('**/api/canvas/*/runs');
   await page.unroute('**/api/canvas/assets/*/draft');
-  return { sixModes: true, companySixModes: true, configuredImages: 5, refreshOnFocus: true, newAudioEnabled: true, draftResolutionLocked: true, directPreferenceRestored: true, modelSwitchExplained: true, movPlaybackProgress: true, originalMovDownloadPreserved: true, generationRequests: 1, screenshot };
+  await page.route('**/api/canvas/assets/*/draft', async (route) => {
+    const assetId = new URL(route.request().url()).pathname.split('/').at(-2);
+    await route.fulfill({ json: { source: {
+      assetId, taskId: 'fixed-draft-task', providerTaskId: 'remote-draft',
+      capabilityKey: sourceCapability.key, providerIdentity: sourceCapability.providerIdentity, model: SEEDANCE_25,
+      remoteCreatedAt: new Date(Date.now() - 8 * 86400_000).toISOString(),
+      expiresAt: new Date(Date.now() - 86400_000).toISOString(), expired: true,
+      generationMode: 'text-to-video', prompt: '固定样片', parameters: { durationSec: 5, aspectRatio: '3:4', withAudio: false },
+    }, metadata: { stage: 'draft' }, result: null } });
+  });
+  await page.reload();
+  const expired = page.locator('[data-testid="draft-expired-guide"]');
+  await expired.waitFor();
+  assert.match(await expired.textContent(), /样片已过期/, '过期样片只保留简洁新建样片引导');
+  assert.equal(await page.getByRole('button', { name: '生成正式版', exact: true }).count(), 0, '过期样片不得继续提供转正式按钮');
+  await page.unroute('**/api/canvas/assets/*/draft');
+  return { sixModes: true, companySixModes: true, configuredImages: 5, refreshOnFocus: true, newAudioEnabled: true, draftResolutionLocked: true, directPreferenceRestored: true, modelSwitchExplained: true, movPlaybackProgress: true, originalMovDownloadPreserved: true, draftExpiryGuide: true, generationRequests: 1, screenshot };
 }
 
 async function mentionsSuite(page) {
@@ -2139,9 +2237,13 @@ async function executionSuite(page) {
   assert.notEqual(await page.getAttribute('html', 'data-theme'), null);
   // API 返回附属尾帧后，无需点击按钮即自动物化；轮询与重载不重复添加。
   const canvasId = new URL(page.url()).pathname.split('/').pop();
-  const beforeTail = await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json();
-  const tailAssetId = beforeTail.canvas.graph.nodes.find((node) => node.id === materialId).data.assetId;
-  const canvasUrl = `**/api/canvas/${canvasId}`;
+  // 尾帧必须使用未被现有素材节点占用的资产身份，才能覆盖真正的自动物化路径。
+  const tailAssetId = 'execution-tail-frame';
+  const tailImageBytes = fs.readFileSync(pngPath);
+  await page.route('**/api/canvas/assets/execution-tail-frame*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'image/png', body: tailImageBytes });
+  });
+  const canvasUrl = new RegExp(`/api/canvas/${canvasId}(?:\\?|$)`);
   await page.route(canvasUrl, async (route) => {
     if (route.request().method() !== 'GET') return route.continue();
     const response = await route.fetch();
@@ -2159,7 +2261,12 @@ async function executionSuite(page) {
   await page.waitForSelector('[data-testid="canvas-editor"]');
   await tailNodes.first().waitFor({ timeout: 15_000 });
   assert.equal(await tailNodes.count(), 1, '重载后保留尾帧，不重复展开');
+  await page.waitForFunction((assetId) => {
+    const image = document.querySelector(`img[src*="${assetId}"]`);
+    return image instanceof HTMLImageElement && image.complete && image.naturalWidth > 0;
+  }, tailAssetId, { timeout: 15_000 });
   await page.unroute(canvasUrl);
+  await page.unroute('**/api/canvas/assets/execution-tail-frame*');
   return { canvasId, initialTheme, automaticTail: true };
 }
 
@@ -2187,7 +2294,7 @@ async function recoverySuite(page) {
 
   await page.click(`.react-flow__node[data-id="${imageId}"] [data-testid="run-node"]`);
   // 首次下载失败：节点显示「下载失败」并给出补下载入口
-  await page.waitForSelector(`.react-flow__node[data-id="${imageId}"] [data-canvas-status="download_failed"]`, { timeout: 30_000 });
+  await page.waitForSelector(`.react-flow__node[data-id="${imageId}"] [data-canvas-status="download_failed"]`, { timeout: 140_000 });
   assert.equal(
     await page.locator(`.react-flow__node[data-id="${imageId}"] [data-testid="retry-download"]`).count(),
     1,
@@ -2197,7 +2304,7 @@ async function recoverySuite(page) {
   assert.equal(runPosts.length, 1, '失败与重试都不应新增生成请求');
 
   await page.click(`.react-flow__node[data-id="${imageId}"] [data-testid="retry-download"]`);
-  await waitForResult(page, imageId, 'image');
+  await waitForResult(page, imageId, 'image', 140_000);
   // 补下载走原任务：没有新的运行请求
   assert.equal(runPosts.length, 1, '补下载不得新增生成调用');
 
@@ -2295,8 +2402,10 @@ async function exportSuite(page) {
   const resultNode = page.locator(`.react-flow__node:has(img[src*="${resultAssetId}"])`);
   const thumbnail = resultNode.getByTestId('material-image');
   const lightbox = page.getByRole('dialog', { name: '图片全屏预览' });
+  await page.click('[data-testid="fit-view"]');
+  await page.waitForTimeout(250);
   const viewportBefore = await readViewportTransform(page);
-  await thumbnail.click();
+  await thumbnail.evaluate((element) => element.click());
   await lightbox.waitFor();
   assert.deepEqual(await lightbox.boundingBox(), { x: 0, y: 0, ...page.viewportSize() });
   assert.equal(await lightbox.locator('img').getAttribute('src'), await thumbnail.getAttribute('src'));
@@ -2927,6 +3036,7 @@ let browser;
 let page;
 let failure = null;
 let pageDump = null;
+const browserErrors = [];
 try {
   await startServer();
   browser = await chromium.launch({ headless: true });
@@ -2949,7 +3059,6 @@ try {
       }
     }).catch(() => undefined);
   });
-  const browserErrors = [];
   page.on('pageerror', (error) => browserErrors.push(String(error)));
   page.on('console', (message) => {
     if (message.type() !== 'error') return;
@@ -2964,7 +3073,8 @@ try {
         return;
       }
     }
-    browserErrors.push(`console: ${text}`);
+    const location = message.location();
+    browserErrors.push(`console: ${text}${location.url ? ` @ ${location.url}` : ''}`);
   });
 
   const evidence = {};
@@ -3019,6 +3129,8 @@ try {
             nodes: payload.canvas.graph.nodes.length,
             edges: payload.canvas.graph.edges.length,
             rawEdges: payload.canvas.graph.edges,
+            nodeStates: payload.canvas.nodeStates,
+            tasks: payload.canvas.tasks,
           };
         } catch (error) {
           serverGraph = { error: String(error) };
@@ -3042,6 +3154,7 @@ try {
         })),
       };
       });
+      pageDump.browserErrors = [...browserErrors];
     } catch (dumpError) {
       pageDump = { error: String(dumpError) };
     }

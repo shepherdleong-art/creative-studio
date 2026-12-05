@@ -30,7 +30,7 @@ import {
   reconcileCanvasGraph,
   reorderCanvasReferenceSlots,
 } from '@/lib/creative-canvas/graph';
-import { nodeKindSpec } from '@/lib/creative-canvas/node-kinds';
+import { nodeKindSpec, nodeKindWidth } from '@/lib/creative-canvas/node-kinds';
 import type {
   CanvasGenerationMode,
   CanvasGraph,
@@ -105,7 +105,6 @@ export interface CanvasEditorController {
   onEdgesChange: (changes: EdgeChange[]) => void;
   onConnect: (connection: Connection) => void;
   onNodeDragStart: () => void;
-  onNodeResizeStart: () => void;
   onSelectionChange: (nodeIds: string[]) => void;
   addNode: (kind: CanvasNodeKind, position: XYPosition, options?: { connectFrom?: string }) => Promise<string | null>;
   uploadMaterial: (file: File, position: XYPosition) => Promise<void>;
@@ -265,7 +264,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
       nextNodes.push({
         id,
         type: 'material',
-        style: { width: nodeKindSpec('material').defaultWidth },
+        style: { width: nodeKindWidth('material', { mediaKind }) },
         position: findOpenPosition(desired, nextNodes, 'material'),
         data: {
           title,
@@ -362,25 +361,14 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   const onNodesChange = useCallback((changes: NodeChange<CanvasFlowNode>[]) => {
     const dragging = changes.some((change) => change.type === 'position' && change.dragging === true);
     const dragEnded = changes.some((change) => change.type === 'position' && change.dragging === false);
-    const resizing = changes.some((change) => change.type === 'dimensions' && change.resizing === true);
-    const resizeEnded = changes.some((change) => change.type === 'dimensions' && change.resizing === false);
-    // 拖拽与缩放共用同一份「操作前」快照：撤销要回到操作前，而不是操作后的中间态
-    if ((dragEnded || resizeEnded) && dragSnapshotRef.current) {
+    if (dragEnded && dragSnapshotRef.current) {
       pushHistorySnapshot(dragSnapshotRef.current);
       dragSnapshotRef.current = null;
     }
-    // Material resize gestures scale width; its rendered media determines the height.
-    // Do not freeze a measured/dragged height into the wrapper and leave blank space.
-    const sizeChanges = changes.map((change) => (
-      change.type === 'dimensions' && change.setAttributes
-      && nodesRef.current.some((node) => node.id === change.id && node.type === 'material')
-        ? { ...change, setAttributes: 'width' as const }
-        : change
-    ));
-    const next = applyNodeChanges(sizeChanges, nodesRef.current);
+    const next = applyNodeChanges(changes, nodesRef.current);
     nodesRef.current = next;
     setNodes(next);
-    if (dragging || dragEnded || resizing || resizeEnded) {
+    if (dragging || dragEnded) {
       markDirty();
       scheduleSave();
     }
@@ -396,11 +384,6 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     dragSnapshotRef.current = { nodes: cloneNodes(nodesRef.current), edges: cloneEdges(edgesRef.current) };
   }, []);
 
-  /** 右缘缩放开始：与节点拖拽同一套路由，缩放结束在 onNodesChange 里入历史栈。 */
-  const onNodeResizeStart = useCallback(() => {
-    dragSnapshotRef.current = { nodes: cloneNodes(nodesRef.current), edges: cloneEdges(edgesRef.current) };
-  }, []);
-
   const addNode = useCallback(async (
     kind: CanvasNodeKind,
     position: XYPosition,
@@ -409,7 +392,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     const id = `n-${crypto.randomUUID()}`;
     // 默认 data 来自注册表（node-kinds.ts 单一事实源）
     const data = nodeKindSpec(kind).defaultData() as CanvasFlowNodeData;
-    const node: CanvasFlowNode = { id, type: kind, position, data, style: { width: nodeKindSpec(kind).defaultWidth } };
+    const node: CanvasFlowNode = { id, type: kind, position, data, style: { width: nodeKindWidth(kind, data) } };
     let nextEdges = edgesRef.current;
     if (options?.connectFrom) {
       const edgeId = `e-${crypto.randomUUID()}`;
@@ -446,6 +429,9 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
         node.id === nodeId
           ? {
             ...node,
+            ...(node.type === 'material' ? {
+              style: { ...node.style, width: nodeKindWidth('material', { mediaKind: asset.mediaKind }) },
+            } : {}),
             data: {
               ...node.data,
               title: node.type === 'material' && !node.data.assetId ? file.name : node.data.title,
@@ -713,7 +699,6 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     onEdgesChange,
     onConnect,
     onNodeDragStart,
-    onNodeResizeStart,
     onSelectionChange,
     addNode,
     uploadMaterial,

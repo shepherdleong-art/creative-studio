@@ -6,7 +6,7 @@
  */
 
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Handle, NodeResizeControl, Position, ResizeControlVariant, useOnViewportChange, type NodeProps } from '@xyflow/react';
+import { Handle, Position, useOnViewportChange, type NodeProps } from '@xyflow/react';
 import { CANVAS_DRAFT_FINAL_HANDLE, resolveCanvasMentions } from '@/lib/creative-canvas/graph';
 import { normalizeCanvasParameterValue } from '@/lib/creative-canvas/capabilities';
 import { kling4CanvasAspectRatio, QINIU_KLING_4_PROVIDER_ID, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
@@ -21,9 +21,8 @@ import {
   type MentionCandidate,
   type MentionQuery,
 } from '@/lib/creative-canvas/mention-completion';
-import { nodeKindSpec } from '@/lib/creative-canvas/node-kinds';
 import { canvasModelOptions } from '@/lib/creative-canvas/model-options';
-import type { CanvasGenerationMode, CanvasNodeKind, CanvasReferenceSlot } from '@/lib/creative-canvas/types';
+import type { CanvasGenerationMode, CanvasReferenceSlot } from '@/lib/creative-canvas/types';
 import { canvasApi, canvasAssetThumbnailUrl, canvasAssetUrl } from './api';
 import type { CanvasFlowNode, CanvasEditorController } from './editor-store';
 import { useNodeRuntime } from './runtime-store';
@@ -37,6 +36,7 @@ import { DraftActions } from './DraftActions';
 import { AssetLightbox } from './AssetLightbox';
 import { GenerationSpecPopover } from './generation-spec-popover';
 import { pauseAllMediaExcept, registerMedia, unregisterMedia } from './media-registry';
+import { Icon } from '@/components/ui/Icon';
 
 export const CANVAS_NODE_TYPES = {
   material: 'material',
@@ -122,55 +122,6 @@ function connectionIntentClasses(intent: CanvasConnectionIntent | null): string[
 function DragHandle() {
   return (
     <span className="sc-canvas-drag-handle" data-testid="node-drag-handle" aria-hidden="true">⠿</span>
-  );
-}
-
-/** 节点自由调整宽高：四角双轴拉伸，右缘改宽、底缘改高；尺寸随图保存。 */
-const RESIZE_CORNERS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
-
-function NodeSizeControls({ kind, selected }: { kind: CanvasNodeKind; selected?: boolean }) {
-  const controller = useController();
-  if (!selected) return null;
-  const minWidth = nodeKindSpec(kind).defaultWidth;
-  return (
-    <>
-      {RESIZE_CORNERS.map((position) => (
-        <NodeResizeControl
-          key={position}
-          position={position}
-          variant={ResizeControlVariant.Handle}
-          keepAspectRatio={kind === 'material'}
-          minHeight={120}
-          maxHeight={2000}
-          minWidth={minWidth}
-          maxWidth={720}
-          onResizeStart={controller.onNodeResizeStart}
-          style={{ width: 14, height: 14 }}
-        />
-      ))}
-      <NodeResizeControl
-        position="right"
-        variant={ResizeControlVariant.Line}
-        resizeDirection="horizontal"
-        minWidth={minWidth}
-        maxWidth={720}
-        onResizeStart={controller.onNodeResizeStart}
-        /* 拖条整体放在节点外侧（left:100% 起向外），加宽热区也不遮挡节点内按钮 */
-        style={{ border: 'none', width: 10, transform: 'translate(0, 0)', cursor: 'ew-resize' }}
-      />
-      <NodeResizeControl
-        position="bottom"
-        variant={ResizeControlVariant.Line}
-        resizeDirection={kind === 'material' ? undefined : 'vertical'}
-        keepAspectRatio={kind === 'material'}
-        minWidth={minWidth}
-        maxWidth={720}
-        minHeight={120}
-        maxHeight={2000}
-        onResizeStart={controller.onNodeResizeStart}
-        style={{ border: 'none', height: 10, transform: 'translate(0, 0)', cursor: 'ns-resize' }}
-      />
-    </>
   );
 }
 
@@ -466,6 +417,44 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
     setBusy(false);
   }, [controller, id]);
 
+  const actions = assetId ? (
+    <div className="sc-canvas-material-actions" data-testid="material-actions">
+      {mediaKind === 'image' ? (
+        <button
+          type="button"
+          className="nodrag sc-canvas-material-action"
+          aria-label="全屏预览"
+          title="全屏预览"
+          data-testid="preview-material"
+          onClick={() => setZoomed(true)}
+        >
+          <Icon name="maximize" size={13} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="nodrag sc-canvas-material-action"
+        aria-label="替换素材"
+        title="替换素材"
+        data-testid="material-upload"
+        disabled={busy}
+        onClick={() => inputRef.current?.click()}
+      >
+        <Icon name="upload" size={13} />
+      </button>
+      <a
+        className="nodrag sc-canvas-material-action"
+        href={`${canvasAssetUrl(assetId)}?download=1`}
+        aria-label="下载原件"
+        title="下载原件"
+        data-testid="download-material"
+        download
+      >
+        <Icon name="download" size={13} />
+      </a>
+    </div>
+  ) : null;
+
   return (
     <div
       className={[
@@ -479,71 +468,61 @@ export const MaterialNode = memo(function MaterialNode({ id, data, selected, pos
       data-connect-status={connectIntent?.status}
     >
       <ConnectionIntentBadge intent={connectIntent} />
-      <NodeSizeControls kind="material" selected={selected} />
-      <div className="sc-canvas-node-body nowheel">
-        <div className="flex items-center justify-between gap-2">
+      <div className="sc-canvas-node-body nowheel sc-canvas-material-body">
+        <div className="sc-canvas-material-header">
           <DragHandle />
           <KindIcon iconKey="material" />
           <NodeTitle nodeId={id} value={String(data.title ?? '')} placeholder="素材名称" />
-          {assetId ? (
-            <span className="shrink-0 whitespace-nowrap rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] text-ink-tertiary">
-              {mediaKind === 'image' ? '图片' : mediaKind === 'video' ? '视频' : '音频'}
-            </span>
-          ) : null}
         </div>
-        <div className="mt-2">
+        <div className="mt-2" data-testid="material-media">
           {assetId ? (
             mediaKind === 'image' ? (
-              <button
-                type="button"
-                aria-label="全屏查看图片"
-                className="nodrag mx-auto block max-w-full cursor-zoom-in rounded-lg"
-                onClick={() => setZoomed(true)}
-              >
-                <img
-                  src={canvasAssetUrl(assetId)}
-                  alt="素材"
-                  loading="lazy"
-                  decoding="async"
-                  className="block h-auto max-h-80 w-auto max-w-full rounded-lg"
-                  data-testid="material-image"
-                />
-              </button>
+              <div className="sc-canvas-material-media">
+                <button
+                  type="button"
+                  aria-label="全屏查看图片"
+                  className="nodrag sc-canvas-material-preview"
+                  onClick={() => setZoomed(true)}
+                >
+                  <img
+                    src={canvasAssetUrl(assetId)}
+                    alt="素材"
+                    loading="lazy"
+                    decoding="async"
+                    className="sc-canvas-material-image"
+                    data-testid="material-image"
+                  />
+                </button>
+                {actions}
+              </div>
             ) : mediaKind === 'video' ? (
-              <RegisteredVideo
-                nodeId={id}
-                src={canvasAssetUrl(assetId)}
-                className="nodrag block w-full rounded-lg"
-              />
+              <div className="sc-canvas-material-media">
+                <RegisteredVideo
+                  nodeId={id}
+                  src={canvasAssetUrl(assetId)}
+                  className="nodrag sc-canvas-material-video"
+                />
+                {actions}
+              </div>
             ) : (
-              <audio src={canvasAssetUrl(assetId)} controls className="nodrag block w-full" />
+              <div className="sc-canvas-material-media sc-canvas-material-audio-frame">
+                <audio src={canvasAssetUrl(assetId)} controls className="nodrag sc-canvas-material-audio" />
+                {actions}
+              </div>
             )
           ) : (
-            <div className="flex h-20 items-center justify-center rounded-lg bg-surface-subtle px-2 text-center text-[11px] text-ink-tertiary">
-              尚未导入素材（图片 / 视频 / 音频）
-            </div>
-          )}
-        </div>
-        <div className="mt-2 flex gap-2">
-          <button
-            type="button"
-            className="nodrag sc-canvas-button flex-1"
-            disabled={busy}
-            onClick={() => inputRef.current?.click()}
-            data-testid="material-upload"
-          >
-            {busy ? '导入中…' : assetId ? '替换素材' : '选择本地文件'}
-          </button>
-          {assetId ? (
-            <a
-              className="nodrag sc-canvas-button"
-              href={`${canvasAssetUrl(assetId)}?download=1`}
-              data-testid="download-material"
-              download
+            <button
+              type="button"
+              className="nodrag sc-canvas-material-empty"
+              data-testid="material-upload"
+              aria-label="选择本地文件"
+              disabled={busy}
+              onClick={() => inputRef.current?.click()}
             >
-              下载
-            </a>
-          ) : null}
+              <Icon name="upload" size={16} />
+              <span>{busy ? '导入中…' : '尚未导入素材，点击选择本地文件'}</span>
+            </button>
+          )}
         </div>
         {mediaKind === 'video' && assetId ? <DraftActions nodeId={id} assetId={assetId} controller={controller} position={{ x: positionAbsoluteX + 340, y: positionAbsoluteY }} /> : null}
         {mediaKind === 'video' ? <NodeStatus nodeId={id} /> : null}
@@ -590,7 +569,6 @@ export const PromptNode = memo(function PromptNode({ id, data, selected, positio
       data-connect-status={connectIntent?.status}
     >
       <ConnectionIntentBadge intent={connectIntent} />
-      <NodeSizeControls kind="prompt" selected={selected} />
       <div className="sc-canvas-node-body nowheel">
         <div className="flex items-center gap-2">
           <DragHandle />
@@ -685,6 +663,19 @@ function CanvasPromptInput({ nodeId, data, field }: {
     [controller, nodeId, field],
   ));
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const computed = window.getComputedStyle(input);
+    const lineHeight = Number.parseFloat(computed.lineHeight) || 18;
+    const padding = Number.parseFloat(computed.paddingTop) + Number.parseFloat(computed.paddingBottom);
+    const border = Number.parseFloat(computed.borderTopWidth) + Number.parseFloat(computed.borderBottomWidth);
+    const maxHeight = lineHeight * 8 + padding + border;
+    input.style.height = 'auto';
+    const naturalHeight = input.scrollHeight;
+    input.style.height = `${Math.min(naturalHeight, maxHeight)}px`;
+    input.style.overflowY = naturalHeight > maxHeight + 1 ? 'auto' : 'hidden';
+  }, [ime.value, nodeId]);
   const selectionAfterMention = useRef<number | null>(null);
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -785,6 +776,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
     <div className="sc-canvas-prompt-area relative">
       <textarea
         ref={inputRef}
+        rows={2}
         disabled={field === 'prompt' && data.parameters?.generationStage === 'final-from-draft'}
         className="nodrag nowheel sc-canvas-prompt-text sc-canvas-input w-full resize-none bg-transparent text-[12px] outline-none"
         placeholder={field === 'text' ? '可复用的文本，输入 @ 选择素材' : '提示词，输入 @ 选择素材'}
@@ -1119,7 +1111,6 @@ export const GenerationNode = memo(function GenerationNode({
       {...(runtime?.currentAssetId ? { 'data-canvas-result': runtime.currentAssetId } : {})}
     >
       <ConnectionIntentBadge intent={connectIntent} />
-      <NodeSizeControls kind={mediaKind === 'video' ? 'video-generation' : 'image-generation'} selected={selected} />
       <ConnectPort nodeId={id} type="target" position={Position.Left} />
       <div className="sc-canvas-node-body nowheel">
         <div className="sc-canvas-generation-header">

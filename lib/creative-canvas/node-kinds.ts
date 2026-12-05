@@ -24,7 +24,7 @@ export interface CanvasNodeKindSpec {
   acceptsInputKinds: ReadonlyArray<CanvasMediaKind | 'text'> | null;
   /** 新建节点的默认 data（编辑定义层，不含运行投影字段）。 */
   defaultData(): Record<string, unknown>;
-  /** 节点默认宽度（用户可拖右缘改宽；也是缩放的最小宽度）。 */
+  /** 系统控制的节点宽度。 */
   defaultWidth: number;
   /** UI 图标键：组件侧映射到具体图形，本层保持纯数据。 */
   iconKey: 'material' | 'prompt' | 'image' | 'video';
@@ -38,7 +38,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
     staticOutputKind: null,
     acceptsInputKinds: null,
     defaultData: () => ({ title: '素材', assetId: null, mediaKind: 'image' }),
-    defaultWidth: 200,
+    defaultWidth: 260,
     iconKey: 'material',
   },
   {
@@ -48,7 +48,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
     staticOutputKind: 'text',
     acceptsInputKinds: null,
     defaultData: () => ({ title: '提示词', text: '' }),
-    defaultWidth: 220,
+    defaultWidth: 260,
     iconKey: 'prompt',
   },
   {
@@ -95,6 +95,13 @@ export function nodeKindSpec(kind: CanvasNodeKind): CanvasNodeKindSpec {
   const spec = SPEC_BY_KIND.get(kind);
   if (!spec) throw new Error(`未知节点种类：${kind}`);
   return spec;
+}
+
+/** 媒体素材按内容类型取系统宽度：音频更窄，图片与视频保持统一画布边界。 */
+export function nodeKindWidth(kind: CanvasNodeKind, data?: unknown): number {
+  const mediaKind = data && typeof data === 'object' && 'mediaKind' in data ? data.mediaKind : undefined;
+  if (kind === 'material' && mediaKind === 'audio') return 240;
+  return nodeKindSpec(kind).defaultWidth;
 }
 
 /** 节点输出端口类型：素材节点输出自身媒体类型，提示词输出文本，生成节点输出结果媒体。 */

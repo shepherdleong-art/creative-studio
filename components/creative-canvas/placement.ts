@@ -16,10 +16,10 @@ interface Rect {
 
 /** 与 nodes.tsx 的卡片宽度对齐；measured 缺失时的兜底估算。 */
 const FALLBACK_SIZE: Record<string, { width: number; height: number }> = {
-  material: { width: 200, height: 200 },
-  prompt: { width: 220, height: 170 },
-  'image-generation': { width: 300, height: 420 },
-  'video-generation': { width: 300, height: 440 },
+  material: { width: 260, height: 260 },
+  prompt: { width: 260, height: 200 },
+  'image-generation': { width: 360, height: 500 },
+  'video-generation': { width: 360, height: 520 },
 };
 
 const DEFAULT_SIZE = { width: 280, height: 260 };
