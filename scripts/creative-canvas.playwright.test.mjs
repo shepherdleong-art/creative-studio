@@ -1017,13 +1017,38 @@ async function interactionSuite(page) {
     (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="spec-popover"]`)?.matches(':popover-open') === false,
     specNodeId,
   );
-  await openSpecPanel(page, specNodeId);
+  await selectNode(page, specNodeId);
+  popover = await openSpecPanel(page, specNodeId);
+  const ratioButton = popover.getByRole('button', { name: '比例 16:9', exact: true });
+  await ratioButton.click();
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true,
+    '真实鼠标点击后应覆盖全局 blur 令焦点回到 body 的路径');
+  const historyAfterClick = await page.getByTestId('undo').getAttribute('data-history');
+  await page.keyboard.press('ControlOrMeta+z');
+  assert.equal(await page.getByTestId('undo').getAttribute('data-history'), historyAfterClick,
+    '面板打开且按钮失焦时，撤销不得操作画布');
+  assert.equal(await ratioButton.getAttribute('aria-pressed'), 'true');
+  await page.keyboard.press('Backspace');
+  assert.equal(await specNode.count(), 1, '按钮失焦时 Backspace 不得删除已选节点');
+
+  await ratioButton.press('Delete');
+  assert.equal(await popover.isVisible(), true, '按钮聚焦时 Delete 不得删除节点');
+  const secondsBeforeKey = Number(await durationSlider.inputValue());
+  await durationSlider.press('ArrowRight');
+  assert.equal(Number(await durationSlider.inputValue()), secondsBeforeKey + 1);
+  assert.match(await specNode.getByTestId('spec-summary').innerText(), new RegExp(`\\b${secondsBeforeKey + 1}s\\b`),
+    '滑块方向键应按原生步进调节并提交时长');
   await page.keyboard.press('Escape');
   await page.waitForSelector(`.react-flow__node[data-id="${specNodeId}"] [data-testid="spec-popover"]`, { state: 'hidden' });
   await page.waitForFunction(
     (id) => document.querySelector(`.react-flow__node[data-id="${id}"] [data-testid="spec-popover"]`)?.matches(':popover-open') === false,
     specNodeId,
   );
+
+  // 焦点回到画布后，验证关闭面板已解除快捷键隔离。
+  await specNode.focus();
+  await page.keyboard.press('Delete');
+  await specNode.waitFor({ state: 'detached' });
 
   const results = [];
   for (const kind of ['prompt', 'image-generation', 'video-generation']) {

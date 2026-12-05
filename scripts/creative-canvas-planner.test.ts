@@ -1042,6 +1042,16 @@ function publishResultFor(canvasId: string, nodeId: string, assetId: string): vo
   assert.ok(!bogusPlan.ok);
   assert.equal(bogusPlan.problems[0].code, 'capability_input_invalid');
   assert.match(bogusPlan.problems[0].message, /bogusParam/);
+
+  for (const durationSec of [60, 'abc', 4.5]) {
+    const invalid = videoNode('v-invalid', 'fixture-video-mode-params', '测试时长', { durationSec });
+    revision = save({ nodes: [invalid], edges: [] }, revision).graphRevision;
+    const plan = planCanvasRun(db, {
+      canvasId: canvas.id, mode: 'single', targetNodeId: invalid.id, requestKey: `invalid-duration-${durationSec}`,
+    });
+    assert.ok(!plan.ok, `不合法的时长 ${durationSec} 应阻止创建任务`);
+    assert.ok(plan.problems.some((problem) => problem.code === 'capability_input_invalid' && problem.message.includes('durationSec')));
+  }
 }
 
 // 一份外接提示词连接多个生成节点时，各自按素材身份转换编号并校验缺失引用。

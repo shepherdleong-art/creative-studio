@@ -55,6 +55,8 @@ assert.deepEqual(
 );
 
 const integerDuration = durationParameter({ min: 4, max: 15, default: 5, specialValues: [-1] });
+assert.deepEqual(canvasDurationControl(integerDuration, 'video-edit'), { kind: 'hidden' },
+  '模型通用时长参数也不能在已锁定时长的编辑模式显示');
 assert.deepEqual(
   canvasDurationSelection(integerDuration, 'image-to-video', -1),
   {
@@ -101,6 +103,11 @@ const seedanceLike = {
     { key: 'withAudio', label: '生成声音', type: 'boolean', default: true },
   ],
 } as Pick<CanvasModelCapability, 'parameters'>;
+
+const fixedDraft = { generationStage: 'final-from-draft', draftAssetId: 'selected-draft' };
+assert.equal(canvasGenerationSpecSummary(seedanceLike, 'reference-to-video', fixedDraft, 2), '正式·1080P·×2');
+assert.deepEqual(canvasGenerationSubmitParameters(seedanceLike, 'reference-to-video', fixedDraft),
+  { ...fixedDraft, resolution: '1080p' }, '转正式时保留样片固有参数，不把模型默认时长写入节点');
 
 assert.deepEqual(
   canvasGenerationSubmitParameters(seedanceLike, 'image-to-video', {

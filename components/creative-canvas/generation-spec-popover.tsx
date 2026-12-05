@@ -549,23 +549,27 @@ export function GenerationSpecPopover({
       if (popover.contains(target) || triggerRef.current?.contains(target)) return;
       onClose();
     };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
+    const scopeKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      } else if (!popover.contains(event.target as Node)) {
+        // 全局 pointerup 会 blur 按钮，下一次按键可能直接发给 body。
+        event.stopPropagation();
+      }
     };
     const resize = () => position();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
     observer?.observe(popover);
     document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('keydown', escape, true);
+    document.addEventListener('keydown', scopeKeyDown, true);
     window.addEventListener('resize', resize);
     window.addEventListener('scroll', resize, true);
     return () => {
       observer?.disconnect();
       document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('keydown', escape, true);
+      document.removeEventListener('keydown', scopeKeyDown, true);
       window.removeEventListener('resize', resize);
       window.removeEventListener('scroll', resize, true);
     };
@@ -596,6 +600,7 @@ export function GenerationSpecPopover({
       className="sc-canvas-spec-popover nodrag nowheel"
       data-testid="spec-popover"
       onPointerDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
     >
       <div className="sc-canvas-spec-heading">
         <strong>生成规格</strong>

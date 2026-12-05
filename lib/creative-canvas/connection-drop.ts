@@ -3,8 +3,9 @@
  * 归一成可提交的 source → target 连线。纯函数，不导入 React 或浏览器 API。
  */
 
-import { checkCanvasConnection } from './graph.ts';
+import { checkCanvasConnection, type CanvasConnectionCheck } from './graph.ts';
 import { canvasNodeFallbackSize, outputKindOf } from './node-kinds.ts';
+import { isGenerationNode } from './types.ts';
 import type {
   CanvasGraph,
   CanvasNodeKind,
@@ -103,6 +104,29 @@ export function pointWithinClientRect(point: CanvasPoint, rect: CanvasClientRect
     && point.y >= rect.top && point.y <= rect.bottom;
 }
 
+/** Prefer the pointer's right/bottom, flip when needed, then clamp to the visible surface. */
+export function canvasDropMenuPosition(
+  pointer: CanvasPoint,
+  menu: { width: number; height: number },
+  bounds: CanvasClientRect,
+): CanvasPoint {
+  const x = pointer.x + 12 + menu.width <= bounds.right ? pointer.x + 12 : pointer.x - 12 - menu.width;
+  const y = pointer.y + 8 + menu.height <= bounds.bottom ? pointer.y + 8 : pointer.y - 8 - menu.height;
+  return {
+    x: Math.max(bounds.left, Math.min(x, bounds.right - menu.width)),
+    y: Math.max(bounds.top, Math.min(y, bounds.bottom - menu.height)),
+  };
+}
+
+/** Only automatic materialization may create a lineage edge into a material node. */
+export function checkManualCanvasConnection(graph: CanvasGraph, source: string, target: string): CanvasConnectionCheck {
+  const targetNode = graph.nodes.find((node) => node.id === target);
+  if (targetNode && !isGenerationNode(targetNode)) {
+    return { ok: false, code: 'target_not_generation', message: '只有生成节点接受输入。' };
+  }
+  return checkCanvasConnection(graph, { id: '__canvas_connect_preview__', source, target });
+}
+
 export function cardAnchor(card: CanvasConnectCardNode, side: CanvasConnectCardSide): CanvasPoint {
   const bounds = cardBounds(card);
   return {
@@ -114,7 +138,11 @@ export function cardAnchor(card: CanvasConnectCardNode, side: CanvasConnectCardS
 function cardAtPoint(
   cards: readonly CanvasConnectCardNode[],
   point: CanvasPoint,
+  zIndexOf?: (id: string) => number,
 ): CanvasConnectCardNode | null {
+  let top: CanvasConnectCardNode | null = null;
+  let topZ = -Infinity;
+  // Equal stacking levels follow DOM order; React Flow elevates selected nodes independently.
   for (let index = cards.length - 1; index >= 0; index -= 1) {
     const card = cards[index];
     const bounds = cardBounds(card);
@@ -124,17 +152,20 @@ function cardAtPoint(
       && point.y >= bounds.y
       && point.y <= bounds.y + bounds.height
     ) {
-      return card;
+      const z = zIndexOf?.(card.id) ?? 0;
+      if (z > topZ) {
+        top = card;
+        topZ = z;
+      }
     }
   }
-  return null;
+  return top;
 }
 
 function connectHint(graph: CanvasGraph, sourceId: string, targetId: string): string {
   const source = graph.nodes.find((node) => node.id === sourceId);
   const target = graph.nodes.find((node) => node.id === targetId);
-  if (!source || !target) return '松手接入';
-  if (target.kind === 'material') return '松手关联素材';
+  if (!source || !target || !isGenerationNode(target)) return '松手接入';
   if (outputKindOf(source) === 'text') return '松手关联提示词';
   const mediaReferences = target.data.references?.filter((slot) => slot.sourceKind !== 'text').length ?? 0;
   return `松手接入 · @参考${mediaReferences + 1}`;
@@ -145,9 +176,12 @@ export function resolveCanvasConnectDrop(params: {
   cards: readonly CanvasConnectCardNode[];
   origin: CanvasConnectOrigin;
   pointer: CanvasPoint;
+  zIndexOf?: (id: string) => number;
+  nearbyHandleNodeId?: string;
 }): CanvasConnectDropResolution | null {
   const { graph, cards, origin, pointer } = params;
-  const hit = cardAtPoint(cards, pointer);
+  const hit = cardAtPoint(cards, pointer, params.zIndexOf)
+    ?? (params.nearbyHandleNodeId ? cards.find((card) => card.id === params.nearbyHandleNodeId) : null);
   if (!hit) {
     return origin.handleType === 'source'
       ? { kind: 'open-create-menu', fromNodeId: origin.nodeId, anchorFlow: pointer }
@@ -156,11 +190,7 @@ export function resolveCanvasConnectDrop(params: {
 
   const sourceId = origin.handleType === 'source' ? origin.nodeId : hit.id;
   const targetId = origin.handleType === 'source' ? hit.id : origin.nodeId;
-  const check = checkCanvasConnection(graph, {
-    id: '__canvas_connect_preview__',
-    source: sourceId,
-    target: targetId,
-  });
+  const check = checkManualCanvasConnection(graph, sourceId, targetId);
   if (!check.ok) {
     return { kind: 'reject', hoverNodeId: hit.id, reason: check.message };
   }

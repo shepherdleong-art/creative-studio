@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import {
   cardAnchor,
+  canvasDropMenuPosition,
+  checkManualCanvasConnection,
   pointWithinClientRect,
   resolveCanvasConnectDrop,
   type CanvasConnectCardNode,
 } from '../lib/creative-canvas/connection-drop.ts';
+import { CANVAS_DRAFT_FINAL_HANDLE, appendEdge, isProvenanceEdge } from '../lib/creative-canvas/graph.ts';
 import type {
   CanvasGenerationNode,
   CanvasGraph,
@@ -211,6 +214,50 @@ function card(
   assert.equal(pointWithinClientRect({ x: 99, y: 200 }, bounds), false, '画布左侧外必须取消');
   assert.equal(pointWithinClientRect({ x: 501, y: 200 }, bounds), false, '画布右侧外必须取消');
   assert.equal(pointWithinClientRect({ x: 200, y: 401 }, bounds), false, '画布底部外必须取消');
+}
+
+{
+  const value = graph([generationNode('generator', 'video-generation'), material('clip', 'video'), material('final', 'video')]);
+  const ordinary = edge('lineage', 'generator', 'clip');
+  const draft = { ...edge('draft-lineage', 'clip', 'final'), sourceHandle: CANVAS_DRAFT_FINAL_HANDLE };
+  for (const lineage of [ordinary, draft]) {
+    assert.equal(checkManualCanvasConnection(value, lineage.source, lineage.target).ok, false);
+    const saved = appendEdge(value, lineage);
+    assert.ok(isProvenanceEdge(saved, saved.edges[0]), '自动物化仍可保存溯源边');
+  }
+  const cards = [card('generator', 0, 0), card('clip', 400, 0)];
+  for (const handleType of ['source', 'target'] as const) {
+    const forward = handleType === 'source';
+    const drop = resolveCanvasConnectDrop({
+      graph: value, cards, origin: { nodeId: forward ? 'generator' : 'clip', handleType },
+      pointer: { x: forward ? 450 : 50, y: 40 },
+    });
+    assert.equal(drop?.kind, 'reject', '正向与反向手动连线都不能生成溯源');
+  }
+}
+
+{
+  const value = graph([material('source'), generationNode('first', 'image-generation'), generationNode('second', 'video-generation')]);
+  const drop = {
+    graph: value, cards: [card('first', 0, 0), card('second', 0, 0)],
+    origin: { nodeId: 'source', handleType: 'source' as const }, pointer: { x: 30, y: 50 },
+    nearbyHandleNodeId: 'second',
+  };
+  const selected = resolveCanvasConnectDrop({ ...drop, zIndexOf: (id) => id === 'first' ? 1000 : 0 });
+  assert.equal(selected?.kind === 'connect' && selected.targetId, 'first', '置顶卡优先于数组尾部及底层端口');
+  const tied = resolveCanvasConnectDrop({ ...drop, zIndexOf: () => 0 });
+  assert.equal(tied?.kind === 'connect' && tied.targetId, 'second', '同层按绘制顺序');
+  const near = resolveCanvasConnectDrop({ ...drop, pointer: { x: -6, y: 210 } });
+  assert.equal(near?.kind === 'connect' && near.targetId, 'second', '卡外仍保留端口吸附');
+}
+
+{
+  const bounds = { left: 110, top: 70, right: 510, bottom: 310 };
+  const point = { x: 490, y: 300 };
+  assert.deepEqual(canvasDropMenuPosition(point, { width: 127, height: 64 }, bounds), { x: 351, y: 228 });
+  assert.deepEqual(canvasDropMenuPosition(point, { width: 196, height: 97 }, bounds), { x: 282, y: 195 });
+  assert.deepEqual(canvasDropMenuPosition({ x: 110, y: 70 }, { width: 120, height: 60 }, bounds), { x: 122, y: 78 });
+  assert.deepEqual(canvasDropMenuPosition(point, { width: 400, height: 240 }, bounds), { x: 110, y: 70 });
 }
 
 console.log('creative-canvas-connection-drop.test.ts 通过');

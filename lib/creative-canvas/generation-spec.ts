@@ -33,7 +33,7 @@ export function canvasDurationControl(
   parameter: CanvasCapabilityParameter | undefined,
   mode: CanvasGenerationMode,
 ): CanvasDurationControl {
-  if (!parameter || parameter.key !== 'durationSec' || !parameterAppliesToMode(parameter, mode)) {
+  if (!parameter || parameter.key !== 'durationSec' || mode === 'video-edit' || !parameterAppliesToMode(parameter, mode)) {
     return { kind: 'hidden' };
   }
 
@@ -147,12 +147,15 @@ export function canvasGenerationSubmitParameters(
   parameters: Record<string, string | number | boolean>,
 ): Record<string, string | number | boolean> {
   const next = { ...parameters };
+  if (next.generationStage === 'final-from-draft') return { ...next, resolution: '1080p' };
   const durationParameter = parameterFor(capability, 'durationSec');
-  const duration = durationParameter ? canvasDurationSelection(durationParameter, mode, next.durationSec) : null;
-  if (duration) {
-    next.durationSec = duration.submitValue;
-  } else if (mode === 'video-edit' && durationParameter) {
+  const stored = next.durationSec;
+  const duration = durationParameter ? canvasDurationSelection(durationParameter, mode, stored) : null;
+  if (mode === 'video-edit' && durationParameter) {
     next.durationSec = -1;
+  } else if (duration && (stored === undefined || String(stored) === '-1' || String(stored) === duration.value)) {
+    // 只转换旧的自动时长、缺省值和同秒数的类型；非法值交给能力表报错。
+    next.durationSec = duration.submitValue;
   }
   if (next.generationStage === 'draft' && appliesToMode(parameterFor(capability, 'resolution'), mode)) {
     next.resolution = '480p';
@@ -180,8 +183,9 @@ export function canvasGenerationSpecSummary(
 ): string {
   const next = canvasGenerationSubmitParameters(capability, mode, parameters);
   const tokens: string[] = [];
+  // 时长、比例和声音取自固定样片，节点上的模型缺省值不能代表实际成片。
+  if (next.generationStage === 'final-from-draft') return `正式·1080P·×${variantCount}`;
   if (next.generationStage === 'draft') tokens.push('样片');
-  else if (next.generationStage === 'final-from-draft') tokens.push('正式');
 
   const resolution = parameterFor(capability, 'resolution');
   if (appliesToMode(resolution, mode)) {
