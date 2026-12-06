@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { atomicJson } from './atomic-json';
 import type { ClientDiagnosticInput } from './client-diagnostics';
 import { extractZipSafely } from './safe-zip';
+import { preparedArchive, saveUpdateArchive } from './update-archive';
 import {
   rangeIncludes,
   verifyUpdateManifest,
@@ -53,6 +54,7 @@ interface CoordinatorOptions {
   processControl: ProcessControl;
   onDiagnostic?: (event: ClientDiagnosticInput) => void;
   clientEventId?: string;
+  preparedSha256?: string;
 }
 
 export interface UpdateResult {
@@ -139,27 +141,11 @@ export class ClientUpdateCoordinator {
   }
 
   private async download(manifest: SignedUpdateManifest, destination: string): Promise<void> {
-    const response = await this.options.fetch(manifest.packageUrl);
-    if (!response.ok || !response.body) throw new Error('更新包下载失败');
-    const contentLength = Number(response.headers.get('content-length') ?? 0);
-    if (contentLength && contentLength !== manifest.size) throw new Error('更新包大小与签名清单不一致');
-    fs.mkdirSync(path.dirname(destination), { recursive: true });
-    const fd = fs.openSync(destination, 'wx');
-    const hash = createHash('sha256');
-    let size = 0;
-    try {
-      const reader = response.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        size += value.byteLength;
-        if (size > manifest.size) throw new Error('更新包超过签名大小');
-        fs.writeSync(fd, value);
-        hash.update(value);
-      }
-    } finally { fs.closeSync(fd); }
-    if (size !== manifest.size || hash.digest('hex') !== manifest.sha256) throw new Error('更新包 SHA-256 校验失败');
+    const pinned = this.options.preparedSha256;
+    if (pinned !== undefined && pinned !== manifest.sha256) throw new Error('服务器已更换更新包，请重新确认安装');
+    const source = pinned === undefined ? await this.options.fetch(manifest.packageUrl)
+      : fs.createReadStream(preparedArchive(this.rootDir, pinned));
+    await saveUpdateArchive(manifest, destination, source);
   }
 
   private snapshot(releaseId: string): string {

@@ -8,6 +8,7 @@ import { ClientUpdateCoordinator, type UpdateResult } from './update-coordinator
 import { ClientDiagnosticQueue } from './client-diagnostics';
 
 export interface UpdateHelperJob {
+  preparedSha256?: string;
   schemaVersion: 1;
   jobId: string;
   installRoot: string;
@@ -157,6 +158,7 @@ export async function runIndependentUpdateJob(jobFile: string): Promise<UpdateRe
     || new URL(job.manifestUrl).protocol !== 'https:') throw new Error('更新 URL 不受控');
   const paths = jobPaths(job);
   const coordinator = new ClientUpdateCoordinator({
+    preparedSha256: job.preparedSha256,
     rootDir: job.installRoot,
     publicKey: fs.readFileSync(path.join(job.installRoot, 'update-public-key.pem'), 'utf8'),
     platform: job.platform,
@@ -179,6 +181,7 @@ export async function runIndependentUpdateJob(jobFile: string): Promise<UpdateRe
 }
 
 export interface SpawnHelperOptions {
+  preparedSha256?: string;
   installRoot: string;
   manifestUrl: string;
   serverOrigin: string;
@@ -207,6 +210,7 @@ export async function spawnIndependentUpdateHelper(options: SpawnHelperOptions):
   if (!fs.existsSync(helper)) throw new Error('独立更新助手缺失，请使用受控修复包');
   const jobId = randomUUID();
   const job: UpdateHelperJob = {
+    preparedSha256: options.preparedSha256,
     schemaVersion: 1, jobId, installRoot, manifestUrl: manifest.href, serverOrigin: server.origin,
     currentPid: options.currentPid, actorUserId: options.actorUserId,
     clientDeviceId: options.clientDeviceId, clientVersion: options.clientVersion, platform: process.platform === 'win32' ? 'win32' : 'darwin',

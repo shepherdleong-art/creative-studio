@@ -224,7 +224,8 @@ export interface RemoteClientIpc {
   cancelTransfer(transferId: string): Promise<void>;
   revealDownload(downloadId: string): Promise<{ revealed: boolean }>;
   getClientStatus(): Promise<ClientStatus>;
-  installClientUpdate(): Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
+  installClientUpdate(expectedSha256?: string): Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
+  updateInstallFailed(): void;
   reportUiError(input: ClientDiagnosticInput): void;
   pauseForUpdate(): Promise<void>;
   resumeAfterUpdate(): Promise<void>;
@@ -501,7 +502,7 @@ function createRemoteIpcHandlers(window: BrowserWindow, host: RemoteDesktopWindo
     cancelTransfer: (transferId) => host.remote.cancelTransfer(transferId),
     revealDownload: (downloadId) => host.remote.revealDownload(downloadId),
     getClientStatus: () => host.remote.getClientStatus(),
-    installClientUpdate: () => host.remote.installClientUpdate(),
+    installClientUpdate: (expectedSha256) => host.remote.installClientUpdate(expectedSha256),
     reportClientError: (input) => host.remote.reportUiError(input),
   };
 }

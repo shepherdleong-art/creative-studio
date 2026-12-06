@@ -4,13 +4,14 @@ import path from 'node:path';
 
 import type {
   ClientStatus,
+  ClientUpdateNotice,
   RemoteUploadTarget,
   CreateDownloadsOptions,
   CreateDownloadsResult,
 } from '../bridge-types';
 import type { RemoteDesktopWindowHost } from '../window';
 import { RemoteTransferController, type TeamFileDownloadManifest } from './remote-transfer';
-import { checkClientUpdate } from './update-check';
+import { BackgroundClientUpdate } from './background-update';
 import { ClientDiagnosticReporter } from './client-diagnostic-reporter';
 import { sanitizeClientDiagnostic, type ClientDiagnosticInput as DiagnosticInput } from './client-diagnostics';
 import type { ClientDiagnosticInput } from '../bridge-types';
@@ -53,7 +54,8 @@ interface RemoteHostOptions {
   clearIpcHandlers: () => void;
   onWindowClosed: () => void;
   shutdown: () => Promise<void>;
-  installUpdate?: (manifestUrl: string, transfers: RemoteTransferController) => Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
+  updateNotice?: (notice: ClientUpdateNotice) => void;
+  installUpdate?: (manifestUrl: string, transfers: RemoteTransferController, preparedSha256?: string) => Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
 }
 
 interface Capabilities {
@@ -85,10 +87,16 @@ export class RemoteClientController {
   private identityTimer: ReturnType<typeof setInterval> | null = null;
   private readonly diagnostics: ClientDiagnosticReporter;
   private updateStarting = false;
+  private readonly background?: BackgroundClientUpdate;
+  private updateTimer?: ReturnType<typeof setInterval>;
   private readonly installUpdateHandler?: RemoteHostOptions['installUpdate'];
 
   constructor(private readonly options: RemoteHostOptions, private readonly session: Session) {
     this.installUpdateHandler = options.installUpdate;
+    if (options.installRoot && options.installUpdate && options.origin.startsWith('https://')) {
+      this.background = new BackgroundClientUpdate({ installRoot: options.installRoot, origin: options.origin,
+        fetch: (url, init) => this.session.fetch(url, init) }, notice => options.updateNotice?.(notice));
+    }
     let device: { clientDeviceId?: string } = {};
     try { device = JSON.parse(fs.readFileSync(path.join(options.stateRoot, 'device.json'), 'utf8')) as typeof device; } catch { /* transfer binds its persisted device below */ }
     this.diagnostics = new ClientDiagnosticReporter({
@@ -122,6 +130,17 @@ export class RemoteClientController {
         .catch(() => undefined);
     }, 1000);
     this.identityTimer.unref();
+    if (this.background) {
+      const check = async () => {
+        if (this.updateStarting || this.background?.notice.phase === 'installing' || this.updateGateBlocked()) return;
+        await this.handshake();
+        const url = this.capabilities?.update?.manifestUrl;
+        if (url && !this.capabilities?.maintenance) await this.background?.prepare(url);
+      };
+      void check().catch(() => undefined);
+      this.updateTimer = setInterval(() => { void check().catch(() => undefined); }, 30 * 60_000);
+      this.updateTimer.unref();
+    }
   }
 
   private onSessionCookieChanged(cookie: Electron.Cookie): void {
@@ -246,27 +265,41 @@ export class RemoteClientController {
     };
   }
 
-  async installClientUpdate(): Promise<{ started: boolean; message?: string; upToDate?: boolean }> {
-    if (this.updateStarting) return { started: true };
+  updateInstallFailed(): void { this.background?.installFailed(); }
+
+  async installClientUpdate(expectedSha256?: string): Promise<{ started: boolean; message?: string; upToDate?: boolean }> {
+    if (this.updateStarting || this.background?.notice.phase === 'installing') return { started: true };
     this.updateStarting = true;
     try {
       await this.handshake();
       const manifestUrl = this.capabilities!.update?.manifestUrl;
       if (!manifestUrl) return { started: false, message: '服务尚未提供受控更新入口，请联系管理员修复。' };
       if (!this.installUpdateHandler) return { started: false, message: '此安装尚未配置独立更新助手，请使用受控修复包。' };
-      if (this.options.installRoot) {
-        const checked = await checkClientUpdate({ installRoot: this.options.installRoot,
-          origin: this.options.origin, manifestUrl, fetch: (url, init) => this.session.fetch(url, init) });
-        if (checked.upToDate) return { started: false, upToDate: true, message: '当前已是最新版本。' };
+      let prepared: string | undefined;
+      if (this.background) {
+        const latest = await this.background.prepare(manifestUrl);
+        if (!latest) return { started: false, upToDate: true, message: '当前已是最新版本。' };
+        if (expectedSha256 !== undefined && expectedSha256 !== latest.sha256) {
+          return { started: false, message: '服务器已发布另一版本，请确认新的更新提示。' };
+        }
+        prepared = latest.sha256;
       }
-      const result = await this.installUpdateHandler(manifestUrl, this.requireTransfers());
+      if (!this.transfers || this.capabilities?.maintenance) return { started: false, message: '服务暂不可用，请稍后重试。' };
+      this.background?.installing();
+      const result = await this.installUpdateHandler(manifestUrl, this.transfers, prepared);
+      if (!result.started) this.updateInstallFailed();
       return result;
+    } catch (error) {
+      this.updateInstallFailed();
+      throw error;
     } finally {
       this.updateStarting = false;
     }
   }
 
   async stop(): Promise<void> {
+    clearInterval(this.updateTimer);
+    this.background?.stop();
     if (this.identityTimer) clearInterval(this.identityTimer);
     this.identityTimer = null;
     await this.transfers?.stop();

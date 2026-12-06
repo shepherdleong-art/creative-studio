@@ -67,6 +67,14 @@ export interface ClientStatus {
   transfers: ClientTransferStatus[];
 }
 
+export type ClientUpdateNotice = { phase: 'idle' } | {
+  phase: 'downloading' | 'ready' | 'installing' | 'failed';
+  releaseId: string;
+  sha256: string;
+  received: number;
+  total: number;
+};
+
 export interface DesktopBridge {
   platform(): Promise<'macos' | 'windows'>;
   chooseMediaFiles(): Promise<{ requestId: string; count: number }>;

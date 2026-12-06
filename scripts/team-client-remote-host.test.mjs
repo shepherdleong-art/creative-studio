@@ -38,7 +38,7 @@ app.whenReady = () => Promise.resolve();
 app.quit = () => {};
 app.exit = () => { calls.exits += 1; };
 const remoteSession = { name: 'shared-team-session', async flushStorageData() { calls.flushes += 1; } };
-const remoteController = { async stop() { calls.remoteStops += 1; }, async pauseForUpdate() {}, async resumeAfterUpdate() {}, reportUiError() {} };
+const remoteController = { async stop() { calls.remoteStops += 1; }, async pauseForUpdate() {}, async resumeAfterUpdate() {}, reportUiError() {}, updateInstallFailed() {} };
 const remoteHost = {
   mode: 'remote', origin: 'https://studio.example.test', preloadPath: 'preload.js',
   session: remoteSession, remote: remoteController,
@@ -86,7 +86,7 @@ const folderDialog = {};
 const remoteHostModules = {
   electron: { app, dialog: folderDialog },
   './remote-transfer': { RemoteTransferController: class {} },
-  './update-check': { checkClientUpdate: async () => ({ upToDate: true }) },
+  './background-update': require('../dist-desktop/client/background-update.js'),
   './client-diagnostic-reporter': { ClientDiagnosticReporter: class { setIdentity() {} report() {} } },
   './ui-diagnostics': { installClientUiDiagnostics: () => () => {} }, './client-diagnostics': {},
 };

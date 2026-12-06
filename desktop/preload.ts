@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 
 import type {
   DesktopBridge,
+  ClientUpdateNotice,
   RemoteUploadTarget,
   ClientDiagnosticInput,
   ClientDownloadManifest,
@@ -106,3 +107,85 @@ ipcRenderer.on(LINKED_IMPORT_PROGRESS_CHANNEL, (_event, payload: unknown) => {
   if (!isLinkedImportProgress(payload)) return;
   window.dispatchEvent(new CustomEvent('creative-studio:linked-import-progress', { detail: payload }));
 });
+
+const UPDATE_NOTICE_CHANNEL = 'desktop:client-update-notice';
+let updateCard: HTMLElement | undefined;
+let shown: ClientUpdateNotice = { phase: 'idle' };
+const dismissKey = 'creative-studio-client-update-dismissed';
+let dismissed = '';
+let submitting = false;
+
+function renderUpdateNotice(notice: ClientUpdateNotice): void {
+  shown = notice;
+  if (!document.body) return;
+  if (notice.phase === 'idle' || dismissed === notice.sha256 + notice.phase) {
+    updateCard?.remove();
+    updateCard = undefined;
+    return;
+  }
+  if (!updateCard?.isConnected) {
+    updateCard = document.createElement('aside');
+    updateCard.setAttribute('aria-label', '客户端更新');
+    const shadow = updateCard.attachShadow({ mode: 'open' });
+    // Static markup only. Release identifiers and progress are assigned as text.
+    shadow.innerHTML = `<style>
+      :host { position:fixed; inset:auto 18px 18px auto; z-index:2147483646; width:min(324px,calc(100vw - 36px));
+        color:var(--color-ink,CanvasText); font:var(--text-body,14px)/1.5 var(--font-sans,system-ui); }
+      section { background:var(--color-card,Canvas); border:1px solid var(--color-hairline,ButtonBorder);
+        border-radius:var(--radius-card,12px); padding:16px; box-shadow:0 4px 22px var(--color-hairline-soft); }
+      strong,small { display:block; } strong { font-size:15px; } small { margin:4px 0 10px; overflow-wrap:anywhere; color:var(--color-ink-secondary); }
+      progress { width:100%; height:7px; accent-color:var(--color-accent,Highlight); }
+      footer { display:flex; justify-content:flex-end; gap:8px; }
+      button { font:inherit; cursor:pointer; color:inherit; background:var(--color-surface-subtle,ButtonFace); border:1px solid var(--color-hairline,ButtonBorder);
+        padding:5px 12px; border-radius:var(--radius-control,6px); }
+      button.primary { color:var(--color-accent-foreground,HighlightText); background:var(--color-accent-solid,Highlight); }
+      [hidden] { display:none; }
+    </style><section><strong role="status"></strong><small></small><progress aria-label="更新下载进度" max="100"></progress>
+    <footer><button type="button" class="later">稍后</button><button type="button" class="primary">安装并重启</button></footer></section>`;
+    shadow.querySelector('button.later')!.addEventListener('click', () => {
+      if (shown.phase !== 'idle') dismissed = shown.sha256 + shown.phase;
+      try { sessionStorage.setItem(dismissKey, dismissed); } catch { /* keep the in-page preference */ }
+      renderUpdateNotice(shown);
+    });
+    shadow.querySelector('button.primary')!.addEventListener('click', async event => {
+      if (!event.isTrusted || submitting || shown.phase !== 'ready') return;
+      const selected = shown;
+      submitting = true;
+      renderUpdateNotice(shown);
+      try {
+        const result = await ipcRenderer.invoke(INSTALL_CLIENT_UPDATE_CHANNEL, selected.sha256);
+        if (!result.started && !result.upToDate && shown.sha256 === selected.sha256) {
+          renderUpdateNotice({ ...selected, phase: 'failed' });
+        }
+      } catch {
+        if (shown.sha256 === selected.sha256) renderUpdateNotice({ ...selected, phase: 'failed' });
+      } finally {
+        submitting = false;
+        renderUpdateNotice(shown);
+      }
+    });
+    document.body.append(updateCard);
+  }
+  const shadow = updateCard.shadowRoot!;
+  const percent = notice.total ? Math.floor(100 * notice.received / notice.total) : 0;
+  const title = { downloading: '正在后台下载客户端更新', ready: '客户端更新已就绪',
+    installing: '正在安装客户端更新', failed: '客户端更新未完成' }[notice.phase];
+  const heading = shadow.querySelector('strong')!;
+  if (heading.textContent !== title) heading.textContent = title;
+  const detail = notice.phase === 'downloading' ? `${percent}% · ${(notice.received / 1048576).toFixed(1)} / ${(notice.total / 1048576).toFixed(1)} MB`
+    : notice.phase === 'failed' ? '可在账号菜单中点击「一键更新」重试。'
+    : notice.phase === 'installing' ? '安装完成后，客户端会重新打开。' : `版本 ${notice.releaseId} · 可以稍后安装`;
+  shadow.querySelector('small')!.textContent = detail;
+  const progress = shadow.querySelector('progress')!;
+  progress.hidden = notice.phase !== 'downloading';
+  progress.value = percent;
+  const install = shadow.querySelector<HTMLButtonElement>('button.primary')!;
+  install.hidden = notice.phase !== 'ready';
+  install.disabled = submitting;
+}
+
+ipcRenderer.on(UPDATE_NOTICE_CHANNEL, (_event, notice: ClientUpdateNotice) => renderUpdateNotice(notice));
+window.addEventListener('DOMContentLoaded', () => {
+  try { dismissed = sessionStorage.getItem(dismissKey) ?? ''; } catch { /* storage is optional */ }
+  renderUpdateNotice(shown);
+}, { once: true });
