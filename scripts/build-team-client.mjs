@@ -45,11 +45,13 @@ const staging = path.join(path.dirname(output), `.team-client-staging-${process.
 const versionRoot = path.join(staging, 'versions', releaseId);
 const { signUpdateManifest, verifyUpdateManifest } = require(path.join(repoRoot, 'dist-desktop', 'client', 'update-package.js'));
 
-function copy(source, destination) {
+function copy(source, destination, exclude) {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   // Node 22's native recursive-copy fast path can skip Unicode Windows paths.
   // A filter selects the JS traversal, retaining collision checks for every file.
-  fs.cpSync(source, destination, { recursive: true, force: false, errorOnExist: true, filter: (entry) => path.extname(entry).toLowerCase() !== '.log' });
+  fs.cpSync(source, destination, { recursive: true, force: false, errorOnExist: true,
+    filter: (entry) => entry !== exclude && path.extname(entry).toLowerCase() !== '.log',
+  });
 }
 function write(relative, content) {
   const target = path.join(staging, relative);
@@ -74,11 +76,21 @@ try {
   const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   copy(path.join(repoRoot, 'dist-desktop'), path.join(versionRoot, 'dist-desktop'));
   copy(path.join(repoRoot, 'public', 'icons', 'app-icon-256.png'), path.join(versionRoot, 'dist-desktop', 'app-icon-256.png'));
-  copy(electronDist, path.join(versionRoot, 'electron'));
+  const versionApp = path.join(versionRoot, 'electron', 'resources', 'app');
+  const windows = process.platform === 'win32';
+  // Older Windows updaters extract under Electron's virtual ASAR filesystem.
+  // Ship a fixed unpacked entry in the signed ZIP, leaving the stable runtime intact.
+  copy(electronDist, path.join(versionRoot, 'electron'), windows ? path.join(electronDist, 'resources', 'default_app.asar') : undefined);
+  if (windows) {
+    write(path.relative(staging, path.join(versionApp, 'package.json')), `${JSON.stringify({
+      name: 'creative-studio-team-client', version: packageJson.version,
+      main: '../../../dist-desktop/main.js',
+    }, null, 2)}\n`);
+  }
   copy(electronDist, path.join(staging, 'runtime'));
   copy(path.join(repoRoot, 'scripts', 'team-client', 'launcher.mjs'), path.join(staging, 'launcher.mjs'));
   copy(path.join(repoRoot, 'scripts', 'team-client', 'start-client.cmd'), path.join(staging, 'start-client.cmd'));
-  for (const file of ['update-helper.js', 'update-coordinator.js', 'atomic-json.js', 'safe-zip.js', 'update-package.js', 'client-diagnostics.js']) {
+  for (const file of ['update-helper.js', 'update-coordinator.js', 'atomic-json.js', 'safe-zip.js', 'update-package.js', 'client-diagnostics.js', 'diagnostic-policy.js']) {
     copy(path.join(repoRoot, 'dist-desktop', 'client', file), path.join(staging, 'helper', file));
   }
   write('update-public-key.pem', publicKey);
@@ -131,7 +143,15 @@ try {
   const forbiddenDirectories = new Set(['.next', 'node_modules', 'data', 'storage', 'outputs', 'docs', 'scripts', 'python-runtime', '.venv-litellm', 'app', 'components', 'lib', '.git']);
   const walk = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      assert.equal(forbiddenDirectories.has(entry.name), false, `轻客户端白名单外目录：${entry.name}`);
+      const absolute = path.join(directory, entry.name);
+      if (windows && absolute === versionApp && entry.isDirectory()) {
+        assert.deepEqual(fs.readdirSync(absolute), ['package.json'], 'Electron 应用入口仅允许生成的 package.json');
+      } else {
+        assert.equal(forbiddenDirectories.has(entry.name), false, `轻客户端白名单外目录：${entry.name}`);
+      }
+      if (windows && absolute.startsWith(versionRoot + path.sep)) {
+        assert.doesNotMatch(entry.name, /\.asar$/i, '旧 Windows 更新助手无法解压 ASAR 路径');
+      }
       assert.equal(/^(?:\.env|config\.yaml|workbench\.db|ffmpeg\.exe|ffprobe\.exe)/i.test(entry.name), false, `轻客户端禁入文件：${entry.name}`);
       if (entry.isDirectory()) walk(path.join(directory, entry.name));
     }
