@@ -32,18 +32,11 @@ import {
   type UsageAttemptSqlSources,
 } from './usage-sql.ts';
 import { queryTeamFilmCost, type TeamFilmCostSummary } from './film-cost.ts';
+import { TeamUsageError } from './usage-error.ts';
 
-export class TeamUsageError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'TeamUsageError';
-    this.status = status;
-    this.code = code;
-  }
-}
+// `TeamUsageError` 的定义已下沉到 `usage-error.ts` 以打断与 `film-cost.ts` 的循环依赖。
+// 这里 re-export，保证既有 `from './usage.ts'` 的导入与 `instanceof` 全部不变。
+export { TeamUsageError } from './usage-error.ts';
 
 export interface TeamUsageFilters {
   from?: string;

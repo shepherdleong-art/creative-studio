@@ -29,7 +29,7 @@ import {
 } from '../team-film-cost.ts';
 import type { TeamViewer } from './diagnostics.ts';
 import type { TeamUsageQueryFilters } from './usage-request.ts';
-import { TeamUsageError } from './usage.ts';
+import { TeamUsageError } from './usage-error.ts';
 import { attemptSqlSources } from './usage-sql.ts';
 
 /** 一个项目在筛选账期内的成片产出与全生命周期成本。 */
