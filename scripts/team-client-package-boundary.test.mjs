@@ -11,6 +11,8 @@ const electronDist = path.join(root, 'electron');
 fs.mkdirSync(electronDist, { recursive: true });
 fs.writeFileSync(path.join(electronDist, 'electron.exe'), 'fixture electron');
 fs.writeFileSync(path.join(electronDist, 'resources.pak'), 'fixture resources');
+fs.mkdirSync(path.join(electronDist, 'resources'));
+fs.writeFileSync(path.join(electronDist, 'resources', 'default_app.asar'), 'upstream default app');
 fs.writeFileSync(path.join(electronDist, 'debug.log'), 'old local runtime log');
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
 const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
@@ -64,6 +66,16 @@ try {
   for (const runtime of ['runtime', 'versions/test-release/electron']) {
     assert.equal(fs.existsSync(path.join(output, runtime, 'debug.log')), false, '本机运行日志不得进入客户端');
   }
+  const versionRoot = path.join(output, 'versions', 'test-release');
+  const versionApp = path.join(versionRoot, 'electron', 'resources', 'app');
+  if (process.platform === 'win32') {
+    assert.ok(fs.existsSync(path.join(output, 'runtime/resources/default_app.asar')));
+    assert.equal(fs.existsSync(path.join(versionRoot, 'electron/resources/default_app.asar')), false);
+    assert.deepEqual(fs.readdirSync(versionApp), ['package.json']);
+    const entry = JSON.parse(fs.readFileSync(path.join(versionApp, 'package.json'), 'utf8'));
+    assert.equal(path.resolve(versionApp, entry.main), path.join(versionRoot, 'dist-desktop', 'main.js'));
+    assert.equal(entry.version, packageJson.version);
+  }
   const helperLoad = spawnSync(process.execPath, [
     '-e', 'require(process.argv[1]);', path.join(output, 'helper', 'update-helper.js'),
   ], { encoding: 'utf8' });
@@ -76,10 +88,12 @@ try {
   const forbiddenFiles = new Set(['ffmpeg.exe', 'ffprobe.exe', 'workbench.db', 'config.yaml', '.env', '.env.local']);
   const walk = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      assert.equal(forbiddenDirectories.has(entry.name), false, `轻客户端夹带目录 ${entry.name}`);
+      const absolute = path.join(directory, entry.name);
+      if (process.platform !== 'win32' || absolute !== versionApp) {
+        assert.equal(forbiddenDirectories.has(entry.name), false, `轻客户端夹带目录 ${entry.name}`);
+      }
       assert.equal(forbiddenFiles.has(entry.name), false, `轻客户端夹带文件 ${entry.name}`);
       assert.equal(/private|secret|credential/i.test(entry.name), false, `轻客户端夹带敏感名称 ${entry.name}`);
-      const absolute = path.join(directory, entry.name);
       if (entry.isDirectory()) walk(absolute);
       else if (entry.isFile() && /\.(?:js|json|pem|cmd|mjs)$/i.test(entry.name)) {
         const content = fs.readFileSync(absolute, 'utf8');

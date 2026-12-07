@@ -17,8 +17,8 @@ const excludedDirectories = new Set([
 const expectedBridgeMethods = [
   'platform', 'chooseMediaFiles', 'chooseFolder', 'getAppVersion', 'relocateLinkedSource', 'openFolder',
   'revealItem', 'setThemePreference',
-  'chooseUploadFiles', 'pauseTransfer', 'resumeTransfer', 'cancelTransfer', 'revealDownload',
-  'getClientStatus', 'installClientUpdate', 'onQuitRequested',
+  'chooseUploadFiles', 'createDownloads', 'pauseTransfer', 'resumeTransfer', 'cancelTransfer', 'revealDownload',
+  'getClientStatus', 'installClientUpdate', 'reportClientError', 'onQuitRequested',
 ];
 const expectedChannels = [
   'desktop:platform',
@@ -32,12 +32,15 @@ const expectedChannels = [
   'desktop:set-theme-preference',
   'desktop:quit-requested',
   'desktop:client-choose-upload-files',
+  'desktop:client-create-downloads',
   'desktop:client-pause-transfer',
   'desktop:client-resume-transfer',
   'desktop:client-cancel-transfer',
   'desktop:client-reveal-download',
   'desktop:client-get-status',
   'desktop:client-install-update',
+  'desktop:client-report-error',
+  'desktop:client-update-notice',
 ];
 
 function read(relativePath) {
@@ -137,7 +140,7 @@ for (const file of desktopSources) {
   }
   assert.doesNotMatch(
     source,
-    /\b(?:import|require)\s*\(/,
+    /\b(?:import|require)\s*\(\s*(?!['"][./\w:-]+['"]\s*\))/,
     `${file.relativePath} 不得使用无法静态追踪的动态 import/require`,
   );
 }
@@ -193,12 +196,13 @@ assert.match(preload, /contextBridge\.exposeInMainWorld\(\s*['"]desktopBridge['"
 assert.doesNotMatch(preload, /contextBridge\.exposeInMainWorld\([^)]*,\s*ipcRenderer\b/);
 assert.doesNotMatch(preload, /\b(?:fs|path|child_process)\b/);
 assert.doesNotMatch(preload, /\bipcRenderer\.(?:once|send|sendSync|postMessage|removeListener)\b/);
-assert.equal((preload.match(/\bipcRenderer\.on\(/g) ?? []).length, 2);
+assert.equal((preload.match(/\bipcRenderer\.on\(/g) ?? []).length, 3);
+assert.match(preload, /ipcRenderer\.on\(UPDATE_NOTICE_CHANNEL,/);
 assert.match(preload, /ipcRenderer\.on\(\s*QUIT_REQUESTED_CHANNEL\s*, \(\) =>/);
 assert.match(preload, /ipcRenderer\.on\(\s*LINKED_IMPORT_PROGRESS_CHANNEL\s*,/);
 assert.match(preload, /creative-studio:linked-import-progress/);
 assert.doesNotMatch(preload, /\bipcRenderer\.invoke\(\s*channel\b/);
-assert.equal((preload.match(/ipcRenderer\.invoke\(/g) ?? []).length, 15);
+assert.equal((preload.match(/ipcRenderer\.invoke\(/g) ?? []).length, 18);
 assert.equal(
   [...preload.matchAll(/ipcRenderer\.invoke\(\s*([A-Z][A-Z0-9_]*_CHANNEL)\s*\)/g)].length,
   6,
@@ -225,11 +229,11 @@ const allHandlers = production.flatMap((file) => {
   const source = fs.readFileSync(file.absolutePath, 'utf8');
   return [...source.matchAll(/ipcMain\.handle\(/g)].map(() => file);
 });
-assert.equal(allHandlers.length, 15, '生产源码必须恰好注册十五个 ipcMain.handle');
+assert.equal(allHandlers.length, 17, '桌面 IPC 只能注册白名单中的命令');
 assert.ok(allHandlers.every((file) => file.relativePath === path.join('desktop', 'ipc.ts')));
 assert.equal(
   (ipc.match(/ipcMain\.handle\(\s*[^,]+,\s*protectedHandler\(/g) ?? []).length,
-  15,
+  17,
   '每个 ipcMain.handle 必须直接通过 protectedHandler',
 );
 assert.match(ipc, /const\s+senderFrame\s*=\s*event\.senderFrame/);

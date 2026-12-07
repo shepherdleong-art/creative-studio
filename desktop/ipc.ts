@@ -29,6 +29,7 @@ export const CHANNELS = {
   revealDownload: 'desktop:client-reveal-download',
   getClientStatus: 'desktop:client-get-status',
   installClientUpdate: 'desktop:client-install-update',
+  clientUpdateNotice: 'desktop:client-update-notice',
   reportClientError: 'desktop:client-report-error',
 } as const;
 
@@ -65,7 +66,7 @@ export interface DesktopIpcHandlers {
   cancelTransfer(transferId: string): Promise<void>;
   revealDownload(downloadId: string): Promise<{ revealed: boolean }>;
   getClientStatus(): ReturnType<DesktopBridge['getClientStatus']>;
-  installClientUpdate(): Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
+  installClientUpdate(expectedSha256?: string): Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
   reportClientError(input: ClientDiagnosticInput): void;
 }
 
@@ -174,7 +175,12 @@ export function registerIpcHandlers(options: RegisterIpcOptions): () => void {
   );
   ipcMain.handle(
     CHANNELS.installClientUpdate,
-    protectedHandler(() => options.handlers.installClientUpdate()),
+    protectedHandler((expectedSha256?: string) => {
+      if (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSha256))) {
+        throw new Error('更新包标识无效');
+      }
+      return options.handlers.installClientUpdate(expectedSha256);
+    }),
   );
 
   ipcMain.handle(

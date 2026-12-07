@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { atomicJson } from './atomic-json';
 import type { ClientDiagnosticInput } from './client-diagnostics';
 import { extractZipSafely } from './safe-zip';
+import { preparedArchive, saveUpdateArchive } from './update-archive';
 import {
   rangeIncludes,
   verifyUpdateManifest,
@@ -53,6 +54,7 @@ interface CoordinatorOptions {
   processControl: ProcessControl;
   onDiagnostic?: (event: ClientDiagnosticInput) => void;
   clientEventId?: string;
+  preparedSha256?: string;
 }
 
 export interface UpdateResult {
@@ -136,30 +138,6 @@ export class ClientUpdateCoordinator {
     return verifyUpdateManifest(JSON.parse(text), this.options.publicKey, {
       platform: this.options.platform, arch: this.options.arch, trustedOrigins: this.options.trustedOrigins,
     });
-  }
-
-  private async download(manifest: SignedUpdateManifest, destination: string): Promise<void> {
-    const response = await this.options.fetch(manifest.packageUrl);
-    if (!response.ok || !response.body) throw new Error('更新包下载失败');
-    const contentLength = Number(response.headers.get('content-length') ?? 0);
-    if (contentLength && contentLength !== manifest.size) throw new Error('更新包大小与签名清单不一致');
-    fs.mkdirSync(path.dirname(destination), { recursive: true });
-    const fd = fs.openSync(destination, 'wx');
-    const hash = createHash('sha256');
-    let size = 0;
-    try {
-      const reader = response.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        size += value.byteLength;
-        if (size > manifest.size) throw new Error('更新包超过签名大小');
-        fs.writeSync(fd, value);
-        hash.update(value);
-      }
-    } finally { fs.closeSync(fd); }
-    if (size !== manifest.size || hash.digest('hex') !== manifest.sha256) throw new Error('更新包 SHA-256 校验失败');
   }
 
   private snapshot(releaseId: string): string {
@@ -257,18 +235,20 @@ export class ClientUpdateCoordinator {
       previous = this.pointer();
       if (previous.releaseId === releaseId) throw new Error('目标版本已是当前版本');
       this.diagnosticPhase = 'download';
-      const requiredBytes = manifest.size * 2 + 64 * 1024 ** 2;
+      const pinned = this.options.preparedSha256;
+      if (pinned !== undefined && pinned !== manifest.sha256) throw new Error('服务器已更换更新包，请重新确认安装');
+      const requiredBytes = manifest.size * (pinned ? 1 : 2) + 64 * 1024 ** 2;
       if (this.options.spaceProbe) await this.options.spaceProbe(requiredBytes);
       else {
         const stat = fs.statfsSync(this.rootDir);
         if (Number(stat.bavail) * Number(stat.bsize) < requiredBytes) throw new Error('更新磁盘空间不足');
       }
       staging = path.join(this.rootDir, 'updates', 'staging', `${releaseId}-${randomUUID()}`);
-      const archive = path.join(staging, 'package.zip.part');
-      await this.download(manifest, archive);
+      const archive = pinned ? preparedArchive(this.rootDir, pinned) : path.join(staging, 'package.zip.part');
+      if (!pinned) await saveUpdateArchive(manifest, archive, await this.options.fetch(manifest.packageUrl));
       this.diagnosticPhase = 'verification';
       const payload = path.join(staging, 'payload');
-      extractZipSafely(archive, payload);
+      extractZipSafely(archive, payload, { expectedArchive: manifest });
       const releaseMetadata = JSON.parse(fs.readFileSync(path.join(payload, 'release.json'), 'utf8')) as {
         releaseId?: string; version?: string;
       };

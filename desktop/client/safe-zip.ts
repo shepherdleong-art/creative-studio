@@ -1,8 +1,10 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
 interface ZipLimits {
+  expectedArchive?: { size: number; sha256: string };
   maxEntries?: number;
   maxTotalBytes?: number;
   maxFileBytes?: number;
@@ -47,7 +49,7 @@ function safeEntryName(name: string): string[] {
   return directory ? [...segments, ''] : segments;
 }
 
-function centralEntries(bytes: Buffer, limits: Required<ZipLimits>): CentralEntry[] {
+function centralEntries(bytes: Buffer, limits: Required<Omit<ZipLimits, 'expectedArchive'>>): CentralEntry[] {
   let eocd = -1;
   for (let offset = bytes.length - 22; offset >= Math.max(0, bytes.length - 65_557); offset -= 1) {
     if (bytes.readUInt32LE(offset) === 0x06054b50) { eocd = offset; break; }
@@ -113,7 +115,15 @@ export function extractZipSafely(zipPath: string, destination: string, limits: Z
     maxTotalBytes: limits.maxTotalBytes ?? 2 * 1024 ** 3,
     maxFileBytes: limits.maxFileBytes ?? 512 * 1024 ** 2,
   };
+  const expected = limits.expectedArchive;
+  if (expected) {
+    const file = fs.lstatSync(zipPath);
+    if (!file.isFile() || file.size !== expected.size) throw new Error('更新包大小与签名清单不一致');
+  }
   const bytes = fs.readFileSync(zipPath);
+  if (expected && (bytes.length !== expected.size || createHash('sha256').update(bytes).digest('hex') !== expected.sha256)) {
+    throw new Error('更新包 SHA-256 校验失败');
+  }
   const entries = centralEntries(bytes, resolvedLimits);
   const root = path.resolve(destination);
   fs.mkdirSync(root, { recursive: true });

@@ -17,6 +17,7 @@ import {
   type StartServiceOptions,
 } from './service-spawn';
 import { CHANNELS } from './ipc';
+import type { ClientUpdateNotice } from './bridge-types';
 import { completeFilmNavigation, consumeFilmNavigationRequest } from './reassembled-navigation';
 import { createRemoteClientHost, confirmRemoteClientHealth, defaultClientStateRoot, readRemoteClientConfig } from './client/remote-host';
 import { spawnIndependentUpdateHelper } from './client/update-helper';
@@ -56,6 +57,16 @@ async function boot(): Promise<void> {
   if (clientConfig.mode === 'remote') {
     const remoteStateRoot = defaultClientStateRoot();
     const installRoot = process.env.CREATIVE_STUDIO_CLIENT_INSTALL_ROOT;
+    let updateNotice: ClientUpdateNotice = { phase: 'idle' };
+    const showUpdateNotice = () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      mainWindow.setProgressBar(updateNotice.phase === 'downloading' && updateNotice.total > 0
+        ? updateNotice.received / updateNotice.total : -1);
+      const page = mainWindow.webContents.getURL();
+      if (page && new URL(page).origin === clientConfig.origin) {
+        mainWindow.webContents.send(CHANNELS.clientUpdateNotice, updateNotice);
+      }
+    };
     let clientUpdateRunning = false;
     let connectionMode: 'direct' | 'system' = 'system';
     const configPath = installRoot && join(installRoot, 'client-config.json');
@@ -80,7 +91,8 @@ async function boot(): Promise<void> {
       },
       onWindowClosed: () => { mainWindow = null; },
       shutdown: () => shutdown(),
-      installUpdate: async (manifestUrl, transfers) => {
+      updateNotice: notice => { updateNotice = notice; showUpdateNotice(); },
+      installUpdate: async (manifestUrl, transfers, preparedSha256) => {
         if (clientUpdateRunning) return { started: true };
         if (!installRoot) return { started: false, message: '未找到稳定安装根，请使用受控修复包。' };
         clientUpdateRunning = true;
@@ -88,6 +100,7 @@ async function boot(): Promise<void> {
         try {
           actorUserId = await transfers.currentUser();
           await spawnIndependentUpdateHelper({
+          preparedSha256,
           installRoot,
           manifestUrl,
           serverOrigin: clientConfig.origin,
@@ -107,6 +120,7 @@ async function boot(): Promise<void> {
           },
           onResult: (result) => {
             clientUpdateRunning = false;
+            if (result.status !== 'committed' && windowHost?.mode === 'remote') windowHost.remote.updateInstallFailed();
             if (result.status !== 'committed' && actorUserId) transfers?.reportUpdateResult(result, actorUserId);
             if ((result.status === 'rejected' || result.status === 'recovery_required') && !shutdownPromise) {
               void dialog.showMessageBox({
@@ -127,6 +141,7 @@ async function boot(): Promise<void> {
       },
     });
     mainWindow = createWindow(windowHost);
+    mainWindow.webContents.on('did-finish-load', showUpdateNotice);
     await confirmRemoteClientHealth(remoteStateRoot, windowHost.remote);
     focusMainWindow();
     return;
