@@ -32,7 +32,7 @@ export class ProjectIdentityError extends Error {
 export const STORE_CODES = ['B店', 'D店', 'K店', '京东'] as const;
 export type StoreCode = (typeof STORE_CODES)[number];
 
-export const PRODUCTION_TYPES = ['新品种草', 'AI种草'] as const;
+export const PRODUCTION_TYPES = ['新品种草', 'AI种草', 'AI主图'] as const;
 export type ProductionType = (typeof PRODUCTION_TYPES)[number];
 
 /** 历史下单表口径归一：只用于理解和旧数据手动补全，不参与运行时校验。 */
@@ -70,7 +70,7 @@ export interface ProductionIdentityFields {
   productCode: string;
   /** 子型号：选填自由文本；为空时整段省略，不产生连续连字符。 */
   productSubmodel: string;
-  /** 生产类型：仅允许 新品种草、AI种草 */
+  /** 生产类型：仅允许 新品种草、AI种草、AI主图 */
   productionType: string;
   /** 剪辑师：必填自由文本。 */
   editorName: string;

@@ -6,6 +6,7 @@ import {
   PRODUCTION_TYPES,
   normalizeIdentityText,
   parseProductionIdentityInput,
+  parseProductionIdentityUpdate,
   buildProjectBaseName,
   formatShanghaiIdentityDate,
   resolveUniqueProjectBaseName,
@@ -45,7 +46,7 @@ function makeDb(): Database.Database {
   assert.equal(buildProjectBaseName(identity), '20260815-B店-XQ9A-A-AI种草-紫菜卷');
 }
 
-// 4. 四种店铺 × 两种生产类型:均可创建且名称正确
+// 4. 四种店铺 × 三种生产类型:均可创建且名称正确
 {
   const sample: ProductionIdentityFields = {
     storeCode: 'B店', productCode: 'XQ9A', productSubmodel: '', productionType: '新品种草', editorName: '紫菜卷',
@@ -57,6 +58,29 @@ function makeDb(): Database.Database {
       assert.ok(name.startsWith(`20260815-${store}-XQ9A-${type}-`), `店铺/生产类型组合命名错误: ${name}`);
     }
   }
+}
+
+// 4b. 「AI主图」与既有类型并列:归一后参与命名,落在型号(-子型号)与剪辑师之间
+{
+  const parsed = parseProductionIdentityInput({
+    storeCode: 'B店', productCode: 'XQ9A', productSubmodel: '', productionType: ' AI主图 ', editorName: '紫菜卷',
+  });
+  assert.equal(parsed.productionType, 'AI主图', '首尾空白归一后必须接受「AI主图」');
+  const name = buildProjectBaseName({ ...parsed, namingDate: '20260815' });
+  assert.equal(name, '20260815-B店-XQ9A-AI主图-紫菜卷');
+  assert.ok(name.includes('AI主图'), '项目名必须包含生产类型「AI主图」');
+  assert.equal(
+    buildProjectBaseName({ ...parsed, productSubmodel: 'A', namingDate: '20260815' }),
+    '20260815-B店-XQ9A-A-AI主图-紫菜卷',
+    '子型号存在时仍排在型号之后、生产类型之前',
+  );
+  assert.doesNotThrow(() => assertSafeIdentityName(name), '「AI主图」必须能通过导出路径安全守卫');
+}
+
+// 4c. 增量更新(项目信息编辑)同样接受「AI主图」
+{
+  assert.deepEqual(parseProductionIdentityUpdate({ productionType: ' AI主图 ' }), { productionType: 'AI主图' });
+  assert.deepEqual(parseProductionIdentityUpdate({ productionType: 'AI种草' }), { productionType: 'AI种草' });
 }
 
 // 5. 名称含内部空格与内部连字符可保留
@@ -87,6 +111,29 @@ function makeDb(): Database.Database {
     () => parseProductionIdentityInput({ storeCode: 'B店', productCode: 'XQ9A', productionType: '带货', editorName: '紫菜卷' }),
     (error: unknown) => error instanceof ProjectInfoValidationError && /生产类型仅支持/.test(error.message),
   );
+}
+
+// 7b. 扩枚举后仍拒绝白名单外的值,且错误文案列出「AI主图」
+{
+  for (const bad of ['带货', 'ai主图', 'AI 主图', 'AI主圖', '主图', 'AI主图2']) {
+    assert.throws(
+      () => parseProductionIdentityInput({ storeCode: 'B店', productCode: 'XQ9A', productionType: bad, editorName: '紫菜卷' }),
+      (error: unknown) => error instanceof ProjectInfoValidationError && /生产类型仅支持/.test(error.message),
+      `生产类型 ${JSON.stringify(bad)} 仍应被拒绝`,
+    );
+    assert.throws(
+      () => parseProductionIdentityUpdate({ productionType: bad }),
+      (error: unknown) => error instanceof ProjectInfoValidationError && /生产类型仅支持/.test(error.message),
+      `增量更新也必须拒绝生产类型 ${JSON.stringify(bad)}`,
+    );
+  }
+  let message = '';
+  try {
+    parseProductionIdentityInput({ storeCode: 'B店', productCode: 'XQ9A', productionType: '带货', editorName: '紫菜卷' });
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  assert.ok(message.includes('AI主图'), '校验错误文案必须列出新增的「AI主图」');
 }
 
 // 8. 必填字段为空
