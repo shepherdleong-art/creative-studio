@@ -109,7 +109,7 @@ function environment() {
     CREATIVE_STUDIO_PORT: String(port),
     CREATIVE_STUDIO_DEPLOYMENT_ID: 'deployment-usage-pagination-ui',
     CREATIVE_STUDIO_TRUSTED_ORIGIN: baseUrl,
-    CREATIVE_STUDIO_SERVER_RELEASE_ID: 'usage-pagination-ui',
+    CREATIVE_STUDIO_SERVER_RELEASE_ID: process.env.TEAM_USAGE_PRODUCTION === '1' ? 'usage-pagination-ui' : 'local-preview',
     CREATIVE_STUDIO_CANVAS_ENABLE: '0',
     CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0',
     CREATIVE_STUDIO_TEAM_LOCAL_HTTP: '1',
@@ -662,11 +662,47 @@ async function runAdminChecks(page, credentials) {
   result.assertions.push(`翻到末页再导出仍含完整筛选记录（${ADMIN_SELF_ATTEMPTS} 条 + 表头），链接不含 section/page`);
 
   // 10. 管理员范围切换：全团队 vs 仅看自己。
+  const filmFixture = async route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.has('section') || params.get('scope') !== 'team') return route.fallback();
+    if (params.has('actorUserId')) return route.fulfill({ status: 503, json: { message: '成员摘要暂不可用' } });
+    const body = await (await route.fetch()).json();
+    const cost = body.filmCost;
+    const project = { ...cost.projects[0], projectId: 'unpriced-film', exportedFilmCount: 1,
+      chargedMinor: 0, averageFilmCostMinor: 0, uncertainCount: 0, unpricedCount: 1 };
+    const owner = cost.members.find(member => member.userId);
+    assert.ok(owner, '测试数据应包含一位已登记成员');
+    project.ownerUserId = owner.userId;
+    project.category = cost.categories[0].category;
+    cost.projects = [project, { ...project, projectId: 'unpriced-wip', exportedFilmCount: 0 }];
+    Object.assign(owner, { exportedFilmCount: 1, chargedMinor: 0, unexportedChargedMinor: 0 });
+    Object.assign(cost.categories[0], { exportedFilmCount: 1, chargedMinor: 0, unexportedChargedMinor: 0 });
+    Object.assign(cost.totals, { exportedFilmCount: 1, chargedMinor: 0, averageFilmCostMinor: 0, unpricedCount: 2, unexportedChargedMinor: 0 });
+    for (const [displayName, count] of [['剪辑甲', 2], ['剪辑乙', 3]]) {
+      cost.members.push({ ...cost.members[0], userId: null, displayName, exportedProjectCount: 1,
+        exportedFilmCount: count, chargedMinor: 100, unexportedChargedMinor: 0 });
+    }
+    return route.fulfill({ json: body });
+  };
+  const usageUrl = '**/api/team/usage?**';
+  await page.route(usageUrl, filmFixture);
   const teamScope = waitForUsage(page, (params) => params.get('scope') === 'team' && params.get('section') === 'tasks');
   await page.getByRole('tablist', { name: '用量统计范围' }).getByRole('tab', { name: '全团队' }).click();
   await teamScope;
   await waitForTotal(page, `共 ${SEED.admin.tasks + SEED.employee.tasks} 个制作任务`);
   assert.ok(requests.some((params) => params.get('scope') === 'team'), '切到全团队必须带 scope=team');
+  const memberTable = page.locator('section[aria-label="成员用量"]');
+  await memberTable.getByText(/未分配负责人的项目.*5 条/).waitFor();
+  const overview = page.locator('section[aria-label="成片产出与片型成本"]');
+  await overview.getByText('综合单条平均成本', { exact: true }).locator('..').getByText('待核价', { exact: true }).waitFor();
+  await overview.getByText('未导出在途成本', { exact: true }).locator('..').getByText('待核价', { exact: true }).waitFor();
+  assert.ok(await memberTable.getByText('待核价', { exact: true }).count() >= 3);
+  await memberTable.getByRole('button', { name: /查看.*的用量/ }).first().click();
+  await page.getByTestId('usage-summary-error').waitFor();
+  assert.equal(await overview.count(), 0, '成员请求失败时必须撤下全团队成本');
+  assert.equal(await page.locator('section[aria-label="项目成本"]').count(), 0);
+  await page.unroute(usageUrl, filmFixture);
+  await page.getByRole('button', { name: /返回全团队/ }).click();
   const selfScope = waitForUsage(page, (params) => params.get('scope') === 'self' && params.get('section') === 'tasks');
   await page.getByRole('tablist', { name: '用量统计范围' }).getByRole('tab', { name: '仅看自己' }).click();
   await selfScope;

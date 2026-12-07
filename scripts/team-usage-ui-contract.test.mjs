@@ -70,7 +70,7 @@ assert.match(usage, /params\.set\('pageSize', String\(pageSize\)\)/, '明细请�
 assert.doesNotMatch(usage, /section=summary.*page=/, '摘要请求不得携带分页参数');
 assert.match(
   usage,
-  /\}, \[server, period, from, to, model, outcome, scope, selectedMember, summaryNonce\]\);/,
+  /\}, \[server, summaryQuery, summaryNonce\]\);/,
   '摘要请求不得依赖页码/页签：翻页与切 section 不能重新下载汇总',
 );
 assert.match(usage, /signal: controller\.signal/, '两个请求都必须可取消（防止旧响应覆盖新页）');
@@ -92,23 +92,84 @@ assert.match(usage, /if \(!admin && isAdminOnlyUsageSection\(wanted\)\) return '
 assert.match(usage, /if \(tab === 'channels'\) return admin \? 'channels' : 'tasks';/, '员工不得落到 channels');
 assert.match(usage, /canViewTeam/, '管理员页签由服务端 canViewTeam 决定');
 
-// ---- 布局顺序：额度卡 → 账期与筛选 → 图表 → 成员统计 → 明细页签 ----
-const order = ['<QuotaCards', '<GroupList>', '<ModelAnalysis', '<MemberTable', 'aria-label="用量明细"'];
+// ---- 布局顺序：额度卡 → 账期与筛选 → 成片汇总 → 图表 → 成员统计 → 项目成本 → 明细页签 ----
+const order = ['<QuotaCards', '<GroupList>', '<FilmCostSummary', '<ModelAnalysis', '<MemberTable', '<ProjectCostTable', 'aria-label="用量明细"'];
 const positions = order.map((marker) => usage.indexOf(marker));
 for (let index = 0; index < positions.length; index += 1) {
   assert.ok(positions[index] >= 0, `布局顺序检查找不到 ${order[index]}`);
   if (index > 0) assert.ok(positions[index] > positions[index - 1], `${order[index]} 必须排在 ${order[index - 1]} 之后（图表固定在所有明细之前）`);
 }
 assert.equal((usage.match(/<Pagination\b/g) ?? []).length, 1, '按用户要求，用量明细只保留底部分页');
-assert.match(usage, /uses self\.pagination|pagination\.total/, '统计总数读服务端分页元数据，不用当前页数组长度');
+assert.match(usage, /pagination\.total/, '统计总数读服务端分页元数据，不用当前页数组长度');
 assert.match(usage, /summary\.counts\.generationTasks/, '制作任务总数读摘要 counts');
 assert.match(usage, /summary\.counts\.channelCalls/, '通道调用总数读摘要 counts');
 assert.match(usage, /summary\.members/, '成员统计读摘要 members');
 assert.doesNotMatch(usage, /items\.length\s*\)\s*\}?\s*(个制作任务|条记录)/, '不得用当前页数组长度当总数');
 
+// ---- 03 号票：顶部成片成本汇总 + 成员成片列 + 项目成本表，全部复用同一次摘要请求 ----
+// 数据只从摘要的 filmCost 读：本票不得引入第三次请求，也不得把项目表筛选塞进摘要依赖。
+assert.match(usage, /summary\.filmCost/, '成片汇总与项目成本必须来自 summary.filmCost（不新增第三次请求）');
+assert.match(usage, /\{summary && <FilmCostSummary /, '成片汇总必须对所有角色渲染（员工只看本人项目，由服务端收敛）');
+assert.match(usage, /\{summary && <ProjectCostTable /, '项目成本表必须对所有角色渲染');
+// 顶部必须能看到：导出条数、已导出项目总成本、综合单条均价、未导出在途成本。
+for (const label of ['成片产出与片型成本', '导出成片', '已导出项目总成本', '综合单条平均成本', '未导出在途成本']) {
+  assert.ok(usage.includes(label), `成片成本汇总必须显示「${label}」`);
+}
+assert.match(usage, /aria-label="成片产出与片型成本"/, '成片汇总区块必须带 aria-label（可定位、可验收）');
+assert.ok(usage.includes('按项目创建日期'), '成片汇总必须写明口径：按项目创建日期归集');
+assert.ok(usage.includes('不受模型/结果筛选影响'), '成片汇总必须写明不受模型/结果筛选影响，避免与额度卡/趋势混淆');
+assert.match(usage, /cost\.categories/, '四类片型卡片必须来自响应的 categories（含兜底「常规 · 其他」按需出现）');
+// 成员表新增四列，原有列必须保留。
+for (const label of ['导出成片', '交付总成本', '单条平均成本', '未导出在途']) {
+  assert.ok(usage.includes(label), `成员用量表必须新增「${label}」列`);
+}
+for (const label of ['筛选期已计', '本月已计', '月度额度', '剩余可用', '查看用量']) {
+  assert.ok(usage.includes(label), `成员用量表必须保留「${label}」列`);
+}
+// 项目成本表：导出状态切换 / 片型筛选 / 关键词搜索 / 四字段排序 / 已删除标记 / 空状态。
+assert.match(usage, /aria-label="项目成本"/, '项目成本区块必须带 aria-label');
+for (const label of ['已导出', '未导出', '全部', '已删除', '项目成本', '单条成本']) {
+  assert.ok(usage.includes(label), `项目成本表必须提供「${label}」`);
+}
+assert.match(usage, /orderFilmCostProjects/, '项目成本表必须复用 film-cost-display 的客户端筛选排序纯函数');
+assert.match(usage, /cost\.projects/, '项目成本行必须来自响应里的完整项目列表');
+assert.match(usage, /EmptyState/, '项目成本表无匹配数据时必须显示空状态');
+
+
 // ---- CSV：完整范围导出（业务筛选 + scope，不带 section/page） ----
 assert.match(usage, /\/api\/team\/usage\/export\?\$\{exportParams\}/, 'CSV 导出链接必须沿用业务筛选');
 assert.doesNotMatch(usage, /exportParams\.set\('(section|page|pageSize)'/, 'CSV 导出链接不得带 section/page/pageSize');
+
+// ---- 04 号票：管理员专用项目/成员成本 CSV 入口（员工不可见，另起 testid） ----
+// 旧链接的 `usage-export` 是员工零入口的断言依据，不能被复用；新入口必须挂在同一个
+// `summary?.canViewTeam` 分支里，且用筛选参数的**拷贝**追加 view，避免污染原链接。
+assert.match(usage, /data-testid="usage-export-project"/, '管理员必须有项目成本 CSV 导出入口');
+assert.match(usage, /data-testid="usage-export-member"/, '管理员必须有成员成本 CSV 导出入口');
+assert.match(usage, /new URLSearchParams\(exportParams\)/, '导出视角必须复制筛选参数，不得就地改写原导出链接');
+const exportGuard = usage.lastIndexOf('actions={summary?.canViewTeam');
+const legacyExport = usage.indexOf('data-testid="usage-export"');
+const projectExport = usage.indexOf('data-testid="usage-export-project"');
+const memberExport = usage.indexOf('data-testid="usage-export-member"');
+assert.ok(exportGuard >= 0, '导出入口必须由 summary?.canViewTeam 控制');
+assert.ok(exportGuard < legacyExport && legacyExport < projectExport && projectExport < memberExport,
+  '三个导出入口都必须挂在管理员可见的 actions 内，且调用明细在前');
+
+// ---- 规格 §4：「管理员工具栏**与项目/成员区块**提供导出项目成本 CSV、成员成本 CSV 入口」 ----
+// 区块级入口复用同一 `view=project` / `view=member` 链接，但必须另起 testid，
+// 不能污染上面「旧的 usage-export 只在工具栏」的断言。
+assert.match(usage, /data-testid="usage-export-project-block"/, '项目成本区块标题区必须有项目成本 CSV 入口');
+assert.match(usage, /data-testid="usage-export-member-block"/, '成员用量区块标题区必须有成员成本 CSV 入口');
+const memberBlock = usage.indexOf('aria-label="成员用量"');
+const projectBlock = usage.indexOf('aria-label="项目成本"');
+const memberBlockExport = usage.indexOf('data-testid="usage-export-member-block"');
+const projectBlockExport = usage.indexOf('data-testid="usage-export-project-block"');
+assert.ok(memberBlock >= 0 && projectBlock >= 0, '成员/项目区块必须带 aria-label');
+assert.ok(memberBlockExport > memberBlock, '成员成本入口必须落在成员用量区块内（标题区）');
+assert.ok(projectBlockExport > projectBlock, '项目成本入口必须落在项目成本区块内（标题区）');
+// 项目成本区块对所有角色渲染，入口本身必须再过一道 canViewTeam；
+// 成员用量区块整块只对管理员团队视图渲染，所以它的入口天然只属于管理员。
+assert.match(usage.slice(projectBlockExport - 200, projectBlockExport), /canViewTeam/, '项目成本区块入口必须由 canViewTeam 控制');
+assert.match(usage, /\{summary && canViewTeam && summary\.scope === 'team' && !selectedMember\s*\n?\s*&& <MemberTable/, '成员用量区块（及其导出入口）只对管理员团队视图渲染');
 
 // ---- 共用分页控件：受控、25/50、页码折叠、跳页、禁用状态，且不写第二套规则 ----
 assert.match(pagination, /TEAM_PAGE_SIZE_OPTIONS/, '每页条数选项必须来自 03 号票的公共分页模块');

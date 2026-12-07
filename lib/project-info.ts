@@ -20,7 +20,7 @@ export interface ProjectInfo {
   storeCode: string;
   /** 子型号：选填 */
   productSubmodel: string;
-  /** 生产类型：仅允许 新品种草、AI种草 */
+  /** 生产类型：仅允许 新品种草、AI种草、AI主图 */
   productionType: string;
   /** 剪辑师 */
   editorName: string;

@@ -44,6 +44,8 @@ const OWNED_FILES = [
   'components/team/TeamPublicResourcesPanel.tsx',
   'components/team/TeamMaintenancePanel.tsx',
   'components/team/TeamUsagePanel.tsx',
+  // 03 号票：项目成本表的纯客户端筛选/排序/格式化（无颜色字面量，一并纳入红线）
+  'components/team/film-cost-display.ts',
   'components/team/TeamBgmLibrary.tsx',
   'components/team/TeamCleanupPanel.tsx',
   'components/team/TeamRestorePanel.tsx',

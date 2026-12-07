@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react';
 import { addUsageDays, usagePresetRange, type UsageDatePreset } from '@/lib/usage-date-range';
 import { CONCURRENCY_SOURCE_LABELS, TASK_MODULE_LABELS, WAITING_REASON_LABELS } from '@/lib/team-task-labels';
 import type {
@@ -12,6 +12,7 @@ import type {
   TeamUsageTrendPoint,
 } from '@/lib/team-service/usage';
 import type { TeamProductionTaskView } from '@/lib/team-service/unified-usage';
+import type { TeamFilmCostMemberSummary, TeamFilmCostSummary } from '@/lib/team-service/film-cost';
 import { DEFAULT_TEAM_PAGE_SIZE, type TeamPageSize, type TeamPagination } from '@/lib/team-service/pagination';
 import { isAdminOnlyUsageSection, type TeamUsageSection } from '@/lib/team-service/usage-sections';
 import PageToolbar from './PageToolbar';
@@ -19,7 +20,18 @@ import { useTeamRole } from './useTeamRole';
 import { EmptyState, GroupList, GroupRow, Segmented, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Pagination, type PaginationChange } from '@/components/ui/Pagination';
 import { AttemptUsageDetailDialog, TaskUsageDetailDialog } from './usage-detail-dialog';
-import { attemptCostLabel, attemptResultLabel, taskCostLabel, usageMoney, usageTaskSourceLabel, usageTaskStatusLabel } from './usage-display';
+import { attemptCostLabel, attemptResultLabel, taskCostLabel, unitCostLabel, usageMoney, usageTaskSourceLabel, usageTaskStatusLabel } from './usage-display';
+import {
+  FILM_COST_EXPORT_STATUS_OPTIONS,
+  FILM_COST_SORT_OPTIONS,
+  filmCostExportStatusLabel,
+  filmCostTimeLabel,
+  orderFilmCostProjects,
+  type FilmCostExportFilter,
+  type FilmCostSortDirection,
+  type FilmCostSortKey,
+} from './film-cost-display';
+import { filmWorkflowLabel, isExportedProject } from '@/lib/team-film-cost';
 
 type Period = UsageDatePreset | 'custom';
 type DetailTab = 'tasks' | 'channels' | 'other';
@@ -123,11 +135,19 @@ function formatTime(value: string): string {
   return new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
 }
 
-/** 区块标题（原型 `.h4` + 说明）：右侧留一块给范围摘要。 */
-function SectionTitle({ title, note, aside }: { title: string; note: string; aside?: string }) {
+/** 区块标题（原型 `.h4` + 说明）：右侧留一块给范围摘要或区块级操作。 */
+function SectionTitle({ title, note, aside, actions }: {
+  title: string;
+  note: string;
+  aside?: string;
+  actions?: ReactNode;
+}) {
   return <div className="flex flex-wrap items-start justify-between gap-3">
     <div><h2 className="text-[15px] font-semibold tracking-tight text-ink">{title}</h2><p className="mt-1 text-[12px] leading-5 text-ink-tertiary">{note}</p></div>
-    {aside && <span className="tnum text-[12px] text-ink-tertiary">{aside}</span>}
+    <div className="flex flex-wrap items-center gap-3">
+      {actions}
+      {aside && <span className="tnum text-[12px] text-ink-tertiary">{aside}</span>}
+    </div>
   </div>;
 }
 
@@ -254,23 +274,79 @@ function ModelAnalysis({ models, trend, totals, counts }: {
   </section>;
 }
 
-function MemberTable({ members, onOpen }: { members: TeamUsageMember[]; onOpen: (id: string) => void }) {
+function pendingFilmPricing<K>(projects: TeamFilmCostSummary['projects'], groupBy: (p: TeamFilmCostSummary['projects'][number]) => K) {
+  const delivered = new Set<K>();
+  const inProgress = new Set<K>();
+  for (const project of projects) {
+    if (project.unpricedCount || project.uncertainCount) {
+      (isExportedProject(project) ? delivered : inProgress).add(groupBy(project));
+    }
+  }
+  return { delivered, inProgress };
+}
+
+function filmMoney(minor: number, pending: boolean) {
+  return pending && minor === 0 ? '待核价' : usageMoney(minor);
+}
+
+function MemberTable({ members, cost, memberExportHref, onOpen }: {
+  members: TeamUsageMember[];
+  cost: TeamFilmCostSummary;
+  /** 区块级「导出成员成本 CSV」入口（规格 §4）；只有管理员会渲染本区块。 */
+  memberExportHref: string;
+  onOpen: (id: string) => void;
+}) {
+  // 成片口径按负责人 userId 与用量成员对齐；未登记归属的项目单独提示，不静默丢账。
+  const filmByUser = new Map<string, TeamFilmCostMemberSummary>();
+  const pending = pendingFilmPricing(cost.projects, p => p.ownerUserId);
+  for (const item of cost.members) if (item.userId) filmByUser.set(item.userId, item);
+  const ownerless = cost.members.filter(item => !item.userId);
+  const unassigned = ownerless.reduce((sum, item) => ({
+    exportedFilmCount: sum.exportedFilmCount + item.exportedFilmCount,
+    chargedMinor: sum.chargedMinor + item.chargedMinor,
+    unexportedChargedMinor: sum.unexportedChargedMinor + item.unexportedChargedMinor,
+  }), { exportedFilmCount: 0, chargedMinor: 0, unexportedChargedMinor: 0 });
   return <section className="card p-5" aria-label="成员用量">
-    <SectionTitle title="成员用量" note="调用与筛选费用属于当前范围；额度与本月已计属于北京时间自然月" aside={`${members.length} 位成员`} />
+    <SectionTitle
+      title="成员用量"
+      note="调用与筛选费用属于当前范围；额度与本月已计属于北京时间自然月；成片与交付成本按项目创建日期归集项目全周期成本"
+      aside={`${members.length} 位成员`}
+      actions={<a className="cap" data-testid="usage-export-member-block" href={memberExportHref}>导出成员成本 CSV</a>}
+    />
     <div className="mt-4 overflow-x-auto">
-      <table className="data-table min-w-[960px]">
-        <thead><tr><th>成员</th><th>调用</th><th>筛选期已计</th><th>本月已计</th><th>月度额度</th><th>剩余可用</th><th /></tr></thead>
-        <tbody>{members.map(member => <tr key={member.userId}>
-          <td><p className="font-medium text-ink">{member.displayName}</p><p className="mt-1 text-[12px] text-ink-tertiary">{member.employeeId} · {member.role === 'admin' ? '管理员' : '员工'}</p></td>
-          <td className="text-ink-secondary">{member.callCount} 次</td>
-          <td className="font-medium text-ink">{usageMoney(member.rangeChargedMinor)}</td>
-          <td className="text-ink-secondary">{usageMoney(member.monthChargedMinor)}</td>
-          <td className="text-ink-secondary">{usageMoney(member.monthlyLimitMinor)}</td>
-          <td className="text-ink-secondary">{usageMoney(member.remainingMinor)}</td>
-          <td className="text-right"><button type="button" className="cap" onClick={() => onOpen(member.userId)} aria-label={`查看${member.displayName}的用量`}>查看用量</button></td>
-        </tr>)}</tbody>
+      <table className="data-table min-w-[1240px]">
+        <thead><tr>
+          <th>成员</th><th>调用</th><th>筛选期已计</th><th>本月已计</th><th>月度额度</th><th>剩余可用</th>
+          <th className="num">导出成片</th><th className="num">交付总成本</th><th className="num">单条平均成本</th><th className="num">未导出在途</th>
+          <th />
+        </tr></thead>
+        <tbody>{members.map(member => {
+          const film = filmByUser.get(member.userId);
+          return <tr key={member.userId}>
+            <td><p className="font-medium text-ink">{member.displayName}</p><p className="mt-1 text-[12px] text-ink-tertiary">{member.employeeId} · {member.role === 'admin' ? '管理员' : '员工'}</p></td>
+            <td className="text-ink-secondary"><span className="tnum">{member.callCount}</span> 次</td>
+            <td className="tnum font-medium text-ink">{usageMoney(member.rangeChargedMinor)}</td>
+            <td className="tnum text-ink-secondary">{usageMoney(member.monthChargedMinor)}</td>
+            <td className="tnum text-ink-secondary">{usageMoney(member.monthlyLimitMinor)}</td>
+            <td className="tnum text-ink-secondary">{usageMoney(member.remainingMinor)}</td>
+            <td className="num whitespace-nowrap text-ink-secondary">
+              <span className="tnum">{film?.exportedFilmCount ?? 0}</span> 条
+              <p className="mt-1 text-[12px] text-ink-tertiary">{film?.exportedProjectCount ?? 0} 个项目</p>
+            </td>
+            <td className="num tnum whitespace-nowrap font-medium text-ink">{filmMoney(film?.chargedMinor ?? 0, pending.delivered.has(member.userId))}</td>
+            <td className="num tnum whitespace-nowrap text-ink-secondary">{!film?.chargedMinor && pending.delivered.has(member.userId) ? '待核价' : unitCostLabel(film?.averageFilmCostMinor ?? null, film?.exportedFilmCount ?? 0)}</td>
+            <td className="num whitespace-nowrap text-ink-tertiary">
+              <span className="tnum">{filmMoney(film?.unexportedChargedMinor ?? 0, pending.inProgress.has(member.userId))}</span>
+              <p className="mt-1 text-[12px]">{film?.unexportedProjectCount ?? 0} 个未导出</p>
+            </td>
+            <td className="text-right"><button type="button" className="cap" onClick={() => onOpen(member.userId)} aria-label={`查看${member.displayName}的用量`}>查看用量</button></td>
+          </tr>;
+        })}</tbody>
       </table>
     </div>
+    {ownerless.length > 0 && <p className="mt-3 text-[12px] leading-5 text-ink-tertiary">
+      另有未分配负责人的项目：导出 <span className="tnum">{unassigned.exportedFilmCount}</span> 条 · 交付成本 <span className="tnum">{filmMoney(unassigned.chargedMinor, pending.delivered.has(null))}</span> · 未导出在途 <span className="tnum">{filmMoney(unassigned.unexportedChargedMinor, pending.inProgress.has(null))}</span>。
+    </p>}
   </section>;
 }
 
@@ -390,7 +466,9 @@ export default function TeamUsagePanel() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState<TeamPageSize>(DEFAULT_TEAM_PAGE_SIZE);
 
-  const [summary, setSummary] = useState<UsageSummaryResponse | null>(null);
+  const summaryQuery = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember }).toString();
+  const [loadedSummary, setLoadedSummary] = useState<{ query: string; data: UsageSummaryResponse } | null>(null);
+  const summary = loadedSummary?.query === summaryQuery ? loadedSummary.data : null;
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [summaryError, setSummaryError] = useState('');
   const [summaryNonce, setSummaryNonce] = useState(0);
@@ -403,7 +481,7 @@ export default function TeamUsagePanel() {
   const [detail, setDetail] = useState<DetailState>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
 
-  const canViewTeam = summary?.canViewTeam ?? false;
+  const canViewTeam = loadedSummary?.data.canViewTeam ?? false;
   const section = resolveSection(tab, otherKind, canViewTeam);
 
   // ── 摘要：业务筛选变化时重新请求；翻页/切 section 不会碰它 ─────────────────
@@ -416,13 +494,12 @@ export default function TeamUsagePanel() {
       setSummaryLoading(true);
       setSummaryError('');
     });
-    const params = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember });
-    fetch(`/api/team/usage?${params}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
+    fetch(`/api/team/usage?${summaryQuery}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
       .then(async (response) => {
         const body = await response.json() as UsageSummaryResponse & { message?: string };
         if (!response.ok) throw new Error(body.message ?? '用量汇总读取失败');
         if (!active) return;
-        setSummary(body);
+        setLoadedSummary({ query: summaryQuery, data: body });
       })
       .catch((cause: unknown) => {
         if (!active) return;
@@ -431,7 +508,7 @@ export default function TeamUsagePanel() {
       })
       .finally(() => { if (active) setSummaryLoading(false); });
     return () => { active = false; controller.abort(); };
-  }, [server, period, from, to, model, outcome, scope, selectedMember, summaryNonce]);
+  }, [server, summaryQuery, summaryNonce]);
 
   // ── 明细：只请求当前页签对应的 section 的当前页 ────────────────────────────
   useEffect(() => {
@@ -467,8 +544,22 @@ export default function TeamUsagePanel() {
 
   const member = summary?.member;
   const waiting = member?.waitingReason ? WAITING_LABELS[member.waitingReason] ?? member.waitingReason : null;
-  const showingTeam = Boolean(selectedMember) || summary?.scope === 'team';
+  const showingTeam = Boolean(selectedMember) || scope === 'team';
   const exportParams = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember });
+  // 项目/成员成本导出在完全相同的筛选范围上追加 `view`；必须拷一份参数，
+  // 否则会就地改写上面那条「调用明细 CSV」链接。
+  const withExportView = (view: 'project' | 'member') => {
+    const params = new URLSearchParams(exportParams);
+    params.set('view', view);
+    return params;
+  };
+  const projectExportParams = withExportView('project');
+  const memberExportParams = withExportView('member');
+  // 成片汇总与项目成本表都读同一次摘要里的 filmCost：下钻时服务端已按 actorUserId
+  // 收敛，前端不再二次过滤（否则会出现与 CSV/服务端不一致的第二套判定）。
+  const filmScopeLabel = selectedMember
+    ? `${summary?.member.displayName ?? '该成员'}的项目`
+    : summary?.scope === 'team' ? '全团队' : '仅本人项目';
 
   const selectPeriod = (next: Period) => {
     setPeriod(next);
@@ -533,7 +624,11 @@ export default function TeamUsagePanel() {
         : showingTeam
           ? '团队额度、模型消耗和成员调用，一处看清。金额为工作台记录，不代表供应商最终账单。'
           : '查看个人额度、模型消耗和实际调用记录。金额为工作台记录，不代表供应商最终账单。'}
-      actions={summary?.canViewTeam ? <a className="cap" data-testid="usage-export" href={`/api/team/usage/export?${exportParams}`}>导出 CSV</a> : undefined}
+      actions={summary?.canViewTeam ? <>
+        <a className="cap" data-testid="usage-export" href={`/api/team/usage/export?${exportParams}`}>导出 CSV</a>
+        <a className="cap" data-testid="usage-export-project" href={`/api/team/usage/export?${projectExportParams}`}>导出项目成本 CSV</a>
+        <a className="cap" data-testid="usage-export-member" href={`/api/team/usage/export?${memberExportParams}`}>导出成员成本 CSV</a>
+      </> : undefined}
     /> : null}
 
     {waiting && (
@@ -595,9 +690,13 @@ export default function TeamUsagePanel() {
       </GroupRow>
     </GroupList>
 
+    {summary && <FilmCostSummary cost={summary.filmCost} scopeLabel={filmScopeLabel} />}
     {summary && <ModelAnalysis models={summary.models} trend={summary.trend} totals={summary.totals} counts={summary.counts} />}
     {summary && canViewTeam && summary.scope === 'team' && !selectedMember
-      && <MemberTable members={summary.members} onOpen={openMember} />}
+      && <MemberTable members={summary.members} cost={summary.filmCost}
+        memberExportHref={`/api/team/usage/export?${memberExportParams}`} onOpen={openMember} />}
+    {summary && <ProjectCostTable cost={summary.filmCost} canViewTeam={canViewTeam}
+      scopeLabel={filmScopeLabel} projectExportHref={`/api/team/usage/export?${projectExportParams}`} />}
 
     <section className="card p-5" aria-label="用量明细">
       <SectionTitle title="用量明细" note="页签之间互斥：任意时刻只加载并呈现一个明细列表，隐藏页签不预加载全量数据。" aside={`${readyList ? listTotal : fullRangeCount ?? '—'} ${unit}`} />
@@ -670,4 +769,169 @@ export default function TeamUsagePanel() {
       onClose={closeDetail}
     />
   </div>;
+}
+
+/**
+ * 顶部「成片产出与片型成本」（03 号票）。
+ *
+ * 与上方额度卡、模型趋势是**两套口径**：这里按项目创建日期（北京时间）把项目
+ * 全周期模型成本归集到账期，不受明细区的模型/结果筛选影响，也不随调用时间漂移。
+ * 所以标题下必须同时写清口径，避免管理者把两套数字直接相加。
+ */
+function FilmCostSummary({ cost, scopeLabel }: { cost: TeamFilmCostSummary; scopeLabel: string }) {
+  const totals = cost.totals;
+  const pending = pendingFilmPricing(cost.projects, p => p.category);
+  const overview = [
+    { label: '导出成片', value: `${totals.exportedFilmCount} 条`, note: `${totals.exportedProjectCount} 个已导出项目` },
+    { label: '已导出项目总成本', value: filmMoney(totals.chargedMinor, pending.delivered.size > 0), note: '项目全周期已计模型成本' },
+    { label: '综合单条平均成本', value: pending.delivered.size > 0 && !totals.chargedMinor ? '待核价' : unitCostLabel(totals.averageFilmCostMinor, totals.exportedFilmCount), note: '只以已导出成片为分母' },
+    { label: '未导出在途成本', value: filmMoney(totals.unexportedChargedMinor, pending.inProgress.size > 0), note: `${totals.unexportedProjectCount} 个未导出项目 · 不参与均价` },
+  ];
+  return <section className="card p-5" aria-label="成片产出与片型成本">
+    <SectionTitle
+      title="成片产出与片型成本"
+      note="按项目创建日期（北京时间）归集该项目全周期模型成本，不受模型/结果筛选影响；与上方按调用时间统计的额度卡、模型趋势是两套口径，不能直接相加。"
+      aside={scopeLabel}
+    />
+    <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      {overview.map(card => <div key={card.label} className="tile min-w-0 p-4">
+        <p className="text-[12px] text-ink-tertiary">{card.label}</p>
+        <p className="tnum mt-1.5 break-words text-[20px] font-semibold tracking-tight text-ink">{card.value}</p>
+        <p className="mt-1 text-[12px] text-ink-tertiary">{card.note}</p>
+      </div>)}
+    </div>
+    <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      {cost.categories.map(item => <div key={item.category} className="tile min-w-0 p-4">
+        <p className="text-[12px] font-medium text-ink">{item.label}</p>
+        <p className="tnum mt-1.5 text-[20px] font-semibold tracking-tight text-ink">{item.exportedFilmCount} 条</p>
+        <p className="tnum mt-1 text-[12px] text-ink-secondary">已导出成本 {filmMoney(item.chargedMinor, pending.delivered.has(item.category))}</p>
+        <p className="tnum mt-0.5 text-[12px] text-ink-secondary">单条平均 {pending.delivered.has(item.category) && !item.chargedMinor ? '待核价' : unitCostLabel(item.averageFilmCostMinor, item.exportedFilmCount)}</p>
+        <p className="tnum mt-0.5 text-[12px] text-ink-tertiary">未导出在途 {filmMoney(item.unexportedChargedMinor, pending.inProgress.has(item.category))} · {item.unexportedProjectCount} 个项目</p>
+      </div>)}
+    </div>
+    <p className="mt-3 text-[12px] leading-5 text-ink-tertiary">{cost.costNotice}</p>
+    {(totals.unpricedCount > 0 || totals.uncertainCount > 0) && <p className="mt-1 text-[12px] text-warn">
+      项目全周期含未定价 {totals.unpricedCount} 次、待核账 {totals.uncertainCount} 次，金额和均价仅反映当前已计费用。
+    </p>}
+    {totals.deletedProjectCount > 0 && <p className="mt-1 text-[12px] leading-5 text-ink-tertiary">
+      其中 <span className="tnum">{totals.deletedProjectCount}</span> 个已删除项目仍计入成本与成片条数（删除不消账）。
+    </p>}
+  </section>;
+}
+
+/**
+ * 「项目成本」区块（03 号票）：逐项目成本与产出，夹在「成员用量」与「用量明细」之间。
+ *
+ * 数据是摘要里一次给全的完整项目列表，导出状态/片型/关键词/排序全部是纯客户端
+ * 派生（见 `film-cost-display.ts`）——不发第 3 个请求、不翻页、不影响摘要依赖数组。
+ * 下钻范围由服务端 `actorUserId` 收敛，这里只按响应渲染。
+ */
+function ProjectCostTable({ cost, canViewTeam, scopeLabel, projectExportHref }: {
+  cost: TeamFilmCostSummary;
+  canViewTeam: boolean;
+  scopeLabel: string;
+  /** 区块级「导出项目成本 CSV」入口（规格 §4）；员工不渲染。 */
+  projectExportHref: string;
+}) {
+  const [status, setStatus] = useState<FilmCostExportFilter>('exported');
+  const [category, setCategory] = useState('');
+  const [keyword, setKeyword] = useState('');
+  const [sortKey, setSortKey] = useState<FilmCostSortKey>('projectDate');
+  const [direction, setDirection] = useState<FilmCostSortDirection>('desc');
+  const projects = useMemo(
+    () => orderFilmCostProjects(cost.projects, { status, category, keyword, sortKey, direction }),
+    [cost.projects, status, category, keyword, sortKey, direction],
+  );
+  return <section className="card p-5" aria-label="项目成本">
+    <SectionTitle
+      title="项目成本"
+      note="逐项目展示全周期成本与导出成片；只有已导出项目参与单条均价，未导出项目单条成本显示「—」。"
+      aside={`${projects.length} / ${cost.projects.length} 个项目 · ${scopeLabel}`}
+      actions={canViewTeam
+        ? <a className="cap" data-testid="usage-export-project-block" href={projectExportHref}>导出项目成本 CSV</a>
+        : undefined}
+    />
+    <div className="mt-3 flex flex-wrap items-end gap-3">
+      <Segmented
+        label="项目导出状态"
+        size="small"
+        semantics="toggle"
+        value={status}
+        onChange={setStatus}
+        options={FILM_COST_EXPORT_STATUS_OPTIONS.map(option => ({ value: option.value, label: option.label }))}
+      />
+      <label className="text-[12px] text-ink-secondary">片型
+        <select className="input-field mt-1" aria-label="片型筛选" value={category} onChange={event => setCategory(event.target.value)}>
+          <option value="">全部片型</option>
+          {cost.categories.map(item => <option key={item.category} value={item.category}>{item.label}</option>)}
+        </select>
+      </label>
+      <label className="min-w-48 flex-1 text-[12px] text-ink-secondary">搜索
+        <input
+          type="search"
+          className="input-field mt-1"
+          aria-label="按项目名、店铺或型号搜索"
+          placeholder="项目名 / 店铺 / 型号"
+          value={keyword}
+          onChange={event => setKeyword(event.target.value)}
+        />
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          label="项目成本排序"
+          size="small"
+          value={sortKey}
+          onChange={setSortKey}
+          options={FILM_COST_SORT_OPTIONS.map(option => ({ value: option.value, label: option.label }))}
+        />
+        <ToolbarButton onClick={() => setDirection(current => current === 'desc' ? 'asc' : 'desc')}>
+          {direction === 'desc' ? '↓ 降序' : '↑ 升序'}
+        </ToolbarButton>
+      </div>
+    </div>
+    {projects.length === 0
+      ? <EmptyState
+        icon="film"
+        title="当前筛选下没有项目"
+        description="切换导出状态或片型，清空搜索关键词后再试。"
+      />
+      : <div className="mt-4 overflow-x-auto">
+        <table className="data-table min-w-[1040px]" data-testid="project-cost-list">
+          <thead><tr>
+            <th>项目</th><th>负责人</th><th>项目日期</th><th>最近导出</th>
+            <th className="num">成片</th><th className="num">项目总成本</th><th className="num">单条成本</th>
+          </tr></thead>
+          <tbody>{projects.map(project => {
+            const exported = isExportedProject(project);
+            const pending = !project.chargedMinor && (project.unpricedCount > 0 || project.uncertainCount > 0);
+            return <tr key={project.projectId} className="align-top" data-testid="project-cost-row" data-project-id={project.projectId}>
+              <td className="max-w-80">
+                <p className="truncate font-medium text-ink" title={project.projectName}>{project.projectName}</p>
+                <p className="mt-1 flex flex-wrap items-center gap-1">
+                  <Tag tone="idle">{filmWorkflowLabel(project.workflowType)}</Tag>
+                  <Tag tone="idle">{project.categoryLabel}</Tag>
+                  <Tag tone={exported ? 'ok' : 'warn'}>{filmCostExportStatusLabel(exported)}</Tag>
+                  {project.deleted && <Tag tone="fail">已删除</Tag>}
+                </p>
+                {(project.storeCode || project.productCode) && <p className="mt-1 truncate text-[12px] text-ink-tertiary" title={`${project.storeCode} ${project.productCode}`}>
+                  {[project.storeCode, project.productCode].filter(Boolean).join(' · ')}
+                </p>}
+              </td>
+              <td className="max-w-40"><p className="truncate text-ink-secondary" title={project.ownerDisplayName}>{project.ownerDisplayName}</p>
+                {canViewTeam && project.editorName && project.editorName !== project.ownerDisplayName
+                  ? <p className="mt-1 truncate text-[12px] text-ink-tertiary">剪辑 {project.editorName}</p>
+                  : null}
+              </td>
+              <td className="tnum whitespace-nowrap text-ink-secondary">{project.projectDate || '—'}</td>
+              <td className="tnum whitespace-nowrap text-ink-secondary">{filmCostTimeLabel(project.lastExportedAt)}</td>
+              <td className="num tnum whitespace-nowrap">{exported
+                ? <span className="font-medium text-ink">{project.exportedFilmCount} 条</span>
+                : <span className="text-ink-tertiary">0 条</span>}</td>
+              <td className="num tnum whitespace-nowrap font-medium text-ink">{pending ? '待核价' : usageMoney(project.chargedMinor)}</td>
+              <td className="num tnum whitespace-nowrap text-ink-secondary">{pending && exported ? '待核价' : unitCostLabel(project.averageFilmCostMinor, project.exportedFilmCount)}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>}
+  </section>;
 }

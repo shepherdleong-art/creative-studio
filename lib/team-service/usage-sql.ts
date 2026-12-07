@@ -42,14 +42,47 @@ export interface UsageAttemptSqlSources {
   unmapped: string;
 }
 
-function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
+/**
+ * 表/列存在性探测（零迁移的降级入口）。可选模块表在旧库/最小测试库里可能不存在，
+ * 所有读侧聚合都靠这一对函数判断要不要拼某段 SQL，不要各处再写一份。
+ */
+export function tableExists(db: Database.Database, table: string): boolean {
   try {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) return false;
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+  } catch {
+    return false;
+  }
+}
+
+export function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
+  if (!tableExists(db, table)) return false;
+  try {
     return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
       .some((item) => item.name === column);
   } catch {
     return false;
   }
+}
+
+export function attemptCostExpressions() {
+  const quoteKind = `CASE WHEN json_valid(o.quoteJson) THEN json_extract(o.quoteJson, '$.kind') ELSE 'unpriced' END`;
+  const costStatus = `CASE
+    WHEN a.costState = 'released' THEN 'released'
+    WHEN a.actualMinor IS NOT NULL AND a.costState = 'settled' THEN 'settled'
+    WHEN a.costState = 'unknown' AND a.terminalState IS NOT NULL THEN 'uncertain'
+    WHEN ${quoteKind} = 'unpriced' THEN 'unpriced'
+    WHEN a.costState = 'unknown' THEN 'uncertain'
+    ELSE 'estimated' END`;
+  const chargedMinor = `CASE ${costStatus}
+    WHEN 'settled' THEN COALESCE(a.actualMinor, 0)
+    WHEN 'estimated' THEN a.reservedMinor
+    WHEN 'uncertain' THEN a.reservedMinor
+    ELSE 0 END`;
+  const settledMinor = `CASE ${costStatus} WHEN 'settled' THEN COALESCE(a.actualMinor, 0) ELSE 0 END`;
+  const estimatedMinor = `CASE ${costStatus} WHEN 'estimated' THEN a.reservedMinor ELSE 0 END`;
+  const unpricedCount = `CASE ${costStatus} WHEN 'unpriced' THEN 1 ELSE 0 END`;
+  const uncertainCount = `CASE ${costStatus} WHEN 'uncertain' THEN 1 ELSE 0 END`;
+  return { quoteKind, costStatus, chargedMinor, settledMinor, estimatedMinor, unpricedCount, uncertainCount };
 }
 
 /**
@@ -76,23 +109,7 @@ export function attemptSqlSources(
     CASE WHEN json_valid(a.providerSnapshotJson) THEN json_extract(a.providerSnapshotJson, '$.model') END,
     CASE WHEN json_valid(a.providerSnapshotJson) THEN json_extract(a.providerSnapshotJson, '$.modelAlias') END
   )`;
-  const quoteKind = `CASE WHEN json_valid(o.quoteJson) THEN json_extract(o.quoteJson, '$.kind') ELSE 'unpriced' END`;
-  const costStatus = `CASE
-    WHEN a.costState = 'released' THEN 'released'
-    WHEN a.actualMinor IS NOT NULL AND a.costState = 'settled' THEN 'settled'
-    WHEN a.costState = 'unknown' AND a.terminalState IS NOT NULL THEN 'uncertain'
-    WHEN ${quoteKind} = 'unpriced' THEN 'unpriced'
-    WHEN a.costState = 'unknown' THEN 'uncertain'
-    ELSE 'estimated' END`;
-  const chargedMinor = `CASE ${costStatus}
-    WHEN 'settled' THEN COALESCE(a.actualMinor, 0)
-    WHEN 'estimated' THEN a.reservedMinor
-    WHEN 'uncertain' THEN a.reservedMinor
-    ELSE 0 END`;
-  const settledMinor = `CASE ${costStatus} WHEN 'settled' THEN COALESCE(a.actualMinor, 0) ELSE 0 END`;
-  const estimatedMinor = `CASE ${costStatus} WHEN 'estimated' THEN a.reservedMinor ELSE 0 END`;
-  const unpricedCount = `CASE ${costStatus} WHEN 'unpriced' THEN 1 ELSE 0 END`;
-  const uncertainCount = `CASE ${costStatus} WHEN 'uncertain' THEN 1 ELSE 0 END`;
+  const costs = attemptCostExpressions();
   const parentJoin = options.parentScopedToAttemptActor
     ? 'LEFT JOIN execution_media_tasks pt ON pt.id = o.mediaTaskId AND pt.actorId = a.actorId'
     : 'LEFT JOIN execution_media_tasks pt ON pt.id = o.mediaTaskId';
@@ -114,13 +131,7 @@ export function attemptSqlSources(
       ${parentJoin}`,
     model,
     unifiedModel,
-    quoteKind,
-    costStatus,
-    chargedMinor,
-    settledMinor,
-    estimatedMinor,
-    unpricedCount,
-    uncertainCount,
+    ...costs,
     channels: 'pt.id IS NOT NULL',
     standalone: `${noUnifiedIdentity} AND (${productionOperation})`,
     legacy: `${noUnifiedIdentity} AND NOT (${productionOperation})`,

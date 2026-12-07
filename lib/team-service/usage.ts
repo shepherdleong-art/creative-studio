@@ -31,18 +31,14 @@ import {
   reportingModelName,
   type UsageAttemptSqlSources,
 } from './usage-sql.ts';
+import { queryTeamFilmCost, type TeamFilmCostMemberSummary, type TeamFilmCostProject, type TeamFilmCostSummary } from './film-cost.ts';
+import { PRIMARY_FILM_CATEGORIES, filmWorkflowLabel, formatShanghaiTimestamp, hasExportedFilm, unitCostValue } from '../team-film-cost.ts';
+import type { TeamUsageCostExportView } from './usage-request.ts';
+import { TeamUsageError } from './usage-error.ts';
 
-export class TeamUsageError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
-    super(message);
-    this.name = 'TeamUsageError';
-    this.status = status;
-    this.code = code;
-  }
-}
+// `TeamUsageError` 的定义已下沉到 `usage-error.ts` 以打断与 `film-cost.ts` 的循环依赖。
+// 这里 re-export，保证既有 `from './usage.ts'` 的导入与 `instanceof` 全部不变。
+export { TeamUsageError } from './usage-error.ts';
 
 export interface TeamUsageFilters {
   from?: string;
@@ -159,6 +155,11 @@ export interface TeamUsageSummary {
   modelOptions: string[];
   taskCount: number;
   attemptCount: number;
+  /**
+   * 成片产出与单条成本（02 号票）。与 `totals`/`models`/`trend` 是**两套口径**：
+   * 这里按项目创建日期归集项目全周期成本，不受明细区模型/结果筛选影响。
+   */
+  filmCost: TeamFilmCostSummary;
   localAgentIncluded: false;
   costNotice: string;
 }
@@ -634,11 +635,18 @@ export function queryTeamUsageSummary(
   filters: TeamUsageFilters = {},
   now = new Date(),
 ): TeamUsageSummary {
+  // 成片汇总只认账期与成员范围；缺省账期与趋势图同源（`getShanghaiUsagePeriods()`）。
+  const defaultPeriods = getShanghaiUsagePeriods(now).month;
   // 摘要包含多个聚合查询：放进同一个延迟读事务，保证响应内金额/计数/排行的读视图一致。
   const run = db.transaction((): TeamUsageSummary => ({
     totals: queryTeamUsageTotals(db, viewer, filters),
     counts: queryTeamUsageCounts(db, viewer, filters),
     ...queryTeamUsageAnalytics(db, viewer, filters, now),
+    filmCost: queryTeamFilmCost(db, viewer, {
+      from: filters.from ?? defaultPeriods.from,
+      to: filters.to ?? defaultPeriods.to,
+      actorUserId: filters.actorUserId,
+    }),
     localAgentIncluded: false,
     costNotice: TEAM_USAGE_COST_NOTICE,
   }));
@@ -891,27 +899,130 @@ function csvCell(value: unknown): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-export function teamUsageCsv(items: TeamUsageAttempt[]): string {
-  const columns = [
-    'attemptId', 'operationId', 'taskId', 'actorUserId', 'employeeId', 'actorDisplayName',
-    'module', 'step', 'model', 'businessAttemptNo', 'submitRound', 'transportSeq',
-    'submissionState', 'outcome', 'remoteId', 'accountingPeriod', 'policyVersion',
-    'configVersion', 'clientVersion', 'serverReleaseId', 'errorId', 'costStatus',
-    'reservedMinor', 'actualMinor', 'usageMirrorStatus', 'createdAt',
-    'unifiedModel', 'reportingModel',
-  ] as const;
-  const lines = [columns.join(',')];
-  for (const item of items) {
-    lines.push(columns.map((column) => {
-      if ((column === 'reservedMinor' || column === 'actualMinor')
-        && item.costStatus !== 'estimated' && item.costStatus !== 'settled') return '';
-      return csvCell(item[column]);
-    }).join(','));
-  }
+/** 通用 CSV 拼装：同一套公式注入转义 + UTF-8 BOM + CRLF + 结尾换行。 */
+export function toCsv(columns: readonly string[], rows: readonly (readonly unknown[])[]): string {
+  const lines = [columns.map(csvCell).join(',')];
+  for (const row of rows) lines.push(row.map(csvCell).join(','));
   return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
+/** 调用明细 CSV 的列顺序是对外契约（测试逐字节钉住），不要重排。 */
+const TEAM_USAGE_CSV_COLUMNS = [
+  'attemptId', 'operationId', 'taskId', 'actorUserId', 'employeeId', 'actorDisplayName',
+  'module', 'step', 'model', 'businessAttemptNo', 'submitRound', 'transportSeq',
+  'submissionState', 'outcome', 'remoteId', 'accountingPeriod', 'policyVersion',
+  'configVersion', 'clientVersion', 'serverReleaseId', 'errorId', 'costStatus',
+  'reservedMinor', 'actualMinor', 'usageMirrorStatus', 'createdAt',
+  'unifiedModel', 'reportingModel',
+] as const satisfies ReadonlyArray<keyof TeamUsageAttempt>;
+
+export function teamUsageCsv(items: TeamUsageAttempt[]): string {
+  // 逐格空值规则：预留/实际金额只在估算与已结算两种状态下有意义，其余留空。
+  const rows = items.map((item) => TEAM_USAGE_CSV_COLUMNS.map((column) => {
+    if ((column === 'reservedMinor' || column === 'actualMinor')
+      && item.costStatus !== 'estimated' && item.costStatus !== 'settled') return '';
+    return item[column];
+  }));
+  return toCsv(TEAM_USAGE_CSV_COLUMNS, rows);
 }
 
 export function exportTeamUsageCsv(db: Database.Database, viewer: TeamViewer, filters: TeamUsageFilters = {}): string {
   if (viewer.role !== 'admin') throw new TeamUsageError(403, 'usage_export_forbidden', '只有管理员可以导出团队 CSV。');
   return teamUsageCsv(queryTeamUsage(db, viewer, filters).items);
+}
+
+// ── 成片成本 CSV（04 号票）：项目维度 / 成员维度 ──────────────────────────────
+// 列顺序与空值规则见工单 04 与调研笔记 §d.3。金额一律裸两位小数（列名已带「（元）」），
+// 不复用界面的 `usageMoney()`（会带 `¥` 与千分位）。单条成本的空值判据、北京时间
+// 时间戳与流程标签都走 `lib/team-film-cost.ts` 的单一实现。
+
+export const PROJECT_COST_CSV_COLUMNS = [
+  '项目日期', '项目名称', '流程', '生产类型', '片型分类', '店铺', '型号',
+  '剪辑师', '负责人', '工号', '导出状态', '是否已删除',
+  '导出成片条数', '项目总成本（元）', '单条成本（元）', '最近导出时间',
+] as const;
+
+/** 固定 8 列 + 四类片型 × 3 列；「常规 · 其他」只进合计，绝不变成动态列。 */
+export const MEMBER_COST_CSV_COLUMNS = [
+  '负责人', '工号', '已导出项目数', '导出成片条数', '交付总成本（元）', '单条平均成本（元）',
+  '未导出项目数', '未导出在途成本（元）',
+  '一键成片条数', '一键成片总成本（元）', '一键成片单条成本（元）',
+  '常规 · AI种草条数', '常规 · AI种草总成本（元）', '常规 · AI种草单条成本（元）',
+  '常规 · 新品种草条数', '常规 · 新品种草总成本（元）', '常规 · 新品种草单条成本（元）',
+  '常规 · AI主图条数', '常规 · AI主图总成本（元）', '常规 · AI主图单条成本（元）',
+] as const;
+
+function csvAmount(minor: number | null | undefined): string {
+  const value = Number(minor ?? 0);
+  return (Number.isFinite(value) ? value / 100 : 0).toFixed(2);
+}
+
+/** 单条成本：成片 0 条时留空（规格 §2：不得显示为 0 元）。空值判据复用 `unitCostValue`。 */
+function csvUnitCost(averageMinor: number | null | undefined, filmCount: number): string {
+  const value = unitCostValue(averageMinor, filmCount);
+  return value === null ? '' : csvAmount(value);
+}
+
+function projectCostCsvRow(project: TeamFilmCostProject): readonly unknown[] {
+  return [
+    project.projectDate,
+    project.projectName,
+    filmWorkflowLabel(project.workflowType),
+    project.productionType,
+    project.categoryLabel,
+    project.storeCode,
+    project.productCode,
+    project.editorName,
+    project.ownerDisplayName,
+    project.ownerEmployeeId ?? '',
+    hasExportedFilm(project.exportedFilmCount) ? '已导出' : '未导出',
+    project.deleted ? '是' : '否',
+    project.exportedFilmCount,
+    csvAmount(project.chargedMinor),
+    csvUnitCost(project.averageFilmCostMinor, project.exportedFilmCount),
+    formatShanghaiTimestamp(project.lastExportedAt) ?? '',
+  ];
+}
+
+function memberCostCsvRow(member: TeamFilmCostMemberSummary): readonly unknown[] {
+  const row: unknown[] = [
+    member.displayName,
+    member.employeeId ?? '',
+    member.exportedProjectCount,
+    member.exportedFilmCount,
+    csvAmount(member.chargedMinor),
+    csvUnitCost(member.averageFilmCostMinor, member.exportedFilmCount),
+    member.unexportedProjectCount,
+    csvAmount(member.unexportedChargedMinor),
+  ];
+  for (const category of PRIMARY_FILM_CATEGORIES) {
+    const bucket = member.byCategory[category];
+    row.push(
+      bucket.filmCount,
+      csvAmount(bucket.chargedMinor),
+      csvUnitCost(bucket.averageFilmCostMinor, bucket.filmCount),
+    );
+  }
+  return row;
+}
+
+/**
+ * 成片成本 CSV。权限在**服务层**强制（员工请求任意视角一律 403）：
+ * 路由只负责解出视角与文件名，不重复判定角色。
+ */
+export function exportTeamCostCsv(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters & { from: string; to: string },
+  view: TeamUsageCostExportView,
+): string {
+  if (viewer.role !== 'admin') throw new TeamUsageError(403, 'usage_export_forbidden', '只有管理员可以导出团队 CSV。');
+  const cost = queryTeamFilmCost(db, viewer, {
+    from: filters.from,
+    to: filters.to,
+    actorUserId: filters.actorUserId,
+  });
+  return view === 'project'
+    ? toCsv(PROJECT_COST_CSV_COLUMNS, cost.projects.map(projectCostCsvRow))
+    : toCsv(MEMBER_COST_CSV_COLUMNS, cost.members.map(memberCostCsvRow));
 }
