@@ -32,7 +32,8 @@ import {
   type UsageAttemptSqlSources,
 } from './usage-sql.ts';
 import { queryTeamFilmCost, type TeamFilmCostMemberSummary, type TeamFilmCostProject, type TeamFilmCostSummary } from './film-cost.ts';
-import { PRIMARY_FILM_CATEGORIES, hasExportedFilm } from '../team-film-cost.ts';
+import { PRIMARY_FILM_CATEGORIES, filmWorkflowLabel, formatShanghaiTimestamp, hasExportedFilm, unitCostValue } from '../team-film-cost.ts';
+import type { TeamUsageCostExportView } from './usage-request.ts';
 import { TeamUsageError } from './usage-error.ts';
 
 // `TeamUsageError` 的定义已下沉到 `usage-error.ts` 以打断与 `film-cost.ts` 的循环依赖。
@@ -905,24 +906,24 @@ export function toCsv(columns: readonly string[], rows: readonly (readonly unkno
   return `\uFEFF${lines.join('\r\n')}\r\n`;
 }
 
+/** 调用明细 CSV 的列顺序是对外契约（测试逐字节钉住），不要重排。 */
+const TEAM_USAGE_CSV_COLUMNS = [
+  'attemptId', 'operationId', 'taskId', 'actorUserId', 'employeeId', 'actorDisplayName',
+  'module', 'step', 'model', 'businessAttemptNo', 'submitRound', 'transportSeq',
+  'submissionState', 'outcome', 'remoteId', 'accountingPeriod', 'policyVersion',
+  'configVersion', 'clientVersion', 'serverReleaseId', 'errorId', 'costStatus',
+  'reservedMinor', 'actualMinor', 'usageMirrorStatus', 'createdAt',
+  'unifiedModel', 'reportingModel',
+] as const satisfies ReadonlyArray<keyof TeamUsageAttempt>;
+
 export function teamUsageCsv(items: TeamUsageAttempt[]): string {
-  const columns = [
-    'attemptId', 'operationId', 'taskId', 'actorUserId', 'employeeId', 'actorDisplayName',
-    'module', 'step', 'model', 'businessAttemptNo', 'submitRound', 'transportSeq',
-    'submissionState', 'outcome', 'remoteId', 'accountingPeriod', 'policyVersion',
-    'configVersion', 'clientVersion', 'serverReleaseId', 'errorId', 'costStatus',
-    'reservedMinor', 'actualMinor', 'usageMirrorStatus', 'createdAt',
-    'unifiedModel', 'reportingModel',
-  ] as const;
-  const lines = [columns.join(',')];
-  for (const item of items) {
-    lines.push(columns.map((column) => {
-      if ((column === 'reservedMinor' || column === 'actualMinor')
-        && item.costStatus !== 'estimated' && item.costStatus !== 'settled') return '';
-      return csvCell(item[column]);
-    }).join(','));
-  }
-  return `\uFEFF${lines.join('\r\n')}\r\n`;
+  // 逐格空值规则：预留/实际金额只在估算与已结算两种状态下有意义，其余留空。
+  const rows = items.map((item) => TEAM_USAGE_CSV_COLUMNS.map((column) => {
+    if ((column === 'reservedMinor' || column === 'actualMinor')
+      && item.costStatus !== 'estimated' && item.costStatus !== 'settled') return '';
+    return item[column];
+  }));
+  return toCsv(TEAM_USAGE_CSV_COLUMNS, rows);
 }
 
 export function exportTeamUsageCsv(db: Database.Database, viewer: TeamViewer, filters: TeamUsageFilters = {}): string {
@@ -932,9 +933,8 @@ export function exportTeamUsageCsv(db: Database.Database, viewer: TeamViewer, fi
 
 // ── 成片成本 CSV（04 号票）：项目维度 / 成员维度 ──────────────────────────────
 // 列顺序与空值规则见工单 04 与调研笔记 §d.3。金额一律裸两位小数（列名已带「（元）」），
-// 不复用界面的 `usageMoney()`（会带 `¥` 与千分位）。
-
-export type TeamUsageCostExportView = 'project' | 'member';
+// 不复用界面的 `usageMoney()`（会带 `¥` 与千分位）。单条成本的空值判据、北京时间
+// 时间戳与流程标签都走 `lib/team-film-cost.ts` 的单一实现。
 
 export const PROJECT_COST_CSV_COLUMNS = [
   '项目日期', '项目名称', '流程', '生产类型', '片型分类', '店铺', '型号',
@@ -952,37 +952,22 @@ export const MEMBER_COST_CSV_COLUMNS = [
   '常规 · AI主图条数', '常规 · AI主图总成本（元）', '常规 · AI主图单条成本（元）',
 ] as const;
 
-const FILM_FLOW_LABELS = { one_click_film: '一键成片', complex_product: '常规' } as const;
-
 function csvAmount(minor: number | null | undefined): string {
   const value = Number(minor ?? 0);
   return (Number.isFinite(value) ? value / 100 : 0).toFixed(2);
 }
 
-/** 单条成本：成片 0 条时留空（规格 §2：不得显示为 0 元）。 */
+/** 单条成本：成片 0 条时留空（规格 §2：不得显示为 0 元）。空值判据复用 `unitCostValue`。 */
 function csvUnitCost(averageMinor: number | null | undefined, filmCount: number): string {
-  if (!filmCount || averageMinor === null || averageMinor === undefined) return '';
-  return csvAmount(averageMinor);
-}
-
-const SHANGHAI_TIMESTAMP = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-});
-
-/** ISO 时间戳 → Asia/Shanghai `YYYY-MM-DD HH:mm:ss`；空值/非法值留空。 */
-function csvShanghaiTimestamp(value: string | null): string {
-  if (!value) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  return SHANGHAI_TIMESTAMP.format(date);
+  const value = unitCostValue(averageMinor, filmCount);
+  return value === null ? '' : csvAmount(value);
 }
 
 function projectCostCsvRow(project: TeamFilmCostProject): readonly unknown[] {
   return [
     project.projectDate,
     project.projectName,
-    FILM_FLOW_LABELS[project.workflowType],
+    filmWorkflowLabel(project.workflowType),
     project.productionType,
     project.categoryLabel,
     project.storeCode,
@@ -995,7 +980,7 @@ function projectCostCsvRow(project: TeamFilmCostProject): readonly unknown[] {
     project.exportedFilmCount,
     csvAmount(project.chargedMinor),
     csvUnitCost(project.averageFilmCostMinor, project.exportedFilmCount),
-    csvShanghaiTimestamp(project.lastExportedAt),
+    formatShanghaiTimestamp(project.lastExportedAt) ?? '',
   ];
 }
 

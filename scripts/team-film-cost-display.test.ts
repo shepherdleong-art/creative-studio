@@ -14,12 +14,12 @@ const {
   FILM_COST_SORT_OPTIONS,
   filmCostExportStatusLabel,
   filmCostTimeLabel,
-  filmCostWorkflowLabel,
   filterFilmCostProjects,
-  isExportedProject,
   orderFilmCostProjects,
   sortFilmCostProjects,
 } = await import('../components/team/film-cost-display.ts');
+// 流程标签与「已导出」判定只有一处实现：客户端从纯契约模块导入，不在展示层复制。
+const { filmWorkflowLabel, isExportedProject } = await import('../lib/team-film-cost.ts');
 
 /** 与服务端 `TeamFilmCostProject` 同形的固定装置。 */
 function project(overrides: Record<string, unknown>) {
@@ -59,7 +59,8 @@ assert.equal(filmCostExportStatusLabel(true), '已导出');
 assert.equal(filmCostExportStatusLabel(false), '未导出');
 assert.deepEqual(
   FILM_COST_EXPORT_STATUS_OPTIONS.map((option: { value: string; label: string }) => `${option.value}:${option.label}`),
-  ['exported:已导出', 'unexported:未导出', 'all:全部'],
+  // 工单 03 第 4 条：已导出选项必须写明它才是单条均价的参与者。
+  ['exported:已导出（参与均价）', 'unexported:未导出', 'all:全部'],
 );
 assert.deepEqual(
   FILM_COST_SORT_OPTIONS.map((option: { value: string; label: string }) => `${option.value}:${option.label}`),
@@ -67,9 +68,9 @@ assert.deepEqual(
 );
 
 // 流程标签：一键成片 / 常规（历史缺列也算常规，不显示空串）
-assert.equal(filmCostWorkflowLabel('one_click_film'), '一键成片');
-assert.equal(filmCostWorkflowLabel('complex_product'), '常规');
-assert.equal(filmCostWorkflowLabel(''), '常规');
+assert.equal(filmWorkflowLabel('one_click_film'), '一键成片');
+assert.equal(filmWorkflowLabel('complex_product'), '常规');
+assert.equal(filmWorkflowLabel(''), '常规');
 
 // ── 筛选：导出状态 / 片型 / 关键词（项目名、店铺、型号） ────────────────────
 assert.deepEqual(

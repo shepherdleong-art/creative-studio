@@ -63,7 +63,8 @@ export function readTeamUsagePage(request: Request): TeamPageRequest {
  * CSV 导出视角（04 号票）。缺省/`detail` 保持调用明细；`project`/`member` 是成片成本视图；
  * 其他值 400。`section`/`page`/`pageSize` 不参与导出。
  */
-export type TeamUsageExportView = 'detail' | 'project' | 'member';
+export type TeamUsageCostExportView = 'project' | 'member';
+export type TeamUsageExportView = 'detail' | TeamUsageCostExportView;
 
 export function readTeamUsageExportView(request: Request): TeamUsageExportView {
   const value = new URL(request.url).searchParams.get('view')?.trim();

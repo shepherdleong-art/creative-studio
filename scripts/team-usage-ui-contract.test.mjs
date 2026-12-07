@@ -154,6 +154,23 @@ assert.ok(exportGuard >= 0, '导出入口必须由 summary?.canViewTeam 控制')
 assert.ok(exportGuard < legacyExport && legacyExport < projectExport && projectExport < memberExport,
   '三个导出入口都必须挂在管理员可见的 actions 内，且调用明细在前');
 
+// ---- 规格 §4：「管理员工具栏**与项目/成员区块**提供导出项目成本 CSV、成员成本 CSV 入口」 ----
+// 区块级入口复用同一 `view=project` / `view=member` 链接，但必须另起 testid，
+// 不能污染上面「旧的 usage-export 只在工具栏」的断言。
+assert.match(usage, /data-testid="usage-export-project-block"/, '项目成本区块标题区必须有项目成本 CSV 入口');
+assert.match(usage, /data-testid="usage-export-member-block"/, '成员用量区块标题区必须有成员成本 CSV 入口');
+const memberBlock = usage.indexOf('aria-label="成员用量"');
+const projectBlock = usage.indexOf('aria-label="项目成本"');
+const memberBlockExport = usage.indexOf('data-testid="usage-export-member-block"');
+const projectBlockExport = usage.indexOf('data-testid="usage-export-project-block"');
+assert.ok(memberBlock >= 0 && projectBlock >= 0, '成员/项目区块必须带 aria-label');
+assert.ok(memberBlockExport > memberBlock, '成员成本入口必须落在成员用量区块内（标题区）');
+assert.ok(projectBlockExport > projectBlock, '项目成本入口必须落在项目成本区块内（标题区）');
+// 项目成本区块对所有角色渲染，入口本身必须再过一道 canViewTeam；
+// 成员用量区块整块只对管理员团队视图渲染，所以它的入口天然只属于管理员。
+assert.match(usage.slice(projectBlockExport - 200, projectBlockExport), /canViewTeam/, '项目成本区块入口必须由 canViewTeam 控制');
+assert.match(usage, /\{summary && canViewTeam && summary\.scope === 'team' && !selectedMember\s*\n?\s*&& <MemberTable/, '成员用量区块（及其导出入口）只对管理员团队视图渲染');
+
 // ---- 共用分页控件：受控、25/50、页码折叠、跳页、禁用状态，且不写第二套规则 ----
 assert.match(pagination, /TEAM_PAGE_SIZE_OPTIONS/, '每页条数选项必须来自 03 号票的公共分页模块');
 assert.match(pagination, /DEFAULT_TEAM_PAGE_SIZE|TeamPageSize/, '分页控件的类型必须来自公共分页模块');

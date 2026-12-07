@@ -157,7 +157,8 @@ function insertUser(id: string, employeeId: string, displayName: string, role: '
 
 interface ProjectFixture {
   id: string;
-  ownerUserId: string;
+  /** `null` = 没有归属登记（无 `team_resource_scopes` 行）。 */
+  ownerUserId: string | null;
   workflowType?: 'complex_product' | 'one_click_film';
   productionType?: string;
   namingDate?: string;
@@ -178,7 +179,9 @@ function insertProject(input: ProjectFixture): void {
       input.namingDate ?? '', input.storeCode ?? 'B店', input.productCode ?? 'PC672-A',
       input.editorName ?? '张三',
     );
-  registerRootScope(db, { resourceType: 'project', resourceId: input.id, ownerUserId: input.ownerUserId });
+  if (input.ownerUserId) {
+    registerRootScope(db, { resourceType: 'project', resourceId: input.id, ownerUserId: input.ownerUserId });
+  }
 }
 
 let readySeq = 0;
@@ -267,21 +270,22 @@ function insertFinalEditVariant(id: string, groupId: string, indexNum: number): 
 }
 function insertFinalEditJob(input: {
   id: string; projectId: string; groupId: string | null; variantId: string | null; status?: string;
+  finishedAt?: string | null;
 }): void {
   db.prepare(`INSERT INTO final_edit_jobs (id, projectId, groupId, variantId, kind, status, phase,
-    requestKey, inputSnapshotJson, createdAt) VALUES (?, ?, ?, ?, 'render', ?, 'done', ?, '{}', ?)`)
+    requestKey, inputSnapshotJson, createdAt, finishedAt) VALUES (?, ?, ?, ?, 'render', ?, 'done', ?, '{}', ?, ?)`)
     .run(input.id, input.projectId, input.groupId, input.variantId, input.status ?? 'succeeded',
-      `req-${input.id}`, NOW);
+      `req-${input.id}`, NOW, input.finishedAt ?? null);
 }
 function insertArtifact(input: {
   id: string; projectId: string; kind: 'final_video' | 'packaged_video' | 'final_cover';
-  sourceJobId: string | null; createdAt?: string;
+  sourceJobId: string | null; createdAt?: string; mimeType?: string;
 }): void {
   db.prepare(`INSERT INTO project_artifacts (id, projectId, kind, displayName, relativePath,
     mimeType, sourceJobId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(input.id, input.projectId, input.kind, `${input.id}.mp4`,
       `projects/${input.projectId}/${input.id}`,
-      input.kind === 'final_cover' ? 'image/jpeg' : 'video/mp4',
+      input.mimeType ?? (input.kind === 'final_cover' ? 'image/jpeg' : 'video/mp4'),
       input.sourceJobId, input.createdAt ?? NOW);
 }
 function insertOneClickRun(projectId: string): string {
@@ -309,6 +313,9 @@ function insertOneClickExport(input: {
 const RANGE_NOV = { from: '2026-10-31T16:00:00.000Z', to: '2026-11-30T16:00:00.000Z' };
 const RANGE_OCT = { from: '2026-09-30T16:00:00.000Z', to: '2026-10-31T16:00:00.000Z' };
 const RANGE_DEC = { from: '2026-11-30T16:00:00.000Z', to: '2026-12-31T16:00:00.000Z' };
+// 2027 年 1 月：无归属归集、双表重复计数、重复发布与谓词收敛都用这个干净的月份，
+// 避免往 11 月的既有期望值里塞噪声。
+const RANGE_JAN = { from: '2026-12-31T16:00:00.000Z', to: '2027-01-31T16:00:00.000Z' };
 
 const kdf = new BoundedKdfScheduler({ maxConcurrent: 1, maxQueue: 8 });
 const passwordParams = { N: 1024, r: 8, p: 1 };
@@ -401,6 +408,52 @@ insertArtifact({ id: 'a-kv-2', projectId: 'p-kv', kind: 'final_video', sourceJob
 db.prepare("UPDATE team_resource_scopes SET deletedAt = ?, deletedBy = ? WHERE resourceType = 'project' AND resourceId IN ('p-kv', 'p-derived')")
   .run('2026-11-28T03:00:00.000Z', admin.userId);
 
+// ── 1 月夹具：无归属项目（无 scope 行）按剪辑师分桶，不得合并成一行 ──────────────
+insertProject({ id: 'p-own-wang', ownerUserId: null, productionType: 'AI种草', namingDate: '20270105', editorName: '王五' });
+insertProject({ id: 'p-own-zhao', ownerUserId: null, productionType: 'AI种草', namingDate: '20270106', editorName: '赵六' });
+insertProject({ id: 'p-own-blank', ownerUserId: null, productionType: 'AI种草', namingDate: '20270107', editorName: '' });
+
+// ── 1 月夹具：同一变体发布两次（重新发布不刷新产物 createdAt，只刷新任务 finishedAt） ──
+insertProject({ id: 'p-republish', ownerUserId: 'alice', productionType: 'AI种草', namingDate: '20270110', editorName: '张三' });
+insertFinalEditGroup('g-republish', 'p-republish');
+insertFinalEditVariant('v-republish', 'g-republish', 1);
+insertFinalEditJob({ id: 'j-republish-1', projectId: 'p-republish', groupId: 'g-republish', variantId: 'v-republish', finishedAt: '2027-01-11T03:00:00.000Z' });
+insertFinalEditJob({ id: 'j-republish-2', projectId: 'p-republish', groupId: 'g-republish', variantId: 'v-republish', finishedAt: '2027-01-15T09:00:00.000Z' });
+// 两次发布的产物 createdAt 都停在首次登记时间（`registerPublishedArtifacts` 重发不刷新它）。
+insertArtifact({ id: 'a-republish-1', projectId: 'p-republish', kind: 'final_video', sourceJobId: 'j-republish-1', createdAt: '2027-01-11T03:00:00.000Z' });
+insertArtifact({ id: 'a-republish-2', projectId: 'p-republish', kind: 'final_video', sourceJobId: 'j-republish-2', createdAt: '2027-01-11T03:00:00.000Z' });
+
+// ── 1 月夹具：同项目在两张成片表里都有行，只能按 workflowType 计一次 ────────────
+// 一键成片项目：1 条一键成片导出 + 1 条常规产物；常规项目：2 条一键成片导出 + 1 条常规产物。
+insertProject({ id: 'p-both-ocf', ownerUserId: 'alice', workflowType: 'one_click_film', productionType: 'AI种草', namingDate: '20270120', editorName: '张三' });
+const bothOcfRun = insertOneClickRun('p-both-ocf');
+insertOneClickEntry(bothOcfRun, 'p-both-ocf', 'entry-both-ocf', 1);
+insertOneClickExport({ id: 'ocf-both-1', runId: bothOcfRun, projectId: 'p-both-ocf', entryId: 'entry-both-ocf', entryCode: 'F01', requestKey: 'both:v1', createdAt: '2027-01-20T03:00:00.000Z' });
+insertFinalEditGroup('g-both-ocf', 'p-both-ocf');
+insertFinalEditVariant('v-both-ocf', 'g-both-ocf', 1);
+insertFinalEditJob({ id: 'j-both-ocf', projectId: 'p-both-ocf', groupId: 'g-both-ocf', variantId: 'v-both-ocf', finishedAt: '2027-01-21T03:00:00.000Z' });
+insertArtifact({ id: 'a-both-ocf', projectId: 'p-both-ocf', kind: 'final_video', sourceJobId: 'j-both-ocf', createdAt: '2027-01-21T03:00:00.000Z' });
+
+insertProject({ id: 'p-both-rg', ownerUserId: 'alice', productionType: 'AI种草', namingDate: '20270122', editorName: '张三' });
+const bothRgRun = insertOneClickRun('p-both-rg');
+insertOneClickEntry(bothRgRun, 'p-both-rg', 'entry-both-rg-1', 1);
+insertOneClickEntry(bothRgRun, 'p-both-rg', 'entry-both-rg-2', 2);
+insertOneClickExport({ id: 'ocf-both-2', runId: bothRgRun, projectId: 'p-both-rg', entryId: 'entry-both-rg-1', entryCode: 'F01', requestKey: 'rg1:v1', createdAt: '2027-01-22T03:00:00.000Z' });
+insertOneClickExport({ id: 'ocf-both-3', runId: bothRgRun, projectId: 'p-both-rg', entryId: 'entry-both-rg-2', entryCode: 'F02', requestKey: 'rg2:v1', createdAt: '2027-01-22T04:00:00.000Z' });
+insertFinalEditGroup('g-both-rg', 'p-both-rg');
+insertFinalEditVariant('v-both-rg', 'g-both-rg', 1);
+insertFinalEditJob({ id: 'j-both-rg', projectId: 'p-both-rg', groupId: 'g-both-rg', variantId: 'v-both-rg', finishedAt: '2027-01-23T03:00:00.000Z' });
+insertArtifact({ id: 'a-both-rg', projectId: 'p-both-rg', kind: 'final_video', sourceJobId: 'j-both-rg', createdAt: '2027-01-23T03:00:00.000Z' });
+
+// ── 1 月夹具：谓词收敛的反向证据 ──────────────────────────────────────────────
+// (1) 属于项目的操作即使 `module='canvas'` 也必须计入（排除画布靠 `scopeType='canvas'`）；
+// (2) 视频产物的 mimeType 不是 mp4 也仍然是成片（靠 `kind` 收敛，不靠 mimeType）。
+insertProject({ id: 'p-canvasmod', ownerUserId: 'alice', productionType: 'AI种草', namingDate: '20270125', editorName: '张三' });
+insertOperation({ id: 'op-canvasmod', actorUserId: 'alice', taskId: 'task-canvasmod', createdAt: '2027-01-25T03:00:00.000Z', scopeId: 'p-canvasmod', module: 'canvas' });
+insertAttempt({ id: 'attempt-canvasmod', operationId: 'op-canvasmod', actorUserId: 'alice', createdAt: '2027-01-25T03:00:00.000Z', costState: 'settled', reservedMinor: 1000, actualMinor: 1000 });
+insertProject({ id: 'p-webm', ownerUserId: 'alice', productionType: 'AI种草', namingDate: '20270126', editorName: '张三' });
+insertArtifact({ id: 'a-webm', projectId: 'p-webm', kind: 'final_video', sourceJobId: 'import:webm-1', createdAt: '2027-01-26T03:00:00.000Z', mimeType: 'video/webm' });
+
 // ── 2a. 账期回显与项目归属（按项目创建日期，北京时间） ─────────────────────────
 const novAdmin = queryTeamFilmCost(db, adminView, RANGE_NOV);
 assert.deepEqual(novAdmin.range, {
@@ -474,10 +527,15 @@ assert.throws(
   '员工请求他人数据必须在服务端被拒绝',
 );
 
-// 管理员「仅看自己」：没有任何本人负责的项目时返回空集，但形状完整。
+// 管理员「仅看自己」：没有任何本人负责的项目时项目集为空，但形状完整，
+// 成员行仍按「范围内每位成员」补一行零值（否则成员成本 CSV 会缺人）。
 const novAdminSelf = queryTeamFilmCost(db, adminView, { ...RANGE_NOV, actorUserId: admin.userId });
 assert.deepEqual(novAdminSelf.projects, []);
-assert.deepEqual(novAdminSelf.members, []);
+assert.deepEqual(
+  novAdminSelf.members.map((member) => [member.userId, member.employeeId, member.displayName,
+    member.exportedProjectCount, member.exportedFilmCount, member.chargedMinor, member.averageFilmCostMinor]),
+  [[admin.userId, '0000', '管理员', 0, 0, 0, null]],
+);
 assert.equal(novAdminSelf.categories.length, 4);
 assert.equal(novAdminSelf.totals.averageFilmCostMinor, null);
 assert.equal(novAdminSelf.totals.projectCount, 0);
@@ -598,7 +656,8 @@ assert.deepEqual(
 );
 
 const novMembers = new Map(novAdmin.members.map((member) => [member.userId, member]));
-assert.deepEqual([...novMembers.keys()], ['alice', 'bob']);
+// 管理员（0000）本账期没有项目，仍必须占一行零值；有无归属的剪辑师桶这次范围内没有。
+assert.deepEqual([...novMembers.keys()], ['alice', 'bob', admin.userId]);
 assert.deepEqual(
   [...novMembers.values()].map((member) => [
     member.userId, member.employeeId, member.displayName,
@@ -608,6 +667,7 @@ assert.deepEqual(
   [
     ['alice', '0001', '张三', 2, 3, 152, 51, 2, 37],
     ['bob', '0002', '李四', 1, 2, 0, 0, 1, 300],
+    [admin.userId, '0000', '管理员', 0, 0, 0, null, 0, 0],
   ],
 );
 assert.deepEqual(novMembers.get('alice')!.byCategory, {
@@ -646,6 +706,107 @@ assert.deepEqual(novAlice.members, [{
 }]);
 
 console.log('team-film-cost: 分类与成员汇总断言通过');
+
+// ── 5b. 无归属项目：按剪辑师分桶，只有真正空白才归「未分配」 ────────────────────
+// 规格 §2 归属回退链：归属用户显示名 → 项目剪辑师字段 → 未分配。
+// 旧实现把所有无归属项目塞进同一个 `__unassigned__` 桶并借用第一个项目的剪辑师名，
+// 五位不同剪辑师的无归属项目会变成一行以其中一人命名的假成员。
+const janAdmin = queryTeamFilmCost(db, adminView, RANGE_JAN);
+const ownerless = janAdmin.members.filter((member) => member.userId === null);
+const ownerlessRows = new Map(ownerless.map((member) => [
+  member.displayName,
+  {
+    employeeId: member.employeeId,
+    projectCount: member.exportedProjectCount + member.unexportedProjectCount,
+    exportedFilmCount: member.exportedFilmCount,
+  },
+]));
+assert.deepEqual(
+  [...ownerlessRows.keys()].sort(),
+  ['王五', '赵六', '未分配'].sort(),
+  '无归属项目必须按剪辑师分桶；三个不同剪辑师不得塌缩成一行',
+);
+for (const [label, row] of ownerlessRows) {
+  assert.deepEqual(row, { employeeId: null, projectCount: 1, exportedFilmCount: 0 },
+    `无归属桶「${label}」只能包含本人的项目，且不带工号`);
+}
+assert.equal(ownerless.some((member) => member.displayName === '王五' && member.exportedProjectCount + member.unexportedProjectCount > 1), false,
+  '王五的桶不得吞并赵六/空剪辑师的项目');
+
+console.log('team-film-cost: 无归属项目分桶断言通过');
+
+// ── 5c. 成员行覆盖范围内每一位成员（零值补齐；员工只有本人一行） ────────────────
+// 「成员用量」表列的是 `team_users` 全表；成片成本若只返回有项目的成员，
+// 成员成本 CSV 会缺行，与表格对不上。
+const janSeeded = janAdmin.members.filter((member) => member.userId !== null);
+assert.deepEqual(
+  janSeeded.map((member) => member.userId).sort(),
+  [admin.userId, 'alice', 'bob'].sort(),
+  '管理员范围必须为每位团队成员产出一行，即使该成员在本账期没有项目',
+);
+const janBobRow = janAdmin.members.find((member) => member.userId === 'bob')!;
+assert.deepEqual(
+  [janBobRow.employeeId, janBobRow.displayName, janBobRow.exportedProjectCount,
+    janBobRow.exportedFilmCount, janBobRow.chargedMinor, janBobRow.averageFilmCostMinor,
+    janBobRow.unexportedProjectCount, janBobRow.unexportedChargedMinor],
+  ['0002', '李四', 0, 0, 0, null, 0, 0],
+  '本账期没有项目的成员必须补一行零值，而不是从表与 CSV 里消失',
+);
+assert.equal(janBobRow.byCategory.one_click_film.filmCount, 0);
+assert.equal(janBobRow.byCategory.one_click_film.averageFilmCostMinor, null);
+// 零值行必须排在有无归属的剪辑师桶之前。
+const firstOwnerlessIndex = janAdmin.members.findIndex((member) => member.userId === null);
+assert.equal(firstOwnerlessIndex >= janSeeded.length, true, '零值成员行必须排在前，剪辑师桶排在后面');
+// 员工范围只返回本人一行（哪怕本人在本账期没有任何项目）。
+const janBob = queryTeamFilmCost(db, bobView, RANGE_JAN);
+assert.deepEqual(
+  janBob.members.map((member) => [member.userId, member.employeeId, member.displayName,
+    member.exportedProjectCount, member.unexportedProjectCount, member.chargedMinor]),
+  [['bob', '0002', '李四', 0, 0, 0]],
+  '员工只能拿到本人一行，且同样零值补齐',
+);
+// 管理员下钻到某位成员：只补该成员一行。
+const janAdminBob = queryTeamFilmCost(db, adminView, { ...RANGE_JAN, actorUserId: 'bob' });
+assert.deepEqual(janAdminBob.members.map((member) => member.userId), ['bob']);
+
+console.log('team-film-cost: 成员零值补齐断言通过');
+
+// ── 5d. 最近导出时间 = 最近一次成功发布 ────────────────────────────────────────
+// `registerPublishedArtifacts` 重发时只 upsert path，不刷新 `createdAt`；
+// 真正的时间前进在 `final_edit_jobs.finishedAt`。只用产物 createdAt 会永远停在首次发布。
+const republish = janAdmin.projects.find((project) => project.projectId === 'p-republish')!;
+assert.equal(republish.exportedFilmCount, 1, '同一变体发布两次仍然只算 1 条');
+assert.equal(republish.lastExportedAt, '2027-01-15T09:00:00.000Z', '最近导出时间必须取最近一次成功发布');
+
+console.log('team-film-cost: 最近导出时间断言通过');
+
+// ── 5e. 一键成片与常规产物不得双计：按项目 workflowType 只认一边 ────────────────
+const janProjects = new Map(janAdmin.projects.map((project) => [project.projectId, project]));
+assert.deepEqual(
+  [janProjects.get('p-both-ocf')!.exportedFilmCount, janProjects.get('p-both-ocf')!.lastExportedAt],
+  [1, '2027-01-20T03:00:00.000Z'],
+  '一键成片项目只数一键成片导出，忽略常规产物行',
+);
+assert.deepEqual(
+  [janProjects.get('p-both-rg')!.exportedFilmCount, janProjects.get('p-both-rg')!.lastExportedAt],
+  [1, '2027-01-23T03:00:00.000Z'],
+  '常规项目只数常规产物，忽略一键成片导出行',
+);
+
+console.log('team-film-cost: 双表去重断言通过');
+
+// ── 5f. 只保留必要的排除谓词（画布靠 scopeType，成片靠 kind） ────────────────
+// 反向证据：项目内 `module='canvas'` 的操作属于该项目，必须计入；
+// 非 mp4 的视频产物仍然是成片。旧实现多出的两个谓词会把这两笔静默丢掉。
+const canvasMod = janAdmin.projects.find((project) => project.projectId === 'p-canvasmod')!;
+assert.equal(canvasMod.chargedMinor, 1000, '项目内 module=canvas 的操作必须计入项目成本（画布排除靠 scopeType）');
+const webm = janAdmin.projects.find((project) => project.projectId === 'p-webm')!;
+assert.equal(webm.exportedFilmCount, 1, 'kind 已是视频产物的唯一收敛条件，不得再按 mimeType 二次过滤');
+// 画布仍然被排除（`scopeType='canvas'`）：11 月 777 分的画布操作不计入任何项目。
+assert.equal(novAdmin.projects.reduce((sum, project) => sum + project.chargedMinor, 0), 489,
+  '画布操作仍必须因 scopeType=canvas 被排除');
+
+console.log('team-film-cost: 谓词收敛断言通过');
 
 // ── 6. 挂到现有摘要响应：同一次请求、同一个延迟读事务 ──────────────────────────
 const summaryNov = queryTeamUsageSummary(db, adminView, RANGE_NOV, new Date('2026-11-11T04:00:00.000Z'));

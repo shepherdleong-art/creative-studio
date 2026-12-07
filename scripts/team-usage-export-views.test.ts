@@ -324,6 +324,8 @@ const MEMBER_HEADER = [
 const MEMBER_NOV_ROWS = [
   '李四,0002,1,1,3.00,3.00,1,0.52,0,0.00,,0,0.00,,1,3.00,3.00,0,0.00,',
   '张三,0001,1,2,1.00,0.50,2,0.37,2,1.00,0.50,0,0.00,,0,0.00,,0,0.00,',
+  // 管理员本账期没有项目，但成员表列的是团队全表：必须补一行零值，否则表格与 CSV 对不上。
+  '管理员,0000,0,0,0.00,,0,0.00,0,0.00,,0,0.00,,0,0.00,,0,0.00,',
 ];
 const MEMBER_NOV_CSV = `${BOM}${MEMBER_HEADER}\r\n${MEMBER_NOV_ROWS.join('\r\n')}\r\n`;
 
@@ -389,7 +391,7 @@ try {
   const memberRows = member.body.replace(BOM, '').trimEnd().split('\r\n');
   assert.equal(memberRows[0].split(',').length, 20, '成员成本视图必须恰好 20 列');
   assert.equal(memberRows[0].includes('常规 · 其他'), false, '「常规 · 其他」不得变成动态列');
-  assert.equal(memberRows.length, 3, '表头 + 两位负责人');
+  assert.equal(memberRows.length, 4, '表头 + 两位负责人 + 一位零值成员（管理员本账期无项目）');
 
   // ── 4. 账期 / scope / actorUserId 实际收敛，分页参数不截断 ───────────────────
   const projectOct = await csvOf(`?view=project&${RANGE_OCT}`);

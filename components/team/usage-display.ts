@@ -8,6 +8,7 @@
  * 纯函数、零 React 依赖，浏览器与 Node 都能用。
  */
 import { TASK_MODULE_LABELS, TASK_STATUS_LABELS, taskStepLabel } from '@/lib/team-task-labels';
+import { unitCostValue } from '@/lib/team-film-cost';
 import type { TeamProductionTaskView } from '@/lib/team-service/unified-usage';
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -63,12 +64,11 @@ export function usageMoney(minor: number | null | undefined): string {
 /**
  * 单条成本：成片条数为 0 或金额缺失时显示 `—`，绝不显示 `¥0.00`
  * （功能方案 §2：导出成片条数为 0 时返回空值）。`usageMoney` 的空值语义是
- * 额度栏的「不限额」，不能复用到这里。
+ * 额度栏的「不限额」，不能复用到这里——「0 条 → 空」的判据统一走 `unitCostValue`。
  */
 export function unitCostLabel(minor: number | null | undefined, filmCount: number): string {
-  if (!Number.isFinite(filmCount) || filmCount <= 0) return '—';
-  if (minor === null || minor === undefined || !Number.isFinite(minor)) return '—';
-  return usageMoney(minor);
+  const value = unitCostValue(minor, filmCount);
+  return value === null ? '—' : usageMoney(value);
 }
 
 /** 单次调用/尝试的费用文案（未知、未定价、估算、已释放不能混成 0 元）。 */

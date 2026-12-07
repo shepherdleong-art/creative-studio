@@ -26,28 +26,23 @@ import {
   filmCategoryOf,
   hasExportedFilm,
   type FilmCategory,
+  type FilmCostProjectLike,
 } from '../team-film-cost.ts';
 import type { TeamViewer } from './diagnostics.ts';
 import type { TeamUsageQueryFilters } from './usage-request.ts';
 import { TeamUsageError } from './usage-error.ts';
-import { attemptSqlSources } from './usage-sql.ts';
+import { attemptSqlSources, tableExists, tableHasColumn } from './usage-sql.ts';
 
-/** 一个项目在筛选账期内的成片产出与全生命周期成本。 */
-export interface TeamFilmCostProject {
-  projectId: string;
-  projectName: string;
+/**
+ * 一个项目在筛选账期内的成片产出与全生命周期成本。
+ *
+ * 结构 = 客户端契约 `FilmCostProjectLike`（`lib/team-film-cost.ts`）+ 服务端才有的金额分项。
+ * 客户端筛选/排序只依赖前者，所以两边不可能再各写一份行形状。
+ */
+export interface TeamFilmCostProject extends FilmCostProjectLike {
   /** `complex_product` | `one_click_film`（缺列时按 `complex_product`）。 */
   workflowType: 'complex_product' | 'one_click_film';
-  /** 原始 `productionType`（历史项目可为空串）。 */
-  productionType: string;
   category: FilmCategory;
-  categoryLabel: string;
-  /** 归属日 `YYYY-MM-DD`（北京时间；与项目名前缀同源）。 */
-  projectDate: string;
-  storeCode: string;
-  productCode: string;
-  productSubmodel: string;
-  editorName: string;
   /** `team_resource_scopes.ownerUserId`；无登记时为 null。 */
   ownerUserId: string | null;
   ownerEmployeeId: string | null;
@@ -63,8 +58,6 @@ export interface TeamFilmCostProject {
   estimatedMinor: number;
   uncertainCount: number;
   unpricedCount: number;
-  /** 0 条时为 null（前端显示 `—`）。 */
-  averageFilmCostMinor: number | null;
   /** 最近一次成功导出/发布时间戳；未导出为 null。 */
   lastExportedAt: string | null;
 }
@@ -142,24 +135,6 @@ export interface TeamFilmCostSummary {
 /** 权限与账期之外的一切筛选都不参与本聚合（规格 §2）。 */
 export type TeamFilmCostFilters = Pick<TeamUsageQueryFilters, 'from' | 'to' | 'actorUserId'>;
 
-function tableExists(db: Database.Database, table: string): boolean {
-  try {
-    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
-  } catch {
-    return false;
-  }
-}
-
-function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
-  if (!tableExists(db, table)) return false;
-  try {
-    return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
-      .some((item) => item.name === column);
-  } catch {
-    return false;
-  }
-}
-
 /** 空集合 CTE：可选表缺失时用它替换整段查询，保持 SQL 形状不变。 */
 const EMPTY_PROJECT_COST_CTE = `project_cost AS (
   SELECT NULL AS projectId, 0 AS chargedMinor, 0 AS settledMinor, 0 AS estimatedMinor,
@@ -236,6 +211,8 @@ function projectCostCte(db: Database.Database): string {
   const sources = attemptSqlSources(db, { parentScopedToAttemptActor: false });
   // 性能：`execution_operations` 上没有 scopeType/scopeId 前导索引，这里是全表扫描。
   // 红线是「零数据库迁移」，所以不新增索引；`scopeType = 'project'` 至少让扫描提前短路。
+  // 唯一的作用域判据是 `scopeType = 'project'`：创作画布的操作一律是 `scopeType='canvas'`，
+  // 不需要（也不应该）再按 `module` 二次排除——项目内 `module='canvas'` 的操作属于该项目。
   return `project_cost AS (
   SELECT o.scopeId AS projectId,
     COALESCE(SUM(${sources.chargedMinor}), 0) AS chargedMinor,
@@ -245,7 +222,6 @@ function projectCostCte(db: Database.Database): string {
     COALESCE(SUM(${sources.unpricedCount}), 0) AS unpricedCount
   ${sources.from}
   WHERE o.scopeType = 'project'
-    AND o.module <> 'canvas'
   GROUP BY o.scopeId
 )`;
 }
@@ -253,6 +229,8 @@ function projectCostCte(db: Database.Database): string {
 function oneClickFilmCte(db: Database.Database): string {
   if (!tableExists(db, 'one_click_film_exports')) return EMPTY_ONE_CLICK_FILM_CTE;
   // 去重键必须是 entryId：改包装/重渲会换 requestKey 生成新行，但同一条成片只算 1 条。
+  // 最近发布时间直接取导出行的 `createdAt`：内容相同的重发会复用同一行（`exports.ts` 先查
+  // requestKey 再插入），内容变化会追加新行且自带新的 `createdAt`，所以 MAX 就是最近一次发布。
   return `one_click_film AS (
   SELECT e.projectId AS projectId,
     COUNT(DISTINCT e.entryId) AS filmCount,
@@ -266,24 +244,26 @@ function regularFilmCte(db: Database.Database): string {
   if (!tableExists(db, 'project_artifacts')) return EMPTY_REGULAR_FILM_CTE;
   if (!tableHasColumn(db, 'final_edit_jobs', 'variantId')) {
     // 没有任务表/变体列：去重键退化为产物 id，且不能 join 不存在的表。
+    // `kind` 已经限定为视频产物，不再按 mimeType 二次过滤（会说谎的元数据不该决定账）。
     return `regular_film AS (
   SELECT pa.projectId AS projectId,
     COUNT(DISTINCT pa.id) AS filmCount,
     MAX(pa.createdAt) AS lastExportedAt
   FROM project_artifacts pa
   WHERE pa.kind IN ('final_video', 'packaged_video')
-    AND pa.mimeType = 'video/mp4'
   GROUP BY pa.projectId
 )`;
   }
+  // 最近发布时间取「任务完成时间优先、产物登记时间兜底」的最大值：重新发布同一变体时
+  // `registerPublishedArtifacts` 只 upsert 路径，**不刷新** `project_artifacts.createdAt`，
+  // 单看产物时间会永远停在首次发布。
   return `regular_film AS (
   SELECT pa.projectId AS projectId,
     COUNT(DISTINCT COALESCE(j.variantId, pa.id)) AS filmCount,
-    MAX(pa.createdAt) AS lastExportedAt
+    MAX(COALESCE(j.finishedAt, pa.createdAt)) AS lastExportedAt
   FROM project_artifacts pa
   LEFT JOIN final_edit_jobs j ON j.id = pa.sourceJobId
   WHERE pa.kind IN ('final_video', 'packaged_video')
-    AND pa.mimeType = 'video/mp4'
     AND (j.id IS NULL OR j.status = 'succeeded')
   GROUP BY pa.projectId
 )`;
@@ -409,15 +389,75 @@ function summarizeCategory(
   return summary;
 }
 
-function summarizeMember(projects: readonly TeamFilmCostProject[]): TeamFilmCostMemberSummary {
-  const first = projects[0];
+/** 成员桶：负责人身份来自 `team_users` 或项目剪辑师，**不取**桶内第一个项目的名字。 */
+interface MemberBucket {
+  userId: string | null;
+  employeeId: string | null;
+  displayName: string;
+  projects: TeamFilmCostProject[];
+}
+
+/**
+ * 把项目归到成员桶。键必须能区分「不同剪辑师的无归属项目」：
+ * 有归属用户时按 userId，无归属时按 `editorName`，两者都没有才落「未分配」
+ * （规格 §2 归属回退链：归属用户显示名 → 项目剪辑师字段 → 未分配）。
+ */
+function memberBucketKey(project: TeamFilmCostProject): string {
+  if (project.ownerUserId) return `user:${project.ownerUserId}`;
+  if (project.editorName) return `editor:${project.editorName}`;
+  return 'unassigned';
+}
+
+function bucketFromProject(project: TeamFilmCostProject): MemberBucket {
+  return {
+    userId: project.ownerUserId,
+    employeeId: project.ownerEmployeeId,
+    // 无归属桶借用的是**该桶**的剪辑师，而不是桶内第一个项目的显示名。
+    displayName: project.ownerUserId ? project.ownerDisplayName : (project.editorName || '未分配'),
+    projects: [],
+  };
+}
+
+interface MemberSeedRow {
+  userId: string;
+  employeeId: string;
+  displayName: string;
+}
+
+/**
+ * 范围内**应当出现**的成员：`team_users` 中未软删除的账号，与 `listTeamMembers` 同口径。
+ * 管理员看全团队（传了 `actorUserId` 就只看该成员），员工固定本人。
+ * 本账期没有项目的成员也要产出一行零值，否则成员表与成员成本 CSV 会少人。
+ */
+function memberSeedRows(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamFilmCostFilters,
+): MemberSeedRow[] {
+  if (!tableExists(db, 'team_users')) return [];
+  const clauses = ['deletedAt IS NULL'];
+  const values: string[] = [];
+  const onlyUserId = viewer.role === 'admin' ? filters.actorUserId : viewer.userId;
+  if (onlyUserId) {
+    clauses.push('id = ?');
+    values.push(onlyUserId);
+  }
+  try {
+    return db.prepare(`SELECT id AS userId, employeeId, displayName FROM team_users
+      WHERE ${clauses.join(' AND ')} ORDER BY employeeId`).all(...values) as MemberSeedRow[];
+  } catch {
+    return [];
+  }
+}
+
+function summarizeMember(bucket: MemberBucket): TeamFilmCostMemberSummary {
   const byCategory = Object.fromEntries(
     FILM_CATEGORIES.map((category) => [category, emptyMemberCategory()]),
   ) as Record<FilmCategory, TeamFilmCostMemberCategory>;
   const summary: TeamFilmCostMemberSummary = {
-    userId: first.ownerUserId,
-    employeeId: first.ownerEmployeeId,
-    displayName: first.ownerDisplayName,
+    userId: bucket.userId,
+    employeeId: bucket.employeeId,
+    displayName: bucket.displayName,
     exportedProjectCount: 0,
     exportedFilmCount: 0,
     chargedMinor: 0,
@@ -426,7 +466,7 @@ function summarizeMember(projects: readonly TeamFilmCostProject[]): TeamFilmCost
     unexportedChargedMinor: 0,
     byCategory,
   };
-  for (const project of projects) {
+  for (const project of bucket.projects) {
     if (hasExportedFilm(project.exportedFilmCount)) {
       summary.exportedProjectCount += 1;
       summary.exportedFilmCount += project.exportedFilmCount;
@@ -472,6 +512,14 @@ export function queryTeamFilmCost(
   const textExpr = (column: string) => (has(column) ? `p.${column}` : "''");
   const dateExpr = projectDateExpression(has('namingDate'));
 
+  // 性能取舍（有意为之，改之前先确认这三条还成立）：
+  // 1. `project_cost` 是 `execution_operations` 的全表扫描——该表没有
+  //    `(scopeType, scopeId)` 前导索引，而本功能的红线是**零数据库迁移**，
+  //    所以不新增索引，只让 `scopeType = 'project'` 尽早短路。
+  // 2. `projects` 数组**有意整表下发**（服务端不分页）：项目成本区块的导出状态/片型/
+  //    关键词筛选与四字段排序都在客户端完成，避免第三次请求与服务端排序口径分裂。
+  //    单次响应因此随项目数线性增长，属已知代价。
+  // 3. 成片条数与最近发布时间分别来自两张可选表，缺表时用空 CTE 降级，绝不抛错。
   const rows = db.prepare(`
     WITH ${projectCostCte(db)},
     ${oneClickFilmCte(db)},
@@ -494,8 +542,10 @@ export function queryTeamFilmCost(
       COALESCE(pc.estimatedMinor, 0) AS estimatedMinor,
       COALESCE(pc.uncertainCount, 0) AS uncertainCount,
       COALESCE(pc.unpricedCount, 0) AS unpricedCount,
-      COALESCE(oc.filmCount, 0) + COALESCE(rg.filmCount, 0) AS exportedFilmCount,
-      MAX(COALESCE(oc.lastExportedAt, ''), COALESCE(rg.lastExportedAt, '')) AS lastExportedAt
+      CASE WHEN ${workflowTypeExpr} = 'one_click_film'
+        THEN COALESCE(oc.filmCount, 0) ELSE COALESCE(rg.filmCount, 0) END AS exportedFilmCount,
+      CASE WHEN ${workflowTypeExpr} = 'one_click_film'
+        THEN oc.lastExportedAt ELSE rg.lastExportedAt END AS lastExportedAt
     FROM projects p
     ${scopeJoin}
     ${usersJoin}
@@ -514,18 +564,40 @@ export function queryTeamFilmCost(
     : [...PRIMARY_FILM_CATEGORIES];
   const categories = categoryList.map((category) => summarizeCategory(category, projects));
 
-  const byOwner = new Map<string, TeamFilmCostProject[]>();
-  for (const project of projects) {
-    const key = project.ownerUserId ?? '__unassigned__';
-    const bucket = byOwner.get(key) ?? [];
-    bucket.push(project);
-    byOwner.set(key, bucket);
+  // 先播种范围内每一位成员（零值），再把项目聚合并进来；
+  // 没有 `team_users` 行可播种时才退化为「按项目聚合」。
+  const seeded = new Map<string, MemberBucket>();
+  for (const row of memberSeedRows(db, viewer, filters)) {
+    seeded.set(`user:${row.userId}`, {
+      userId: row.userId,
+      employeeId: row.employeeId,
+      displayName: row.displayName,
+      projects: [],
+    });
   }
-  const members = [...byOwner.values()]
-    .map((bucket) => summarizeMember(bucket))
-    .sort((left, right) => right.chargedMinor - left.chargedMinor
-      || right.exportedFilmCount - left.exportedFilmCount
-      || left.displayName.localeCompare(right.displayName));
+  const byMember = new Map<string, MemberBucket>(seeded);
+  for (const project of projects) {
+    const key = memberBucketKey(project);
+    const bucket = byMember.get(key) ?? bucketFromProject(project);
+    bucket.projects.push(project);
+    byMember.set(key, bucket);
+  }
+  const summaries = [...byMember.entries()].map(([key, bucket]) => ({
+    seededMember: seeded.has(key),
+    summary: summarizeMember(bucket),
+  }));
+  const byCost = (left: { summary: TeamFilmCostMemberSummary }, right: { summary: TeamFilmCostMemberSummary }) =>
+    right.summary.chargedMinor - left.summary.chargedMinor
+    || right.summary.exportedFilmCount - left.summary.exportedFilmCount;
+  // 团队成员行在前（按成本、条数、工号），无归属/剪辑师桶始终排在最后。
+  const members = [
+    ...summaries.filter((entry) => entry.seededMember)
+      .sort((left, right) => byCost(left, right)
+        || (left.summary.employeeId ?? '').localeCompare(right.summary.employeeId ?? '')),
+    ...summaries.filter((entry) => !entry.seededMember)
+      .sort((left, right) => byCost(left, right)
+        || left.summary.displayName.localeCompare(right.summary.displayName)),
+  ].map((entry) => entry.summary);
 
   const exported = projects.filter((project) => hasExportedFilm(project.exportedFilmCount));
   const unexported = projects.filter((project) => !hasExportedFilm(project.exportedFilmCount));

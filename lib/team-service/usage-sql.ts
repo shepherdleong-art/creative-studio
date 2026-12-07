@@ -42,9 +42,21 @@ export interface UsageAttemptSqlSources {
   unmapped: string;
 }
 
-function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
+/**
+ * 表/列存在性探测（零迁移的降级入口）。可选模块表在旧库/最小测试库里可能不存在，
+ * 所有读侧聚合都靠这一对函数判断要不要拼某段 SQL，不要各处再写一份。
+ */
+export function tableExists(db: Database.Database, table: string): boolean {
   try {
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) return false;
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
+  } catch {
+    return false;
+  }
+}
+
+export function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
+  if (!tableExists(db, table)) return false;
+  try {
     return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
       .some((item) => item.name === column);
   } catch {

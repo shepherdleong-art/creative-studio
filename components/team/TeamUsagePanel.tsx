@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react';
 import { addUsageDays, usagePresetRange, type UsageDatePreset } from '@/lib/usage-date-range';
 import { CONCURRENCY_SOURCE_LABELS, TASK_MODULE_LABELS, WAITING_REASON_LABELS } from '@/lib/team-task-labels';
 import type {
@@ -26,13 +26,12 @@ import {
   FILM_COST_SORT_OPTIONS,
   filmCostExportStatusLabel,
   filmCostTimeLabel,
-  filmCostWorkflowLabel,
-  isExportedProject,
   orderFilmCostProjects,
   type FilmCostExportFilter,
   type FilmCostSortDirection,
   type FilmCostSortKey,
 } from './film-cost-display';
+import { filmWorkflowLabel, isExportedProject } from '@/lib/team-film-cost';
 
 type Period = UsageDatePreset | 'custom';
 type DetailTab = 'tasks' | 'channels' | 'other';
@@ -136,11 +135,19 @@ function formatTime(value: string): string {
   return new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
 }
 
-/** 区块标题（原型 `.h4` + 说明）：右侧留一块给范围摘要。 */
-function SectionTitle({ title, note, aside }: { title: string; note: string; aside?: string }) {
+/** 区块标题（原型 `.h4` + 说明）：右侧留一块给范围摘要或区块级操作。 */
+function SectionTitle({ title, note, aside, actions }: {
+  title: string;
+  note: string;
+  aside?: string;
+  actions?: ReactNode;
+}) {
   return <div className="flex flex-wrap items-start justify-between gap-3">
     <div><h2 className="text-[15px] font-semibold tracking-tight text-ink">{title}</h2><p className="mt-1 text-[12px] leading-5 text-ink-tertiary">{note}</p></div>
-    {aside && <span className="tnum text-[12px] text-ink-tertiary">{aside}</span>}
+    <div className="flex flex-wrap items-center gap-3">
+      {actions}
+      {aside && <span className="tnum text-[12px] text-ink-tertiary">{aside}</span>}
+    </div>
   </div>;
 }
 
@@ -267,9 +274,11 @@ function ModelAnalysis({ models, trend, totals, counts }: {
   </section>;
 }
 
-function MemberTable({ members, filmMembers, onOpen }: {
+function MemberTable({ members, filmMembers, memberExportHref, onOpen }: {
   members: TeamUsageMember[];
   filmMembers: TeamFilmCostMemberSummary[];
+  /** 区块级「导出成员成本 CSV」入口（规格 §4）；只有管理员会渲染本区块。 */
+  memberExportHref: string;
   onOpen: (id: string) => void;
 }) {
   // 成片口径按负责人 userId 与用量成员对齐；未登记归属的项目单独提示，不静默丢账。
@@ -282,6 +291,7 @@ function MemberTable({ members, filmMembers, onOpen }: {
       title="成员用量"
       note="调用与筛选费用属于当前范围；额度与本月已计属于北京时间自然月；成片与交付成本按项目创建日期归集项目全周期成本"
       aside={`${members.length} 位成员`}
+      actions={<a className="cap" data-testid="usage-export-member-block" href={memberExportHref}>导出成员成本 CSV</a>}
     />
     <div className="mt-4 overflow-x-auto">
       <table className="data-table min-w-[1240px]">
@@ -662,8 +672,10 @@ export default function TeamUsagePanel() {
     {summary && <FilmCostSummary cost={summary.filmCost} scopeLabel={filmScopeLabel} />}
     {summary && <ModelAnalysis models={summary.models} trend={summary.trend} totals={summary.totals} counts={summary.counts} />}
     {summary && canViewTeam && summary.scope === 'team' && !selectedMember
-      && <MemberTable members={summary.members} filmMembers={summary.filmCost.members} onOpen={openMember} />}
-    {summary && <ProjectCostTable cost={summary.filmCost} canViewTeam={canViewTeam} scopeLabel={filmScopeLabel} />}
+      && <MemberTable members={summary.members} filmMembers={summary.filmCost.members}
+        memberExportHref={`/api/team/usage/export?${memberExportParams}`} onOpen={openMember} />}
+    {summary && <ProjectCostTable cost={summary.filmCost} canViewTeam={canViewTeam}
+      scopeLabel={filmScopeLabel} projectExportHref={`/api/team/usage/export?${projectExportParams}`} />}
 
     <section className="card p-5" aria-label="用量明细">
       <SectionTitle title="用量明细" note="页签之间互斥：任意时刻只加载并呈现一个明细列表，隐藏页签不预加载全量数据。" aside={`${readyList ? listTotal : fullRangeCount ?? '—'} ${unit}`} />
@@ -789,10 +801,12 @@ function FilmCostSummary({ cost, scopeLabel }: { cost: TeamFilmCostSummary; scop
  * 派生（见 `film-cost-display.ts`）——不发第 3 个请求、不翻页、不影响摘要依赖数组。
  * 下钻范围由服务端 `actorUserId` 收敛，这里只按响应渲染。
  */
-function ProjectCostTable({ cost, canViewTeam, scopeLabel }: {
+function ProjectCostTable({ cost, canViewTeam, scopeLabel, projectExportHref }: {
   cost: TeamFilmCostSummary;
   canViewTeam: boolean;
   scopeLabel: string;
+  /** 区块级「导出项目成本 CSV」入口（规格 §4）；员工不渲染。 */
+  projectExportHref: string;
 }) {
   const [status, setStatus] = useState<FilmCostExportFilter>('exported');
   const [category, setCategory] = useState('');
@@ -808,6 +822,9 @@ function ProjectCostTable({ cost, canViewTeam, scopeLabel }: {
       title="项目成本"
       note="逐项目展示全周期成本与导出成片；只有已导出项目参与单条均价，未导出项目单条成本显示「—」。"
       aside={`${projects.length} / ${cost.projects.length} 个项目 · ${scopeLabel}`}
+      actions={canViewTeam
+        ? <a className="cap" data-testid="usage-export-project-block" href={projectExportHref}>导出项目成本 CSV</a>
+        : undefined}
     />
     <div className="mt-3 flex flex-wrap items-end gap-3">
       <Segmented
@@ -865,7 +882,7 @@ function ProjectCostTable({ cost, canViewTeam, scopeLabel }: {
               <td className="max-w-80">
                 <p className="truncate font-medium text-ink" title={project.projectName}>{project.projectName}</p>
                 <p className="mt-1 flex flex-wrap items-center gap-1">
-                  <Tag tone="idle">{filmCostWorkflowLabel(project.workflowType)}</Tag>
+                  <Tag tone="idle">{filmWorkflowLabel(project.workflowType)}</Tag>
                   <Tag tone="idle">{project.categoryLabel}</Tag>
                   <Tag tone={exported ? 'ok' : 'warn'}>{filmCostExportStatusLabel(exported)}</Tag>
                   {project.deleted && <Tag tone="fail">已删除</Tag>}

@@ -9,30 +9,18 @@
  * 本文件只做筛选、排序与文案（避免前端与 CSV 各算一套）。
  */
 
+import {
+  formatShanghaiTimestamp,
+  isExportedProject,
+  type FilmCostProjectLike,
+} from '@/lib/team-film-cost';
+
 export type FilmCostExportFilter = 'exported' | 'unexported' | 'all';
 export type FilmCostSortKey = 'totalCost' | 'unitCost' | 'filmCount' | 'projectDate';
 export type FilmCostSortDirection = 'asc' | 'desc';
 
-/** 与服务端 `TeamFilmCostProject` 同形的结构子集（只列本区块会读的字段）。 */
-export interface FilmCostProjectLike {
-  projectId: string;
-  projectName: string;
-  workflowType: string;
-  productionType: string;
-  category: string;
-  categoryLabel: string;
-  projectDate: string;
-  storeCode: string;
-  productCode: string;
-  productSubmodel: string;
-  editorName: string;
-  ownerDisplayName: string;
-  deleted: boolean;
-  exportedFilmCount: number;
-  chargedMinor: number;
-  averageFilmCostMinor: number | null;
-  lastExportedAt: string | null;
-}
+// 「已导出」判定与项目行结构都来自 `lib/team-film-cost.ts`（客户端可运行时 import
+// 的纯契约），这里不再重复声明，避免服务端与前端各有一套判据。
 
 export interface FilmCostFilterOptions {
   status: FilmCostExportFilter;
@@ -48,7 +36,8 @@ export interface FilmCostOrderOptions extends FilmCostFilterOptions {
 }
 
 export const FILM_COST_EXPORT_STATUS_OPTIONS: ReadonlyArray<{ value: FilmCostExportFilter; label: string }> = [
-  { value: 'exported', label: '已导出' },
+  // 「已导出」才是参与单条均价的集合（工单 03 第 4 条），标签必须写出来。
+  { value: 'exported', label: '已导出（参与均价）' },
   { value: 'unexported', label: '未导出' },
   { value: 'all', label: '全部' },
 ];
@@ -60,18 +49,8 @@ export const FILM_COST_SORT_OPTIONS: ReadonlyArray<{ value: FilmCostSortKey; lab
   { value: 'projectDate', label: '项目日期' },
 ];
 
-/** 「已导出」= 有 ≥1 条去重成片；与服务端 `hasExportedFilm` 同一判据。 */
-export function isExportedProject(project: { exportedFilmCount: number }): boolean {
-  return Number.isFinite(project.exportedFilmCount) && project.exportedFilmCount > 0;
-}
-
 export function filmCostExportStatusLabel(exported: boolean): string {
   return exported ? '已导出' : '未导出';
-}
-
-/** 流程标签：一键成片独立成类，其余（含历史缺列）都归「常规」。 */
-export function filmCostWorkflowLabel(workflowType: string): string {
-  return workflowType === 'one_click_film' ? '一键成片' : '常规';
 }
 
 /** 关键词搜索索引：项目名、店铺、型号、子型号；空值不产生假命中。 */
@@ -138,21 +117,10 @@ export function orderFilmCostProjects<T extends FilmCostProjectLike>(
 
 /**
  * 最近导出时间：北京时间 `YYYY-MM-DD HH:mm`。未导出/非法值显示 `—`，
- * 不用 `new Date('')` 之类的隐式兜底（会显示 1970 年）。
+ * 不用 `new Date('')` 之类的隐式兜底（会显示 1970 年）。时区换算复用
+ * `formatShanghaiTimestamp`，与 CSV 的秒级时间同源。
  */
 export function filmCostTimeLabel(value: string | null | undefined): string {
-  if (!value) return '—';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '—';
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
-  const pick = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
-  return `${pick('year')}-${pick('month')}-${pick('day')} ${pick('hour')}:${pick('minute')}`;
+  const stamp = formatShanghaiTimestamp(value);
+  return stamp ? stamp.slice(0, 16) : '—';
 }
