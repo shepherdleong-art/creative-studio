@@ -31,6 +31,7 @@ import {
   reportingModelName,
   type UsageAttemptSqlSources,
 } from './usage-sql.ts';
+import { queryTeamFilmCost, type TeamFilmCostSummary } from './film-cost.ts';
 
 export class TeamUsageError extends Error {
   readonly status: number;
@@ -159,6 +160,11 @@ export interface TeamUsageSummary {
   modelOptions: string[];
   taskCount: number;
   attemptCount: number;
+  /**
+   * 成片产出与单条成本（02 号票）。与 `totals`/`models`/`trend` 是**两套口径**：
+   * 这里按项目创建日期归集项目全周期成本，不受明细区模型/结果筛选影响。
+   */
+  filmCost: TeamFilmCostSummary;
   localAgentIncluded: false;
   costNotice: string;
 }
@@ -634,11 +640,18 @@ export function queryTeamUsageSummary(
   filters: TeamUsageFilters = {},
   now = new Date(),
 ): TeamUsageSummary {
+  // 成片汇总只认账期与成员范围；缺省账期与趋势图同源（`getShanghaiUsagePeriods()`）。
+  const defaultPeriods = getShanghaiUsagePeriods(now).month;
   // 摘要包含多个聚合查询：放进同一个延迟读事务，保证响应内金额/计数/排行的读视图一致。
   const run = db.transaction((): TeamUsageSummary => ({
     totals: queryTeamUsageTotals(db, viewer, filters),
     counts: queryTeamUsageCounts(db, viewer, filters),
     ...queryTeamUsageAnalytics(db, viewer, filters, now),
+    filmCost: queryTeamFilmCost(db, viewer, {
+      from: filters.from ?? defaultPeriods.from,
+      to: filters.to ?? defaultPeriods.to,
+      actorUserId: filters.actorUserId,
+    }),
     localAgentIncluded: false,
     costNotice: TEAM_USAGE_COST_NOTICE,
   }));
