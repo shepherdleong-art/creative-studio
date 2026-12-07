@@ -5,18 +5,18 @@
  * - **归属日** = 项目冻结的北京时间日期 `projects.namingDate`（8 位 `YYYYMMDD`），
  *   缺失时回退 `strftime('%Y%m%d', projects.createdAt, '+8 hours')`。项目整体落到创建月，
  *   跨月追加的返工消耗仍归创建月。
- * - **项目成本** = 该项目 `execution_operations.scopeType = 'project'` 下**全部**尝试的
+ * - **项目成本** = 该项目与所属分镜组下**全部**尝试的
  *   `chargedMinor`，**不按尝试时间/模块/模型/结果截断**。金额分类口径复用
- *   `attemptSqlSources()`（`lib/team-service/usage-sql.ts`）——全仓唯一实现，不要在这里另写一套。
+ *   `attemptCostExpressions()`（`lib/team-service/usage-sql.ts`）——全仓唯一实现，不要在这里另写一套。
  * - **成片条数** = 一键成片按 `one_click_film_exports.entryId` 去重
- *   ＋ 常规项目按 `COALESCE(final_edit_jobs.variantId, project_artifacts.id)` 去重。
- * - **创作画布**没有 projectId，本模块以 `scopeType = 'project'` 为唯一入口，天然排除。
+ *   ＋ 常规项目按渲染任务或导入绑定的变体去重，无变体时按产物 id 去重。
+ * - **创作画布**没有 projectId，仅归集项目和有明确项目归属的分镜组，排除画布。
  * - **软删除**（`team_resource_scopes.deletedAt`）不参与 WHERE：留账并标记。
  *
  * 零数据库迁移：全部是只读聚合。可选模块表缺失时降级为零值，**绝不抛错**。
  */
 import type Database from 'better-sqlite3';
-import { addUsageDays, usageDateLabel } from '../usage-date-range.ts';
+import { usageDateLabel } from '../usage-date-range.ts';
 import {
   FILM_CATEGORIES,
   FILM_CATEGORY_LABELS,
@@ -31,7 +31,7 @@ import {
 import type { TeamViewer } from './diagnostics.ts';
 import type { TeamUsageQueryFilters } from './usage-request.ts';
 import { TeamUsageError } from './usage-error.ts';
-import { attemptSqlSources, tableExists, tableHasColumn } from './usage-sql.ts';
+import { attemptCostExpressions, tableExists, tableHasColumn } from './usage-sql.ts';
 
 /**
  * 一个项目在筛选账期内的成片产出与全生命周期成本。
@@ -202,27 +202,24 @@ function projectDateExpression(hasNamingDate: boolean): string {
 
 /** 项目全生命周期已计成本的 CTE。刻意不按尝试时间截断。 */
 function projectCostCte(db: Database.Database): string {
-  const costTablesAvailable = tableExists(db, 'execution_attempts')
-    && tableExists(db, 'execution_operations')
-    && tableExists(db, 'team_users');
-  if (!costTablesAvailable) return EMPTY_PROJECT_COST_CTE;
-  // 复用明细区的唯一金额口径。`parentScopedToAttemptActor: false` 是刻意的：
-  // 项目成本与「谁提交的」无关，而 `true` 会给父任务加 `pt.actorId = a.actorId`（员工明细口径）。
-  const sources = attemptSqlSources(db, { parentScopedToAttemptActor: false });
-  // 性能：`execution_operations` 上没有 scopeType/scopeId 前导索引，这里是全表扫描。
-  // 红线是「零数据库迁移」，所以不新增索引；`scopeType = 'project'` 至少让扫描提前短路。
-  // 唯一的作用域判据是 `scopeType = 'project'`：创作画布的操作一律是 `scopeType='canvas'`，
-  // 不需要（也不应该）再按 `module` 二次排除——项目内 `module='canvas'` 的操作属于该项目。
+  if (!tableExists(db, 'execution_attempts') || !tableExists(db, 'execution_operations')) {
+    return EMPTY_PROJECT_COST_CTE;
+  }
+  const sources = attemptCostExpressions();
+  const hasShotSets = tableHasColumn(db, 'shot_sets', 'projectId');
+  const projectId = hasShotSets ? 'COALESCE(ss.projectId, o.scopeId)' : 'o.scopeId';
   return `project_cost AS (
-  SELECT o.scopeId AS projectId,
+  SELECT ${projectId} AS projectId,
     COALESCE(SUM(${sources.chargedMinor}), 0) AS chargedMinor,
     COALESCE(SUM(${sources.settledMinor}), 0) AS settledMinor,
     COALESCE(SUM(${sources.estimatedMinor}), 0) AS estimatedMinor,
     COALESCE(SUM(${sources.uncertainCount}), 0) AS uncertainCount,
     COALESCE(SUM(${sources.unpricedCount}), 0) AS unpricedCount
-  ${sources.from}
-  WHERE o.scopeType = 'project'
-  GROUP BY o.scopeId
+  FROM execution_attempts a
+  JOIN execution_operations o ON o.id = a.operationId
+  ${hasShotSets ? "LEFT JOIN shot_sets ss ON o.scopeType = 'shot_set' AND ss.id = o.scopeId" : ''}
+  WHERE o.scopeType = 'project' ${hasShotSets ? 'OR ss.projectId IS NOT NULL' : ''}
+  GROUP BY ${projectId}
 )`;
 }
 
@@ -242,29 +239,20 @@ function oneClickFilmCte(db: Database.Database): string {
 
 function regularFilmCte(db: Database.Database): string {
   if (!tableExists(db, 'project_artifacts')) return EMPTY_REGULAR_FILM_CTE;
-  if (!tableHasColumn(db, 'final_edit_jobs', 'variantId')) {
-    // 没有任务表/变体列：去重键退化为产物 id，且不能 join 不存在的表。
-    // `kind` 已经限定为视频产物，不再按 mimeType 二次过滤（会说谎的元数据不该决定账）。
-    return `regular_film AS (
-  SELECT pa.projectId AS projectId,
-    COUNT(DISTINCT pa.id) AS filmCount,
-    MAX(pa.createdAt) AS lastExportedAt
-  FROM project_artifacts pa
-  WHERE pa.kind IN ('final_video', 'packaged_video')
-  GROUP BY pa.projectId
-)`;
-  }
-  // 最近发布时间取「任务完成时间优先、产物登记时间兜底」的最大值：重新发布同一变体时
-  // `registerPublishedArtifacts` 只 upsert 路径，**不刷新** `project_artifacts.createdAt`，
-  // 单看产物时间会永远停在首次发布。
+  const hasJobs = tableHasColumn(db, 'final_edit_jobs', 'variantId');
+  const hasBindings = tableHasColumn(db, 'final_edit_film_bindings', 'variantId');
+  const keys = [...(hasJobs ? ['j.variantId'] : []), ...(hasBindings ? ['b.variantId'] : []), 'pa.id'];
+  const filmId = keys.length > 1 ? `COALESCE(${keys.join(', ')})` : 'pa.id';
   return `regular_film AS (
   SELECT pa.projectId AS projectId,
-    COUNT(DISTINCT COALESCE(j.variantId, pa.id)) AS filmCount,
-    MAX(COALESCE(j.finishedAt, pa.createdAt)) AS lastExportedAt
+    COUNT(DISTINCT ${filmId}) AS filmCount,
+    MAX(${hasJobs ? 'MAX(COALESCE(j.finishedAt, pa.createdAt), pa.createdAt)' : 'pa.createdAt'}) AS lastExportedAt
   FROM project_artifacts pa
-  LEFT JOIN final_edit_jobs j ON j.id = pa.sourceJobId
+  ${hasJobs ? 'LEFT JOIN final_edit_jobs j ON j.id = pa.sourceJobId' : ''}
+  ${hasBindings ? `LEFT JOIN final_edit_film_bindings b ON pa.sourceJobId LIKE 'import:%'
+    AND b.id = substr(pa.sourceJobId, 8) AND b.projectId = pa.projectId` : ''}
   WHERE pa.kind IN ('final_video', 'packaged_video')
-    AND (j.id IS NULL OR j.status = 'succeeded')
+    ${hasJobs ? "AND (j.id IS NULL OR j.status = 'succeeded')" : ''}
   GROUP BY pa.projectId
 )`;
 }
@@ -294,7 +282,7 @@ interface ProjectRow {
 
 function emptySummary(from: string, to: string): TeamFilmCostSummary {
   return {
-    range: { from, to, fromDay: usageDateLabel(new Date(from)), toDay: addUsageDays(usageDateLabel(new Date(to)), -1) },
+    range: { from, to, fromDay: usageDateLabel(new Date(from)), toDay: usageDateLabel(new Date(Date.parse(to) - 1)) },
     totals: {
       projectCount: 0,
       exportedProjectCount: 0,
@@ -497,7 +485,7 @@ export function queryTeamFilmCost(
   filters: TeamFilmCostFilters,
 ): TeamFilmCostSummary {
   const fromDay = usageDateLabel(new Date(filters.from));
-  const toDay = addUsageDays(usageDateLabel(new Date(filters.to)), -1);
+  const toDay = usageDateLabel(new Date(Date.parse(filters.to) - 1));
   // 老库/最小测试库：没有 projects 表时直接返回零值形状，绝不抛错。
   if (!tableExists(db, 'projects')) return emptySummary(filters.from, filters.to);
 
@@ -515,7 +503,7 @@ export function queryTeamFilmCost(
   // 性能取舍（有意为之，改之前先确认这三条还成立）：
   // 1. `project_cost` 是 `execution_operations` 的全表扫描——该表没有
   //    `(scopeType, scopeId)` 前导索引，而本功能的红线是**零数据库迁移**，
-  //    所以不新增索引，只让 `scopeType = 'project'` 尽早短路。
+  //    只归集项目及其分镜组下的尝试。
   // 2. `projects` 数组**有意整表下发**（服务端不分页）：项目成本区块的导出状态/片型/
   //    关键词筛选与四字段排序都在客户端完成，避免第三次请求与服务端排序口径分裂。
   //    单次响应因此随项目数线性增长，属已知代价。

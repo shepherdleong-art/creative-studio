@@ -64,6 +64,27 @@ export function tableHasColumn(db: Database.Database, table: string, column: str
   }
 }
 
+export function attemptCostExpressions() {
+  const quoteKind = `CASE WHEN json_valid(o.quoteJson) THEN json_extract(o.quoteJson, '$.kind') ELSE 'unpriced' END`;
+  const costStatus = `CASE
+    WHEN a.costState = 'released' THEN 'released'
+    WHEN a.actualMinor IS NOT NULL AND a.costState = 'settled' THEN 'settled'
+    WHEN a.costState = 'unknown' AND a.terminalState IS NOT NULL THEN 'uncertain'
+    WHEN ${quoteKind} = 'unpriced' THEN 'unpriced'
+    WHEN a.costState = 'unknown' THEN 'uncertain'
+    ELSE 'estimated' END`;
+  const chargedMinor = `CASE ${costStatus}
+    WHEN 'settled' THEN COALESCE(a.actualMinor, 0)
+    WHEN 'estimated' THEN a.reservedMinor
+    WHEN 'uncertain' THEN a.reservedMinor
+    ELSE 0 END`;
+  const settledMinor = `CASE ${costStatus} WHEN 'settled' THEN COALESCE(a.actualMinor, 0) ELSE 0 END`;
+  const estimatedMinor = `CASE ${costStatus} WHEN 'estimated' THEN a.reservedMinor ELSE 0 END`;
+  const unpricedCount = `CASE ${costStatus} WHEN 'unpriced' THEN 1 ELSE 0 END`;
+  const uncertainCount = `CASE ${costStatus} WHEN 'uncertain' THEN 1 ELSE 0 END`;
+  return { quoteKind, costStatus, chargedMinor, settledMinor, estimatedMinor, unpricedCount, uncertainCount };
+}
+
 /**
  * 生成尝试查询的共享来源。`parentScopedToAttemptActor` = true 时（员工范围），
  * 只有属于同一执行人的父任务算「已关联」；管理员看全团队，不受父任务归属限制。
@@ -88,23 +109,7 @@ export function attemptSqlSources(
     CASE WHEN json_valid(a.providerSnapshotJson) THEN json_extract(a.providerSnapshotJson, '$.model') END,
     CASE WHEN json_valid(a.providerSnapshotJson) THEN json_extract(a.providerSnapshotJson, '$.modelAlias') END
   )`;
-  const quoteKind = `CASE WHEN json_valid(o.quoteJson) THEN json_extract(o.quoteJson, '$.kind') ELSE 'unpriced' END`;
-  const costStatus = `CASE
-    WHEN a.costState = 'released' THEN 'released'
-    WHEN a.actualMinor IS NOT NULL AND a.costState = 'settled' THEN 'settled'
-    WHEN a.costState = 'unknown' AND a.terminalState IS NOT NULL THEN 'uncertain'
-    WHEN ${quoteKind} = 'unpriced' THEN 'unpriced'
-    WHEN a.costState = 'unknown' THEN 'uncertain'
-    ELSE 'estimated' END`;
-  const chargedMinor = `CASE ${costStatus}
-    WHEN 'settled' THEN COALESCE(a.actualMinor, 0)
-    WHEN 'estimated' THEN a.reservedMinor
-    WHEN 'uncertain' THEN a.reservedMinor
-    ELSE 0 END`;
-  const settledMinor = `CASE ${costStatus} WHEN 'settled' THEN COALESCE(a.actualMinor, 0) ELSE 0 END`;
-  const estimatedMinor = `CASE ${costStatus} WHEN 'estimated' THEN a.reservedMinor ELSE 0 END`;
-  const unpricedCount = `CASE ${costStatus} WHEN 'unpriced' THEN 1 ELSE 0 END`;
-  const uncertainCount = `CASE ${costStatus} WHEN 'uncertain' THEN 1 ELSE 0 END`;
+  const costs = attemptCostExpressions();
   const parentJoin = options.parentScopedToAttemptActor
     ? 'LEFT JOIN execution_media_tasks pt ON pt.id = o.mediaTaskId AND pt.actorId = a.actorId'
     : 'LEFT JOIN execution_media_tasks pt ON pt.id = o.mediaTaskId';
@@ -126,13 +131,7 @@ export function attemptSqlSources(
       ${parentJoin}`,
     model,
     unifiedModel,
-    quoteKind,
-    costStatus,
-    chargedMinor,
-    settledMinor,
-    estimatedMinor,
-    unpricedCount,
-    uncertainCount,
+    ...costs,
     channels: 'pt.id IS NOT NULL',
     standalone: `${noUnifiedIdentity} AND (${productionOperation})`,
     legacy: `${noUnifiedIdentity} AND NOT (${productionOperation})`,

@@ -70,7 +70,7 @@ assert.match(usage, /params\.set\('pageSize', String\(pageSize\)\)/, '明细请�
 assert.doesNotMatch(usage, /section=summary.*page=/, '摘要请求不得携带分页参数');
 assert.match(
   usage,
-  /\}, \[server, period, from, to, model, outcome, scope, selectedMember, summaryNonce\]\);/,
+  /\}, \[server, summaryQuery, summaryNonce\]\);/,
   '摘要请求不得依赖页码/页签：翻页与切 section 不能重新下载汇总',
 );
 assert.match(usage, /signal: controller\.signal/, '两个请求都必须可取消（防止旧响应覆盖新页）');

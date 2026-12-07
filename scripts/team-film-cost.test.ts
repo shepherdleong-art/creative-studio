@@ -187,7 +187,7 @@ function insertProject(input: ProjectFixture): void {
 let readySeq = 0;
 function insertOperation(input: {
   id: string; actorUserId: string; taskId: string; createdAt: string;
-  scopeType?: 'project' | 'canvas'; scopeId: string;
+  scopeType?: 'project' | 'canvas' | 'shot_set'; scopeId: string;
   module?: string; status?: string; step?: string; quoteJson?: string;
 }): void {
   readySeq += 1;
@@ -879,6 +879,37 @@ assert.deepEqual(minimalSummary.projects.map((project) => [
 // 员工在缺 team_resource_scopes 时必须 fail closed（看不到任何项目）。
 assert.deepEqual(queryTeamFilmCost(minimalDb, aliceView, RANGE_NOV).projects, []);
 // 没有 projects 表也不许抛错。
+// v7 有执行账本和分镜组，但尚无统一制作任务表。
+const { EXECUTION_MIGRATIONS } = await import('../lib/media-core/execution/schema.ts');
+for (const migration of EXECUTION_MIGRATIONS.filter(item => item.version <= 7)) minimalDb.exec(migration.sql);
+minimalDb.exec(`CREATE TABLE team_users (id TEXT, employeeId TEXT, displayName TEXT, deletedAt TEXT);
+  CREATE TABLE shot_sets (id TEXT PRIMARY KEY, projectId TEXT);
+  CREATE TABLE project_artifacts (id TEXT, projectId TEXT, sourceJobId TEXT, kind TEXT, createdAt TEXT);
+  CREATE TABLE final_edit_jobs (id TEXT, variantId TEXT, status TEXT, finishedAt TEXT);
+  CREATE TABLE final_edit_film_bindings (id TEXT PRIMARY KEY, projectId TEXT, variantId TEXT);
+  INSERT INTO final_edit_film_bindings VALUES ('binding','m-minimal','variant');
+  INSERT INTO final_edit_jobs VALUES ('render','variant','succeeded','2026-11-05T01:00:00Z');
+  INSERT INTO project_artifacts VALUES
+    ('imported','m-minimal','import:binding','final_video','2026-11-05T00:00:00Z'),
+    ('delivered','m-minimal','render','final_video','2026-11-06T02:00:00Z')`);
+const { exportTeamCostCsv } = await import('../lib/team-service/usage.ts');
+const partialDay = { from: '2026-11-04T16:00:00Z', to: '2026-11-05T04:00:00Z' };
+const legacy = queryTeamFilmCost(minimalDb, adminView, partialDay);
+assert.equal(legacy.range.toDay, '2026-11-05');
+assert.equal(legacy.projects[0].exportedFilmCount, 1);
+assert.equal(legacy.projects[0].lastExportedAt, '2026-11-06T02:00:00Z');
+assert.ok(exportTeamCostCsv(minimalDb, adminView, partialDay, 'project').includes(legacy.projects[0].projectName));
+
+// 真实分析调用记在分镜组名下，不能把分镜组 ID 当项目 ID。
+insertProject({ id: 'p-analysis', ownerUserId: 'alice', namingDate: '20270210' });
+db.prepare("INSERT INTO shot_sets (id,projectId,name) VALUES ('set-analysis','p-analysis','素材分析')").run();
+insertOperation({ id: 'op-vision', actorUserId: 'alice', taskId: 'video-a', scopeType: 'shot_set',
+  scopeId: 'set-analysis', createdAt: NOW, module: 'vision' });
+insertAttempt({ id: 'attempt-vision', operationId: 'op-vision', actorUserId: 'alice', createdAt: NOW,
+  costState: 'settled', reservedMinor: 210, actualMinor: 210 });
+assert.equal(queryTeamFilmCost(db, aliceView, {
+  from: '2027-02-09T16:00:00Z', to: '2027-02-10T16:00:00Z',
+}).projects[0].chargedMinor, 210);
 minimalDb.exec('DROP TABLE projects');
 assert.deepEqual(queryTeamFilmCost(minimalDb, adminView, RANGE_NOV).totals, {
   projectCount: 0, exportedProjectCount: 0, unexportedProjectCount: 0, exportedFilmCount: 0,
