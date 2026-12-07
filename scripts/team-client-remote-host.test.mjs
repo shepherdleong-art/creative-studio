@@ -96,6 +96,25 @@ const remoteHostModule = load('desktop/client/remote-host.ts', remoteHostModules
 const { readRemoteClientConfig, configureRemotePermissions, RemoteClientController } = remoteHostModule;
 let requestPermission, checkPermission;
 const folderHost = new RemoteClientController({ origin: 'https://studio.example.test', stateRoot: 'fake-electron' }, remoteSession);
+// 撤回和维护来自同一个握手，后台提示和手动入口必须同步。
+const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: '*',
+  compatible: true, maintenance: true, uploadConstraints: { partSize: 1 },
+  update: { manifestUrl: 'https://studio.example.test/client-updates/current.manifest.json' } };
+const policyHost = new RemoteClientController({ origin: 'https://studio.example.test', stateRoot: 'fake-electron',
+  installRoot: 'fake-install', installUpdate: async () => { throw Error('maintenance must block install'); } },
+  { fetch: async () => Response.json(updateCaps) });
+let prepareCalls = 0;
+policyHost.background.notice = { phase: 'ready', sha256: 'a'.repeat(64), releaseId: 'next', total: 2, received: 2 };
+policyHost.background.prepare = async () => { prepareCalls++; return { sha256: 'a'.repeat(64) }; };
+policyHost.transfers = { listTransfers: () => [], pauseForUpdate: async () => {}, resumeAfterUpdate() {} };
+assert.equal((await policyHost.installClientUpdate()).started, false);
+assert.equal(prepareCalls, 0, '维护期间连下载都不应开始');
+assert.equal(policyHost.background.notice.phase, 'idle');
+updateCaps.maintenance = false;
+delete updateCaps.update;
+policyHost.background.notice = { phase: 'ready', sha256: 'a'.repeat(64), releaseId: 'next', total: 2, received: 2 };
+await policyHost.getClientStatus();
+assert.equal(policyHost.background.notice.phase, 'idle', '撤回入口应收起提示');
 let chooserUser = 'user-a';
 const pickedFolders = [];
 folderHost.capabilities = { compatible: true, maintenance: false };

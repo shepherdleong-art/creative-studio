@@ -9,6 +9,7 @@ type CheckOptions = Parameters<typeof readClientUpdate>[0];
 
 export class BackgroundClientUpdate {
   private pending?: Promise<SignedUpdateManifest | null>;
+  private checkAbort?: AbortController;
   private readonly abort = new AbortController();
   private verified?: string;
   notice: ClientUpdateNotice = { phase: 'idle' };
@@ -17,7 +18,17 @@ export class BackgroundClientUpdate {
     private readonly changed: (notice: ClientUpdateNotice) => void) {}
 
   prepare(manifestUrl: string): Promise<SignedUpdateManifest | null> {
-    this.pending ??= this.prepareOnce(manifestUrl).finally(() => { this.pending = undefined; });
+    if (this.pending && this.checkAbort?.signal.aborted) {
+      return this.pending.catch(() => null).then(() => this.prepare(manifestUrl));
+    }
+    if (!this.pending) {
+      this.checkAbort = new AbortController();
+      const signal = AbortSignal.any([this.checkAbort.signal, this.abort.signal]);
+      this.pending = this.prepareOnce(manifestUrl, signal).finally(() => {
+        this.pending = undefined;
+        this.checkAbort = undefined;
+      });
+    }
     return this.pending;
   }
 
@@ -26,9 +37,9 @@ export class BackgroundClientUpdate {
     if (!this.abort.signal.aborted) this.changed(notice);
   }
 
-  private async prepareOnce(manifestUrl: string): Promise<SignedUpdateManifest | null> {
+  private async prepareOnce(manifestUrl: string, signal: AbortSignal): Promise<SignedUpdateManifest | null> {
     const { latest, upToDate } = await readClientUpdate({ ...this.options, manifestUrl });
-    this.abort.signal.throwIfAborted();
+    signal.throwIfAborted();
     const archive = preparedArchive(this.options.installRoot, latest.sha256);
     const cache = path.dirname(archive);
     // Only this install's single-instance client writes this dedicated cache.
@@ -52,30 +63,38 @@ export class BackgroundClientUpdate {
           await fs.promises.rm(archive, { force: true });
           const space = await fs.promises.statfs(this.options.installRoot);
           if (space.bavail * space.bsize < latest.size + 64 * 1024 ** 2) throw new Error('下载更新的磁盘空间不足');
+          signal.throwIfAborted();
           this.publish({ ...base, phase: 'downloading', received: 0 });
           const response = await this.options.fetch(latest.packageUrl, {
             redirect: 'error', credentials: 'omit', cache: 'no-store',
-            signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(30 * 60_000)]),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]),
           });
           let last = 0;
           await saveUpdateArchive(latest, temporary, response, received => {
-            if (Date.now() - last >= 200 || received === latest.size) {
+            if (!signal.aborted && (Date.now() - last >= 200 || received === latest.size)) {
               last = Date.now();
               this.publish({ ...base, phase: 'downloading', received });
             }
-          });
-          this.abort.signal.throwIfAborted();
+          }, signal);
+          signal.throwIfAborted();
           await fs.promises.rename(temporary, archive);
         }
         this.verified = latest.sha256;
       }
+      signal.throwIfAborted();
       this.publish({ ...base, phase: 'ready', received: latest.size });
       return latest;
     } catch (error) {
       await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
-      this.publish({ ...base, phase: 'failed', received: 0 });
+      if (!signal.aborted) this.publish({ ...base, phase: 'failed', received: 0 });
       throw error;
     }
+  }
+
+  withdraw(): void {
+    if (this.notice.phase === 'installing') return;
+    this.checkAbort?.abort();
+    if (this.notice.phase !== 'idle') this.publish({ phase: 'idle' });
   }
 
   installing(): void {

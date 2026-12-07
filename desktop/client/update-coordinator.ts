@@ -140,14 +140,6 @@ export class ClientUpdateCoordinator {
     });
   }
 
-  private async download(manifest: SignedUpdateManifest, destination: string): Promise<void> {
-    const pinned = this.options.preparedSha256;
-    if (pinned !== undefined && pinned !== manifest.sha256) throw new Error('服务器已更换更新包，请重新确认安装');
-    const source = pinned === undefined ? await this.options.fetch(manifest.packageUrl)
-      : fs.createReadStream(preparedArchive(this.rootDir, pinned));
-    await saveUpdateArchive(manifest, destination, source);
-  }
-
   private snapshot(releaseId: string): string {
     const snapshots = path.join(this.rootDir, 'updates', 'snapshots');
     const target = path.join(snapshots, releaseId);
@@ -243,18 +235,20 @@ export class ClientUpdateCoordinator {
       previous = this.pointer();
       if (previous.releaseId === releaseId) throw new Error('目标版本已是当前版本');
       this.diagnosticPhase = 'download';
-      const requiredBytes = manifest.size * 2 + 64 * 1024 ** 2;
+      const pinned = this.options.preparedSha256;
+      if (pinned !== undefined && pinned !== manifest.sha256) throw new Error('服务器已更换更新包，请重新确认安装');
+      const requiredBytes = manifest.size * (pinned ? 1 : 2) + 64 * 1024 ** 2;
       if (this.options.spaceProbe) await this.options.spaceProbe(requiredBytes);
       else {
         const stat = fs.statfsSync(this.rootDir);
         if (Number(stat.bavail) * Number(stat.bsize) < requiredBytes) throw new Error('更新磁盘空间不足');
       }
       staging = path.join(this.rootDir, 'updates', 'staging', `${releaseId}-${randomUUID()}`);
-      const archive = path.join(staging, 'package.zip.part');
-      await this.download(manifest, archive);
+      const archive = pinned ? preparedArchive(this.rootDir, pinned) : path.join(staging, 'package.zip.part');
+      if (!pinned) await saveUpdateArchive(manifest, archive, await this.options.fetch(manifest.packageUrl));
       this.diagnosticPhase = 'verification';
       const payload = path.join(staging, 'payload');
-      extractZipSafely(archive, payload);
+      extractZipSafely(archive, payload, { expectedArchive: manifest });
       const releaseMetadata = JSON.parse(fs.readFileSync(path.join(payload, 'release.json'), 'utf8')) as {
         releaseId?: string; version?: string;
       };

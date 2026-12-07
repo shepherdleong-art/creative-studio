@@ -195,6 +195,7 @@ export class RemoteClientController {
     });
     if (!response.ok) throw new Error(`客户端握手失败（HTTP ${response.status}）`);
     this.capabilities = validateCapabilities(await response.json());
+    if (this.capabilities.maintenance || !this.capabilities.update?.manifestUrl) this.background?.withdraw();
   }
 
   async getClientStatus(): Promise<ClientStatus> {
@@ -274,6 +275,7 @@ export class RemoteClientController {
       await this.handshake();
       const manifestUrl = this.capabilities!.update?.manifestUrl;
       if (!manifestUrl) return { started: false, message: '服务尚未提供受控更新入口，请联系管理员修复。' };
+      if (!this.transfers || this.capabilities?.maintenance) return { started: false, message: '服务暂不可用，请稍后重试。' };
       if (!this.installUpdateHandler) return { started: false, message: '此安装尚未配置独立更新助手，请使用受控修复包。' };
       let prepared: string | undefined;
       if (this.background) {
@@ -284,7 +286,9 @@ export class RemoteClientController {
         }
         prepared = latest.sha256;
       }
-      if (!this.transfers || this.capabilities?.maintenance) return { started: false, message: '服务暂不可用，请稍后重试。' };
+      if (this.capabilities?.maintenance || this.capabilities?.update?.manifestUrl !== manifestUrl) {
+        return { started: false, message: '更新入口已变更，请稍后重试。' };
+      }
       this.background?.installing();
       const result = await this.installUpdateHandler(manifestUrl, this.transfers, prepared);
       if (!result.started) this.updateInstallFailed();

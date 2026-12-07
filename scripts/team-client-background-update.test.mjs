@@ -70,11 +70,33 @@ try {
   await assert.rejects(background.prepare(url), /SHA-256/);
   assert.equal(background.notice.phase, 'failed');
   assert.ok(!fs.existsSync(cache) && !fs.existsSync(cache + '.part'));
+  // Withdraw after the first body bytes arrive. Even a stalled body that does not
+  // observe the fetch signal must release the .part file before the next check.
+  const phases = [];
+  let started;
+  const firstChunk = new Promise(resolve => { started = resolve; });
+  const interrupted = new BackgroundClientUpdate({ origin, installRoot: root, fetch: async request => {
+    if (request === url) return Response.json(candidate);
+    return new Response(new ReadableStream({ start(controller) { controller.enqueue(bytes.subarray(0, 8)); } }));
+  } }, notice => {
+    phases.push(notice.phase);
+    if (notice.phase === 'downloading' && notice.received > 0) started();
+  });
+  const pending = interrupted.prepare(url);
+  await firstChunk;
+  interrupted.withdraw();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(phases.at(-1), 'idle');
+  assert.ok(!phases.includes('ready') && !phases.includes('failed'));
+  assert.ok(!fs.existsSync(cache) && !fs.existsSync(cache + '.part'));
   corrupt = false;
   await background.prepare(url);
   const events = [];
   const coordinator = () => new ClientUpdateCoordinator({
     rootDir: root, publicKey: pem, platform, arch, trustedOrigins: [origin], preparedSha256: candidate.sha256,
+    spaceProbe: async required => {
+      assert.ok(required <= candidate.size + 64 * 1024 ** 2, '已缓存的包不能再预留第二份 ZIP');
+    },
     fetch: async request => { assert.equal(request, url, '安装只读取最新清单，不重复下载 ZIP'); return Response.json(latest); },
     processControl: { pauseTransfers: async () => events.push('pause'), resumeTransfers: async () => events.push('resume'),
       stopCurrent: async () => events.push('stop'), startVersion: async () => ({

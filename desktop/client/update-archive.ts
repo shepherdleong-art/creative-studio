@@ -20,7 +20,7 @@ export async function matchesArchive(file: string, manifest: SignedUpdateManifes
 }
 
 export async function saveUpdateArchive(manifest: SignedUpdateManifest, destination: string,
-  source: Response | Readable, progress?: (received: number) => void): Promise<void> {
+  source: Response | Readable, progress?: (received: number) => void, signal?: AbortSignal): Promise<void> {
   let stream: Readable;
   if (source instanceof Readable) {
     stream = source;
@@ -42,6 +42,6 @@ export async function saveUpdateArchive(manifest: SignedUpdateManifest, destinat
     },
   });
   fs.mkdirSync(path.dirname(destination), { recursive: true });
-  await pipeline(stream, meter, fs.createWriteStream(destination, { flags: 'wx' }));
+  await pipeline(stream, meter, fs.createWriteStream(destination, { flags: 'wx' }), { signal });
   if (received !== manifest.size || hash.digest('hex') !== manifest.sha256) throw new Error('更新包 SHA-256 校验失败');
 }
