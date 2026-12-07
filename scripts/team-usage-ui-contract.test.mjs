@@ -92,19 +92,49 @@ assert.match(usage, /if \(!admin && isAdminOnlyUsageSection\(wanted\)\) return '
 assert.match(usage, /if \(tab === 'channels'\) return admin \? 'channels' : 'tasks';/, '员工不得落到 channels');
 assert.match(usage, /canViewTeam/, '管理员页签由服务端 canViewTeam 决定');
 
-// ---- 布局顺序：额度卡 → 账期与筛选 → 图表 → 成员统计 → 明细页签 ----
-const order = ['<QuotaCards', '<GroupList>', '<ModelAnalysis', '<MemberTable', 'aria-label="用量明细"'];
+// ---- 布局顺序：额度卡 → 账期与筛选 → 成片汇总 → 图表 → 成员统计 → 项目成本 → 明细页签 ----
+const order = ['<QuotaCards', '<GroupList>', '<FilmCostSummary', '<ModelAnalysis', '<MemberTable', '<ProjectCostTable', 'aria-label="用量明细"'];
 const positions = order.map((marker) => usage.indexOf(marker));
 for (let index = 0; index < positions.length; index += 1) {
   assert.ok(positions[index] >= 0, `布局顺序检查找不到 ${order[index]}`);
   if (index > 0) assert.ok(positions[index] > positions[index - 1], `${order[index]} 必须排在 ${order[index - 1]} 之后（图表固定在所有明细之前）`);
 }
 assert.equal((usage.match(/<Pagination\b/g) ?? []).length, 1, '按用户要求，用量明细只保留底部分页');
-assert.match(usage, /uses self\.pagination|pagination\.total/, '统计总数读服务端分页元数据，不用当前页数组长度');
+assert.match(usage, /pagination\.total/, '统计总数读服务端分页元数据，不用当前页数组长度');
 assert.match(usage, /summary\.counts\.generationTasks/, '制作任务总数读摘要 counts');
 assert.match(usage, /summary\.counts\.channelCalls/, '通道调用总数读摘要 counts');
 assert.match(usage, /summary\.members/, '成员统计读摘要 members');
 assert.doesNotMatch(usage, /items\.length\s*\)\s*\}?\s*(个制作任务|条记录)/, '不得用当前页数组长度当总数');
+
+// ---- 03 号票：顶部成片成本汇总 + 成员成片列 + 项目成本表，全部复用同一次摘要请求 ----
+// 数据只从摘要的 filmCost 读：本票不得引入第三次请求，也不得把项目表筛选塞进摘要依赖。
+assert.match(usage, /summary\.filmCost/, '成片汇总与项目成本必须来自 summary.filmCost（不新增第三次请求）');
+assert.match(usage, /\{summary && <FilmCostSummary /, '成片汇总必须对所有角色渲染（员工只看本人项目，由服务端收敛）');
+assert.match(usage, /\{summary && <ProjectCostTable /, '项目成本表必须对所有角色渲染');
+// 顶部必须能看到：导出条数、已导出项目总成本、综合单条均价、未导出在途成本。
+for (const label of ['成片产出与片型成本', '导出成片', '已导出项目总成本', '综合单条平均成本', '未导出在途成本']) {
+  assert.ok(usage.includes(label), `成片成本汇总必须显示「${label}」`);
+}
+assert.match(usage, /aria-label="成片产出与片型成本"/, '成片汇总区块必须带 aria-label（可定位、可验收）');
+assert.ok(usage.includes('按项目创建日期'), '成片汇总必须写明口径：按项目创建日期归集');
+assert.ok(usage.includes('不受模型/结果筛选影响'), '成片汇总必须写明不受模型/结果筛选影响，避免与额度卡/趋势混淆');
+assert.match(usage, /cost\.categories/, '四类片型卡片必须来自响应的 categories（含兜底「常规 · 其他」按需出现）');
+// 成员表新增四列，原有列必须保留。
+for (const label of ['导出成片', '交付总成本', '单条平均成本', '未导出在途']) {
+  assert.ok(usage.includes(label), `成员用量表必须新增「${label}」列`);
+}
+for (const label of ['筛选期已计', '本月已计', '月度额度', '剩余可用', '查看用量']) {
+  assert.ok(usage.includes(label), `成员用量表必须保留「${label}」列`);
+}
+// 项目成本表：导出状态切换 / 片型筛选 / 关键词搜索 / 四字段排序 / 已删除标记 / 空状态。
+assert.match(usage, /aria-label="项目成本"/, '项目成本区块必须带 aria-label');
+for (const label of ['已导出', '未导出', '全部', '已删除', '项目成本', '单条成本']) {
+  assert.ok(usage.includes(label), `项目成本表必须提供「${label}」`);
+}
+assert.match(usage, /orderFilmCostProjects/, '项目成本表必须复用 film-cost-display 的客户端筛选排序纯函数');
+assert.match(usage, /cost\.projects/, '项目成本行必须来自响应里的完整项目列表');
+assert.match(usage, /EmptyState/, '项目成本表无匹配数据时必须显示空状态');
+
 
 // ---- CSV：完整范围导出（业务筛选 + scope，不带 section/page） ----
 assert.match(usage, /\/api\/team\/usage\/export\?\$\{exportParams\}/, 'CSV 导出链接必须沿用业务筛选');

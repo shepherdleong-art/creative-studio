@@ -60,6 +60,17 @@ export function usageMoney(minor: number | null | undefined): string {
   return `¥${(minor / 100).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+/**
+ * 单条成本：成片条数为 0 或金额缺失时显示 `—`，绝不显示 `¥0.00`
+ * （功能方案 §2：导出成片条数为 0 时返回空值）。`usageMoney` 的空值语义是
+ * 额度栏的「不限额」，不能复用到这里。
+ */
+export function unitCostLabel(minor: number | null | undefined, filmCount: number): string {
+  if (!Number.isFinite(filmCount) || filmCount <= 0) return '—';
+  if (minor === null || minor === undefined || !Number.isFinite(minor)) return '—';
+  return usageMoney(minor);
+}
+
 /** 单次调用/尝试的费用文案（未知、未定价、估算、已释放不能混成 0 元）。 */
 export function attemptCostLabel(item: UsageAttemptCostInput): string {
   if (item.costStatus === 'released') return '已释放';
