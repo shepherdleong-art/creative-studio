@@ -59,6 +59,19 @@ export function readTeamUsagePage(request: Request): TeamPageRequest {
   return parseTeamPage({ page: params.get('page'), pageSize: params.get('pageSize') });
 }
 
+/**
+ * CSV 导出视角（04 号票）。缺省/`detail` 保持调用明细；`project`/`member` 是成片成本视图；
+ * 其他值 400。`section`/`page`/`pageSize` 不参与导出。
+ */
+export type TeamUsageExportView = 'detail' | 'project' | 'member';
+
+export function readTeamUsageExportView(request: Request): TeamUsageExportView {
+  const value = new URL(request.url).searchParams.get('view')?.trim();
+  if (!value || value === 'detail') return 'detail';
+  if (value === 'project' || value === 'member') return value;
+  throw new TeamUsageError(400, 'invalid_usage_view', '导出视角无效。');
+}
+
 export interface TeamUsageScope {
   filters: TeamUsageQueryFilters;
   teamScope: boolean;

@@ -515,6 +515,15 @@ export default function TeamUsagePanel() {
   const waiting = member?.waitingReason ? WAITING_LABELS[member.waitingReason] ?? member.waitingReason : null;
   const showingTeam = Boolean(selectedMember) || summary?.scope === 'team';
   const exportParams = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember });
+  // 项目/成员成本导出在完全相同的筛选范围上追加 `view`；必须拷一份参数，
+  // 否则会就地改写上面那条「调用明细 CSV」链接。
+  const withExportView = (view: 'project' | 'member') => {
+    const params = new URLSearchParams(exportParams);
+    params.set('view', view);
+    return params;
+  };
+  const projectExportParams = withExportView('project');
+  const memberExportParams = withExportView('member');
   // 成片汇总与项目成本表都读同一次摘要里的 filmCost：下钻时服务端已按 actorUserId
   // 收敛，前端不再二次过滤（否则会出现与 CSV/服务端不一致的第二套判定）。
   const filmScopeLabel = selectedMember
@@ -584,7 +593,11 @@ export default function TeamUsagePanel() {
         : showingTeam
           ? '团队额度、模型消耗和成员调用，一处看清。金额为工作台记录，不代表供应商最终账单。'
           : '查看个人额度、模型消耗和实际调用记录。金额为工作台记录，不代表供应商最终账单。'}
-      actions={summary?.canViewTeam ? <a className="cap" data-testid="usage-export" href={`/api/team/usage/export?${exportParams}`}>导出 CSV</a> : undefined}
+      actions={summary?.canViewTeam ? <>
+        <a className="cap" data-testid="usage-export" href={`/api/team/usage/export?${exportParams}`}>导出 CSV</a>
+        <a className="cap" data-testid="usage-export-project" href={`/api/team/usage/export?${projectExportParams}`}>导出项目成本 CSV</a>
+        <a className="cap" data-testid="usage-export-member" href={`/api/team/usage/export?${memberExportParams}`}>导出成员成本 CSV</a>
+      </> : undefined}
     /> : null}
 
     {waiting && (

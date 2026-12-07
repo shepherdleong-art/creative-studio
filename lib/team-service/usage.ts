@@ -31,7 +31,8 @@ import {
   reportingModelName,
   type UsageAttemptSqlSources,
 } from './usage-sql.ts';
-import { queryTeamFilmCost, type TeamFilmCostSummary } from './film-cost.ts';
+import { queryTeamFilmCost, type TeamFilmCostMemberSummary, type TeamFilmCostProject, type TeamFilmCostSummary } from './film-cost.ts';
+import { PRIMARY_FILM_CATEGORIES, hasExportedFilm } from '../team-film-cost.ts';
 import { TeamUsageError } from './usage-error.ts';
 
 // `TeamUsageError` 的定义已下沉到 `usage-error.ts` 以打断与 `film-cost.ts` 的循环依赖。
@@ -897,6 +898,13 @@ function csvCell(value: unknown): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
+/** 通用 CSV 拼装：同一套公式注入转义 + UTF-8 BOM + CRLF + 结尾换行。 */
+export function toCsv(columns: readonly string[], rows: readonly (readonly unknown[])[]): string {
+  const lines = [columns.map(csvCell).join(',')];
+  for (const row of rows) lines.push(row.map(csvCell).join(','));
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
+}
+
 export function teamUsageCsv(items: TeamUsageAttempt[]): string {
   const columns = [
     'attemptId', 'operationId', 'taskId', 'actorUserId', 'employeeId', 'actorDisplayName',
@@ -920,4 +928,116 @@ export function teamUsageCsv(items: TeamUsageAttempt[]): string {
 export function exportTeamUsageCsv(db: Database.Database, viewer: TeamViewer, filters: TeamUsageFilters = {}): string {
   if (viewer.role !== 'admin') throw new TeamUsageError(403, 'usage_export_forbidden', '只有管理员可以导出团队 CSV。');
   return teamUsageCsv(queryTeamUsage(db, viewer, filters).items);
+}
+
+// ── 成片成本 CSV（04 号票）：项目维度 / 成员维度 ──────────────────────────────
+// 列顺序与空值规则见工单 04 与调研笔记 §d.3。金额一律裸两位小数（列名已带「（元）」），
+// 不复用界面的 `usageMoney()`（会带 `¥` 与千分位）。
+
+export type TeamUsageCostExportView = 'project' | 'member';
+
+export const PROJECT_COST_CSV_COLUMNS = [
+  '项目日期', '项目名称', '流程', '生产类型', '片型分类', '店铺', '型号',
+  '剪辑师', '负责人', '工号', '导出状态', '是否已删除',
+  '导出成片条数', '项目总成本（元）', '单条成本（元）', '最近导出时间',
+] as const;
+
+/** 固定 8 列 + 四类片型 × 3 列；「常规 · 其他」只进合计，绝不变成动态列。 */
+export const MEMBER_COST_CSV_COLUMNS = [
+  '负责人', '工号', '已导出项目数', '导出成片条数', '交付总成本（元）', '单条平均成本（元）',
+  '未导出项目数', '未导出在途成本（元）',
+  '一键成片条数', '一键成片总成本（元）', '一键成片单条成本（元）',
+  '常规 · AI种草条数', '常规 · AI种草总成本（元）', '常规 · AI种草单条成本（元）',
+  '常规 · 新品种草条数', '常规 · 新品种草总成本（元）', '常规 · 新品种草单条成本（元）',
+  '常规 · AI主图条数', '常规 · AI主图总成本（元）', '常规 · AI主图单条成本（元）',
+] as const;
+
+const FILM_FLOW_LABELS = { one_click_film: '一键成片', complex_product: '常规' } as const;
+
+function csvAmount(minor: number | null | undefined): string {
+  const value = Number(minor ?? 0);
+  return (Number.isFinite(value) ? value / 100 : 0).toFixed(2);
+}
+
+/** 单条成本：成片 0 条时留空（规格 §2：不得显示为 0 元）。 */
+function csvUnitCost(averageMinor: number | null | undefined, filmCount: number): string {
+  if (!filmCount || averageMinor === null || averageMinor === undefined) return '';
+  return csvAmount(averageMinor);
+}
+
+const SHANGHAI_TIMESTAMP = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+
+/** ISO 时间戳 → Asia/Shanghai `YYYY-MM-DD HH:mm:ss`；空值/非法值留空。 */
+function csvShanghaiTimestamp(value: string | null): string {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return SHANGHAI_TIMESTAMP.format(date);
+}
+
+function projectCostCsvRow(project: TeamFilmCostProject): readonly unknown[] {
+  return [
+    project.projectDate,
+    project.projectName,
+    FILM_FLOW_LABELS[project.workflowType],
+    project.productionType,
+    project.categoryLabel,
+    project.storeCode,
+    project.productCode,
+    project.editorName,
+    project.ownerDisplayName,
+    project.ownerEmployeeId ?? '',
+    hasExportedFilm(project.exportedFilmCount) ? '已导出' : '未导出',
+    project.deleted ? '是' : '否',
+    project.exportedFilmCount,
+    csvAmount(project.chargedMinor),
+    csvUnitCost(project.averageFilmCostMinor, project.exportedFilmCount),
+    csvShanghaiTimestamp(project.lastExportedAt),
+  ];
+}
+
+function memberCostCsvRow(member: TeamFilmCostMemberSummary): readonly unknown[] {
+  const row: unknown[] = [
+    member.displayName,
+    member.employeeId ?? '',
+    member.exportedProjectCount,
+    member.exportedFilmCount,
+    csvAmount(member.chargedMinor),
+    csvUnitCost(member.averageFilmCostMinor, member.exportedFilmCount),
+    member.unexportedProjectCount,
+    csvAmount(member.unexportedChargedMinor),
+  ];
+  for (const category of PRIMARY_FILM_CATEGORIES) {
+    const bucket = member.byCategory[category];
+    row.push(
+      bucket.filmCount,
+      csvAmount(bucket.chargedMinor),
+      csvUnitCost(bucket.averageFilmCostMinor, bucket.filmCount),
+    );
+  }
+  return row;
+}
+
+/**
+ * 成片成本 CSV。权限在**服务层**强制（员工请求任意视角一律 403）：
+ * 路由只负责解出视角与文件名，不重复判定角色。
+ */
+export function exportTeamCostCsv(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters & { from: string; to: string },
+  view: TeamUsageCostExportView,
+): string {
+  if (viewer.role !== 'admin') throw new TeamUsageError(403, 'usage_export_forbidden', '只有管理员可以导出团队 CSV。');
+  const cost = queryTeamFilmCost(db, viewer, {
+    from: filters.from,
+    to: filters.to,
+    actorUserId: filters.actorUserId,
+  });
+  return view === 'project'
+    ? toCsv(PROJECT_COST_CSV_COLUMNS, cost.projects.map(projectCostCsvRow))
+    : toCsv(MEMBER_COST_CSV_COLUMNS, cost.members.map(memberCostCsvRow));
 }

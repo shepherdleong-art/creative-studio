@@ -140,6 +140,20 @@ assert.match(usage, /EmptyState/, '项目成本表无匹配数据时必须显示
 assert.match(usage, /\/api\/team\/usage\/export\?\$\{exportParams\}/, 'CSV 导出链接必须沿用业务筛选');
 assert.doesNotMatch(usage, /exportParams\.set\('(section|page|pageSize)'/, 'CSV 导出链接不得带 section/page/pageSize');
 
+// ---- 04 号票：管理员专用项目/成员成本 CSV 入口（员工不可见，另起 testid） ----
+// 旧链接的 `usage-export` 是员工零入口的断言依据，不能被复用；新入口必须挂在同一个
+// `summary?.canViewTeam` 分支里，且用筛选参数的**拷贝**追加 view，避免污染原链接。
+assert.match(usage, /data-testid="usage-export-project"/, '管理员必须有项目成本 CSV 导出入口');
+assert.match(usage, /data-testid="usage-export-member"/, '管理员必须有成员成本 CSV 导出入口');
+assert.match(usage, /new URLSearchParams\(exportParams\)/, '导出视角必须复制筛选参数，不得就地改写原导出链接');
+const exportGuard = usage.lastIndexOf('actions={summary?.canViewTeam');
+const legacyExport = usage.indexOf('data-testid="usage-export"');
+const projectExport = usage.indexOf('data-testid="usage-export-project"');
+const memberExport = usage.indexOf('data-testid="usage-export-member"');
+assert.ok(exportGuard >= 0, '导出入口必须由 summary?.canViewTeam 控制');
+assert.ok(exportGuard < legacyExport && legacyExport < projectExport && projectExport < memberExport,
+  '三个导出入口都必须挂在管理员可见的 actions 内，且调用明细在前');
+
 // ---- 共用分页控件：受控、25/50、页码折叠、跳页、禁用状态，且不写第二套规则 ----
 assert.match(pagination, /TEAM_PAGE_SIZE_OPTIONS/, '每页条数选项必须来自 03 号票的公共分页模块');
 assert.match(pagination, /DEFAULT_TEAM_PAGE_SIZE|TeamPageSize/, '分页控件的类型必须来自公共分页模块');
