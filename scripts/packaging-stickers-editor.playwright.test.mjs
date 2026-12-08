@@ -106,9 +106,11 @@ try {
   const { editedNarrationText } = readNarration.get(fixture.groupId);
   try {
     writeNarration.run(`${editedNarrationText} 新版口播校验`, fixture.groupId);
-    const pendingLayout = await page.request.get(overlayUrl);
-    assert.equal(pendingLayout.status(), 200);
-    assert.match(await pendingLayout.text(), /data-packaging-layout-pending/, '卖点过期时不得交付旧版冻结布局');
+    const savedLayout = await page.request.get(overlayUrl);
+    assert.equal(savedLayout.status(), 200);
+    const savedHtml = await savedLayout.text();
+    assert.doesNotMatch(savedHtml, /data-packaging-layout-pending/, '卖点待更新期间继续展示当前版式');
+    assert.match(savedHtml, /window\.__hyperframes/, '当前包装叠加层仍应包含模板变量');
   } finally {
     writeNarration.run(editedNarrationText, fixture.groupId);
     db.close();
@@ -216,7 +218,7 @@ try {
   await eventually(async () => overlay.locator(`[data-sticker-id="${firstAuto.id}"]`).evaluate((element) => (
     Number(getComputedStyle(element).opacity) > 0.9 && element.querySelector('img').naturalWidth > 0
   )), '播放头进入自动贴纸区间时，贴纸应直接显示在成片画面上');
-  console.log('包装首屏通过：设置延迟时显示封面、跳转并确认原文，拒绝过期布局，播放头同步。');
+  console.log('包装首屏通过：卖点待更新时沿用当前布局，设置延迟时仍可查看封面和同步播放头。');
   // 清空初始布置，以便继续验证手动添加和一键布置的交互。
   const cleared = await page.request.patch(groupUrl, { data: {
     type: 'set_packaging_config', expectedRevision: initialGroup.revision, variantId: fixture.variantId,
@@ -603,13 +605,40 @@ try {
   await panel.getByText('动效 · 新贴纸默认', { exact: true }).waitFor();
   await timelineBlock.click({ position: { x: 20, y: 10 } });
   const selectedAnimationTrigger = panel.getByRole('button', { name: /^预览动效 / }).last();
-  const singleAnimationResult = await readPatch(async () => {
-    await selectedAnimationTrigger.click();
-    await animationDialog.getByRole('button', { name: '选择动效 滑入', exact: true }).click();
-  });
-  assert.equal(singleAnimationResult.view.packaging.stickers.find((item) => item.id === second.id).animation, 'slide', '单张覆盖必须只修改当前贴纸');
-  assert.equal(singleAnimationResult.view.packaging.stickers.find((item) => item.id === first.id).animation, 'follow-template');
-  await eventually(async () => await page.getByRole('button', { name: '暂停', exact: true }).count() === 1, '选择单张动效后必须从起点播放一次实际效果');
+  const layoutUrl = `**${groupPath}/packaging-layout`;
+  const isSlideRevalidation = (request) => {
+    const body = request.postDataJSON();
+    return body?.operation === 'revalidate' && body.expectedPackaging?.stickers?.some((item) => item.id === second.id && item.animation === 'slide');
+  };
+  const releaseLayout = Promise.withResolvers();
+  const delaySlideLayout = async (route) => {
+    if (isSlideRevalidation(route.request())) await releaseLayout.promise;
+    await route.continue();
+  };
+  await page.route(layoutUrl, delaySlideLayout);
+  try {
+    const requested = page.waitForRequest((request) => request.url().endsWith('/packaging-layout') && isSlideRevalidation(request));
+    const singleAnimationResult = await readPatch(async () => {
+      await selectedAnimationTrigger.click();
+      await animationDialog.getByRole('button', { name: '选择动效 滑入', exact: true }).click();
+    });
+    assert.equal(singleAnimationResult.view.packaging.stickers.find((item) => item.id === second.id).animation, 'slide', '单张覆盖必须只修改当前贴纸');
+    assert.equal(singleAnimationResult.view.packaging.stickers.find((item) => item.id === first.id).animation, 'follow-template');
+    await requested;
+    // 超过原有四秒等待上限，验证布局计算和预览加载各自的等待行为。
+    await page.waitForTimeout(4_500);
+    assert.equal(await overlay.locator('#root').count(), 1, '重算期间应继续显示上一份包装');
+    assert.equal(await page.getByRole('button', { name: '暂停', exact: true }).count(), 0, '旧布局不应开始播放新动效');
+    const resolved = page.waitForResponse((response) => response.url().endsWith('/packaging-layout') && isSlideRevalidation(response.request()));
+    releaseLayout.resolve();
+    const layout = await (await resolved).json();
+    assert.equal(layout.status, 'resolved', layout.message);
+    assert.equal(layout.view.packaging.layoutResolution.inputHash, layout.view.variants[0].layoutInputHash);
+    await eventually(async () => await page.getByRole('button', { name: '暂停', exact: true }).count() === 1, '慢布局完成后也必须从起点播放新动效');
+  } finally {
+    releaseLayout.resolve();
+    await page.unroute(layoutUrl, delaySlideLayout);
+  }
   await page.getByRole('button', { name: '暂停', exact: true }).click();
 
   page.once('dialog', async (dialog) => {

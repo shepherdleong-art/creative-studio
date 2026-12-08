@@ -3,7 +3,7 @@ import { PACKAGING_STICKER_EDIT_BRIDGE_JS } from '@/lib/media-core/packaging-sti
 // 包装 v2/v3 实时预览端点（配置前置：预览发生在导出渲染之前）
 // GET ?variantId=&template=&format=json|html[&t=<秒>][&sync=1][&edit=1][&metadata=1]
 //   json → { vars, defaults, frameUrl, template, timeline:{coverSec,totalSec,pointCues,pointCuesMode},
-//            layouts, pointCuesStale, pointCuesEdited }（metadata=1 跳过封面吸色）
+//            layouts, pointCuesStale, pointCuesEdited, pointCuesUnavailable }（metadata=1 跳过封面吸色）
 //   html → 模板 index.html 注入变量（含 v3 时序 + §7 layouts）+ 封面帧底图 + <base> 静态资源；
 //          t 提供时 seek 到该时间点（暂停），否则自动循环播放（近似效果）；
 //          sync=1 → 不注入任何 autoplay/seek 脚本（时间轴由父页面经 window.__timelines['overlay'] 全权驱动，§3，优先级高于 t）；
@@ -26,6 +26,7 @@ import { buildConfigFontFacesCss } from '@/lib/final-edit/packaging-font';
 import { extractPackagingPalette, resolveTemplateHueMode, type PackagingPalette } from '@/lib/final-edit/packaging-palette';
 import { getFinalEditWorkspace } from '@/lib/final-edit/runtime';
 import { FINAL_EDIT_INTRO_DURATION_US } from '@/lib/media-core/render-contract';
+import { isExecutionControlError } from '@/lib/media-core/execution/waiting';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { resolvePackagingStickerAssets } from '@/lib/media-core/packaging-sticker-assets';
 import {
@@ -64,20 +65,16 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     let variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
     if (!variant) throw new FinalEditError('variant_not_found', '成片草稿不存在', 404);
     const layoutPendingResponse = () => new Response('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><body data-packaging-layout-pending style="margin:0;display:grid;place-items:center;background:transparent;color:#6e6e73;font:13px -apple-system,BlinkMacSystemFont,sans-serif">正在更新自动布局…</body></html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
-    const layoutPending = (currentGroup: typeof group, currentVariant: NonNullable<typeof variant>, cuesNeedRefresh: boolean) => {
+    const layoutPending = (currentGroup: typeof group, currentVariant: NonNullable<typeof variant>) => {
       const resolution = currentGroup.packaging.layoutResolution;
-      return currentGroup.packaging.layoutRuntimeBundleVersion === 2 && (cuesNeedRefresh || resolution?.status !== 'resolved'
+      return currentGroup.packaging.layoutRuntimeBundleVersion === 2 && (resolution?.status !== 'resolved'
         || resolution.outputWidth !== OUTPUT_PRESETS[currentVariant.outputPreset].width
         || resolution.outputHeight !== OUTPUT_PRESETS[currentVariant.outputPreset].height
         || !currentVariant.layoutInputHash
         || resolution.inputHash !== currentVariant.layoutInputHash);
     };
-    if (format === 'html') {
-      const editorCuesNeedRefresh = editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2
-        && (!group.packaging.pointCues || (!group.packaging.pointCuesEdited
-          && group.packaging.pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
-      if (layoutPending(group, variant, editorCuesNeedRefresh)) return layoutPendingResponse();
-    }
+    // 卖点提取与当前布局独立，编辑叠加层可直接展示已校验的封面和贴纸。
+    if (format === 'html' && layoutPending(group, variant)) return layoutPendingResponse();
     const templateDir = resolvePackagingTemplateDir(resolvePackagingDir(), template);
 
     const storageRoot = path.join(dataRoot(), 'storage');
@@ -128,6 +125,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     let pointCues: PointCue[] = group.packaging.pointCues ?? [];
     let pointCuesMode: 'timed' | 'even' | 'none' = group.packaging.pointCuesMode ?? 'none';
     let pointCuesKey: string | undefined = group.packaging.pointCuesKey;
+    let pointCuesUnavailable = false;
     // 编辑叠加层先使用保存的卖点，设置请求负责补提取和同步时间线。
     if (!editorOverlay) {
       try {
@@ -142,7 +140,10 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
           variant = group.variants.find((item) => item.id === variantId) || group.variants[0] || null;
           if (!variant) throw new FinalEditError('variant_not_found', '成片草稿不存在', 404);
         }
-      } catch (error) { if (group.packaging.layoutRuntimeBundleVersion === 2) throw error; /* 旧配置提取失败沿用已存/空 */ }
+      } catch (error) {
+        pointCuesUnavailable = isExecutionControlError(error);
+        if (!pointCuesUnavailable && group.packaging.layoutRuntimeBundleVersion === 2) throw error;
+      }
     }
     const defaults = buildPackagingVars({ coverTitle: { primary: group.coverTitle.primary.text, secondary: group.coverTitle.secondary.text }, subtitleCues: group.subtitleCues, exportIdentity, project, accents });
     const vars: PackagingVars = { ...defaults, ...group.packaging.varsOverrides };
@@ -154,12 +155,9 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     if (format === 'json') {
       const pointCuesStale = pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId));
       const pointCuesEdited = group.packaging.pointCuesEdited === true;
-      return NextResponse.json({ vars, defaults, frameUrl, template, timeline, layouts, stickers: group.packaging.stickers ?? [], stickerDefaults: group.packaging.stickerDefaults ?? { animation: 'follow-template' }, layoutResolution: group.packaging.layoutResolution, pointCuesStale, pointCuesEdited }, { headers: { 'Cache-Control': 'no-store' } });
+      return NextResponse.json({ vars, defaults, frameUrl, template, timeline, layouts, stickers: group.packaging.stickers ?? [], stickerDefaults: group.packaging.stickerDefaults ?? { animation: 'follow-template' }, layoutResolution: group.packaging.layoutResolution, pointCuesStale, pointCuesEdited, pointCuesUnavailable }, { headers: { 'Cache-Control': 'no-store' } });
     }
-    const cuesNeedRefresh = editorOverlay && group.packaging.layoutRuntimeBundleVersion === 2
-      && (!group.packaging.pointCues || (!group.packaging.pointCuesEdited
-        && pointCuesKey !== computePointCuesKey(loadGroupNarrationText(db, groupId))));
-    if (layoutPending(group, variant, cuesNeedRefresh)) return layoutPendingResponse();
+    if (layoutPending(group, variant)) return layoutPendingResponse();
 
     const resources = packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId },
       `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);

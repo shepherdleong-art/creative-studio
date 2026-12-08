@@ -11,6 +11,7 @@ import { readVideoSourceReference } from '../video-source-reference.ts';
 import { OneClickFilmError } from './errors.ts';
 import { REWORK_VIDEO_PROMPT_LIMIT } from './contract.ts';
 import { startOneClickFilmVideoQueue } from './generation.ts';
+import { buildShotReworkVideoPrompt } from './prompt.ts';
 import {
   createCandidate, listCandidates, REWORK_PURPOSE_LABELS, setCandidateResult, type ReworkReference,
 } from './rework.ts';
@@ -32,6 +33,25 @@ function boundReworkSource(db: Database.Database, run: OneClickFilmRun, reviewJo
   } | undefined;
 }
 
+/** 取当前审片来源对应的整片提示词：若采用了自定义提示词的整条重抽，优先沿用重抽提示词。 */
+export function resolveReviewSourcePromptText(
+  db: Database.Database,
+  reviewJobId: string,
+  reviewSourceId: string | null,
+  fallbackPromptText?: string,
+): string {
+  if (reviewSourceId) {
+    const customPrompt = db.prepare(`
+      SELECT prompt FROM one_click_film_candidates
+      WHERE id = ? AND reviewJobId = ? AND shotId = 'whole'
+    `).pluck().get(reviewSourceId, reviewJobId) as string | undefined;
+    if (typeof customPrompt === 'string' && customPrompt.trim()) {
+      return customPrompt.trim();
+    }
+  }
+  return fallbackPromptText?.trim() ?? '';
+}
+
 export function getRedrawQuote(db: Database.Database, run: OneClickFilmRun, reviewJobId: string) {
   const review = listReviews(db, run).find((item) => item.jobId === reviewJobId);
   const source = review && boundReworkSource(db, run, reviewJobId);
@@ -43,7 +63,7 @@ export function getRedrawQuote(db: Database.Database, run: OneClickFilmRun, revi
   return {
     model: source.boundModel, provider: source.providerName, account: source.providerId,
     duration, generatedDuration, costMicros: estimateFrozenVideoCost(source.usageSnapshotJson, generatedDuration),
-    promptText: script.promptText ?? '',
+    promptText: resolveReviewSourcePromptText(db, review.jobId, review.reviewSourceId, script.promptText),
     sound: script.soundMode === 'tts' ? '保留已确认的 TTS 旁白，使用重抽的现场声'
       : script.soundMode === 'none' ? '使用重抽成片的现场声' : '使用重抽成片的原生画外音和现场声',
   };
@@ -104,12 +124,23 @@ export async function submitRework(db: Database.Database, input: {
   const generationDuration = videoDurationOptions(source.type, source.boundModel).find((value) => value >= Math.ceil(duration - 0.001));
   if (!generationDuration) throw new OneClickFilmError('invalid_input', '通道无法生成覆盖选区长度的候选');
   const script = JSON.parse(source.scriptSnapshotJson) as { promptText?: string };
-  const videoPrompt = [
-    redrawPrompt ?? script.promptText,
-    whole ? '整条重抽' : `重新生成正文第 ${target.startUs / 1e6}–${target.endUs / 1e6} 秒的镜头，只生成可独立剪入的画面。`,
-    redrawPrompt === undefined ? input.prompt : '',
-    ...input.references.map((reference, index) => `参考 ${index + 1}：${REWORK_PURPOSE_LABELS[reference.purpose]}`),
-  ].filter(Boolean).join('\n');
+  const sourcePromptText = resolveReviewSourcePromptText(db, review.jobId, review.reviewSourceId, script.promptText);
+  const referenceLines = input.references.map((reference, index) => `参考 ${index + 1}：${REWORK_PURPOSE_LABELS[reference.purpose]}`);
+  const videoPrompt = whole
+    ? [
+        redrawPrompt ?? sourcePromptText,
+        '整条重抽',
+        redrawPrompt === undefined ? input.prompt : '',
+        ...referenceLines,
+      ].filter(Boolean).join('\n')
+    : buildShotReworkVideoPrompt({
+        sourcePromptText,
+        startSec: target.startUs / 1e6,
+        endSec: target.endUs / 1e6,
+        generationDurationSec: generationDuration,
+        shotPrompt: input.prompt,
+        referenceLines,
+      });
   if (redrawPrompt !== undefined && videoPrompt.length > REWORK_VIDEO_PROMPT_LIMIT) {
     throw new OneClickFilmError('invalid_input', `整条重抽的提示词和参考说明合计最多 ${REWORK_VIDEO_PROMPT_LIMIT} 字符，请缩短后重试`);
   }

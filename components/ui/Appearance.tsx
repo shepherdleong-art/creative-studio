@@ -148,7 +148,7 @@ export function Segmented<T extends string>({
   );
 }
 
-export type TagTone = 'ok' | 'warn' | 'fail' | 'run' | 'idle';
+export type TagTone = 'ok' | 'warn' | 'fail' | 'run' | 'check' | 'idle';
 
 /** 标签（原型 `.tag`）：12px，圆角 6px，按语气取状态色令牌。 */
 export function Tag({ tone = 'idle', children }: { tone?: TagTone; children: ReactNode }) {

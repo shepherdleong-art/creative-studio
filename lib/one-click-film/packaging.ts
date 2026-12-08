@@ -31,6 +31,7 @@ import {
 } from './packaging-constants.ts';
 import { listReadyBgmTracks } from '../media-core/bgm-catalog.ts';
 import { pickBatchFilmBgm } from './bgm-matcher.ts';
+import type { PackagingReviewStage } from './card-status.ts';
 
 /**
  * 一键批量包装（13）与包装后继续编辑（14）。
@@ -88,6 +89,7 @@ export interface PackagingRecord {
   videoUrl: string | null;
   coverRelativePath: string | null;
   canExport: boolean;
+  reviewStage?: PackagingReviewStage;
   autoCover?: FilmAutoCoverState;
   autoCoverPublicationPending?: boolean;
   coverFrameClamped?: boolean;
@@ -267,6 +269,13 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
       options.assetStickers = stickersForFilmPoints(pointCues, current.frames);
     }
     const autoCover = current ? readFilmAutoCover(db, current) : undefined;
+    const reviewStage: PackagingReviewStage = !current
+      ? 'no_video'
+      : !current.approved
+        ? 'pending_review'
+        : current.draft && !current.hdApproved
+          ? 'pending_hd'
+          : 'ready';
     return {
       id: row.id,
       entryCode: row.entryCode,
@@ -279,6 +288,7 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
       revision: row.revision,
       ready,
       canExport: eligibility.ready,
+      reviewStage,
       autoCover,
       autoCoverPublicationPending: Boolean(current && autoCover && filmCoverChoiceToReconcile(options.coverMedia, current, autoCover)),
       coverFrameClamped: options.coverMedia?.kind === 'video_frame' && current?.signature === row.coverClampSignature,

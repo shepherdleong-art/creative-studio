@@ -14,13 +14,15 @@ export type FilmReview = ReviewState & {
   hdApproved: boolean;
   hdVideoUrl: string | null;
   undoMergeId: string | null;
+  sourcePromptText?: string;
 };
 
-export function ShotInspector({ projectId, images, review, shot, positionUs, busy, reload, onPlay, onAdjustSound }: {
+export function ShotInspector({ projectId, images, review, shot, fallbackPromptText, positionUs, busy, reload, onPlay, onAdjustSound }: {
   projectId: string;
   images: FilmImage[];
   review: FilmReview;
   shot: ReviewShot;
+  fallbackPromptText?: string;
   positionUs: number;
   busy: boolean;
   reload: () => Promise<void>;
@@ -63,6 +65,7 @@ export function ShotInspector({ projectId, images, review, shot, positionUs, bus
         onClick={() => void post('split', { shotId: shot.id, atUs: positionUs })}>在播放头处切分</ToolbarButton>
     </div>
     <ReworkPanel projectId={projectId} images={images} review={review} shot={shot}
+      fallbackPromptText={fallbackPromptText}
       reload={reload} onCompare={compare} onAdjustSound={onAdjustSound} />
     {candidate?.videoUrl && <video className={styles.reviewVideo} aria-label="候选片段" src={candidate.videoUrl} controls muted />}
     {candidate && seam && <video className={styles.reviewVideo} aria-label="接缝预览" src={seam} controls

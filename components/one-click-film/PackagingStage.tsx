@@ -1,11 +1,16 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { EmptyState, GroupHeading, Tag, ToolbarButton } from '@/components/ui/Appearance';
+import { EmptyState, GroupHeading, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import type { PackagingRecord } from '@/lib/one-click-film/packaging';
 import type { HdPlan } from '@/lib/one-click-film/hd';
+import {
+  resolveEditorFilmStatus,
+  resolveFilmCardStatus,
+  type FilmStatusBadgeInfo,
+} from '@/lib/one-click-film/card-status';
 import type { FilmState } from './types';
 import { PackagingDraftEditor, type PackagingMedia } from './PackagingDraftEditor';
 import { describeHdSources, FilmHdActions, HdElapsedText, isHdSourcePending, type HdStatusSummary } from './FilmHdActions';
@@ -55,6 +60,16 @@ function errorSummary(message: string) {
   if (message.includes('包装运行组件缺失')) return '本机缺少包装运行组件，请安装后重试。';
   if (message.startsWith('包装管线执行失败')) return '包装渲染失败，请查看错误详情。';
   return message;
+}
+
+function FilmStatusBadge({ status }: { status: FilmStatusBadgeInfo }) {
+  return <span className={styles.filmStatusBadge} data-tone={status.tone} data-stage={status.stage}>
+    {status.active ? <span className={styles.spinner} aria-hidden="true" />
+      : status.tone === 'ok' ? <Icon name="check" size={13} strokeWidth={2.2} />
+      : status.tone === 'fail' ? <Icon name="alert" size={13} strokeWidth={2} />
+      : <i className={styles.filmStatusDot} aria-hidden="true" />}
+    <span>{status.label}</span>
+  </span>;
 }
 
 function FilmCover({ coverUrl, label, disabled, onOpen }: {
@@ -624,10 +639,23 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
   };
 
   const busy = Boolean(working);
-  if (draft && media) return <div className={styles.draftWorkspace}>
+  if (draft && media) {
+    const editorStatus = resolveEditorFilmStatus({
+      approved: media.review.approved,
+      draft: media.review.draft,
+      hdApproved: media.review.hdApproved,
+      hdVideoUrl: media.review.hdVideoUrl,
+      canExport: draft.canExport,
+      selectedForExport: Object.hasOwn(selected, draft.entryCode),
+      hdStatus,
+    });
+    return <div className={styles.draftWorkspace}>
     <div className={styles.draftToolbar}>
       <ToolbarButton icon="chevron-left" disabled={busy} onClick={() => void returnToCards()}>返回成片卡片</ToolbarButton>
-      <b>{draft.entryCode} · {draft.title}</b>
+      <div className={styles.draftToolbarTitle}>
+        <b>{draft.entryCode} · {draft.title}</b>
+        <FilmStatusBadge status={editorStatus} />
+      </div>
       <div className={styles.footActions} role="group" aria-label="审片工具栏操作">
         <span className={styles.draftSaveStatus} role="status">
           {saving ? '正在自动保存…' : saveError ? '自动保存失败' : dirty ? '等待自动保存…' : '已自动保存'}
@@ -667,8 +695,34 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       }} onRecognize={() => void recognize()}
       onRetryAutoCover={() => void retryAutoCover()} />
   </div>;
+  }
 
   const exportCount = Object.keys(selected).length;
+  const cardItems = state.entries.map((entry) => {
+    const record = records.find((item) => item.entryCode === entry.code);
+    const preview = previews.find((item) => item.entryCode === entry.code);
+    const entryHdSources = hdPlan?.sources.filter((item) => item.entryCode === entry.code) ?? [];
+    const entryHdSummary = record && !record.canExport
+      ? describeHdSources(entryHdSources)
+      : null;
+    const exportedCount = exportsList.filter((item) => item.entryCode === entry.code).length;
+    const status = resolveFilmCardStatus({
+      hasPreview: Boolean(preview),
+      selectedForExport: Object.hasOwn(selected, entry.code),
+      exportedCount,
+      hdSummary: entryHdSummary,
+      record,
+    });
+    return { entry, record, preview, entryHdSummary, status };
+  });
+  const summaryBuckets = [
+    { key: 'pending_review', label: '待复核', tone: 'warn' as const, count: cardItems.filter((item) => item.status.stage === 'pending_review').length, always: true },
+    { key: 'pending_hd', label: '待高清化', tone: 'run' as const, count: cardItems.filter((item) => item.status.stage === 'pending_hd').length, always: true },
+    { key: 'hd_running', label: '转高清中', tone: 'run' as const, count: cardItems.filter((item) => item.status.stage === 'hd_running').length, always: false },
+    { key: 'hd_pending_review', label: '已高清待复核', tone: 'check' as const, count: cardItems.filter((item) => item.status.stage === 'hd_pending_review').length, always: true },
+    { key: 'completed', label: '已完成', tone: 'ok' as const, count: cardItems.filter((item) => item.status.stage === 'completed' || item.status.stage === 'selected').length, always: true },
+    { key: 'failed', label: '异常', tone: 'fail' as const, count: cardItems.filter((item) => item.status.stage === 'hd_failed' || item.status.stage === 'render_failed').length, always: false },
+  ].filter((bucket) => bucket.always || bucket.count > 0);
   return <div className={styles.packaging}>
     <div className={styles.packagingMain}>
       <GroupHeading action={<div className={styles.footActions}>
@@ -680,6 +734,15 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
         data-testid="one-click-film-export" onClick={() => setConfirm(true)}>
         {working === 'export' ? '渲染导出中…' : `渲染并导出所选 ${exportCount} 条`}
       </button></div>}>成片卡片</GroupHeading>
+      {cardItems.length > 0 ? <div className={styles.packagingStatusSummary} aria-label="成片状态概览">
+        {summaryBuckets.map((bucket) => (
+          <span key={bucket.key} className={styles.packagingStatusSummaryItem} data-tone={bucket.tone} data-empty={bucket.count === 0 ? 'true' : undefined}>
+            <i className={styles.filmStatusDot} aria-hidden="true" />
+            <span>{bucket.label}</span>
+            <strong className="tnum">{bucket.count}</strong>
+          </span>
+        ))}
+      </div> : null}
       {exportProgress ? <div className={styles.exportProgress} data-testid="one-click-film-export-progress">
         <div className={styles.exportProgressHeader}>
           <span role="status">{exportProgress.label}</span>
@@ -690,44 +753,24 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
       {error ? <p className={`${styles.hintFail} whitespace-pre-line`} role="alert">{error}</p> : null}
       {state.entries.length === 0 ? <EmptyState icon="film" title="还没有成片" /> : <div className={styles.packagingList}>
-        {state.entries.map((entry) => {
-          const record = records.find((item) => item.entryCode === entry.code);
-          const preview = previews.find((item) => item.entryCode === entry.code);
-          const entryHdSources = hdPlan?.sources.filter((item) => item.entryCode === entry.code) ?? [];
-          const entryHdSummary = record && !record.canExport
-            ? describeHdSources(entryHdSources)
-            : null;
-          const failed = record?.status === 'failed';
+        {cardItems.map(({ entry, record, preview, entryHdSummary, status: cardStatus }) => {
           const coverUrl = preview
             ? `${base}/packaging?${new URLSearchParams({ cover: entry.code, thumbnail: '1', revision: String(record?.revision ?? 0), signature: preview.signature })}` : undefined;
-          const cardTag = Object.hasOwn(selected, entry.code)
-            ? { tone: 'ok' as const, label: '已选导出' }
-            : record?.ready
-              ? { tone: 'ok' as const, label: '已渲染' }
-              : entryHdSummary?.active
-                ? { tone: entryHdSummary.tone, label: '转高清中' }
-                : entryHdSummary?.tone === 'ok'
-                  ? { tone: 'warn' as const, label: '高清待复核' }
-                  : entryHdSummary?.tone === 'fail'
-                    ? { tone: 'fail' as const, label: '高清失败' }
-                    : record && !record.canExport
-                      ? { tone: 'idle' as const, label: '待复核' }
-                      : failed
-                        ? { tone: 'fail' as const, label: '渲染失败' }
-                        : { tone: 'idle' as const, label: '草稿' };
-          return <article key={entry.id} className={styles.packagingCard}>
-            <FilmCover coverUrl={coverUrl}
-              label={`打开 ${entry.code} 预览与编辑`} disabled={busy || !preview} onOpen={() => void openEditor(entry.code)} />
+          return <article key={entry.id} className={styles.packagingCard} data-status-tone={cardStatus.tone} data-status-stage={cardStatus.stage}>
             <div className={styles.packagingHead}>
               <b>{entry.code}</b>
-              <Tag tone={cardTag.tone}>{cardTag.label}</Tag>
+              <FilmStatusBadge status={cardStatus} />
             </div>
+            <FilmCover coverUrl={coverUrl}
+              label={`打开 ${entry.code} 预览与编辑`} disabled={busy || !preview} onOpen={() => void openEditor(entry.code)} />
             <p className={styles.packagingTitle} title={record?.title || entry.title}>{record?.title || entry.title || entry.code}</p>
             {entryHdSummary ? (
-              <p className={entryHdSummary.tone === 'fail' ? styles.hintFail : styles.hint} role="status">
+              <p className={styles.packagingStatusDetail} data-tone={entryHdSummary.tone === 'ok' ? 'check' : entryHdSummary.tone} role="status">
                 {entryHdSummary.stage}<HdElapsedText sinceMs={entryHdSummary.sinceMs} /> · {entryHdSummary.detail}
               </p>
-            ) : record && !record.canExport ? <p className={styles.hintWarn}>{record.reason}</p> : null}
+            ) : cardStatus.detail ? (
+              <p className={styles.packagingStatusDetail} data-tone={cardStatus.tone}>{cardStatus.detail}</p>
+            ) : null}
             {record?.errorMessage && record.canExport ? <details className={styles.packagingErrorDetail}>
               <summary>{errorSummary(record.errorMessage)}</summary><p>{record.errorMessage}</p>
             </details> : null}

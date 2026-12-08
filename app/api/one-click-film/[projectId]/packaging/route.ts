@@ -10,6 +10,7 @@ import { extractFilmPackagingPoints, listPackaging, listPackagingPreviewSources,
 import { filmPreviewFontCss, listFilmBgm, recognizeFilmPackagingSubtitles } from '@/lib/one-click-film/packaging-render';
 import { getFilmPreview, playableFilmBody, readFilmBody, readyHdPaths, sourceIdsForBody } from '@/lib/one-click-film/composition';
 import { listReviews, reviewForPlayback, undoableMergeId } from '@/lib/one-click-film/review';
+import { resolveReviewSourcePromptText } from '@/lib/one-click-film/rework-generation';
 import { packagingOverlayConfig } from '@/lib/one-click-film/packaging-edit';
 import { packagingPreviewHtml } from '@/lib/media-core/packaging-preview';
 import { buildPackagingVars, sanitizePointCues } from '@/lib/media-core/packaging-vars';
@@ -248,7 +249,8 @@ async function __teamRoutePOST(
         record, subtitleWarning, subtitleWaiting,
         coverGeneration: await filmCoverGenerationConfig(db), coverCandidates: listFilmCoverCandidates(db, run, film.entryId),
         media: { url, durationSec, shots: playback.shots, signature: film.signature, sharedFonts: access.kind === 'team', review: { ...playback, entryId: film.entryId, draft: film.draft,
-          hdApproved: film.hdApproved, hdVideoUrl: hdReady ? url : null, undoMergeId: undoableMergeId(db, review) } },
+          hdApproved: film.hdApproved, hdVideoUrl: hdReady ? url : null, undoMergeId: undoableMergeId(db, review),
+          sourcePromptText: resolveReviewSourcePromptText(db, review.jobId, review.reviewSourceId, film.snapshot.promptText) } },
       });
     }
 

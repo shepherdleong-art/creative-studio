@@ -392,10 +392,10 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     applyGroupRef.current = applyGroup;
   });
 
-  const layoutRevalidateRef = useRef<{ key: string; generation: number }>({ key: '', generation: 0 });
+  const layoutRevalidateRef = useRef({ key: '', generation: 0, pending: false });
   const selectedLayoutVariant = group.variants.find(item => item.id === previewVariantId);
   const layoutValidationKey = JSON.stringify([group.id, group.revision, previewVariantId, selectedLayoutVariant?.revision,
-    selectedLayoutVariant?.outputPreset, group.packaging.enabled, group.packaging.layoutRuntimeBundleVersion,
+    selectedLayoutVariant?.outputPreset, selectedLayoutVariant?.layoutInputHash, group.packaging.enabled, group.packaging.layoutRuntimeBundleVersion,
     group.packaging.layoutResolution?.status, { ...group.packaging, layoutResolution: undefined }]);
   useEffect(() => {
     const currentGroup = groupRef.current;
@@ -404,15 +404,13 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     const key = layoutValidationKey;
     if (layoutRevalidateRef.current.key === key) return;
     const generation = layoutRevalidateRef.current.generation + 1;
-    layoutRevalidateRef.current = { key, generation };
+    layoutRevalidateRef.current = { key, generation, pending: false };
     const expectedRevision = currentGroup.revision;
     const expectedPackaging = currentGroup.packaging;
     const presetSize = OUTPUT_PRESETS[selected.outputPreset];
-    if (!packagingLayoutNeedsRevalidation(expectedPackaging, presetSize, selected.layoutInputHash ?? '')) {
-      layoutRevalidateRef.current = { key, generation };
-      return;
-    }
+    if (!packagingLayoutNeedsRevalidation(expectedPackaging, presetSize, selected.layoutInputHash ?? '')) return;
     const controller = new AbortController();
+    layoutRevalidateRef.current.pending = true;
     setMessage('正在更新自动布局…');
     void (async () => {
       try {
@@ -435,11 +433,16 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
         if (layoutRevalidateRef.current.generation !== generation || controller.signal.aborted) return;
         layoutRevalidateRef.current.key = '';
         setMessage(`自动布局更新失败：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        if (layoutRevalidateRef.current.generation === generation) layoutRevalidateRef.current.pending = false;
       }
     })();
     return () => {
       controller.abort();
-      if (layoutRevalidateRef.current.generation === generation) layoutRevalidateRef.current.key = '';
+      if (layoutRevalidateRef.current.generation === generation) {
+        layoutRevalidateRef.current.key = '';
+        layoutRevalidateRef.current.pending = false;
+      }
     };
   }, [layoutValidationKey, previewVariantId]);
 
@@ -980,18 +983,25 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     handleSelectSticker(stickerId);
     const expectedAnimation = sticker.animation;
     const requestId = ++stickerPlaybackRequestRef.current;
-    const deadline = Date.now() + 4_000;
+    let deadline = Date.now() + 4_000;
     const attempt = () => {
       if (!mountedRef.current || requestId !== stickerPlaybackRequestRef.current) return;
+      const current = groupRef.current;
+      const selected = current.variants.find(item => item.id === previewVariantId);
+      if (!selected) return;
+      const layoutPending = packagingLayoutNeedsRevalidation(current.packaging, OUTPUT_PRESETS[selected.outputPreset], selected.layoutInputHash ?? '');
+      // 布局计算期间保留播放请求，四秒只用于新文档的加载与初始化。
+      if (layoutPending && layoutRevalidateRef.current.pending) deadline = Date.now() + 4_000;
       try {
         const previewWindow = packagingIframeRef.current?.contentWindow as (Window & {
           compositionVariables?: { stickers?: PackagingStickerInstance[] };
           __hyperframes?: { getVariables?: () => { stickers?: PackagingStickerInstance[] } };
           __timelines?: Record<string, unknown>;
         }) | null;
-        const vars = previewWindow?.compositionVariables ?? previewWindow?.__hyperframes?.getVariables?.();
+        // 原地同步会修改 compositionVariables，动效时间线仍由当前文档初始化。
+        const vars = previewWindow?.__hyperframes?.getVariables?.() ?? previewWindow?.compositionVariables;
         const runtimeSticker = vars?.stickers?.find((item) => item.id === stickerId);
-        const ready = previewWindow?.document.readyState === 'complete'
+        const ready = !layoutPending && previewWindow?.document.readyState === 'complete'
           && runtimeSticker?.animation === expectedAnimation
           && Boolean(previewWindow.__timelines?.overlay);
         if (ready) {
@@ -1005,7 +1015,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
         }
       } catch { /* iframe 正在替换，下一帧继续确认新时间线 */ }
       if (Date.now() < deadline) {
-        window.requestAnimationFrame(attempt);
+        window.setTimeout(attempt, 50);
       } else {
         setMessage('动效已保存，预览仍在加载，请稍后手动播放');
       }
@@ -1338,7 +1348,11 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
 
   // 与批量共用 PR #14 的原地同步，布局保存和撤销不重建 iframe。
   const overlayStructureKey = JSON.stringify([previewVariantId, packagingDocumentConfig(packagingConfig)]);
-  const packagingOverlayKey = usePackagingPreviewGeometry(packagingIframeRef, packagingConfig, overlayStructureKey, busy, overlayMounted);
+  const resolution = packagingConfig.layoutResolution;
+  const overlayConfig = resolution?.status === 'resolved' && selectedLayoutVariant && packagingLayoutNeedsRevalidation(
+    packagingConfig, OUTPUT_PRESETS[selectedLayoutVariant.outputPreset], selectedLayoutVariant.layoutInputHash ?? '',
+  ) ? { ...packagingConfig, layoutResolution: { ...resolution, status: 'stale' as const } } : packagingConfig;
+  const packagingOverlayKey = usePackagingPreviewGeometry(packagingIframeRef, overlayConfig, overlayStructureKey, busy, overlayMounted);
   const packagingOverlaySrc = packagingEnabled && previewVariantId
     ? `/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?variantId=${encodeURIComponent(previewVariantId)}&template=${encodeURIComponent(packagingTemplate)}&format=html&sync=1&edit=1`
     : '';

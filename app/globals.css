@@ -812,6 +812,7 @@ body {
 .tag-warn { background: var(--color-warn-tint); color: var(--color-warn); }
 .tag-fail { background: var(--color-fail-tint); color: var(--color-fail); }
 .tag-run { background: var(--color-run-tint); color: var(--color-run); }
+.tag-check { background: var(--color-check-tint); color: var(--color-check); }
 .tag-idle { background: var(--color-seg); color: var(--color-ink-secondary); }
 
 i[class^='status-dot-'] {

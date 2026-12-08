@@ -241,7 +241,7 @@ try {
   closeDbForCleanup = closeDb;
   const db = getDb();
   db.prepare("INSERT INTO providers (id, name, baseUrl, apiKey, model) VALUES ('provider', 'Preview', '', '', 'model')").run();
-  db.prepare("INSERT INTO projects (id, name, providerId, model, prompt) VALUES ('project-preview', 'Preview', 'provider', 'model', '')").run();
+  db.prepare("INSERT INTO projects (id, name, providerId, model, prompt, productCode) VALUES ('project-preview', 'Preview', 'provider', 'model', '', 'PREVIEW-01')").run();
   db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES ('shot-set-preview', 'project-preview', 'Preview')").run();
   db.prepare(`INSERT INTO final_edit_groups (
     id, projectId, scriptDraftId, shotSetId, scriptSnapshotJson, narrationHash,
@@ -431,7 +431,7 @@ try {
   const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
   const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
   clearTeamAuthForCleanup = () => setTeamAuthServiceForTests(null);
-  const { sessionCookie } = await import('../lib/team-service/auth/request.ts');
+  const { issueCsrfToken, sessionCookie } = await import('../lib/team-service/auth/request.ts');
   const { registerRootScope, registerInheritedScope } = await import('../lib/team-service/resource-scopes.ts');
   ensureServerDeploymentMarker({
     mode: 'server',
@@ -503,6 +503,122 @@ try {
   assert.equal(teamGroup.status, 200);
   assert.equal(teamGroup.headers.get('Cache-Control'), 'private, no-cache');
   assert.match(teamGroup.headers.get('Vary') ?? '', /Cookie/i);
+
+  // A missing LLM receipt must not hide a resolved packaging layer or prevent render admission.
+  const { checkExecutionReadiness } = await import('../lib/media-core/execution/readiness.ts');
+  const { createExecutionFacade } = await import('../lib/media-core/execution/operations.ts');
+  const { createExecutionJournal } = await import('../lib/media-core/execution/journal.ts');
+  const { upsertExecutionPool, updateActorPolicy } = await import('../lib/media-core/execution/pools.ts');
+  const { registerExecutionInstance } = await import('../lib/media-core/execution/schema.ts');
+  const { setExecutionModuleRuntime, clearExecutionModuleRuntime } = await import('../lib/media-core/execution/module-runtime.ts');
+  const { createTeamAccessContext } = await import('../lib/team-service/resource-scopes.ts');
+  const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
+  const { getFinalEditWorkspace } = await import('../lib/final-edit/runtime.ts');
+  const { getAvailableProviders } = await import('../lib/script-providers/index.ts');
+  const packagingPreviewRoute = await import('../app/api/final-edit-groups/[id]/packaging-preview/route.ts');
+  const packagingLayoutRoute = await import('../app/api/final-edit-groups/[id]/packaging-layout/route.ts');
+  assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available, true);
+  const identity = { instanceId: 'preview-llm', fence: 1, deploymentId: 'preview-llm' };
+  registerExecutionInstance(db, identity);
+  const execution = createExecutionFacade({
+    db, deploymentId: identity.deploymentId,
+    journal: createExecutionJournal({ deploymentId: identity.deploymentId, directory: path.join(root, 'preview-llm-journal') }),
+    actorAllowed: () => true, scopeAllowed: () => true, maintenance: () => false,
+  });
+  await execution.lifecycle.start({ ...identity, signal: new AbortController().signal });
+  upsertExecutionPool(db, { poolKey: 'llm:remote', kind: 'remote', capacity: 1, enabled: true, mappingSnapshot: { providerId: 'qwen' }, expectedVersion: 0 });
+  updateActorPolicy(db, { actorId: authenticated.principal.userId, monthlyLimitMinor: null, personalConcurrency: 1, paused: false, expectedVersion: 0 });
+  getAvailableProviders();
+  db.prepare(`UPDATE script_providers SET type='openai-compatible', apiStyle='openai-compatible', baseUrl='https://provider.test/v1',
+    apiKey='fixture-key', model='fixture-model', enabled=1, executionScope='external' WHERE id='qwen'`).run();
+  const variantId = 'variant-preview';
+  const overlayBundleId = 'overlay-preview';
+  const coverPath = path.join(root, 'storage/cover.png');
+  write(coverPath, baseArtworkBytes);
+  db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path) VALUES ('cover-preview', 'project-preview', 'output', 'cover.png', ?)`).run(coverPath);
+  db.prepare(`INSERT INTO shots (id, shotSetId, indexNum, sourceImageId, latestGeneratedImageId)
+    VALUES ('shot-preview', 'shot-set-preview', 1, 'cover-preview', 'cover-preview')`).run();
+  db.prepare(`INSERT INTO final_edit_variants (id, groupId, indexNum, outputPreset, timelineJson, bgmJson, coverJson, createdAt, updatedAt)
+    VALUES (?, 'group-preview', 1, '3x4', ?, '{}', '{"coverKey":"image:cover-preview"}', datetime('now'), datetime('now'))`)
+    .run(variantId, JSON.stringify({ fps: 24, introFrames: 20, bodyFrames: 144, clips: [] }));
+  registerInheritedScope(db, {
+    resourceType: 'final_variant', resourceId: variantId, parent: { resourceType: 'final_group', resourceId: 'group-preview' },
+  });
+  db.prepare(`INSERT INTO final_edit_overlay_bundles (id, groupId, outputPreset, groupRevision, specHash, manifestJson, relativeDir, status, createdAt)
+    VALUES (?, 'group-preview', '3x4', 0, 'fixture-overlay', '{}', 'text-overlays', 'ready', datetime('now'))`).run(overlayBundleId);
+  const access = createTeamAccessContext({ db, principal: authenticated.principal });
+  const workspace = getFinalEditWorkspace();
+  const configWithoutPoints = { ...baseConfig, pointCues: undefined, varsOverrides: { title: '包装主标题', subtitle: '包装副标题' } };
+  db.prepare(`UPDATE final_edit_groups SET packagingJson=?, editedNarrationText='口播内容使用待核对的提取调用', analysisProviderId='qwen',
+    narrationAudioPath='narration.wav', narrationDurationUs=6000000 WHERE id='group-preview'`).run(JSON.stringify(configWithoutPoints));
+  const savePackaging = db.prepare(`UPDATE final_edit_groups SET packagingJson=? WHERE id='group-preview'`);
+  const currentLayoutHash = () => runWithAccessContext(access, () => workspace.load('group-preview')).variants[0].layoutInputHash;
+  const configWithResolvedLayout = { ...configWithoutPoints, layoutResolution: { ...resolution, inputHash: currentLayoutHash() } };
+  savePackaging.run(JSON.stringify(configWithResolvedLayout));
+  const loadPreview = (query: string) => packagingPreviewRoute.GET(
+    new Request(`https://studio.example.test/api/final-edit-groups/group-preview/packaging-preview?variantId=${variantId}&${query}`, { headers: { Cookie: cookie } }),
+    { params: Promise.resolve({ id: 'group-preview' }) },
+  );
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    assert.equal(String(input), 'https://provider.test/v1/chat/completions');
+    calls += 1;
+    throw new Error('simulated connection loss before terminal response');
+  };
+  setExecutionModuleRuntime({ ...identity, facade: execution.facade });
+  try {
+    const metadataResponse = await loadPreview('metadata=1');
+    assert.equal(db.prepare("SELECT status FROM execution_operations WHERE taskId='group-preview' AND step='extract:1'").pluck().get(), 'unknown');
+    assert.equal(metadataResponse.status, 200, 'a missing LLM receipt must not fail packaging metadata');
+    const metadata = await metadataResponse.json();
+    assert.equal(metadata.pointCuesUnavailable, true);
+    assert.deepEqual(metadata.timeline.pointCues, []);
+    assert.deepEqual(metadata.stickers, [sticker]);
+    const overlay = await (await loadPreview('format=html&sync=1&edit=1')).text();
+    assert.doesNotMatch(overlay, /data-packaging-layout-pending/);
+    assert.match(overlay, /包装主标题/);
+    assert.match(overlay, /s_preview/);
+
+    const render = await runWithAccessContext(access, () => workspace.enqueueRender({ groupId: 'group-preview', variantId,
+      expectedGroupRevision: 0, expectedVariantRevision: 0, overlayBundleId }));
+    const snapshot = JSON.parse(db.prepare('SELECT inputSnapshotJson FROM final_edit_jobs WHERE id=?').pluck().get(render.id) as string);
+    assert.equal(render.status, 'queued');
+    assert.equal(snapshot.packaging.varsOverrides.title, '包装主标题');
+    assert.deepEqual(snapshot.packaging.pointCues, []);
+    assert.deepEqual(snapshot.packaging.stickers, [sticker]);
+    assert.equal(snapshot.packaging.layoutResolution.geometryManifestHash, resolution.geometryManifestHash);
+    const csrf = issueCsrfToken();
+    const reextract = await packagingLayoutRoute.POST(
+      new Request('https://studio.example.test/api/final-edit-groups/group-preview/packaging-layout', {
+        method: 'POST', headers: { Cookie: `${cookie}; ${csrf.cookie.split(';', 1)[0]}`, Origin: 'https://studio.example.test',
+          'Content-Type': 'application/json', 'x-csrf-token': csrf.token },
+        body: JSON.stringify({ operation: 'reextract-points', expectedRevision: 0, expectedPackaging: configWithResolvedLayout, variantId }),
+      }),
+      { params: Promise.resolve({ id: 'group-preview' }) },
+    );
+    assert.equal(reextract.status, 409, await reextract.clone().text());
+    assert.equal((await reextract.json()).error, 'packaging_points_unavailable');
+    assert.equal(calls, 1, 'preview, export and re-extraction must reuse the unknown operation without re-submitting');
+    assert.equal(db.prepare("SELECT packagingJson FROM final_edit_groups WHERE id='group-preview'").pluck().get(), JSON.stringify(configWithResolvedLayout),
+      'fallback must leave packaging data and cue freshness unchanged');
+
+    const configWithSavedPoints = { ...configWithResolvedLayout, pointCues: baseConfig.pointCues };
+    savePackaging.run(JSON.stringify(configWithSavedPoints));
+    configWithSavedPoints.layoutResolution = { ...resolution, inputHash: currentLayoutHash() };
+    savePackaging.run(JSON.stringify(configWithSavedPoints));
+    const savedPoints = await (await loadPreview('metadata=1')).json();
+    assert.deepEqual(savedPoints.timeline.pointCues, baseConfig.pointCues, 'keep saved points while their refresh is pending');
+    assert.match(await (await loadPreview('format=html&sync=1&edit=1')).text(), /舒适耐用/);
+
+    savePackaging.run(JSON.stringify({ ...configWithSavedPoints, layoutResolution: { ...configWithSavedPoints.layoutResolution, status: 'stale' } }));
+    assert.match(await (await loadPreview('format=html&sync=1&edit=1')).text(), /data-packaging-layout-pending/,
+      'a stale geometry resolution still requires layout recomputation');
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearExecutionModuleRuntime();
+    execution.closeNewWork();
+  }
 
   // The batch equivalent is a single current-version arrangement read behind the same batch route authorization.
   const batchRouteSource = fs.readFileSync(

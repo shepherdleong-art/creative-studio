@@ -44,6 +44,7 @@ export interface PackagingPreviewData {
   stickerDefaults: PackagingStickerDefaults;
   pointCuesStale?: boolean;
   pointCuesEdited?: boolean;
+  pointCuesUnavailable?: boolean;
 }
 
 async function readJson<T>(response: Response): Promise<T> {
@@ -370,6 +371,9 @@ export function PackagingCard({ group, variantId, preview, previewError, busy, a
           {preview?.pointCuesStale && preview?.pointCuesEdited ? (
             <p className={styles.hintLine} style={{ color: '#B25E00' }}>口播已变化，可重新提取卖点</p>
           ) : null}
+          {preview?.pointCuesUnavailable && (
+            <p className={styles.hintLine} role="status">自动卖点暂未更新。可继续使用当前包装，或在时间轴手动添加卖点。</p>
+          )}
 
           <div className={styles.ctlRow} style={{ marginTop: 12 }}>
             <button type="button" className={`${styles.btn} ${styles.small}`} disabled={disabled || !variantId} onClick={jumpToCover} title="跳到封面段中点并暂停，便于查看封面包装">跳到封面</button>

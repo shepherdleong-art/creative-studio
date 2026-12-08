@@ -15,6 +15,7 @@ import { packagingAutoLayoutInputHash, resolvePackagingAutoLayout } from '@/lib/
 import { assertPackagingLayoutExportReady } from '@/lib/media-core/packaging-layout-manifest';
 import { resolvePackagingDir } from '@/lib/media-core/packaging-runtime';
 import { ensurePackagingPointCues } from '@/lib/final-edit/packaging-cues';
+import { isExecutionControlError } from '@/lib/media-core/execution/waiting';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 type CandidatePayload = { autoGroupId: string; stickers: PackagingStickerInstance[] };
@@ -169,6 +170,9 @@ async function layoutCommand(request: Request, { params }: { params: Promise<{ i
     });
     return NextResponse.json({ status: 'resolved', view: applied.view, candidatePayload: operation === 'auto-stickers' ? candidatePayload : null });
   } catch (error) {
+    if (isExecutionControlError(error)) {
+      return finalEditErrorResponse(new FinalEditError('packaging_points_unavailable', '自动卖点暂时无法更新，已保留当前包装。', 409));
+    }
     return finalEditErrorResponse(error);
   }
 }

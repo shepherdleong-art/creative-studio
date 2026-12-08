@@ -202,6 +202,7 @@ const records = listPackaging(db, run);
 assert.equal(records[0]!.title, '把松弛感带回家');
 assert.equal(records[0]!.subtitleCues.length, 2);
 assert.equal(records[0]!.ready, false, '保存配置就绪不代表渲染完成');
+assert.equal(records[0]!.reviewStage, 'ready', '直出审片通过后阶段为 ready');
 assert.equal(records[0]!.options.bgmId, 'bgm-warm', '首次准备包装时必须固化匹配到的具体配乐');
 
 // 编辑器合并的长字幕和标点必须原样进入草稿、重读结果与成片字幕。

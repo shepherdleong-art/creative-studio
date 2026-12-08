@@ -236,6 +236,152 @@ const failedSummary = describeHdSources([{ ...baseHdSource, status: 'failed', er
 assert.equal(failedSummary?.tone, 'fail');
 assert.equal(failedSummary?.detail, '上游超时');
 
+// ── 成片卡片与编辑器状态映射：待复核 / 待高清化 / 已高清待复核 / 已完成 ──
+const { resolveEditorFilmStatus, resolveFilmCardStatus } = await import('../lib/one-click-film/card-status.ts');
+assert.equal(resolveFilmCardStatus({ hasPreview: false }).label, '暂无原片');
+const pendingReviewCard = resolveFilmCardStatus({
+  hasPreview: true,
+  record: { status: 'pending', ready: false, canExport: false, reason: '待审片', reviewStage: 'pending_review' },
+});
+assert.equal(pendingReviewCard.stage, 'pending_review');
+assert.equal(pendingReviewCard.tone, 'warn');
+assert.equal(pendingReviewCard.label, '待复核');
+
+const pendingHdCard = resolveFilmCardStatus({
+  hasPreview: true,
+  record: { status: 'pending', ready: false, canExport: false, reason: '样片待转高清并复核', reviewStage: 'pending_hd' },
+});
+assert.equal(pendingHdCard.stage, 'pending_hd');
+assert.equal(pendingHdCard.tone, 'run');
+assert.equal(pendingHdCard.label, '待高清化');
+
+const hdRunningCard = resolveFilmCardStatus({
+  hasPreview: true,
+  hdSummary: renderingSummary,
+  record: { status: 'pending', ready: false, canExport: false, reason: '样片待转高清并复核', reviewStage: 'pending_hd' },
+});
+assert.equal(hdRunningCard.stage, 'hd_running');
+assert.equal(hdRunningCard.label, '转高清中');
+assert.equal(hdRunningCard.active, true);
+
+const hdPendingReviewCard = resolveFilmCardStatus({
+  hasPreview: true,
+  hdSummary: readySummary,
+  record: { status: 'pending', ready: false, canExport: false, reason: '样片待转高清并复核', reviewStage: 'pending_hd' },
+});
+assert.equal(hdPendingReviewCard.stage, 'hd_pending_review');
+assert.equal(hdPendingReviewCard.tone, 'check');
+assert.equal(hdPendingReviewCard.label, '已高清待复核');
+
+const completedCard = resolveFilmCardStatus({
+  hasPreview: true,
+  record: { status: 'pending', ready: false, canExport: true, reason: '待包装', reviewStage: 'ready' },
+});
+assert.equal(completedCard.stage, 'completed');
+assert.equal(completedCard.tone, 'ok');
+assert.equal(completedCard.label, '已完成');
+
+const exportedCompletedCard = resolveFilmCardStatus({
+  hasPreview: true,
+  exportedCount: 2,
+  record: { status: 'ready', ready: true, canExport: true, reason: null, reviewStage: 'ready' },
+});
+assert.equal(exportedCompletedCard.label, '已完成');
+assert.match(exportedCompletedCard.detail ?? '', /已导出 2 次/);
+
+assert.equal(
+  resolveEditorFilmStatus({ approved: false, draft: true, hdApproved: false, hdVideoUrl: null, canExport: false }).label,
+  '待复核',
+);
+assert.equal(
+  resolveEditorFilmStatus({ approved: true, draft: true, hdApproved: false, hdVideoUrl: null, canExport: false }).label,
+  '待高清化',
+);
+assert.equal(
+  resolveEditorFilmStatus({ approved: true, draft: true, hdApproved: false, hdVideoUrl: '/hd.mp4', canExport: false }).label,
+  '已高清待复核',
+);
+assert.equal(
+  resolveEditorFilmStatus({ approved: true, draft: true, hdApproved: true, hdVideoUrl: '/hd.mp4', canExport: true }).label,
+  '已完成',
+);
+
+// ── 镜头片段提示词提取与单镜头返工组装 ──
+const { buildPrompt, buildShotReworkVideoPrompt, extractShotPrompt } = await import('../lib/one-click-film/prompt.ts');
+const fullPrompt = buildPrompt({
+  subject: {
+    product: '原木化妆台',
+    appearance: '卧室床侧原木空间',
+    points: ['镜子一合就空', '抽屉分格'],
+    genre: '种草短片',
+    model: { preset: 'adult_female', custom: '' },
+  },
+  structure: 'scene',
+  sound: 'native',
+  title: '镜子一合就空',
+  angle: '小卧室也能塞下妆台',
+  story: '先合镜再开抽屉展示收纳。',
+  narration: '卧室太小放不下妆台？试试这款折叠镜。',
+  durationSec: 15,
+  aspectRatio: '3:4',
+  directions: [
+    '全景｜场景入口｜年轻女性走进卧室。',
+    '中景｜妆台斜侧｜年轻女性单手向左打开镜门。',
+    '近景｜抽屉特写｜拉开分格抽屉展示收纳。',
+    '特写｜桌面细节｜展示插座就在手边。',
+    '中景｜人物正侧｜年轻女性满意点头。',
+    '全景｜缓缓拉远｜完整呈现卧室与妆台。',
+  ],
+});
+
+const shot2 = extractShotPrompt(fullPrompt, { startSec: 2.5, endSec: 5.0 });
+assert.equal(shot2.source, 'shots');
+assert.deepEqual(shot2.matchedLabels, ['镜2（2.5–5.0s）']);
+assert.equal(shot2.text, '中景｜妆台斜侧｜年轻女性单手向左打开镜门。');
+
+// 轻微跨界（0.1s）不混入相邻镜头
+const shot2WithBleed = extractShotPrompt(fullPrompt, { startSec: 2.4, endSec: 5.1 });
+assert.deepEqual(shot2WithBleed.matchedLabels, ['镜2（2.5–5.0s）']);
+assert.equal(shot2WithBleed.text, '中景｜妆台斜侧｜年轻女性单手向左打开镜门。');
+
+// 合并跨多镜时同时提取多镜描述
+const mergedShot = extractShotPrompt(fullPrompt, { startSec: 0, endSec: 5.0 });
+assert.deepEqual(mergedShot.matchedLabels, ['镜1（0.0–2.5s）', '镜2（2.5–5.0s）']);
+assert.equal(mergedShot.text, '全景｜场景入口｜年轻女性走进卧室。\n中景｜妆台斜侧｜年轻女性单手向左打开镜门。');
+
+// 非标准自定义提示词直接回退全文
+const customExtracted = extractShotPrompt('模特单手向右合上镜门', { startSec: 2.5, endSec: 5.0 });
+assert.equal(customExtracted.source, 'full');
+assert.equal(customExtracted.text, '模特单手向右合上镜门');
+
+// 单镜头返工组装保留全局设定与时间区间标识，不混入其他无关分镜和旧口播
+const composedShotPrompt = buildShotReworkVideoPrompt({
+  sourcePromptText: fullPrompt,
+  startSec: 2.5,
+  endSec: 5,
+  generationDurationSec: 4,
+  shotPrompt: '中景｜妆台斜侧｜年轻女性单手向右合上镜门。',
+  referenceLines: ['参考 1：产品外观'],
+});
+assert.ok(composedShotPrompt.includes('【全局设定】'), '保留人物与产品全局设定');
+assert.ok(composedShotPrompt.includes('原木化妆台'), '保留产品约束');
+assert.ok(composedShotPrompt.includes('重新生成正文第 2.5–5 秒的镜头'), '保留区间标识');
+assert.ok(composedShotPrompt.includes('年轻女性单手向右合上镜门。'), '写入用户修改后的片段提示词');
+assert.ok(!composedShotPrompt.includes('拉开分格抽屉展示收纳'), '不混入其他无关镜头');
+assert.ok(!composedShotPrompt.includes('单手向左打开镜门'), '不混入修改前的旧镜头描述');
+assert.ok(!composedShotPrompt.includes('【配音安排】'), '局部返工不混入整片旁白安排');
+assert.ok(composedShotPrompt.includes('参考 1：产品外观'));
+
+// 采用自定义提示词的整条重抽后，resolveReviewSourcePromptText 优先读取重抽提示词
+const { resolveReviewSourcePromptText } = await import('../lib/one-click-film/rework-generation.ts');
+const wholeCustom = createCandidate(db, {
+  run, entryId: 'e2', entryCode: 'F02', reviewJobId: 'j3', shotId: 'whole',
+  replaceStartUs: 0, replaceEndUs: 15_000_000, prompt: '重抽自定义提示词全文',
+  references: [], providerId: 'pv', model: 'seedance',
+});
+assert.equal(resolveReviewSourcePromptText(db, 'j3', wholeCustom.id, fullPrompt), '重抽自定义提示词全文');
+assert.equal(resolveReviewSourcePromptText(db, 'j3', null, fullPrompt), fullPrompt);
+
 db.close();
 fs.rmSync(dataRoot, { recursive: true, force: true });
 console.log('one-click-film rework tests passed');

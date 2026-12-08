@@ -1,9 +1,10 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FilmVersion, ReworkCandidate, ReworkPurpose, ReworkReference } from '@/lib/one-click-film/rework';
 import type { getRedrawQuote } from '@/lib/one-click-film/rework-generation';
 import { REWORK_VIDEO_PROMPT_LIMIT } from '@/lib/one-click-film/contract';
+import { extractShotPrompt } from '@/lib/one-click-film/prompt';
 import { FINAL_EDIT_FPS, sourceFrameLimit } from '@/lib/media-core/render-contract';
 import { GroupHeading, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
@@ -19,11 +20,12 @@ const PURPOSES: Record<ReworkPurpose, string> = {
 
 type ReworkAttachment = ReworkReference & { label: string; url: string };
 
-export function ReworkPanel({ projectId, images, review, shot, reload, onCompare, onAdjustSound }: {
+export function ReworkPanel({ projectId, images, review, shot, fallbackPromptText, reload, onCompare, onAdjustSound }: {
   projectId: string;
   images: FilmImage[];
-  review: { jobId: string; entryId: string; entryCode: string; durationUs: number; reviewSourceId: string | null };
+  review: { jobId: string; entryId: string; entryCode: string; durationUs: number; reviewSourceId: string | null; sourcePromptText?: string };
   shot: { id: string; startUs: number; endUs: number } | null;
+  fallbackPromptText?: string;
   reload: () => Promise<void>;
   onCompare: (candidate: ReworkCandidate | null, seamUrl: string) => void;
   onAdjustSound?: () => void;
@@ -32,7 +34,7 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
   const [versions, setVersions] = useState<FilmVersion[]>([]);
   const [restoreId, setRestoreId] = useState('');
   const [selected, setSelected] = useState('');
-  const [prompt, setPrompt] = useState('');
+  const [draftPrompts, setDraftPrompts] = useState<Record<string, string>>({});
   const [referenceId, setReferenceId] = useState('');
   const [purpose, setPurpose] = useState<ReworkPurpose>('appearance');
   const [attachments, setAttachments] = useState<ReworkAttachment[]>([]);
@@ -149,6 +151,29 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
   };
   const sceneImages = images.filter((image) => image.usage === SCENE_USAGE);
   const projectReference = sceneImages.find((image) => image.id === referenceId);
+  const sourcePromptText = review.sourcePromptText?.trim() || redraw?.promptText?.trim() || fallbackPromptText?.trim() || '';
+  const extractedShot = useMemo(
+    () => (shot ? extractShotPrompt(sourcePromptText, { startSec: shot.startUs / 1e6, endSec: shot.endUs / 1e6 })
+      : { text: '', matchedLabels: [], source: 'none' as const }),
+    [shot, sourcePromptText],
+  );
+  const shotPromptKey = shot ? `${review.jobId}:${review.reviewSourceId ?? ''}:${shot.id}:${shot.startUs}:${shot.endUs}` : '';
+  const hasCustomPrompt = Boolean(shotPromptKey && Object.hasOwn(draftPrompts, shotPromptKey));
+  const prompt = hasCustomPrompt ? draftPrompts[shotPromptKey]! : extractedShot.text;
+  const promptEdited = Boolean(extractedShot.text && prompt.trim() !== extractedShot.text.trim());
+  const setPrompt = (value: string) => {
+    if (!shotPromptKey) return;
+    setDraftPrompts((current) => ({ ...current, [shotPromptKey]: value }));
+  };
+  const resetShotPrompt = () => {
+    if (!shotPromptKey) return;
+    setDraftPrompts((current) => {
+      if (!Object.hasOwn(current, shotPromptKey)) return current;
+      const next = { ...current };
+      delete next[shotPromptKey];
+      return next;
+    });
+  };
   const submit = (target: string, redraw?: { requestKey: string; prompt: string | null }) => post({
     action: 'create', reviewJobId: review.jobId, shotId: target,
     prompt: redraw?.prompt != null ? '' : prompt,
@@ -178,9 +203,25 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
     <details className={styles.reviewSection}>
       <summary>返工设置</summary>
       <div className={styles.reviewSectionBody}>
-    <label className={styles.editRow}>返工要求
-      <textarea aria-label="返工要求" className="input-field" value={prompt} onChange={(event) => setPrompt(event.target.value)} />
-    </label>
+    <div className={styles.editRow}>
+      <div className={styles.reworkPromptHead}>
+        <label htmlFor={`rework-prompt-${review.jobId}`}>片段提示词</label>
+        {promptEdited ? <button type="button" className={styles.reworkPromptReset} disabled={working} onClick={resetShotPrompt}>
+          恢复原片段
+        </button> : null}
+      </div>
+      <textarea id={`rework-prompt-${review.jobId}`} aria-label="返工要求" rows={5}
+        className={`input-field ${styles.reworkPromptField}`}
+        placeholder="可直接修改本片段的画面提示词，或填写具体返工要求"
+        value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+      <small className={styles.hint}>
+        {extractedShot.source === 'shots' && extractedShot.matchedLabels.length
+          ? `已自动载入 ${extractedShot.matchedLabels.join('、')} 提示词，提交时自动保留全片全局设定。`
+          : extractedShot.text
+            ? '已载入当前成片提示词，可直接按本片段需要修改。'
+            : '请填写本片段需要重新生成的画面与动作。'}
+      </small>
+    </div>
     <label className={styles.editRow}>参考素材
       <select aria-label="返工参考素材" className="input-field" value={projectReference?.id ?? ''} onChange={(event) => setReferenceId(event.target.value)}>
         <option value="">无</option>

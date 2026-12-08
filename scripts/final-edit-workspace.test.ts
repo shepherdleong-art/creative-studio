@@ -942,6 +942,7 @@ assert.deepEqual(groupWithBgm.bgmTracks, [{
   filename: '轻快音乐(1).mp3',
   relativePath: 'bgm/轻快音乐(1).mp3',
   durationUs: 12_500_000,
+  category: '',
 }]);
 
 const originalPrimarySize = group.textStyles['3x4'].coverPrimary.fontSizePx;

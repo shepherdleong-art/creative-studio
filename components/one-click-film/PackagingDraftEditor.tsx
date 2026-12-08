@@ -865,7 +865,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           }}>{item.label}</button>)}
       </div>
       {tab === 'picture' && shot && <ShotInspector key={`${media.review.jobId}:${shot.id}`} projectId={projectId} images={images}
-        review={media.review} shot={shot} positionUs={Math.round(Math.round(bodyTime * FINAL_EDIT_FPS) / FINAL_EDIT_FPS * 1e6)} busy={busy} reload={onRefresh}
+        review={media.review} shot={shot} fallbackPromptText={entry.promptText} positionUs={Math.round(Math.round(bodyTime * FINAL_EDIT_FPS) / FINAL_EDIT_FPS * 1e6)} busy={busy} reload={onRefresh}
         onPlay={() => {
           seek(offset + shot.startUs / 1e6);
           playUntil.current = offset + shot.endUs / 1e6;

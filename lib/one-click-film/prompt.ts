@@ -253,3 +253,127 @@ export function reviewPromptForSettings(input: {
   const extra = savedBlocks.slice(nextBlocks.length).filter((block) => block.trim());
   return { text: [...merged, ...extra].join('\n\n'), recommended, conflict };
 }
+
+export interface PromptTimedShot {
+  number: number;
+  startSec: number;
+  endSec: number;
+  rangeText: string;
+  direction: string;
+  rawLine: string;
+}
+
+export interface ExtractedShotPrompt {
+  text: string;
+  matchedLabels: string[];
+  source: 'shots' | 'section' | 'full' | 'none';
+}
+
+const TIMED_SHOT_LINE = /^镜(\d+)\s*[｜|]\s*(\d+(?:\.\d+)?)\s*[–—\-~～]\s*(\d+(?:\.\d+)?)\s*(?:s|秒)?\s*[｜|]\s*(.+)$/u;
+
+/** 解析分镜提示词中带时间码的「镜N｜起–止s｜画面描述」条目。 */
+export function parsePromptTimedShots(promptText: string): PromptTimedShot[] {
+  const result: PromptTimedShot[] = [];
+  for (const rawLine of promptText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    const match = TIMED_SHOT_LINE.exec(trimmed);
+    if (!match) continue;
+    const number = Number(match[1]);
+    const startSec = Number(match[2]);
+    const endSec = Number(match[3]);
+    const direction = match[4]?.trim() ?? '';
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec || !direction) continue;
+    result.push({
+      number,
+      startSec,
+      endSec,
+      rangeText: `${match[2]}–${match[3]}s`,
+      direction,
+      rawLine: trimmed,
+    });
+  }
+  return result;
+}
+
+/** 提取整片提示词中的「【全局设定】」段落，用于单镜头返工保持人物/产品/场景一致。 */
+export function extractPromptGlobalSetting(promptText: string): string {
+  const match = /【全局设定】[\s\S]*?(?=\r?\n\r?\n【|$)/.exec(promptText);
+  return match ? match[0].trim() : '';
+}
+
+/** 按审片切出的片段起止时间，从整片提示词中提取对应片段的画面提示词供用户直接修改。 */
+export function extractShotPrompt(
+  promptText: string,
+  range: { startSec: number; endSec: number },
+): ExtractedShotPrompt {
+  const trimmed = promptText.trim();
+  if (!trimmed) return { text: '', matchedLabels: [], source: 'none' };
+
+  const startSec = Math.max(0, range.startSec);
+  const endSec = Math.max(startSec, range.endSec);
+  const duration = endSec - startSec;
+  const timedShots = parsePromptTimedShots(trimmed);
+
+  if (timedShots.length > 0) {
+    const scored = timedShots.map((shot) => {
+      const overlap = Math.max(0, Math.min(endSec, shot.endSec) - Math.max(startSec, shot.startSec));
+      const shotLen = shot.endSec - shot.startSec;
+      const meaningful = overlap > 0 && (
+        overlap >= 0.35
+        || (duration > 0 && overlap / duration >= 0.25)
+        || (shotLen > 0 && overlap / shotLen >= 0.25)
+      );
+      return { shot, overlap, meaningful };
+    });
+
+    let matched = scored.filter((item) => item.meaningful).map((item) => item.shot);
+    if (matched.length === 0) {
+      const bestOverlap = [...scored].sort((left, right) => right.overlap - left.overlap)[0];
+      if (bestOverlap && bestOverlap.overlap > 0) {
+        matched = [bestOverlap.shot];
+      } else {
+        const midpoint = (startSec + endSec) / 2;
+        const nearest = [...timedShots].sort((left, right) =>
+          Math.abs((left.startSec + left.endSec) / 2 - midpoint)
+          - Math.abs((right.startSec + right.endSec) / 2 - midpoint))[0];
+        if (nearest) matched = [nearest];
+      }
+    }
+
+    return {
+      text: matched.map((shot) => shot.direction).join('\n'),
+      matchedLabels: matched.map((shot) => `镜${shot.number}（${shot.rangeText}）`),
+      source: 'shots',
+    };
+  }
+
+  const storyboardSection = /【分镜[^】]*】\r?\n([\s\S]*?)(?=\r?\n\r?\n【|$)/.exec(trimmed)?.[1]?.trim();
+  if (storyboardSection) {
+    return { text: storyboardSection, matchedLabels: [], source: 'section' };
+  }
+
+  return { text: trimmed, matchedLabels: [], source: 'full' };
+}
+
+/** 组装单镜头返工提交给视频模型的提示词：保留全局设定，只替换当前片段画面描述。 */
+export function buildShotReworkVideoPrompt(input: {
+  sourcePromptText?: string;
+  startSec: number;
+  endSec: number;
+  generationDurationSec: number;
+  shotPrompt: string;
+  referenceLines: string[];
+}): string {
+  const shotPrompt = input.shotPrompt.trim();
+  const globalSetting = extractPromptGlobalSetting(input.sourcePromptText ?? '');
+  const rangeLine = `重新生成正文第 ${input.startSec}–${input.endSec} 秒的镜头（生成约 ${input.generationDurationSec} 秒），只生成可独立剪入的画面。`;
+  return [
+    globalSetting && !shotPrompt.includes('【全局设定】') ? globalSetting : '',
+    rangeLine,
+    shotPrompt ? `【本片段画面提示词】\n${shotPrompt}` : '',
+    !shotPrompt.includes('【声音要求】') && !shotPrompt.includes('【配音安排】')
+      ? '【声音要求】\n仅保留现场环境声与动作声，无旁白、对白、歌声或背景音乐。'
+      : '',
+    ...input.referenceLines,
+  ].filter(Boolean).join('\n\n');
+}

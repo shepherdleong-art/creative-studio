@@ -62,6 +62,7 @@ import {
 import { assertNarrationPlaybackRate, assertTtsSpeed } from './tts-speed.ts';
 import { buildPackagingVars, DEFAULT_PACKAGING_TEMPLATE, loadProjectPackagingData, mergePackagingLayouts, PACKAGING_TEMPLATE_IDS, parsePackagingConfig, sanitizePackagingVarsOverrides, sanitizePointCues, type PackagingLayouts, type PackagingLayoutsPatch, type PackagingPointLayout, type PackagingTemplateId } from './packaging-vars.ts';
 import { assertPackagingLayoutExportReady } from '../media-core/packaging-layout-manifest.ts';
+import { isExecutionControlError } from '../media-core/execution/waiting.ts';
 import { packagingAutoLayoutInputHash, resolveInitialPackagingStickers, resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
 import { assertPackagingStickerFrames, PackagingStickerError, STICKER_AUTO_MIN_BODY_FRAMES, validatePackagingStickerDefaults, validatePackagingStickers, type PackagingStickerDefaults, type PackagingStickerInstance } from '../media-core/packaging-stickers.ts';
 import { buildPointCues, computePointCuesKey, ensurePackagingPointCues, extractSellingPointsWithLLM, loadProjectSellingPoints, mergePointCuesIntoPackagingJson, type PointCue } from './packaging-cues.ts';
@@ -3097,7 +3098,8 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         const ensured = await ensurePackagingPointCues(db, group.id);
         packagingTimeline = { pointCues: ensured.pointCues, pointCuesMode: ensured.mode };
       } catch (error) {
-        if (group.packaging.layoutRuntimeBundleVersion === 2) throw error;
+        // 与编辑预览使用相同的已保存卖点，布局与产物校验仍在入队前执行。
+        if (group.packaging.layoutRuntimeBundleVersion === 2 && !isExecutionControlError(error)) throw error;
         packagingTimeline = { pointCues: group.packaging.pointCues ?? [], pointCuesMode: group.packaging.pointCuesMode ?? 'none' };
       }
     }
