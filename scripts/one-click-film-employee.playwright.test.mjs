@@ -1351,18 +1351,19 @@ try {
   await expect(history).toHaveCount(2);
   for (const video of await history.locator('video').all()) await assertPlayable(video);
   const firstCard = history.first();
-  const playerUrl = await firstCard.locator('video').getAttribute('src');
   const mp4 = firstCard.getByRole('link', { name: '下载 MP4' });
-  await expect(mp4).toHaveAttribute('href', playerUrl + '?download=1');
+  await expect(mp4).toHaveAttribute('href', /\/exports\?exportId=[^&]+&asset=video$/);
   const attachment = await api.raw(member, await mp4.getAttribute('href'));
   assert.equal(attachment.status, 200);
   assert.match(attachment.headers.get('Content-Disposition') ?? '', /attachment/i);
-  assert.match(decodeURIComponent(attachment.headers.get('Content-Disposition') ?? ''), new RegExp(projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(decodeURIComponent(attachment.headers.get('Content-Disposition') ?? ''), new RegExp(`${projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-f3`));
   assert.match(attachment.headers.get('Cache-Control') ?? '', /no-store/i);
   await attachment.body?.cancel();
+  assert.deepEqual(
+    deliveries.map((delivery) => [delivery.entryCode, delivery.filename]).sort(),
+    [['F01', `${projectName}-f3.mp4`], ['F02', `${projectName}-f3-02.mp4`]],
+  );
   for (const delivery of deliveries) {
-    const seq = delivery.entryCode.replace(/^F/i, '').padStart(2, '0');
-    assert.equal(delivery.filename, `${projectName}-${seq}.mp4`);
     await page.getByLabel(`选择 ${delivery.filename}`).check();
   }
   const download = page.waitForEvent('download');
@@ -1474,7 +1475,7 @@ try {
   await confirmExport();
   await expect.poll(async () => (await getExports()).length, { timeout: 180_000 }).toBe(3);
   const projectDelivery = (await getExports()).find(item => item.entryCode === 'F02' && item.id !== oldF02.id);
-  assert.equal(projectDelivery.filename, `${projectName}-02-02.mp4`);
+  assert.equal(projectDelivery.filename, `${projectName}-f3-03.mp4`);
   assert.deepEqual(projectDelivery.versions.coverMedia, projectDraft.options.coverMedia);
   const projectFile = path.join(root, 'F02-project-cover.mp4');
   const projectBytes = await responseBytes(projectDelivery.url);
@@ -1510,7 +1511,7 @@ try {
   await expect.poll(async () => (await getExports()).length, { timeout: 180_000 }).toBe(4);
   assert.equal(digest(await responseBytes(oldF02.url)), oldF02.checksum);
   const withoutCover = (await getExports()).find((item) => item.title === 'F02 第二版交付');
-  assert.equal(withoutCover.filename, `${projectName}-02-03.mp4`);
+  assert.equal(withoutCover.filename, `${projectName}-f3-04.mp4`);
   assert.notEqual(withoutCover.checksum, oldF02.checksum);
   assert.equal(withoutCover.versions.coverEnabled, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(paletteLog, 'utf8').trim().split('\n').at(-1)), bodyPalette);

@@ -21,7 +21,7 @@ const {
 } = await import('../lib/one-click-film/packaging.ts');
 const { filmCaptionSvg, resolveFilmSubtitleStyle, splitSubtitleCues, packagingOverlayConfig, splitFilmCoverTitle, stickersForFilmPoints } = await import('../lib/one-click-film/packaging-edit.ts');
 const { mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
-const { exportEligibility, exportEntries, exportZipEntries, filmExportZipFilename, listExports, readExportCover } = await import('../lib/one-click-film/exports.ts');
+const { exportEligibility, exportEntries, exportZipEntries, filmExportZipFilename, listExports, readExportCover, readExportVideo } = await import('../lib/one-click-film/exports.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { readFilmBody } = await import('../lib/one-click-film/composition.ts');
 const { composeCoverJpg } = await import('../lib/media-core/cover-compose.ts');
@@ -212,14 +212,19 @@ assert.match(eligibility[1]!.reason, /还没有包装|还没有生成原片|待�
 
 const first = exportEntries(db, { run, all: true });
 assert.deepEqual(first.exported.map((item) => item.entryCode), ['F01']);
-assert.equal(first.exported[0]!.filename, '云朵床项目-01.mp4');
+assert.equal(first.exported[0]!.filename, '云朵床项目-f3.mp4');
 assert.equal(first.exported[0]!.versions.packagingRevision, 2);
+assert.equal(first.exported[0]!.versions.packagingCode, 'f3');
+assert.equal(first.exported[0]!.versions.packagingEnabled, true);
 assert.equal(first.exported[0]!.versions.soundMode, 'native');
 assert.equal(first.exported[0]!.versions.coverMedia?.kind, 'auto_frame');
 assert.equal(first.exported[0]!.versions.coverMedia?.kind === 'auto_frame' && first.exported[0]!.versions.coverMedia.frame, 0);
 const firstChecksum = first.exported[0]!.checksum;
-assert.equal(first.exported[0]!.coverFilename, '云朵床项目-01-封面.jpg');
+assert.equal(first.exported[0]!.coverFilename, '云朵床项目-f3-封面.jpg');
 assert.equal(filmExportZipFilename(db, run), '云朵床项目-成片.zip');
+assert.match(first.exported[0]!.downloadUrl, new RegExp(`[?&]exportId=${first.exported[0]!.id}[^?]*&asset=video`));
+assert.equal(readExportVideo(db, run, first.exported[0]!.id).filename, '云朵床项目-f3.mp4');
+assert.equal(digestFile(readExportVideo(db, run, first.exported[0]!.id).filePath), firstChecksum);
 assert.match(first.exported[0]!.coverChecksum ?? '', /^[a-f0-9]{64}$/);
 assert.match(first.exported[0]!.coverUrl ?? '', new RegExp(`[?&]exportId=${first.exported[0]!.id}[^?]*&asset=cover`));
 const firstPair = exportZipEntries(db, { run, ids: [first.exported[0]!.id] });
@@ -248,8 +253,8 @@ assert.throws(() => updatePackagingDraft(db, { run, entryCode: 'F01', expectedRe
 settleFixtureRender();
 const second = exportEntries(db, { run, codes: ['F01'] });
 assert.notEqual(second.exported[0]!.id, first.exported[0]!.id, '重新导出形成独立记录');
-assert.equal(second.exported[0]!.filename, '云朵床项目-01-02.mp4');
-assert.equal(second.exported[0]!.coverFilename, '云朵床项目-01-02-封面.jpg');
+assert.equal(second.exported[0]!.filename, '云朵床项目-f3-02.mp4');
+assert.equal(second.exported[0]!.coverFilename, '云朵床项目-f3-02-封面.jpg');
 assert.deepEqual(second.exported[0]!.versions.coverMedia, chosen);
 const all = listExports(db, run);
 assert.equal(all.length, 2);
@@ -433,6 +438,71 @@ assert.equal(exportEntries(db, { run, codes: ['F01'] }).exported[0]?.id, paired.
 const mixedFiles = exportZipEntries(db, { run, ids: [paired.id, transactionExport.id] });
 assert.equal(mixedFiles.length, 3);
 assert.equal(new Set(mixedFiles.map(file => file.filename)).size, 3);
+
+// 切换包装模板按 f1–f4 编号，全部关闭包装时不加 f 编号。
+updatePackagingDraft(db, { run, entryCode: 'F01', template: 'overlay-poster' });
+settleFixtureRender();
+const posterExport = exportEntries(db, { run, codes: ['F01'] }).exported[0]!;
+assert.equal(posterExport.filename, '云朵床项目-f1.mp4');
+assert.equal(posterExport.coverFilename, '云朵床项目-f1-封面.jpg');
+assert.equal(posterExport.versions.packagingCode, 'f1');
+
+updatePackagingDraft(db, {
+  run, entryCode: 'F01',
+  options: { cover: false, decoration: false, assetStickers: [] },
+});
+settleFixtureRender();
+const unpackagedExport = exportEntries(db, { run, codes: ['F01'] }).exported[0]!;
+assert.equal(unpackagedExport.filename, '云朵床项目-01.mp4');
+assert.equal(unpackagedExport.coverFilename, '云朵床项目-01-封面.jpg');
+assert.equal(unpackagedExport.versions.packagingEnabled, false);
+assert.equal(unpackagedExport.versions.packagingCode, '');
+
+// 历史旧记录（旧 F01-标题-vN 或无包装编号的项目名）在列表、单条下载与 ZIP 打包时自动对齐为「项目名-f1..f4」且不改动磁盘文件。
+const legacyInsert = db.prepare(`
+  INSERT INTO one_click_film_exports
+    (id, runId, projectId, entryId, entryCode, requestKey, title, relativePath, filename, checksum,
+     coverRelativePath, coverFilename, coverChecksum, versionJson, createdAt)
+  VALUES (?, ?, 'proj-2', 'e3', ?, ?, ?, 'videos/a.mp4', ?, 'sha-a', ?, ?, 'sha-c', ?, ?)
+`);
+legacyInsert.run('leg-1', otherRun.id, 'F01', 'leg-k1', '桌面一拉就宽', 'F01-桌面一拉就宽-v10.mp4',
+  packagingCoverRelativePath, 'F01-桌面一拉就宽-v10-封面.jpg',
+  JSON.stringify({ entryCode: 'F01', promptRevision: 1, packagingRevision: 10, soundMode: 'native', template: 'overlay-minimal', coverEnabled: true }),
+  '2026-12-08T03:43:00.000Z');
+legacyInsert.run('leg-2', otherRun.id, 'F02', 'leg-k2', '转角也能放妆台', 'F02-转角也能放妆台-v24.mp4',
+  packagingCoverRelativePath, 'F02-转角也能放妆台-v24-封面.jpg',
+  JSON.stringify({ entryCode: 'F02', promptRevision: 1, packagingRevision: 24, soundMode: 'native', template: 'overlay-minimal', coverEnabled: true }),
+  '2026-12-08T03:44:00.000Z');
+legacyInsert.run('leg-3', otherRun.id, 'F03', 'leg-k3', '新妆台', 'F03-新妆台-v2.mp4',
+  packagingCoverRelativePath, 'F03-新妆台-v2-封面.jpg',
+  JSON.stringify({ entryCode: 'F03', promptRevision: 1, packagingRevision: 2, soundMode: 'native', template: 'overlay-poster', coverEnabled: true }),
+  '2026-12-08T03:45:00.000Z');
+legacyInsert.run('leg-4', otherRun.id, 'F04', 'leg-k4', '八斗柜', '另一个项目-04.mp4',
+  packagingCoverRelativePath, '另一个项目-04-封面.jpg',
+  JSON.stringify({ entryCode: 'F04', promptRevision: 1, packagingRevision: 15, soundMode: 'native', template: 'overlay-journal', coverEnabled: true }),
+  '2026-12-08T03:46:00.000Z');
+const legacyList = new Map(listExports(db, otherRun).map((item) => [item.id, item]));
+assert.equal(legacyList.get('leg-1')?.filename, '另一个项目-f3.mp4');
+assert.equal(legacyList.get('leg-1')?.coverFilename, '另一个项目-f3-封面.jpg');
+assert.equal(legacyList.get('leg-2')?.filename, '另一个项目-f3-02.mp4');
+assert.equal(legacyList.get('leg-2')?.coverFilename, '另一个项目-f3-02-封面.jpg');
+assert.equal(legacyList.get('leg-3')?.filename, '另一个项目-f1.mp4');
+assert.equal(legacyList.get('leg-3')?.coverFilename, '另一个项目-f1-封面.jpg');
+assert.equal(legacyList.get('leg-4')?.filename, '另一个项目-f2.mp4');
+assert.equal(legacyList.get('leg-4')?.coverFilename, '另一个项目-f2-封面.jpg');
+assert.equal(readExportVideo(db, otherRun, 'leg-2').filename, '另一个项目-f3-02.mp4');
+assert.equal(readExportCover(db, otherRun, 'leg-2').filename, '另一个项目-f3-02-封面.jpg');
+const legacyZip = exportZipEntries(db, { run: otherRun, ids: ['leg-1', 'leg-2', 'leg-3', 'leg-4'] });
+assert.deepEqual(legacyZip.map((item) => item.filename).sort(), [
+  '另一个项目-f1-封面.jpg',
+  '另一个项目-f1.mp4',
+  '另一个项目-f2-封面.jpg',
+  '另一个项目-f2.mp4',
+  '另一个项目-f3-02-封面.jpg',
+  '另一个项目-f3-02.mp4',
+  '另一个项目-f3-封面.jpg',
+  '另一个项目-f3.mp4',
+]);
 
 db.close();
 fs.rmSync(dataRoot, { recursive: true, force: true });

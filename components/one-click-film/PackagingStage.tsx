@@ -16,6 +16,7 @@ interface ExportRecord {
   title: string;
   filename: string;
   url: string;
+  downloadUrl?: string;
   checksum: string;
   coverFilename: string | null;
   coverUrl: string | null;
@@ -691,7 +692,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
               选入 ZIP
             </label>
             <div className={styles.exportActions}>
-              <a className="cap" href={`${record.url}?download=1`} download={record.filename}>下载 MP4</a>
+              <a className="cap" href={record.downloadUrl ?? `${record.url}?download=1`} download={record.filename}>下载 MP4</a>
               {record.coverUrl ? <a className="cap" href={record.coverUrl} download={record.coverFilename ?? undefined}>下载封面</a> : null}
             </div>
           </div>)}

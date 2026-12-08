@@ -4,7 +4,7 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { authorizeManagedFileRead, requireAccessContext } from '@/lib/media-core/access-context';
 import { fileResponse } from '@/lib/media-core/file-response';
 import { getRunForProject } from '@/lib/one-click-film/store';
-import { exportEligibility, exportEntries, listExports, readExportCover } from '@/lib/one-click-film/exports';
+import { exportEligibility, exportEntries, listExports, readExportCover, readExportVideo } from '@/lib/one-click-film/exports';
 import { assertOneClickFilmApiReady, jsonError, readJsonBody } from '@/lib/one-click-film/http';
 import { OneClickFilmError } from '@/lib/one-click-film/errors';
 import { listPackaging } from '@/lib/one-click-film/packaging';
@@ -25,20 +25,22 @@ async function __teamRouteGET(
     if (access.kind === 'team') access.assertAccess('project', projectId, 'read');
     const run = getRunForProject(db, projectId);
     const url = new URL(request.url);
-    if (url.searchParams.get('asset') === 'cover') {
+    const asset = url.searchParams.get('asset');
+    if (asset === 'video' || asset === 'cover') {
       if (!run) throw new OneClickFilmError('not_found', '项目还没有一键成片记录', 404);
       const exportId = url.searchParams.get('exportId');
       if (!exportId) throw new OneClickFilmError('invalid_input', '缺少要下载的交付记录', 400);
-      const cover = readExportCover(db, run, exportId);
+      const item = asset === 'video' ? readExportVideo(db, run, exportId) : readExportCover(db, run, exportId);
+      const missingMessage = asset === 'video' ? '找不到可下载的成片' : '找不到可下载的封面';
       let grant;
       try {
-        grant = authorizeManagedFileRead(cover.filePath);
+        grant = authorizeManagedFileRead(item.filePath);
       } catch {
-        throw new OneClickFilmError('not_found', '找不到可下载的封面', 404);
+        throw new OneClickFilmError('not_found', missingMessage, 404);
       }
-      return fileResponse(request, cover.filePath, 'image/jpeg', {
+      return fileResponse(request, item.filePath, asset === 'video' ? 'video/mp4' : 'image/jpeg', {
         cacheControl: 'no-store',
-        downloadName: cover.filename,
+        downloadName: item.filename,
         grant: grant ?? undefined,
       });
     }
