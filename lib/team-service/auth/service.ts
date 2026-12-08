@@ -363,35 +363,44 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
     employeeId: string;
     displayName: string;
     role: TeamRole;
-  }): Promise<{ user: TeamUserView; credential: string }> {
+  }): Promise<{ user: TeamUserView; credential: string; restored: boolean }> {
     const employeeId = validateEmployeeId(input.employeeId);
     const displayName = validateDisplayName(input.displayName);
     if (!['employee', 'admin'].includes(input.role)) throw new TeamAuthError('invalid_role', '角色无效。');
     requireAdmin(actor);
-    const id = randomUUID();
-    const timestamp = now().toISOString();
     const issued = await issueCredential();
     const create = db.transaction(() => {
       requireAdmin(actor);
-      try {
-        db.prepare(`
-          INSERT INTO team_users (
-            id, employeeId, displayName, role, status, passwordHash, mustChangePassword,
-            credentialExpiresAt, sessionVersion, createdAt, updatedAt
-          ) VALUES (?, ?, ?, ?, 'active', ?, 1, ?, 1, ?, ?)
-        `).run(id, employeeId, displayName, input.role, issued.passwordHash, issued.expiresAt, timestamp, timestamp);
-        // This explicit create-time marker is not a migration of existing members.
-        // Until ticket 04 supplies an automatic default it safely inherits zero.
-        createInheritedActorPolicy(db, id);
-      } catch (error) {
-        if (error instanceof Error && error.message.includes('UNIQUE')) {
-          throw new TeamAuthError('employee_id_exists', '工号已存在。', 409);
-        }
-        throw error;
+      const existing = db.prepare('SELECT id, deletedAt FROM team_users WHERE employeeId = ?')
+        .get(employeeId) as { id: string; deletedAt: string | null } | undefined;
+      if (existing && existing.deletedAt === null) {
+        throw new TeamAuthError('employee_id_exists', '工号已存在。', 409);
       }
+      const timestamp = now().toISOString();
+      if (existing) {
+        db.prepare(`
+          UPDATE team_users
+          SET displayName = ?, role = ?, status = 'active', deletedAt = NULL,
+              passwordHash = ?, mustChangePassword = 1,
+              credentialExpiresAt = ?, credentialConsumedAt = NULL,
+              sessionVersion = sessionVersion + 1, updatedAt = ?
+          WHERE id = ?
+        `).run(displayName, input.role, issued.passwordHash, issued.expiresAt, timestamp, existing.id);
+        db.prepare('UPDATE team_sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL')
+          .run(timestamp, existing.id);
+        return { user: userView(userById(existing.id)!), restored: true };
+      }
+      const id = randomUUID();
+      db.prepare(`
+        INSERT INTO team_users (
+          id, employeeId, displayName, role, status, passwordHash, mustChangePassword,
+          credentialExpiresAt, sessionVersion, createdAt, updatedAt
+        ) VALUES (?, ?, ?, ?, 'active', ?, 1, ?, 1, ?, ?)
+      `).run(id, employeeId, displayName, input.role, issued.passwordHash, issued.expiresAt, timestamp, timestamp);
+      createInheritedActorPolicy(db, id);
+      return { user: userView(userById(id)!), restored: false };
     });
-    create.immediate();
-    return { user: userView(userById(id)!), credential: issued.credential };
+    return { ...create.immediate(), credential: issued.credential };
   }
 
   function listUsers(actor: AuthPrincipal): TeamUserView[] {

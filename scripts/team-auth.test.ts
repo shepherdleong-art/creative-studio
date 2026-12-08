@@ -213,6 +213,21 @@ try {
   await expectCode(login('00991', 'removed-member-password'), 'invalid_credentials');
   assert.ok(db.prepare('SELECT id FROM team_users WHERE id=? AND deletedAt IS NOT NULL').get(removable.user.id), '历史资源与费用仍可通过原 userId 追溯');
   assert.throws(() => service.setUserStatus(activeAdmin, removable.user.id, 'active'), /不存在/, '删除账号不能通过启用接口恢复登录');
+  const recreated = await service.createUser(activeAdmin, {
+    employeeId: '00991', displayName: '重建成员', role: 'employee',
+  });
+  assert.equal(recreated.restored, true, '同一工号重建必须恢复原身份');
+  assert.equal(recreated.user.id, removable.user.id, '恢复后 userId 不变，历史项目、任务与费用继续归属同一成员');
+  assert.equal(recreated.user.displayName, '重建成员');
+  assert.equal(recreated.user.status, 'active');
+  assert.equal(recreated.user.mustChangePassword, true);
+  assert.equal(db.prepare('SELECT deletedAt FROM team_users WHERE id=?').pluck().get(removable.user.id), null);
+  await expectCode(login('00991', 'removed-member-password'), 'invalid_credentials');
+  const recreatedLogin = await login('00991', recreated.credential);
+  assert.equal(recreatedLogin.principal.mustChangePassword, true);
+  await expectCode(service.createUser(activeAdmin, {
+    employeeId: '00991', displayName: '重复建号', role: 'employee',
+  }), 'employee_id_exists');
   await service.setUserRole(activeSecondAdmin, activeAdmin.userId, 'employee');
   const freshSecondAdmin = activeSecondAdmin;
   for (const operation of [

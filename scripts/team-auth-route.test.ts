@@ -77,7 +77,7 @@ const { GET: sessionGET } = await import('../app/api/team/auth/session/route.ts'
 const { POST: changePasswordPOST } = await import('../app/api/team/auth/change-password/route.ts');
 const { POST: logoutPOST } = await import('../app/api/team/auth/logout/route.ts');
 const { GET: usersGET, POST: usersPOST } = await import('../app/api/team/users/route.ts');
-const { PATCH: userPATCH } = await import('../app/api/team/users/[id]/route.ts');
+const { PATCH: userPATCH, DELETE: userDELETE } = await import('../app/api/team/users/[id]/route.ts');
 const { POST: resetPOST } = await import('../app/api/team/users/[id]/reset-credential/route.ts');
 
 const endpoint = (pathname: string) => `https://studio.example.test${pathname}`;
@@ -291,6 +291,35 @@ try {
   assert.equal(response.status, 200);
   response = await sessionGET(new Request(endpoint('/api/team/auth/session'), { headers: { Cookie: secondEmployee.cookie } }));
   assert.equal((await response.json()).authenticated, false);
+
+  const secondEmployeeId = secondEmployee.body.user.id as string;
+  const recreateSecondEmployee = () => usersPOST(writeRequest('/api/team/users', {
+    employeeId: '00124', displayName: '恢复员工乙', role: 'employee',
+  }, { cookie: admin.cookie, csrf: admin.csrf.token }));
+  const disabledConflict = await recreateSecondEmployee();
+  assert.equal(disabledConflict.status, 409);
+  assert.equal((await disabledConflict.json()).error, 'employee_id_exists');
+
+  const deleted = await userDELETE(new Request(endpoint(`/api/team/users/${secondEmployeeId}`), {
+    method: 'DELETE',
+    headers: { Cookie: admin.cookie, Origin: 'https://studio.example.test', 'x-csrf-token': admin.csrf.token },
+  }), params(secondEmployeeId));
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).deleted, true);
+
+  const recreateResponses = await Promise.all([recreateSecondEmployee(), recreateSecondEmployee()]);
+  assert.deepEqual(recreateResponses.map(result => result.status).sort(), [201, 409]);
+  const restored = await recreateResponses.find(result => result.status === 201)!.json();
+  const conflict = await recreateResponses.find(result => result.status === 409)!.json();
+  assert.equal(conflict.error, 'employee_id_exists');
+  assert.equal(restored.restored, true);
+  assert.equal(restored.user.id, secondEmployeeId);
+  assert.equal(restored.user.displayName, '恢复员工乙');
+  const restoredLogin = await loginWithCsrf('00124', restored.credential);
+  assert.equal(restoredLogin.response.status, 200);
+  assert.equal(restoredLogin.body.mustChangePassword, true);
+  response = await sessionGET(new Request(endpoint('/api/team/auth/session'), { headers: { Cookie: secondEmployee.cookie } }));
+  assert.equal((await response.json()).authenticated, false, '恢复账号后旧会话仍然无效');
 
   response = await userPATCH(writeRequest('/api/team/users/ignored', { role: 'employee' }, {
     cookie: admin.cookie, csrf: admin.csrf.token,

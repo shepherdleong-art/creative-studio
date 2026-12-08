@@ -126,10 +126,12 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
     try {
       const response = await action();
       if (!response.ok) throw new Error(await teamError(response, '账号操作失败'));
-      const body = await response.json() as { credential?: string; user?: { employeeId: string } };
+      const body = await response.json() as { credential?: string; user?: { employeeId: string }; restored?: boolean };
       if (body.credential && body.user) {
         setIssued({ employeeId: body.user.employeeId, credential: body.credential });
-        setNotice(`一次性密码已生成。新成员继承${teamPolicy?.mode === 'auto' ? '团队自动公平共享' : `团队手动默认并发 ${teamPolicy?.manualDefaultConcurrency ?? 0}`}；还需配置可调用模型和生成额度，不影响首次登录和改密。`);
+        setNotice(body.restored
+          ? '已恢复原账号并生成新的一次性密码。历史项目、任务、费用和成员策略继续沿用。'
+          : `一次性密码已生成。新成员继承${teamPolicy?.mode === 'auto' ? '团队自动公平共享' : `团队手动默认并发 ${teamPolicy?.manualDefaultConcurrency ?? 0}`}；还需配置可调用模型和生成额度，不影响首次登录和改密。`);
       }
       success?.();
       await refresh();
@@ -262,6 +264,7 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
 
       <section className="card p-5">
         <GroupHeading>新建账号</GroupHeading>
+        <p className="mt-1 mb-3 text-[12px] leading-5 text-ink-tertiary">添加已删除的工号会恢复原账号及其历史记录，并生成新的一次性密码。</p>
         <form onSubmit={createUser} className="grid gap-3 md:grid-cols-[1fr_1fr_160px_auto] md:items-end">
           <label><span className="label">工号</span><input className="input-field" value={employeeId} onChange={(event) => setEmployeeId(event.target.value)} placeholder="例如 00123" required /></label>
           <label><span className="label">姓名</span><input className="input-field" value={displayName} onChange={(event) => setDisplayName(event.target.value)} required /></label>
