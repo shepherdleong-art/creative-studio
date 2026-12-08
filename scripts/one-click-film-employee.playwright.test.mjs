@@ -1570,6 +1570,7 @@ try {
   fs.writeFileSync(redrawn, await responseBytes(await preview.getAttribute('src')));
   assert.ok(tone(redrawn, 7.96, 770) > 250 && tone(redrawn, 7.96, 330) < 20, '整条重抽采用新的整条声音');
   await expect.poll(async () => (await packagingState('F01')).autoCover.sourceSignature).not.toBe(initialF01.sourceSignature);
+  await expect.poll(async () => (await packagingState('F01')).subtitlesPrepared).toBe(true);
   await waitForAuto('F01', 'ready');
   const redrawnPackaging = await packagingState('F01');
   assert.ok(redrawnPackaging.autoCover.media.frame >= 72 && redrawnPackaging.autoCover.media.frame < 192);

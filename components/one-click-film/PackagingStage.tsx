@@ -172,7 +172,8 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
   const [saveError, setSaveError] = useState('');
   const [historyVersion, setHistoryVersion] = useState(0);
   const saveInFlight = useRef<Promise<PackagingRecord | null> | null>(null);
-  const [subtitleWaiting, setSubtitleWaiting] = useState<{ entryCode: string; fromOpen: boolean } | null>(null);
+  const [subtitleWaiting, setSubtitleWaiting] = useState<{ entryCode: string; fromOpen: boolean; immediate?: boolean } | null>(null);
+  const lastSubtitleSignature = useRef('');
   const [media, setMedia] = useState<PackagingMedia | null>(null);
   const [initialShot, setInitialShot] = useState<string>();
   const [confirm, setConfirm] = useState(false);
@@ -210,6 +211,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       publishSession({ baseline: result.record, draft: result.record });
       setSaveError('');
       setMedia(result.media);
+      lastSubtitleSignature.current = result.media.signature;
       setNotice(result.subtitleWarning || '');
       setSubtitleWaiting(result.subtitleWaiting ? { entryCode, fromOpen: true } : null);
       setInitialShot(shotId);
@@ -242,16 +244,16 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
 
   const canPrepareSubtitles = Boolean(draft && baseline && draft.entryCode === subtitleWaiting?.entryCode && draft.options.subtitles
     && draftValues(draft) === draftValues(baseline));
-  const subtitleRevision = draft?.revision;
   useEffect(() => {
     if (!canPrepareSubtitles || !subtitleWaiting || working) return;
-    const { entryCode, fromOpen } = subtitleWaiting;
+    const { entryCode, fromOpen, immediate } = subtitleWaiting;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const check = async () => {
       try {
+        const revision = sessionRef.current?.draft.revision;
         const result = await fetch(`${base}/packaging`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: abort.signal,
-          body: JSON.stringify({ action: 'recognize-subtitles', entryCode, revision: subtitleRevision, prepareIfMissing: fromOpen }) }).then(readResponse);
+          body: JSON.stringify({ action: 'recognize-subtitles', entryCode, revision, prepareIfMissing: fromOpen }) }).then(readResponse);
         if (abort.signal.aborted) return;
         if (result.subtitleWaiting) {
           setNotice(result.subtitleWarning || '口播识别正在等待名额，空出后自动对时。');
@@ -274,9 +276,9 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
         setError(message(cause));
       }
     };
-    timer = setTimeout(() => void check(), 4000);
+    timer = setTimeout(() => void check(), immediate ? 0 : 4000);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [base, canPrepareSubtitles, publishSession, subtitleRevision, subtitleWaiting, working]);
+  }, [base, canPrepareSubtitles, publishSession, subtitleWaiting, working]);
 
   const refreshSequence = useRef(0);
   const activeCode = draft?.entryCode;
@@ -348,7 +350,17 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
     if (current?.draft.entryCode === activeCode && result.record.revision >= current.baseline.revision) {
       publishSession({ ...current, draft: { ...current.draft, canExport, reason, subtitlesPrepared } });
     }
-  }, [activeCode, applyCoverRefresh, base, publishSession]);
+    const entry = state.entries.find((item) => item.code === activeCode);
+    if (refreshedMedia.signature !== lastSubtitleSignature.current) {
+      lastSubtitleSignature.current = refreshedMedia.signature;
+      if (result.record.options.subtitles && !subtitlesPrepared && entry?.soundMode !== 'none') {
+        setNotice('成片声音已更新，正在重新识别口播字幕…');
+        setSubtitleWaiting({ entryCode: activeCode, fromOpen: true, immediate: true });
+      } else if (subtitlesPrepared) {
+        setSubtitleWaiting(null);
+      }
+    }
+  }, [activeCode, applyCoverRefresh, base, publishSession, state.entries]);
 
   const retryAutoCover = async () => {
     if (!draft?.autoCover || !media || draft.autoCover.sourceSignature !== media.signature || working) return;
@@ -465,6 +477,8 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
 
   const leaveEditor = () => {
     publishSession(null);
+    lastSubtitleSignature.current = '';
+    setSubtitleWaiting(null);
     setMedia(null);
     setError('');
     setSaveError('');
