@@ -839,6 +839,44 @@
 .draftToolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .draftToolbar > b { margin-inline-end: auto; overflow-wrap: anywhere; }
 .draftSaveStatus { align-self: center; color: var(--color-ink-secondary); font-size: var(--text-label); }
+.hdStatusBanner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-control);
+  background: var(--color-run-tint);
+  color: var(--color-run);
+  font-size: var(--text-label);
+}
+.hdStatusBanner[data-tone='warn'] {
+  background: var(--color-warn-tint);
+  color: var(--color-warn);
+}
+.hdStatusBanner[data-tone='fail'] {
+  background: var(--color-fail-tint);
+  color: var(--color-fail);
+}
+.hdStatusBanner > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.hdStatusBanner strong {
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+.hdStatusBanner .spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .hdStatusBanner .spinner { animation: none; }
+}
 .draftEditor { display: grid; grid-template-columns: minmax(0, 1fr) minmax(228px, 292px); gap: 12px; align-items: start; }
 .draftCenter { display: grid; min-width: 0; gap: 10px; }
 .draftMonitor { display: grid; place-items: center; gap: 8px; overflow: hidden; padding: 8px; border-radius: var(--radius-card); background: var(--color-preview); }

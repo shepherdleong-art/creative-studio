@@ -192,7 +192,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
   const submit = async (rejectedJob?: VideoJob, images = referenceImages) => {
     setError('');
     if (!providerId) { setError('请选择视频通道。'); return; }
-    if (!rejectedJob && !effectiveDefaultSourceImageId) { setError('没有可用参考图，请先回到上传素材页补充图片。'); return; }
+    if (!rejectedJob && !effectiveDefaultSourceImageId) { setError('没有可用参考图，请先回到上传素材页补充场景图。'); return; }
     if (!durationValid) { setError(`正文时长须为 ${option?.durationLabel ?? '通道支持的范围'}`); return; }
     if (!ratioValid) { setError(`该通道不支持 ${aspectRatio} 画幅`); return; }
     if (!modeValid) { setError('该通道不支持所选生成模式'); return; }
@@ -312,9 +312,9 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
             <select className="input-field" value={effectiveDefaultSourceImageId}
               disabled={submitting || referenceImages.length === 0}
               onChange={(event) => setDefaultSourceImageId(event.target.value)}>
-              {referenceImages.length === 0 ? <option value="">没有可用参考图</option> : referenceImages.map((image) => (
+              {referenceImages.length === 0 ? <option value="">没有可用场景图</option> : referenceImages.map((image) => (
                 <option key={image.id} value={image.id}>
-                  {image.usage === 'scene_seed' ? '场景图' : '详情页'} · {image.filename}
+                  场景图 · {image.filename}
                 </option>
               ))}
             </select>
@@ -324,10 +324,10 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src={defaultReference.url} alt={defaultReference.filename} />
           <span>
-            <strong>{defaultReference.usage === 'scene_seed' ? '场景图' : '详情页'}</strong>
+            <strong>场景图</strong>
             {defaultReference.filename}
           </span>
-        </div> : <p className={styles.hintWarn}>项目没有可读取的参考图，请先回到上传素材页处理。</p>}
+        </div> : <p className={styles.hintWarn}>项目没有可读取的场景图，请先回到上传素材页补充场景图。</p>}
         {option ? <p className={styles.hint}>
           {option.label} · {option.durationLabel} · 可选 {option.aspectRatios.join('、')}
         </p> : null}
@@ -395,7 +395,7 @@ export function GenerationStage({ state, entries, onReview, onAdjustSound, onRel
                   }}>
                   <option value="">跟随本批（{defaultReference?.filename || '默认参考图'}）</option>
                   {referenceImages.map((image) => <option key={image.id} value={image.id}>
-                    {image.usage === 'scene_seed' ? '场景图' : '详情页'} · {image.filename}
+                    场景图 · {image.filename}
                   </option>)}
                 </select>
               </label> : null}

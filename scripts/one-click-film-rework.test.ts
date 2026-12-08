@@ -16,7 +16,7 @@ const {
   adoptCandidate, createCandidate, listCandidates, listVersions, restoreFilmVersion, revertAdoption,
   setCandidateResult, setCandidateTrim,
 } = await import('../lib/one-click-film/rework.ts');
-const { planHdSources } = await import('../lib/one-click-film/hd.ts');
+const { describeHdSources, isHdSourcePending, planHdSources } = await import('../lib/one-click-film/hd.ts');
 
 const dbPath = path.join(dataRoot, 'workbench.db');
 const db = new Database(dbPath);
@@ -180,6 +180,61 @@ db.prepare('UPDATE one_click_film_versions SET stateJson=? WHERE id=?').run(JSON
 revertAdoption(db, { run, entryId: 'e2', entryCode: 'F02', shotId: 's1' });
 restoreFilmVersion(db, run, 'j3', currentVersion.id);
 assert.deepEqual(listVersions(db, run, 'e2').at(-1)!.adopted.map((edit) => edit.id), [replacement.id]);
+
+// ── 高清进度描述：覆盖排队、云端渲染、下载、本地合成、核对与失败 ──
+const baseHdSource = {
+  id: 'hd-row-1',
+  entryCode: 'F01',
+  sourceVideoJobId: 'v1',
+  providerId: 'pv',
+  model: 'seedance',
+  accountRef: 'pv',
+  status: 'pending' as const,
+  rangeStartUs: 0,
+  rangeEndUs: 15_000_000,
+  estimatedCostMicros: 1_000_000,
+  reusable: false,
+  errorMessage: null,
+};
+assert.equal(isHdSourcePending({ ...baseHdSource, id: 'v1' }), false, '未提交的草稿来源不算转高清中');
+assert.equal(describeHdSources([{ ...baseHdSource, id: 'v1' }]), null);
+
+const nowMs = Date.parse('2026-12-08T08:01:25Z');
+const queuedSummary = describeHdSources(
+  [{ ...baseHdSource, queueStatus: 'pending', createdAt: '2026-12-08 08:00:00' }],
+  { nowMs },
+);
+assert.equal(queuedSummary?.active, true);
+assert.equal(queuedSummary?.stage, '高清任务排队中');
+assert.match(queuedSummary?.detail ?? '', /已等待 1 分 25 秒/, 'SQLite UTC 时间戳按 UTC 计算等待时长');
+
+const renderingSummary = describeHdSources(
+  [{ ...baseHdSource, queueStatus: 'running', providerStatus: 'processing', startedAt: '2026-12-08 08:01:00' }],
+  { nowMs },
+);
+assert.equal(renderingSummary?.stage, '云端高清渲染中');
+assert.match(renderingSummary?.detail ?? '', /已等待 25 秒/);
+
+const downloadingSummary = describeHdSources(
+  [{ ...baseHdSource, queueStatus: 'running', providerStatus: 'succeeded', startedAt: '2026-12-08 08:00:30' }],
+  { nowMs },
+);
+assert.equal(downloadingSummary?.stage, '正在下载高清成片');
+
+const composingSummary = describeHdSources(
+  [{ ...baseHdSource, status: 'ready', reusable: true }],
+  { composing: true, nowMs },
+);
+assert.equal(composingSummary?.active, true);
+assert.equal(composingSummary?.stage, '正在合成 1080P 高清预览');
+
+const readySummary = describeHdSources([{ ...baseHdSource, status: 'ready', reusable: true }], { nowMs });
+assert.equal(readySummary?.active, false);
+assert.equal(readySummary?.tone, 'ok');
+
+const failedSummary = describeHdSources([{ ...baseHdSource, status: 'failed', errorMessage: '上游超时' }], { nowMs });
+assert.equal(failedSummary?.tone, 'fail');
+assert.equal(failedSummary?.detail, '上游超时');
 
 db.close();
 fs.rmSync(dataRoot, { recursive: true, force: true });

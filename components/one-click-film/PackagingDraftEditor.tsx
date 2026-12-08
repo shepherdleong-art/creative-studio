@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '@/lib/media-core/render-contract';
-import { clamp, filmCaptionSvg, isUneditedFilmPointSticker, resolveFilmCoverTitleParts, resolveFilmSubtitleStyle, syncFilmPointStickers, STICKERS, type Position } from '@/lib/one-click-film/packaging-edit';
+import { clamp, filmCaptionSvg, resolveFilmCoverTitleParts, resolveFilmSubtitleStyle, syncFilmPointStickers, STICKERS, type Position } from '@/lib/one-click-film/packaging-edit';
 import { applyPackagingStickerEdit, createManualPackagingSticker, MAX_STICKER_INSTANCES, planStickerFramesAtPlayhead, STICKER_MIN_DURATION_FRAMES, type PackagingStickerEditPatch } from '@/lib/media-core/packaging-stickers';
 import { measureSubtitleOverflowWidths, subtitleOverflowIds } from '@/lib/media-core/subtitle-overflow';
 import type { PackagingOptions, PackagingRecord, TextCue } from '@/lib/one-click-film/packaging';
@@ -382,7 +382,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     ] },
     { kind: 'sticker', label: '贴纸', start: offset, clips: [
       ...stickers.map((cue) => cueClip({ ...cue, text: STICKERS[cue.kind].label }, 'sticker')),
-      ...assetStickers.filter(sticker => draft.options.decoration || !isUneditedFilmPointSticker(sticker))
+      ...assetStickers
         .map((sticker, index) => cueClip({ id: sticker.id, text: `贴纸 ${String(index + 1).padStart(2, '0')}`, startSec: (sticker.startFrame - FINAL_EDIT_INTRO_FRAMES) * frameSec,
         endSec: (sticker.endFrame - FINAL_EDIT_INTRO_FRAMES) * frameSec }, 'asset')),
     ] },
@@ -428,8 +428,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
       if (!response.ok || !result.pointCues) throw new Error(result.message || '无法提取卖点');
       if (request.signal.aborted) return;
       const layouts = Object.fromEntries(Object.entries(draft.options.layouts ?? {}).map(([template, layout]) => [template, { ...layout, cues: {} }]));
-      changeDraft({ ...draft, pointCues: result.pointCues, options: { ...draft.options, layouts, pointCuesEdited: false,
-        assetStickers: replaceAutomaticStickers(result.pointCues) } });
+      changeDraft({ ...draft, pointCues: result.pointCues, options: { ...draft.options, layouts, pointCuesEdited: false } });
       setPreviewError('');
       setSelected(result.pointCues[0] ? `point:${result.pointCues[0].id}` : '');
       seek((result.pointCues[0]?.startSec ?? 0) + offset);
@@ -462,9 +461,6 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
         ...draft.options,
         pointCuesEdited: true,
         layouts,
-        assetStickers: assetStickers.some(isUneditedFilmPointSticker)
-          ? replaceAutomaticStickers(cues)
-          : draft.options.assetStickers,
       },
     }, coalesceKey);
     if (cueId) setSelected(`point:${cueId}`);
@@ -846,9 +842,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             options: { ...draft.options, subtitleCuesEdited: true } }, gesture);
           if (kind === 'packaging') {
             const pointCues = draft.pointCues.map((cue) => cue.id === key ? { ...cue, ...times } : cue);
-            changeDraft({ ...draft, pointCues, options: { ...draft.options, pointCuesEdited: true,
-              assetStickers: assetStickers.some(isUneditedFilmPointSticker)
-                ? replaceAutomaticStickers(pointCues) : draft.options.assetStickers } }, gesture);
+            changeDraft({ ...draft, pointCues, options: { ...draft.options, pointCuesEdited: true } }, gesture);
           }
           if (kind === 'sticker' && clip.id.startsWith('asset:')) {
             const startFrame = Math.round(times.startSec * FINAL_EDIT_FPS) + FINAL_EDIT_INTRO_FRAMES;

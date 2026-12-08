@@ -288,7 +288,7 @@ export async function submitOneClickFilmGeneration(input: SubmitGenerationInput)
   const tiers = kling4 && resolution === QINIU_KLING_4_PROJECT_RESOLUTION ? [resolution, ''] : [resolution];
   const activeReferenceImages = listActiveReferenceImages(db, input.run.projectId);
   if (activeReferenceImages.length === 0) {
-    throw new OneClickFilmError('invalid_input', '项目还没有可用作首帧的素材图');
+    throw new OneClickFilmError('invalid_input', '项目还没有可用作首帧的场景图');
   }
 
   // A retry has exactly one source job. Keep its original revision across reference changes.

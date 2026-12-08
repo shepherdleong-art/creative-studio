@@ -81,8 +81,8 @@ db.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedA
          ('image', 'img-scene', NULL)`).run();
 assert.deepEqual(
   listActiveReferenceImages(db, 'proj-1').map((image) => image.id),
-  ['img-scene', 'img-detail'],
-  '只返回有有效 scope、未软删且可读的参考图，场景图优先并按创建时间排序',
+  ['img-scene'],
+  '生成视频参考图只返回有有效 scope、未软删且可读的场景图，不包含详情页',
 );
 const acceptedCount = (imageId: string) => (db.prepare(`
   SELECT COUNT(*) FROM image_assets a
@@ -213,13 +213,15 @@ assert.doesNotThrow(() => assertEntriesReadyForGeneration(listEntries(db, run.id
   fs.copyFileSync(overridePath, productPath);
   recoveryDb.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, createdAt, usage) VALUES
     ('human-scene', 'proj-recovery', 'input', 'human.png', ?, '2026-08-01T00:00:00.000Z', 'scene_seed'),
-    ('product-detail', 'proj-recovery', 'input', 'product.png', ?, '2026-08-02T00:00:00.000Z', 'detail_page'),
-    ('product-override', 'proj-recovery', 'input', 'override.png', ?, '2026-08-03T00:00:00.000Z', 'detail_page')`)
-    .run(humanPath, productPath, overridePath);
+    ('product-detail', 'proj-recovery', 'input', 'product.png', ?, '2026-08-02T00:00:00.000Z', 'scene_seed'),
+    ('product-override', 'proj-recovery', 'input', 'override.png', ?, '2026-08-03T00:00:00.000Z', 'scene_seed'),
+    ('long-detail-page', 'proj-recovery', 'input', 'detail-page.png', ?, '2026-08-04T00:00:00.000Z', 'detail_page')`)
+    .run(humanPath, productPath, overridePath, overridePath);
   recoveryDb.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, deletedAt)
     VALUES ('image', 'human-scene', NULL),
            ('image', 'product-detail', NULL),
-           ('image', 'product-override', NULL)`).run();
+           ('image', 'product-override', NULL),
+           ('image', 'long-detail-page', NULL)`).run();
 
   const fakeQueue = {
     abort: new AbortController(), status: 'running' as const,

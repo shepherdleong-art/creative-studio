@@ -5,9 +5,10 @@ import { EmptyState, GroupHeading, Tag, ToolbarButton } from '@/components/ui/Ap
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import type { PackagingRecord } from '@/lib/one-click-film/packaging';
+import type { HdPlan } from '@/lib/one-click-film/hd';
 import type { FilmState } from './types';
 import { PackagingDraftEditor, type PackagingMedia } from './PackagingDraftEditor';
-import { FilmHdActions } from './FilmHdActions';
+import { describeHdSources, FilmHdActions, HdElapsedText, isHdSourcePending, type HdStatusSummary } from './FilmHdActions';
 import styles from './one-click-film.module.css';
 
 interface ExportRecord {
@@ -31,6 +32,7 @@ type ResponseBody = {
   record?: PackagingRecord;
   media?: PackagingMedia;
   previews?: PreviewSource[];
+  hd?: HdPlan | null;
   bgm?: Array<{ id: string; name: string; category: string }>;
   exports?: ExportRecord[];
   failed?: Array<{ entryCode: string; reason: string }>;
@@ -154,6 +156,8 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
   const [records, setRecords] = useState<PackagingRecord[]>([]);
   const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
   const [previews, setPreviews] = useState<PreviewSource[]>([]);
+  const [hdPlan, setHdPlan] = useState<HdPlan | null>(null);
+  const [hdStatus, setHdStatus] = useState<HdStatusSummary | null>(null);
   const [bgmTracks, setBgmTracks] = useState<NonNullable<ResponseBody['bgm']>>([]);
   const [selected, setSelected] = useState<Record<string, number>>({});
   const [selectedExports, setSelectedExports] = useState<string[]>([]);
@@ -190,11 +194,39 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       ]);
       setRecords(pack.packaging ?? []);
       setPreviews(pack.previews ?? []);
+      setHdPlan(pack.hd ?? null);
       setBgmTracks(pack.bgm ?? []);
       setExportsList(delivery.exports ?? []);
     } catch (cause) { setError(message(cause)); }
   }, [base]);
   useEffect(() => { const timer = setTimeout(() => void load(), 0); return () => clearTimeout(timer); }, [load]);
+
+  const cardsHavePendingHd = !draft && Boolean(hdPlan?.sources.some(isHdSourcePending));
+  useEffect(() => {
+    if (!cardsHavePendingHd || working) return;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const result = await fetch(`${base}/rework?hd=1`, { cache: 'no-store', signal: abort.signal }).then(readResponse);
+        if (abort.signal.aborted) return;
+        const nextHd = result.hd ?? null;
+        setHdPlan(nextHd);
+        if (!nextHd?.sources.some(isHdSourcePending)) {
+          await load();
+          return;
+        }
+      } catch {
+        // 卡片页轮询异常时继续重试，不打断用户操作。
+      }
+      if (!abort.signal.aborted) timer = setTimeout(() => void poll(), 30_000);
+    };
+    timer = setTimeout(() => void poll(), 30_000);
+    return () => {
+      abort.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [base, cardsHavePendingHd, load, working]);
 
   const post = async (route: 'packaging', body: object) => readResponse(await fetch(`${base}/${route}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -603,7 +635,8 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
         <ToolbarButton variant="primary" disabled={busy || media.review.approved} onClick={() => void finishEditing('approve')}
           data-testid="one-click-film-approve">{media.review.approved ? '已通过审片' : '标记审片通过'}</ToolbarButton>
         {media.review.approved && media.review.draft ? <FilmHdActions key={`${media.review.jobId}:${media.signature}`}
-          projectId={state.project.id} review={media.review} busy={busy} reload={refreshReview} onError={setError} /> : null}
+          projectId={state.project.id} review={media.review} busy={busy} reload={refreshReview} onError={setError}
+          onStatusChange={setHdStatus} /> : null}
         {Object.hasOwn(selected, draft.entryCode)
           ? <ToolbarButton disabled={busy} onClick={() => setSelected((current) => Object.fromEntries(Object.entries(current)
             .filter(([code]) => code !== draft.entryCode)))}>移出导出选择</ToolbarButton>
@@ -611,7 +644,14 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
             onClick={() => void finishEditing('select')}>选入导出</ToolbarButton>}
       </div>
     </div>
-    {!draft.canExport ? <p className={styles.hintWarn}>{draft.reason || '待审片复核'}</p> : null}
+    {hdStatus ? <div className={styles.hdStatusBanner} data-tone={hdStatus.tone} role="status" data-testid="one-click-film-hd-progress">
+      {hdStatus.active ? <span className={styles.spinner} aria-hidden="true" /> : null}
+      <div>
+        <strong>{hdStatus.stage}<HdElapsedText sinceMs={hdStatus.sinceMs} /></strong>
+        <span>{hdStatus.detail}</span>
+      </div>
+    </div> : null}
+    {!draft.canExport && !hdStatus ? <p className={styles.hintWarn}>{draft.reason || '待审片复核'}</p> : null}
     {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
     {error ? <p className={styles.hintFail} role="alert">{error}</p> : null}
     {saveError ? <div className={styles.inlineActions}>
@@ -653,21 +693,41 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
         {state.entries.map((entry) => {
           const record = records.find((item) => item.entryCode === entry.code);
           const preview = previews.find((item) => item.entryCode === entry.code);
+          const entryHdSources = hdPlan?.sources.filter((item) => item.entryCode === entry.code) ?? [];
+          const entryHdSummary = record && !record.canExport
+            ? describeHdSources(entryHdSources)
+            : null;
           const failed = record?.status === 'failed';
           const coverUrl = preview
             ? `${base}/packaging?${new URLSearchParams({ cover: entry.code, thumbnail: '1', revision: String(record?.revision ?? 0), signature: preview.signature })}` : undefined;
+          const cardTag = Object.hasOwn(selected, entry.code)
+            ? { tone: 'ok' as const, label: '已选导出' }
+            : record?.ready
+              ? { tone: 'ok' as const, label: '已渲染' }
+              : entryHdSummary?.active
+                ? { tone: entryHdSummary.tone, label: '转高清中' }
+                : entryHdSummary?.tone === 'ok'
+                  ? { tone: 'warn' as const, label: '高清待复核' }
+                  : entryHdSummary?.tone === 'fail'
+                    ? { tone: 'fail' as const, label: '高清失败' }
+                    : record && !record.canExport
+                      ? { tone: 'idle' as const, label: '待复核' }
+                      : failed
+                        ? { tone: 'fail' as const, label: '渲染失败' }
+                        : { tone: 'idle' as const, label: '草稿' };
           return <article key={entry.id} className={styles.packagingCard}>
             <FilmCover coverUrl={coverUrl}
               label={`打开 ${entry.code} 预览与编辑`} disabled={busy || !preview} onOpen={() => void openEditor(entry.code)} />
             <div className={styles.packagingHead}>
               <b>{entry.code}</b>
-              <Tag tone={record?.ready ? 'ok' : failed && record?.canExport ? 'fail' : 'idle'}>
-                {Object.hasOwn(selected, entry.code) ? '已选导出' : record?.ready ? '已渲染' :
-                  record && !record.canExport ? '待复核' : failed ? '渲染失败' : '草稿'}
-              </Tag>
+              <Tag tone={cardTag.tone}>{cardTag.label}</Tag>
             </div>
             <p className={styles.packagingTitle} title={record?.title || entry.title}>{record?.title || entry.title || entry.code}</p>
-            {record && !record.canExport ? <p className={styles.hintWarn}>{record.reason}</p> : null}
+            {entryHdSummary ? (
+              <p className={entryHdSummary.tone === 'fail' ? styles.hintFail : styles.hint} role="status">
+                {entryHdSummary.stage}<HdElapsedText sinceMs={entryHdSummary.sinceMs} /> · {entryHdSummary.detail}
+              </p>
+            ) : record && !record.canExport ? <p className={styles.hintWarn}>{record.reason}</p> : null}
             {record?.errorMessage && record.canExport ? <details className={styles.packagingErrorDetail}>
               <summary>{errorSummary(record.errorMessage)}</summary><p>{record.errorMessage}</p>
             </details> : null}

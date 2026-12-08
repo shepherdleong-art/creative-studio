@@ -18,7 +18,7 @@ import { scanBgmTracks } from '../media-core/bgm-catalog.ts';
 import { bgmStreamLoopCount } from '../media-core/bgm-loop.ts';
 import { renderVideoPackaging } from '../media-core/packaging-render.ts';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '../media-core/render-contract.ts';
-import { bodyFrame, filmAudioSignature, filmStoragePath, playableFilmBody, readFilmBody, readyHdPaths, renderFilmBody, type FilmBody } from './composition.ts';
+import { bodyFrame, filmAudioSignature, filmStoragePath, getVerifiedFilmBodyPath, playableFilmBody, readFilmBody, type FilmBody } from './composition.ts';
 import { extractFilmPackagingPoints, listPackaging, packagingEligibility, type PackagingRecord, type TextCue } from './packaging.ts';
 import { filmCaptionSvg, isUneditedFilmPointSticker, resolveFilmSubtitleStyle, packagingOverlayConfig, splitTimedSubtitle, syncFilmPointStickers, STICKERS, type Position, type StickerCue } from './packaging-edit.ts';
 import { OneClickFilmError } from './errors.ts';
@@ -176,32 +176,43 @@ function assTime(seconds: number): string {
 
 // PNGs use the same single-line SVG as the monitor. One timed image stream also
 // handles gaps without opening a separate FFmpeg input for each subtitle.
-async function burnCaptions(video: string, work: string, cues: TextCue[], style: TextStyle, offsetFrames: number, totalFrames: number, manuallyEdited: boolean) {
+async function burnCaptions(
+  video: string,
+  work: string,
+  cues: TextCue[],
+  style: TextStyle,
+  offsetFrames: number,
+  totalFrames: number,
+  manuallyEdited: boolean,
+  onProgressSec?: (seconds: number) => void,
+) {
   const { width, height } = await probeVideoMedia(video);
   const frameAt = (sec: number) => Math.max(0, Math.min(totalFrames, offsetFrames + Math.ceil(sec * FINAL_EDIT_FPS - 1e-6)));
   const ranges = cues.map(cue => ({ start: frameAt(cue.startSec), end: frameAt(cue.endSec), text: cue.text }));
   const boundaries = [...new Set([0, totalFrames, ...ranges.flatMap(cue => [cue.start, cue.end])])].sort((a, b) => a - b);
   const manifest = ['ffconcat version 1.0'];
   const files = new Map<string, string>();
+  const pendingPngs: Array<Promise<unknown>> = [];
   for (let i = 0; i < boundaries.length - 1; i++) {
     const start = boundaries[i];
     const caption = ranges.find(cue => start >= cue.start && start < cue.end)?.text || '';
     let name = files.get(caption);
     if (!name) {
       name = `caption-${files.size}.png`;
-      await sharp(Buffer.from(filmCaptionSvg(style, caption, width, height, manuallyEdited))).png().toFile(path.join(work, name));
       files.set(caption, name);
+      pendingPngs.push(sharp(Buffer.from(filmCaptionSvg(style, caption, width, height, manuallyEdited))).png().toFile(path.join(work, name)));
     }
     manifest.push(`file '${name}'`, `option framerate ${FINAL_EDIT_FPS}`,
       `duration ${((boundaries[i + 1] - start) / FINAL_EDIT_FPS).toFixed(8)}`);
   }
+  await Promise.all(pendingPngs);
   const track = path.join(work, 'captions.ffconcat');
   await fs.writeFile(track, manifest.join('\n') + '\n');
   const target = path.join(work, 'captioned.mp4');
-  await runFfmpeg(['-y', '-i', video, '-f', 'concat', '-safe', '0', '-i', track,
+  await runFfmpeg(['-y', ...(onProgressSec ? ['-progress', 'pipe:1'] : []), '-i', video, '-f', 'concat', '-safe', '0', '-i', track,
     '-filter_complex', '[0:v][1:v]overlay=0:0[video]', '-map', '[video]', '-map', '0:a',
     '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', target],
-  { timeoutMs: 180_000 });
+  { timeoutMs: 180_000, onProgressSec });
   await fs.rename(target, video);
 }
 
@@ -265,10 +276,11 @@ async function renderPackagingRevision(
   const finalName = path.join(directory, `${record.entryCode}-${record.revision}-${randomUUID()}.mp4`);
   const finalCoverName = path.join(directory, `${record.entryCode}-${record.revision}-${randomUUID()}-cover.jpg`);
   try {
-    const bodyFile = path.join(work, 'body.mp4');
-    onProgress?.(0.03, '正在合成正文');
-    await renderFilmBody(body, bodyFile, body.draft ? readyHdPaths(db, run, body) : undefined,
-      onProgress && ((seconds) => onProgress(0.03 + 0.28 * Math.min(1, seconds * FINAL_EDIT_FPS / body.frames), '正在合成正文')));
+    onProgress?.(0.03, '正在准备正文');
+    const bodyFile = await getVerifiedFilmBodyPath(
+      db, run, body, body.draft,
+      onProgress && ((seconds) => onProgress(0.03 + 0.28 * Math.min(1, seconds * FINAL_EDIT_FPS / body.frames), '正在合成正文')),
+    );
     onProgress?.(0.32, '正在准备封面与音轨');
     const offset = introFrames / FINAL_EDIT_FPS;
     const totalFrames = body.frames + introFrames;
@@ -297,18 +309,26 @@ async function renderPackagingRevision(
     if (bgm) audio.push(`[${introFrames ? 2 : 1}:a]aresample=48000,volume=${record.options.bgmVolume / 100},atrim=duration=${totalSec.toFixed(8)}[music]`,
       '[a0][music]amix=inputs=2:duration=first:normalize=0[audio]');
     const videoPath = path.join(work, 'final.mp4');
-    onProgress?.(0.4, '正在编码成片');
-    await runFfmpeg([
-      '-y', ...(onProgress ? ['-progress', 'pipe:1'] : []), '-filter_complex_threads', '1', '-i', bodyFile,
-      ...(introFrames ? ['-loop', '1', '-framerate', String(FINAL_EDIT_FPS), '-i', coverPath] : []),
-      ...(bgm ? ['-stream_loop', String(bgmStreamLoopCount(bgm.durationUs / 1e6, totalSec)), '-i', filmStoragePath(bgm.relativePath)] : []),
-      '-filter_complex', `${intro}${video}[video];${audio.join(';')}`, '-map', '[video]', '-map', bgm ? '[audio]' : '[a0]',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-r', String(FINAL_EDIT_FPS),
-      '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoPath,
-    ], {
-      timeoutMs: 180_000,
-      onProgressSec: onProgress && ((seconds) => onProgress(0.4 + 0.16 * Math.min(1, seconds / totalSec), '正在编码成片')),
-    });
+    if (!introFrames && !bgm && !stickers) {
+      onProgress?.(0.56, '已复用正文素材');
+      await fs.copyFile(bodyFile, videoPath);
+    } else {
+      const isIntermediate = overlay.enabled || subtitle.length > 0;
+      onProgress?.(0.4, '正在编码成片');
+      await runFfmpeg([
+        '-y', ...(onProgress ? ['-progress', 'pipe:1'] : []), '-filter_complex_threads', '1', '-i', bodyFile,
+        ...(introFrames ? ['-loop', '1', '-framerate', String(FINAL_EDIT_FPS), '-i', coverPath] : []),
+        ...(bgm ? ['-stream_loop', String(bgmStreamLoopCount(bgm.durationUs / 1e6, totalSec)), '-i', filmStoragePath(bgm.relativePath)] : []),
+        '-filter_complex', `${intro}${video}[video];${audio.join(';')}`, '-map', '[video]', '-map', bgm ? '[audio]' : '[a0]',
+        '-c:v', 'libx264', '-preset', isIntermediate ? 'ultrafast' : 'veryfast',
+        ...(isIntermediate ? ['-crf', '18'] : []),
+        '-pix_fmt', 'yuv420p', '-r', String(FINAL_EDIT_FPS),
+        '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoPath,
+      ], {
+        timeoutMs: 180_000,
+        onProgressSec: onProgress && ((seconds) => onProgress(0.4 + 0.16 * Math.min(1, seconds / totalSec), '正在编码成片')),
+      });
+    }
     if (overlay.enabled) {
       onProgress?.(0.57, '正在渲染花字包装');
       await resolveRenderFonts(overlay);
@@ -317,10 +337,15 @@ async function renderPackagingRevision(
         config: overlay, onProgress: onProgress && ((ratio) => onProgress(0.57 + 0.27 * ratio, '正在渲染花字包装')),
       });
     }
-    if (subtitle.length) onProgress?.(0.85, '正在写入字幕');
-    if (subtitle.length) await burnCaptions(videoPath, work, subtitle,
-      resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames,
-      !refreshSubtitles && record.options.subtitleCuesEdited === true);
+    if (subtitle.length) {
+      onProgress?.(0.85, '正在写入字幕');
+      await burnCaptions(
+        videoPath, work, subtitle,
+        resolveFilmSubtitleStyle(record.options.subtitleStyle, record.options.subtitlePosition), introFrames, totalFrames,
+        !refreshSubtitles && record.options.subtitleCuesEdited === true,
+        onProgress && ((seconds) => onProgress(0.85 + 0.08 * Math.min(1, seconds / totalSec), '正在写入字幕')),
+      );
+    }
     onProgress?.(0.94, '正在校验成片');
     const result = await probeVideoMedia(videoPath);
     if (await countFilmFrames(videoPath) !== totalFrames || bodyFrame(result.durationUs) !== totalFrames || result.fps !== FINAL_EDIT_FPS || !result.hasAudio) {

@@ -32,10 +32,10 @@ export function listActiveReferenceImages(
     SELECT a.id, a.filename, COALESCE(a.usage, '') AS usage, a.path, a.createdAt,
       COALESCE(NULLIF(a.originalPath,''), NULLIF(a.processedPath,''), a.path) AS videoPath
     FROM image_assets a
-    WHERE a.projectId = ? AND a.role = 'input' AND a.usage IN ('scene_seed', 'detail_page')
+    WHERE a.projectId = ? AND a.role = 'input' AND a.usage = 'scene_seed'
       ${imageId !== undefined ? 'AND a.id = ?' : ''}
       ${teamFilter}
-    ORDER BY CASE WHEN a.usage = 'scene_seed' THEN 0 ELSE 1 END, a.createdAt ASC, a.rowid ASC
+    ORDER BY a.createdAt ASC, a.rowid ASC
   `).all(projectId, ...(imageId !== undefined ? [imageId] : [])) as Array<OneClickFilmReferenceImage & { videoPath: string }>;
   const active: OneClickFilmReferenceImage[] = [];
   for (const { videoPath, ...image } of rows) {

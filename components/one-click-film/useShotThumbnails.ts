@@ -33,38 +33,51 @@ export function useShotThumbnails(url: string | null | undefined, times: string)
     const abort = new AbortController();
     const video = document.createElement('video');
     video.muted = true;
-    video.preload = 'auto';
+    video.preload = 'metadata';
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
     if (!context) return;
 
     async function extract() {
-      const points = times.split(',');
+      const points = [...new Set(times.split(','))];
+      const frames: Record<string, string> = {};
+      const missing: string[] = [];
+      for (const point of points) {
+        const cached = cache.current.get(`${source}#${point}`);
+        if (cached) frames[point] = cached;
+        else missing.push(point);
+      }
+      if (Object.keys(frames).length > 0) {
+        setImages({ source, frames: { ...frames } });
+      }
+      if (!missing.length) return;
       const loaded = waitForVideo(video, 'loadeddata', abort.signal);
       video.src = source;
       await loaded;
       canvas.width = Math.min(video.videoWidth, Math.round(128 * video.videoWidth / video.videoHeight));
       canvas.height = Math.round(canvas.width * video.videoHeight / video.videoWidth);
       if (!canvas.width || !canvas.height) return;
-      const frames: Record<string, string> = {};
-      for (const point of new Set(points)) {
+      let lastPublishedAt = performance.now();
+      for (let i = 0; i < missing.length; i++) {
         if (abort.signal.aborted) break;
+        const point = missing[i]!;
         const key = `${source}#${point}`;
-        let image = cache.current.get(key);
-        if (!image) {
-          const time = Math.max(0, Math.min(Number(point) / 1e6, video.duration - 0.001));
-          if (time !== video.currentTime) {
-            const seeked = waitForVideo(video, 'seeked', abort.signal);
-            video.currentTime = time;
-            await seeked;
-          }
-          context!.drawImage(video, 0, 0, canvas.width, canvas.height);
-          image = canvas.toDataURL('image/jpeg', 0.8);
-          if (cache.current.size >= 96) cache.current.delete(cache.current.keys().next().value!);
-          cache.current.set(key, image);
+        const time = Math.max(0, Math.min(Number(point) / 1e6, video.duration - 0.001));
+        if (time !== video.currentTime) {
+          const seeked = waitForVideo(video, 'seeked', abort.signal);
+          video.currentTime = time;
+          await seeked;
         }
+        context!.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const image = canvas.toDataURL('image/jpeg', 0.8);
+        if (cache.current.size >= 96) cache.current.delete(cache.current.keys().next().value!);
+        cache.current.set(key, image);
         frames[point] = image;
-        setImages({ source, frames: { ...frames } });
+        const now = performance.now();
+        if (i === missing.length - 1 || now - lastPublishedAt >= 250) {
+          lastPublishedAt = now;
+          setImages({ source, frames: { ...frames } });
+        }
       }
     }
 

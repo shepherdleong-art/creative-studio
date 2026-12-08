@@ -20,7 +20,7 @@ const {
   preparePackaging, updatePackagingDraft, listPackaging,
 } = await import('../lib/one-click-film/packaging.ts');
 const { filmCaptionSvg, resolveFilmSubtitleStyle, splitSubtitleCues, packagingOverlayConfig, splitFilmCoverTitle, stickersForFilmPoints } = await import('../lib/one-click-film/packaging-edit.ts');
-const { mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
+const { deletePointCue, mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
 const { exportEligibility, exportEntries, exportZipEntries, filmExportZipFilename, listExports, readExportCover, readExportVideo } = await import('../lib/one-click-film/exports.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { readFilmBody } = await import('../lib/one-click-film/composition.ts');
@@ -82,6 +82,27 @@ for (const hasCover of [true, false]) {
   assert.equal(config.stickers?.[0]?.startFrame, hasCover ? 92 : 72);
   assert.equal(config.stickers?.[0]?.startFrame, Math.round(config.pointCues![0]!.startSec * 24));
 }
+
+// 关闭花字开关或删除卖点时，贴纸必须独立保留，不能被连带隐藏或删除。
+const stickersOnlyConfig = packagingOverlayConfig({
+  template: 'overlay-minimal',
+  title: cover.title,
+  options: parsePackagingOptions({ cover: false, decoration: false, assetStickers }),
+  pointCues: points,
+});
+assert.equal(stickersOnlyConfig.enabled, true, '关闭花字与封面后，仅剩贴纸仍保持包装启用');
+assert.deepEqual(stickersOnlyConfig.pointCues, []);
+assert.equal(stickersOnlyConfig.stickers?.length, assetStickers.length, '关闭花字开关不得隐藏或移除贴纸');
+
+const remainingPoints = deletePointCue(points, points[0]!.id);
+assert.equal(remainingPoints.length, points.length - 1);
+const afterDeleteConfig = packagingOverlayConfig({
+  template: 'overlay-minimal',
+  title: cover.title,
+  options: parsePackagingOptions({ cover: true, decoration: true, assetStickers }),
+  pointCues: remainingPoints,
+});
+assert.equal(afterDeleteConfig.stickers?.length, assetStickers.length, '删除卖点不得连带删除下方贴纸');
 
 const dbPath = path.join(dataRoot, 'workbench.db');
 const db = new Database(dbPath);

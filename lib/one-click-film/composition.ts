@@ -248,8 +248,13 @@ export async function getFilmPreview(db: Database.Database, run: OneClickFilmRun
   return videoJobFileUrl(await getFilmPreviewPath(db, run, body, highDefinition))!;
 }
 
-export async function getFilmPreviewPath(db: Database.Database, run: OneClickFilmRun, body: FilmBody, highDefinition = false): Promise<string> {
-  if (!body.edits.length && !body.snapshot.narrationPath && !highDefinition) return body.originalPath;
+export async function getVerifiedFilmBodyPath(
+  db: Database.Database,
+  run: OneClickFilmRun,
+  body: FilmBody,
+  highDefinition = false,
+  onProgressSec?: (seconds: number) => void,
+): Promise<string> {
   body = await playableFilmBody(body);
   const hd = highDefinition ? readyHdPaths(db, run, body) : undefined;
   const signature = createHash('sha256').update(JSON.stringify(['verified-frames-v1', body.signature, body.frames, hd ? [...hd] : null])).digest('hex');
@@ -263,7 +268,7 @@ export async function getFilmPreviewPath(db: Database.Database, run: OneClickFil
         await fs.mkdir(directory, { recursive: true });
         const temporary = path.join(directory, `${randomUUID()}.mp4`);
         try {
-          await renderFilmBody(body, temporary, hd);
+          await renderFilmBody(body, temporary, hd, onProgressSec);
           await fs.rename(temporary, output);
         } finally { await fs.rm(temporary, { force: true }); }
       }
@@ -274,4 +279,9 @@ export async function getFilmPreviewPath(db: Database.Database, run: OneClickFil
     pending.set(output, work);
   }
   return work;
+}
+
+export async function getFilmPreviewPath(db: Database.Database, run: OneClickFilmRun, body: FilmBody, highDefinition = false): Promise<string> {
+  if (!body.edits.length && !body.snapshot.narrationPath && !highDefinition) return body.originalPath;
+  return getVerifiedFilmBodyPath(db, run, body, highDefinition);
 }

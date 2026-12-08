@@ -12,6 +12,28 @@ function configValue(value: unknown): string {
   return value.startsWith('os.environ/') ? process.env[value.slice(11)]?.trim() ?? '' : value.trim();
 }
 
+type LiteLlmConfig = {
+  model_list?: Array<{ model_name: string; litellm_params?: { api_base?: string; api_key?: string; model?: string } }>;
+};
+
+let cachedLiteLlmConfig: { filePath: string; mtimeMs: number; size: number; config: LiteLlmConfig } | null = null;
+
+function readLiteLlmConfig(): LiteLlmConfig {
+  const filePath = path.join(dataRoot(), 'config.yaml');
+  const stat = fs.statSync(filePath);
+  if (
+    cachedLiteLlmConfig
+    && cachedLiteLlmConfig.filePath === filePath
+    && cachedLiteLlmConfig.mtimeMs === stat.mtimeMs
+    && cachedLiteLlmConfig.size === stat.size
+  ) {
+    return cachedLiteLlmConfig.config;
+  }
+  const config = load(fs.readFileSync(filePath, 'utf8')) as LiteLlmConfig;
+  cachedLiteLlmConfig = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, config };
+  return config;
+}
+
 /** The company's loopback bearer identifies the proxy. Bind its selected upstream deployment too. */
 export function filmAccountRef(provider: VideoProviderEnvConfig & { id: string }, model: string): string | null {
   if (!getVideoProviderConfigState(provider).configured) return null;
@@ -20,9 +42,7 @@ export function filmAccountRef(provider: VideoProviderEnvConfig & { id: string }
   const direct = fingerprint(runtime.baseUrl, key);
   if (provider.baseUrlEnv !== 'COMPANY_VIDEO_BASE_URL' || !/^https?:\/\/(?:127\.0\.0\.1|localhost)(?=[:/]|$)/i.test(runtime.baseUrl)) return direct;
   try {
-    const config = load(fs.readFileSync(path.join(dataRoot(), 'config.yaml'), 'utf8')) as {
-      model_list?: Array<{ model_name: string; litellm_params?: { api_base?: string; api_key?: string; model?: string } }>;
-    };
+    const config = readLiteLlmConfig();
     const deployments = config.model_list?.filter((entry) => entry.model_name === model);
     if (deployments?.length !== 1) return null;
     const params = deployments[0]?.litellm_params;

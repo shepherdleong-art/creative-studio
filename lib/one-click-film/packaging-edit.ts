@@ -172,7 +172,7 @@ export function syncFilmPointStickers(stickers: readonly PackagingStickerInstanc
 export function packagingOverlayConfig(record: Pick<PackagingRecord, 'title' | 'pointCues' | 'options' | 'template'>): FinalEditPackagingConfig {
   const offset = record.options.cover ? FINAL_EDIT_INTRO_FRAMES / FINAL_EDIT_FPS : 0;
   const stickerOffset = record.options.cover ? 0 : FINAL_EDIT_INTRO_FRAMES;
-  const stickers = record.options.assetStickers?.filter(sticker => record.options.decoration || !isUneditedFilmPointSticker(sticker));
+  const stickers = record.options.assetStickers;
   return {
     enabled: record.options.cover || record.options.decoration || Boolean(stickers?.length),
     template: record.template,

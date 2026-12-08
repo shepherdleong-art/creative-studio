@@ -18,6 +18,11 @@ export interface HdSource {
   model: string;
   accountRef: string;
   status: 'pending' | 'ready' | 'failed';
+  queueStatus?: 'pending' | 'running' | 'deferred' | 'needs_check' | 'succeeded' | 'failed' | 'canceled' | null;
+  providerStatus?: string | null;
+  startedAt?: string | null;
+  createdAt?: string | null;
+  pollCount?: number;
   rangeStartUs: number;
   rangeEndUs: number;
   estimatedCostMicros: number | null;
@@ -31,6 +36,162 @@ export interface HdPlan {
   totalEstimatedCostMicros: number;
   conversions: number;
   blocked: Array<{ entryCode: string; reason: string }>;
+}
+
+export interface HdStatusSummary {
+  active: boolean;
+  tone: 'run' | 'warn' | 'fail' | 'ok';
+  stage: string;
+  detail: string;
+  sinceMs: number | null;
+  readyCount: number;
+  totalCount: number;
+}
+
+export function isHdSourcePending(source: HdSource): boolean {
+  return source.status === 'pending' && source.id !== source.sourceVideoJobId;
+}
+
+function parseHdUtcTimestamp(value?: string | null): number | null {
+  if (!value) return null;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(value)
+    ? `${value.replace(' ', 'T')}Z`
+    : value;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function formatHdElapsed(sinceMs: number | null, nowMs: number): string {
+  if (sinceMs === null) return '';
+  const seconds = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  if (seconds < 60) return `已等待 ${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest > 0 ? `已等待 ${minutes} 分 ${rest} 秒` : `已等待 ${minutes} 分钟`;
+}
+
+export function describeHdSources(
+  sources: readonly HdSource[],
+  options: { composing?: boolean; nowMs?: number } = {},
+): HdStatusSummary | null {
+  if (!sources.length) return null;
+  const totalCount = sources.length;
+  const readyCount = sources.filter(source => source.status === 'ready').length;
+  const countSuffix = totalCount > 1 ? `（${readyCount}/${totalCount}）` : '';
+
+  if (options.composing) {
+    return {
+      active: true,
+      tone: 'run',
+      stage: `正在合成 1080P 高清预览${countSuffix}`,
+      detail: '高清素材已就绪，正在本地合成高清成片预览，完成后自动切换。',
+      sinceMs: null,
+      readyCount,
+      totalCount,
+    };
+  }
+
+  const pendingSources = sources.filter(isHdSourcePending);
+  if (pendingSources.length > 0) {
+    const timestamps = pendingSources
+      .map(source => parseHdUtcTimestamp(source.startedAt) ?? parseHdUtcTimestamp(source.createdAt))
+      .filter((ts): ts is number => ts !== null);
+    const earliest = timestamps.length ? Math.min(...timestamps) : null;
+    const elapsed = options.nowMs !== undefined ? formatHdElapsed(earliest, options.nowMs) : '';
+    const elapsedPart = elapsed ? ` · ${elapsed}` : '';
+
+    if (pendingSources.some(source => source.needsCheck || source.queueStatus === 'needs_check')) {
+      return {
+        active: true,
+        tone: 'warn',
+        stage: `高清任务待核对${countSuffix}`,
+        detail: `正在核对供应商高清结果${elapsedPart}，确认后会自动更新。`,
+        sinceMs: earliest,
+        readyCount,
+        totalCount,
+      };
+    }
+    if (pendingSources.some(source => source.queueStatus === 'running' && source.providerStatus === 'succeeded')) {
+      return {
+        active: true,
+        tone: 'run',
+        stage: `正在下载高清成片${countSuffix}`,
+        detail: `云端高清已生成，正在下载到本地${elapsedPart}。`,
+        sinceMs: earliest,
+        readyCount,
+        totalCount,
+      };
+    }
+    if (pendingSources.some(source => source.queueStatus === 'running' && Boolean(source.providerStatus))) {
+      return {
+        active: true,
+        tone: 'run',
+        stage: `云端高清渲染中${countSuffix}`,
+        detail: `供应商正在渲染 1080P 高清视频${elapsedPart}，完成后会自动合成预览。`,
+        sinceMs: earliest,
+        readyCount,
+        totalCount,
+      };
+    }
+    if (pendingSources.some(source => source.queueStatus === 'running')) {
+      return {
+        active: true,
+        tone: 'run',
+        stage: `正在提交高清任务${countSuffix}`,
+        detail: `正在向视频通道提交转高清请求${elapsedPart}。`,
+        sinceMs: earliest,
+        readyCount,
+        totalCount,
+      };
+    }
+    if (pendingSources.some(source => source.queueStatus === 'deferred')) {
+      return {
+        active: true,
+        tone: 'warn',
+        stage: `等待高清并发名额${countSuffix}`,
+        detail: `当前通道并发已满，空出名额后会自动继续${elapsedPart}。`,
+        sinceMs: earliest,
+        readyCount,
+        totalCount,
+      };
+    }
+    return {
+      active: true,
+      tone: 'run',
+      stage: `高清任务排队中${countSuffix}`,
+      detail: `已加入转高清队列，等待开始处理${elapsedPart}。`,
+      sinceMs: earliest,
+      readyCount,
+      totalCount,
+    };
+  }
+
+  const failedSource = sources.find(source => source.status === 'failed');
+  if (failedSource) {
+    return {
+      active: false,
+      tone: 'fail',
+      stage: '高清化失败',
+      detail: failedSource.errorMessage || '样片转高清失败，请重试。',
+      sinceMs: null,
+      readyCount,
+      totalCount,
+    };
+  }
+
+  if (readyCount === totalCount) {
+    return {
+      active: false,
+      tone: 'ok',
+      stage: '高清已就绪',
+      detail: '高清素材已生成，请复核通过后导出。',
+      sinceMs: null,
+      readyCount,
+      totalCount,
+    };
+  }
+
+  return null;
 }
 
 /**

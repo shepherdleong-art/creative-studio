@@ -13,7 +13,7 @@ import {
   type ReworkReference,
 } from '@/lib/one-click-film/rework';
 import { getRedrawQuote, submitRework, syncRework } from '@/lib/one-click-film/rework-generation';
-import { approveHd, currentHdPlan, submitHdConversions, syncHdConversions } from '@/lib/one-click-film/hd-production';
+import { approveHd, currentHdPlan, ensureHdQueueRunning, submitHdConversions, syncHdConversions } from '@/lib/one-click-film/hd-production';
 import { assertOneClickFilmApiReady, jsonError, readJsonBody } from '@/lib/one-click-film/http';
 import { OneClickFilmError } from '@/lib/one-click-film/errors';
 import { bodyWithCandidate, getFilmPreview } from '@/lib/one-click-film/composition';
@@ -33,10 +33,13 @@ async function __teamRouteGET(
     if (!run) return NextResponse.json({ candidates: [], hd: null });
     if (request.nextUrl.searchParams.get('hd') === '1') {
       syncHdConversions(db, run);
-      return NextResponse.json({ hd: currentHdPlan(db, run) });
+      ensureHdQueueRunning(db, run);
+      const entryCode = request.nextUrl.searchParams.get('entryCode')?.trim() || undefined;
+      return NextResponse.json({ hd: currentHdPlan(db, run, entryCode) });
     }
     await syncRework(db, run);
     syncHdConversions(db, run);
+    ensureHdQueueRunning(db, run);
     return NextResponse.json({
       candidates: listCandidates(db, run), hd: currentHdPlan(db, run),
       versions: listVersions(db, run, request.nextUrl.searchParams.get('entryId') ?? ''),

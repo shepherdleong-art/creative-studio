@@ -24,19 +24,26 @@ function sourceJob(db: Database.Database, run: OneClickFilmRun, id: string): Sou
   `).get(id, run.projectId) as SourceJob | undefined;
 }
 
-export function currentHdPlan(db: Database.Database, run: OneClickFilmRun): HdPlan {
+export function currentHdPlan(db: Database.Database, run: OneClickFilmRun, entryCode?: string): HdPlan {
   const plan: HdPlan = { sources: [], blocked: [], conversions: 0, totalEstimatedCostMicros: 0 };
-  for (const entry of listEntries(db, run.id)) {
+  const entries = entryCode
+    ? listEntries(db, run.id).filter((entry) => entry.code === entryCode)
+    : listEntries(db, run.id);
+  for (const entry of entries) {
     const body = readFilmBody(db, run, entry.code);
     if (!body?.approved || !body.draft) continue;
     for (const id of sourceIdsForBody(body)) {
       const source = sourceJob(db, run, id);
       const previous = db.prepare(`
-        SELECT h.id, h.status, COALESCE(h.errorMessage,j.errorMessage) AS errorMessage, j.status AS queueStatus
+        SELECT h.id, h.status, COALESCE(h.errorMessage,j.errorMessage) AS errorMessage,
+               j.status AS queueStatus, j.providerStatus, j.startedAt,
+               COALESCE(j.createdAt, h.createdAt) AS createdAt, COALESCE(j.pollCount, 0) AS pollCount
         FROM one_click_film_hd_sources h LEFT JOIN video_jobs j ON j.id=h.hdVideoJobId
         WHERE h.runId=? AND h.entryId=? AND h.sourceVideoJobId=?
       `).get(run.id, body.entryId, id) as {
-        id: string; status: 'pending' | 'failed' | 'ready'; errorMessage: string | null; queueStatus: string | null;
+        id: string; status: 'pending' | 'failed' | 'ready'; errorMessage: string | null;
+        queueStatus: 'pending' | 'running' | 'deferred' | 'needs_check' | 'succeeded' | 'failed' | 'canceled' | null;
+        providerStatus: string | null; startedAt: string | null; createdAt: string | null; pollCount: number;
       } | undefined;
       const reusable = previous?.status === 'ready';
       const blocked = !reusable && (!source?.providerTaskId || source.filmGenerationStage !== 'draft'
@@ -52,12 +59,28 @@ export function currentHdPlan(db: Database.Database, run: OneClickFilmRun): HdPl
       plan.sources.push({
         id: previous?.id || id, entryCode: entry.code, sourceVideoJobId: id,
         providerId: source.providerId, model: source.model, accountRef: source.providerId,
-        status: previous?.status ?? 'pending', rangeStartUs: 0, rangeEndUs: source.durationSec * 1e6,
+        status: previous?.status ?? 'pending',
+        queueStatus: previous?.queueStatus ?? null,
+        providerStatus: previous?.providerStatus ?? null,
+        startedAt: previous?.startedAt ?? null,
+        createdAt: previous?.createdAt ?? null,
+        pollCount: previous?.pollCount ?? 0,
+        rangeStartUs: 0, rangeEndUs: source.durationSec * 1e6,
         estimatedCostMicros, reusable, errorMessage: previous?.errorMessage ?? null, needsCheck: previous?.queueStatus === 'needs_check',
       });
     }
   }
   return plan;
+}
+
+export function ensureHdQueueRunning(db: Database.Database, run: OneClickFilmRun): void {
+  const hasQueued = db.prepare(`
+    SELECT 1 FROM one_click_film_hd_sources h
+    JOIN video_jobs j ON j.id = h.hdVideoJobId
+    WHERE h.runId = ? AND h.status = 'pending' AND j.status IN ('pending', 'deferred')
+    LIMIT 1
+  `).get(run.id);
+  if (hasQueued) startOneClickFilmVideoQueue(db, run.projectId);
 }
 
 export async function submitHdConversions(db: Database.Database, run: OneClickFilmRun, entryCode: string): Promise<void> {

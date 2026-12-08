@@ -4,6 +4,7 @@ import { getDb } from '@/lib/db';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { syncGenerationStatus } from '@/lib/one-click-film/generation';
+import { currentHdPlan, ensureHdQueueRunning, syncHdConversions } from '@/lib/one-click-film/hd-production';
 import { getEntry, getRunForProject } from '@/lib/one-click-film/store';
 import { extractFilmPackagingPoints, listPackaging, listPackagingPreviewSources, parsePackagingOptions, preparePackaging, updatePackagingDraft, type TextCue } from '@/lib/one-click-film/packaging';
 import { filmPreviewFontCss, listFilmBgm, recognizeFilmPackagingSubtitles } from '@/lib/one-click-film/packaging-render';
@@ -82,10 +83,15 @@ async function __teamRouteGET(
       scheduleFilmAutoCover(db, run, body);
       return NextResponse.json({ record: listPackaging(db, run).find(item => item.entryCode === autoCode) });
     }
-    if (run) await syncGenerationStatus(db, run);
+    if (run) {
+      await syncGenerationStatus(db, run);
+      syncHdConversions(db, run);
+      ensureHdQueueRunning(db, run);
+    }
     return NextResponse.json({
       packaging: run ? listPackaging(db, run) : [],
       previews: run ? listPackagingPreviewSources(db, run) : [],
+      hd: run ? currentHdPlan(db, run) : null,
       coverGeneration: await filmCoverGenerationConfig(db),
       coverCandidates: run ? listFilmCoverCandidates(db, run) : [],
       bgm: (await listFilmBgm(db)).map(({ id, name, category }) => ({ id, name, category })),
@@ -229,6 +235,7 @@ async function __teamRoutePOST(
       }
       const review = listReviews(db, run).find((item) => item.jobId === film.jobId);
       if (!review) throw new OneClickFilmError('not_found', '审片记录尚未准备好', 404);
+      syncHdConversions(db, run);
       const hdReady = film.draft && readyHdPaths(db, run, film).size === sourceIdsForBody(film).length;
       const url = await getFilmPreview(db, run, film, hdReady);
       const playback = reviewForPlayback(review, Math.round(durationSec * 1e6));
