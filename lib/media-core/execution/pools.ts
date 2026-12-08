@@ -156,7 +156,7 @@ export function updateActorPolicy(db: Database.Database, input: {
 export function executionModelIdentity(snapshot: unknown): string | null {
   if (!snapshot || typeof snapshot !== 'object') return null;
   const value = snapshot as Record<string, unknown>;
-  for (const key of ['unifiedModel', 'configuredModel', 'model', 'requestModel', 'modelAlias']) {
+  for (const key of ['unifiedModel', 'configuredModel', 'model', 'requestModel', 'modelAlias', 'resourceId']) {
     if (typeof value[key] === 'string' && value[key].trim()) return value[key].trim();
   }
   return null;

@@ -25,6 +25,7 @@ export function listTeamModelOptions(db: Database.Database): TeamModelOption[] {
   }
   // Alignment is also an external model call, even though it has no provider picker.
   add('whisper-1', '字幕对齐', '语音识别');
+  add(process.env.CREATIVE_STUDIO_VOLC_ASR_RESOURCE_ID?.trim() || 'volc.seedasr.auc', '豆包语音识别', '语音识别');
   for (const row of db.prepare('SELECT DISTINCT providerSnapshotJson FROM execution_operations').all() as Array<{ providerSnapshotJson: string }>) {
     add(executionModelIdentity(JSON.parse(row.providerSnapshotJson)), '曾使用的模型', '其他');
   }

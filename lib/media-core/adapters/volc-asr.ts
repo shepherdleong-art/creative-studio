@@ -8,6 +8,7 @@ import {
   executeSyncOperation, MediaExecutionFailedError, registerSyncOperationContinuation, transmitSyncOperation,
   type SyncOperationOutcome, type SyncOperationTransport,
 } from '../execution/sync-operation.ts';
+import type { CostQuote, Money } from '../execution/context.ts';
 import { speechContent, type SpeechTranscription, type SpeechTranscriptionAdapter } from './alignment.ts';
 
 const URL = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
@@ -15,6 +16,36 @@ const DEFAULT_RESOURCE = 'volc.seedasr.auc';
 const CONTINUATION = 'media:volc-asr:1';
 const RETRY_DELAYS_MS = [1_000, 3_000, 8_000] as const;
 const END_TOLERANCE_US = 50_000;
+const VOLC_ASR_PRICED_RESOURCES = new Set(['volc.seedasr.auc', 'volc.bigasr.auc_turbo']);
+const VOLC_ASR_PRICING_VERSION = 'volc-asr-2026-12-08';
+// 火山引擎豆包录音文件识别（volc.seedasr.auc / volc.bigasr.auc_turbo）按量计费标准价：¥0.80 / 小时。
+const VOLC_ASR_PRICE_COMPONENT = Object.freeze({
+  key: 'second',
+  unit: 'second',
+  unitPriceMicros: 800_000,
+  priceScale: 3_600,
+});
+
+export function volcAsrCost(resourceId: string, durationUs: number): { money: Money; pricingSnapshot: unknown } | null {
+  if (!VOLC_ASR_PRICED_RESOURCES.has(resourceId) || !Number.isFinite(durationUs) || durationUs <= 0) return null;
+  const durationSec = durationUs / 1_000_000;
+  const minor = Math.ceil(durationSec * VOLC_ASR_PRICE_COMPONENT.unitPriceMicros / (VOLC_ASR_PRICE_COMPONENT.priceScale * 10_000));
+  return {
+    money: { currency: 'CNY', minor },
+    pricingSnapshot: {
+      coreModelKey: resourceId,
+      pricingVersion: VOLC_ASR_PRICING_VERSION,
+      priceComponents: [VOLC_ASR_PRICE_COMPONENT],
+    },
+  };
+}
+
+export function volcAsrExecutionQuote(resourceId: string, durationUs: number): CostQuote {
+  const cost = volcAsrCost(resourceId, durationUs);
+  return cost
+    ? { kind: 'priced', reserve: cost.money, pricingSnapshot: cost.pricingSnapshot }
+    : { kind: 'unpriced', pricingSnapshot: null };
+}
 
 type Environment = Readonly<Record<string, string | undefined>>;
 type KeySource = 'asr' | 'doubao-voice';
@@ -69,8 +100,13 @@ function parseWords(payload: VolcPayload, durationUs: number): SpeechTranscripti
   return { text, words };
 }
 
-function completed(value: SpeechTranscription): Outcome {
-  return { terminalState: 'succeeded', value, result: value };
+function completed(value: SpeechTranscription, snapshot: Snapshot): Outcome {
+  return {
+    terminalState: 'succeeded',
+    value,
+    result: value,
+    actualCost: volcAsrCost(snapshot.resourceId, snapshot.durationUs)?.money ?? null,
+  };
 }
 
 async function requestAsr(snapshot: Snapshot, audio: Buffer, apiKey: string, signal: AbortSignal): Promise<Outcome> {
@@ -94,14 +130,14 @@ async function requestAsr(snapshot: Snapshot, audio: Buffer, apiKey: string, sig
   const status = response.headers.get('X-Api-Status-Code') ?? '';
   if (response.ok && status === '20000000') {
     try {
-      return completed(parseWords(await response.json() as VolcPayload, snapshot.durationUs));
+      return completed(parseWords(await response.json() as VolcPayload, snapshot.durationUs), snapshot);
     } catch (error) {
       const message = error instanceof SyntaxError ? '豆包 ASR 没有返回有效 JSON' : (error as Error).message;
       return { terminalState: 'failed', value: { message }, errorCode: 'volc_asr_invalid_result' };
     }
   }
   await response.body?.cancel();
-  if (status === '20000003') return completed({ text: '', words: [], noSpeech: { provider: 'volc', statusCode: '20000003' } });
+  if (status === '20000003') return completed({ text: '', words: [], noSpeech: { provider: 'volc', statusCode: '20000003' } }, snapshot);
   const code = /^\d{8}$/.test(status) ? status : `HTTP ${response.status}`;
   const message = status === '45000030'
     ? `当前豆包语音 Key 未开通 ASR 资源 ${snapshot.resourceId}（${code}）`
@@ -167,9 +203,17 @@ export function createVolcFlashAsrAdapter(env: Environment = process.env, db?: D
                 inputRevision: hash(JSON.stringify([execution?.inputRevision, audioHash, durationUs, resourceId, hash(apiKey)])),
                 requiredPools: execution?.requiredPools ?? ['tts:remote'],
               },
-              inputSnapshot: snapshot, providerSnapshot: { resourceId, keySource },
+              inputSnapshot: snapshot,
+              providerSnapshot: {
+                providerId: 'volc-asr',
+                model: resourceId,
+                configuredModel: resourceId,
+                requestModel: resourceId,
+                resourceId,
+                keySource,
+              },
               continuationKey: CONTINUATION, configVersion: resourceId,
-              quote: { kind: 'unpriced', pricingSnapshot: null },
+              quote: volcAsrExecutionQuote(resourceId, durationUs),
               replay: (value) => value as SpeechTranscription,
               execute: (transport) => transmitAsr(transport, snapshot, audio, apiKey, requestSignal),
             });

@@ -210,7 +210,8 @@ function attemptModel(snapshot: Record<string, unknown> | null): {
     providerId: text(snapshot?.providerId) ?? text(snapshot?.providerIdentity)
       ?? text(snapshot?.id) ?? text(usageProvider?.providerId),
     model: text(snapshot?.requestModel) ?? text(snapshot?.modelAlias)
-      ?? text(snapshot?.model) ?? text(usageProvider?.requestModel)
+      ?? text(snapshot?.model) ?? text(snapshot?.resourceId)
+      ?? text(usageProvider?.requestModel)
       ?? '未定价模型',
   };
 }
