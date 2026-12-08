@@ -10,6 +10,8 @@ import { listPackaging, type PackagingRecord } from './packaging.ts';
 import { filmStoragePath, readFilmBody } from './composition.ts';
 import { parseFilmCoverMedia, resolveFilmCoverMedia, type FilmCoverMedia } from './cover-media.ts';
 import { registerManagedFile } from '../media-core/access-context.ts';
+import { getCurrentExportIdentity, getOrCreateCurrentExportIdentity } from '../project-export-identity.ts';
+import { deriveProjectNamingDate, readProductionIdentityFields } from '../project-production-identity.ts';
 
 /**
  * 导出与交付总览（15）。
@@ -110,6 +112,83 @@ function sha256File(filePath: string): string {
   return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+function sanitizeFilenameSegment(value: string): string {
+  const cleaned = value.trim().replace(/[\\/:*?"<>|\u0000-\u001f\u007f-\u009f]/g, '_');
+  return cleaned === '.' || cleaned === '..' ? '' : cleaned;
+}
+
+function entrySequenceCode(entryCode: string): string {
+  const match = /^F(\d+)$/i.exec(entryCode.trim());
+  if (match) return String(Number(match[1])).padStart(2, '0');
+  return sanitizeFilenameSegment(entryCode) || '01';
+}
+
+export function resolveFilmExportBaseName(
+  db: Database.Database,
+  projectId: string,
+  options: { freeze?: boolean } = {},
+): string {
+  const current = getCurrentExportIdentity(db, projectId);
+  if (current?.baseName) return sanitizeFilenameSegment(current.baseName);
+  if (options.freeze) {
+    const hasIdentitiesTable = db.prepare(
+      `SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_export_identities'`,
+    ).get() != null;
+    const columns = new Set(
+      (db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>).map((col) => col.name),
+    );
+    if (
+      hasIdentitiesTable
+      && columns.has('storeCode')
+      && columns.has('productCode')
+      && columns.has('productionType')
+      && columns.has('editorName')
+      && columns.has('currentExportIdentityId')
+    ) {
+      const row = db.prepare(`
+        SELECT name, createdAt, storeCode, productCode, productSubmodel, productionType, editorName, namingDate
+        FROM projects WHERE id = ?
+      `).get(projectId) as Record<string, unknown> | undefined;
+      if (row) {
+        const fields = readProductionIdentityFields(row);
+        const namingDate = deriveProjectNamingDate({
+          namingDate: typeof row.namingDate === 'string' ? row.namingDate : '',
+          createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
+        });
+        if (fields.storeCode && fields.productCode && fields.productionType && fields.editorName && namingDate) {
+          const frozen = getOrCreateCurrentExportIdentity(db, projectId, { ...fields, namingDate });
+          return sanitizeFilenameSegment(frozen.baseName);
+        }
+        if (typeof row.name === 'string') return sanitizeFilenameSegment(row.name);
+      }
+    }
+  }
+  const name = db.prepare('SELECT name FROM projects WHERE id = ?').pluck().get(projectId) as string | undefined;
+  return sanitizeFilenameSegment(name || '');
+}
+
+export function filmExportZipFilename(db: Database.Database, run: OneClickFilmRun): string {
+  const baseName = resolveFilmExportBaseName(db, run.projectId);
+  return baseName ? `${baseName}-成片.zip` : `one-click-film-${run.id.slice(0, 8)}.zip`;
+}
+
+function allocateExportFilenames(base: string, existingNames: Set<string>, hasCover: boolean): {
+  filename: string;
+  coverFilename: string | null;
+} {
+  for (let sequence = 1; sequence < 10_000; sequence += 1) {
+    const suffix = sequence === 1 ? '' : `-${String(sequence).padStart(2, '0')}`;
+    const candidateBase = `${base}${suffix}`;
+    const filename = `${candidateBase}.mp4`;
+    const coverFilename = `${candidateBase}-封面.jpg`;
+    if (existingNames.has(filename.toLowerCase()) || existingNames.has(coverFilename.toLowerCase())) continue;
+    existingNames.add(filename.toLowerCase());
+    if (hasCover) existingNames.add(coverFilename.toLowerCase());
+    return { filename, coverFilename: hasCover ? coverFilename : null };
+  }
+  throw new OneClickFilmError('export_name_exhausted', '同名成片数量过多，无法分配导出文件名');
+}
+
 /**
  * 导出所选条目。requestKey 由条目 + 包装修订 + 当前文件摘要派生：
  * 重复提交找回同一记录；改了包装或重新包装后导出形成新记录。
@@ -135,6 +214,14 @@ export function exportEntries(db: Database.Database, input: {
   const reused: string[] = [];
   const exportDir = path.join(dataRoot(), 'storage', 'one-click-film', 'exports', input.run.id);
   fs.mkdirSync(exportDir, { recursive: true });
+  const existingNames = new Set(
+    (db.prepare('SELECT filename, coverFilename FROM one_click_film_exports WHERE runId = ?').all(input.run.id) as Array<{
+      filename: string; coverFilename: string | null;
+    }>).flatMap((row) => [row.filename, row.coverFilename]
+      .filter((name): name is string => Boolean(name))
+      .map((name) => name.toLowerCase())),
+  );
+  let projectBaseName: string | null = null;
 
   for (const target of targets) {
     if (!target.eligible) continue;
@@ -170,9 +257,10 @@ export function exportEntries(db: Database.Database, input: {
     }
 
     const id = uuidv4();
-    const filename = `${target.entryCode}-${record.title || record.entryCode}-v${record.revision}.mp4`
-      .replace(/[\\/:*?"<>|]/g, '_');
-    const coverFilename = absoluteCoverSource ? filename.replace(/\.mp4$/i, '') + '-封面.jpg' : null;
+    projectBaseName ??= resolveFilmExportBaseName(db, input.run.projectId, { freeze: true });
+    const entrySeq = entrySequenceCode(target.entryCode);
+    const entryBase = projectBaseName ? `${projectBaseName}-${entrySeq}` : target.entryCode;
+    const { filename, coverFilename } = allocateExportFilenames(entryBase, existingNames, Boolean(absoluteCoverSource));
     const relativePath = path.posix.join('one-click-film', 'exports', input.run.id, id, filename);
     const coverRelativePath = coverFilename
       ? path.posix.join('one-click-film', 'exports', input.run.id, id, coverFilename)

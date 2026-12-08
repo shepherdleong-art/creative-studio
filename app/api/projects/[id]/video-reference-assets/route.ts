@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { NextResponse } from 'next/server';
+import sharp from 'sharp';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '@/lib/db';
 import { dataRoot } from '@/lib/data-root';
 import { resolveFfprobePath } from '@/lib/ffmpeg';
 import { validateUploadedImageBuffer } from '@/lib/image-upload-validation';
+import { encodeImageWithinByteBudget } from '@/lib/media-core/image-byte-budget';
 import { assertNoStorageSymlink } from '@/lib/media-core/storage-path';
 import { registerManagedFile, requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
@@ -22,6 +24,8 @@ const MAX_BYTES = {
   audio: 15 * MIB,
 } as const;
 const MAX_DURATION_SEC = 30;
+const REWORK_IMAGE_MAX_EDGE = 2048;
+const REWORK_IMAGE_MAX_BYTES = 2 * MIB;
 const execFileAsync = promisify(execFile);
 
 type ReferenceKind = keyof typeof MAX_BYTES;
@@ -44,6 +48,24 @@ function detectImageMime(buffer: Buffer): string | null {
   if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
   if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
   return null;
+}
+
+async function compressReworkImage(buffer: Buffer, mimeType: string, signal: AbortSignal) {
+  const image = sharp(buffer);
+  const { autoOrient: { width, height }, hasAlpha } = await image.metadata();
+  if (Math.max(width, height) <= REWORK_IMAGE_MAX_EDGE && buffer.length <= REWORK_IMAGE_MAX_BYTES) {
+    return { buffer, mimeType };
+  }
+  signal.throwIfAborted();
+  const resized = image.autoOrient().resize(REWORK_IMAGE_MAX_EDGE, REWORK_IMAGE_MAX_EDGE, {
+    fit: 'inside', withoutEnlargement: true,
+  });
+  const outputMime = hasAlpha ? 'image/webp' : 'image/jpeg';
+  const encoded = await (hasAlpha ? resized.webp({ quality: 90 }) : resized.jpeg({ quality: 90, mozjpeg: true })).toBuffer();
+  signal.throwIfAborted();
+  const compressed = encoded.length <= REWORK_IMAGE_MAX_BYTES ? encoded
+    : await encodeImageWithinByteBudget(encoded, outputMime, REWORK_IMAGE_MAX_EDGE, REWORK_IMAGE_MAX_BYTES, signal);
+  return { buffer: compressed, mimeType: outputMime };
 }
 
 async function probeMedia(filePath: string, filename: string): Promise<ProbeOutput> {
@@ -112,6 +134,7 @@ async function __teamRoutePOST(
     const formData = await request.formData();
     const files = formData.getAll('files').filter((value): value is File => typeof value !== 'string');
     if (files.length === 0) return NextResponse.json({ error: 'No files uploaded' }, { status: 400 });
+    const compressImages = formData.get('imageProfile') === 'film-rework';
 
     const storageRoot = path.resolve(dataRoot(), 'storage');
     const projectDirectory = path.join(storageRoot, 'video-references', projectId);
@@ -133,16 +156,21 @@ async function __teamRoutePOST(
 
     for (const file of files) {
       const filename = originalFilename(file);
-      const buffer = Buffer.from(await file.arrayBuffer());
+      let buffer: Buffer = Buffer.from(await file.arrayBuffer());
       if (buffer.length === 0) throw new UploadValidationError(`文件为空: ${filename}`);
 
-      const imageMime = detectImageMime(buffer);
+      let imageMime = detectImageMime(buffer);
       let detected: DetectedReference;
       let temporaryPath: string | null = null;
       if (imageMime) {
         if (buffer.length > MAX_BYTES.image) throw new UploadValidationError(`图片超过 30 MiB 上限: ${filename}`);
         if (!(await validateUploadedImageBuffer(buffer, imageMime))) {
           throw new UploadValidationError(`图片文件已损坏或不完整: ${filename}`);
+        }
+        if (compressImages) {
+          const compressed = await compressReworkImage(buffer, imageMime, request.signal);
+          buffer = compressed.buffer;
+          imageMime = compressed.mimeType;
         }
         detected = {
           kind: 'image',

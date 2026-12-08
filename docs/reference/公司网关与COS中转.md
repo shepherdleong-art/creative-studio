@@ -7,7 +7,7 @@
 
 ## 启动联动（团队服务 / macOS 与 Windows 源码）
 
-正式 Windows 团队服务由 WinSW 启动 LiteLLM，配置位于部署的 `config/litellm/config.yaml`，代理端口与供应商地址按部署配置保持一致。运行总览从受控 `service/resolved-services.json` 读取启用状态与端口，每 15 秒更新回环探针快照，管理员手动刷新会等待一次有界探测。旧试点 SCM 脚本和共享池的现场记录见 [2026-11-04 服务器资源接入](../2026-11-04-服务器COS与LiteLLM资源接入.md)。
+正式 Windows 团队服务由 WinSW 启动 LiteLLM。配置路径以部署的服务启动参数和工作目录为准，当前团队服务器读取 `D:\CreativeStudio\data\config.yaml`。新增公司模型后，通过该代理的 `/v1/models` 核对完整别名。工作台供应商列表只反映数据库配置，无法证明代理已加载路由。运行总览从受控 `service/resolved-services.json` 读取启用状态与端口，每 15 秒更新回环探针快照，管理员手动刷新会等待一次有界探测。旧试点 SCM 脚本和共享池的现场记录见 [2026-11-04 服务器资源接入](../2026-11-04-服务器COS与LiteLLM资源接入.md)。
 
 公司网关联动（macOS / Windows 源码运行）：`.venv-litellm` 与 `config.yaml` 齐备时，macOS 的 `start.command` 与 `npm run dev` 的 `predev` 钩子都经 `scripts/start-litellm.sh`、Windows 的 `start-windows.cmd`（桌面壳）与 `scripts/start-windows.ps1`（dev server）都经 `scripts/start-stack.ps1 -SkipApp` 拉起 LiteLLM（端口 4000，启动参数必须显式 `--host 127.0.0.1`）；依赖锁定在 `requirements-litellm.txt`，组件缺失或 sidecar 失败只禁用公司供应商，不阻塞工作台。Windows 免安装包不走 venv：`start-stack.ps1 -Portable` 用包内 `python-runtime\python.exe scripts\start-litellm-proxy.py --config config.yaml --host 127.0.0.1 --port 4000` 启动，`stack.json` 记录 `litellmRuntime` 与实际解释器路径，`stop-stack.ps1` 按 PID + 路径归属停止。参考图的公网交付走腾讯云 COS（`CREATIVE_STUDIO_COS_*`，见 `lib/cos-media.ts`）。安全约束：本机服务（app 与代理）不得暴露到公网，公网交付只走 COS。两平台停止脚本、启动窗口 Ctrl+C、以及 UI 的关闭按钮（`/api/shutdown` 读取 `storage/run/stack.json` 的受控 `stopScript`）都会把代理一并关闭。状态文件：`storage/run/stack.json`（无 BOM JSON）。注意 `scripts/*.ps1` 必须保存为 **UTF-8 带 BOM**（PS 5.1 按 ANSI 读无 BOM 的中文会解析失败）。
 

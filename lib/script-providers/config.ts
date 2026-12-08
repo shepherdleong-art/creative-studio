@@ -3,6 +3,7 @@ import type { ApiStyle, ProviderConfig, ProviderExecutionScope, ProviderMeta } f
 type EnvMap = Record<string, string | undefined>;
 
 export interface ScriptProviderDbConfig {
+  name?: string | null;
   baseUrl?: string | null;
   apiKey?: string | null;
   model?: string | null;
@@ -149,7 +150,7 @@ export function resolveScriptProviderRuntimeConfig(
 
   return {
     id: defaults.id,
-    name: defaults.name,
+    name: clean(dbConfig?.name) || defaults.name,
     type,
     apiStyle,
     baseUrl,

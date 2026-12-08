@@ -98,14 +98,15 @@ async function fixtures() {
 function mockProvider(media) {
   const objects = new Map();
   const imageJobs = new Map();
-  const referenceDigest = value => {
+  const referenceBytes = value => {
     const signed = new URL(value);
     assert.equal(signed.origin, cosOrigin);
     assert.ok(/^[a-f0-9]{40}$/.test(signed.searchParams.get('q-signature') ?? ''), '参考图读取缺少有效签名');
     const uploaded = objects.get(signed.pathname);
     assert.ok(uploaded, '供应商收到已上传的参考图');
-    return digest(uploaded);
+    return uploaded;
   };
+  const referenceDigest = value => digest(referenceBytes(value));
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -157,8 +158,11 @@ function mockProvider(media) {
           res.end(exists ? objects.get(url.pathname.slice(4)).subarray(0, 1) : undefined);
         } else {
           assert.equal(req.method, 'PUT');
-          assert.equal(req.headers['content-type'], 'image/png');
-          assert.match(path.basename(url.pathname), new RegExp(`^${digest(bytes)}\\.png$`));
+          const { format } = await sharp(bytes).metadata();
+          const extension = { png: '.png', jpeg: '.jpg' }[format];
+          assert.ok(extension, 'COS 测试素材须为 PNG 或 JPEG');
+          assert.equal(req.headers['content-type'], `image/${format}`);
+          assert.equal(path.basename(url.pathname), `${digest(bytes)}${extension}`);
           objects.set(url.pathname.slice(4), bytes);
           res.writeHead(200).end();
         }
@@ -200,8 +204,12 @@ function mockProvider(media) {
         const mediaName = prompt?.includes('整条重抽') ? 'redraw.mp4' : `${draftId ? 'hd' : 'draft'}${isCandidate ? '-candidate' : ''}.mp4`;
         const info = { id, media: mediaName, isCandidate, request: body, prompt, draftId };
         if (isCandidate && !draftId) {
-          const reference = body.content.find(item => item.type === 'image_url');
-          info.referenceDigest = referenceDigest(reference?.image_url?.url);
+          const images = body.content.filter(item => item.type === 'image_url').map(item => referenceBytes(item.image_url.url));
+          info.referenceDigests = images.map(digest);
+          info.referenceDimensions = await Promise.all(images.map(async bytes => {
+            const { width, height } = await sharp(bytes).metadata();
+            return [width, height];
+          }));
         }
         calls.set(id, info);
         submitted.push(info);
@@ -735,7 +743,8 @@ try {
   assert.equal(analysisResult.analysis.sourceImageIds.length, 2, '重新分析必须使用当前全部素材');
   await expect(page.getByText('分析 v3', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '回到上传素材', exact: true }).click();
-  await page.getByLabel('分析模型', { exact: true }).selectOption('film-vision-alternate');
+  const analysisModel = page.getByRole('combobox', { name: '分析模型', exact: true });
+  await analysisModel.selectOption('film-vision-alternate');
   const alternate = page.waitForResponse(analysisPost);
   await page.getByRole('button', { name: /分析 2 份素材/ }).click();
   const alternateResponse = await alternate;
@@ -747,7 +756,7 @@ try {
   assert.deepEqual(alternateAnalysis.sourceImageIds, analysisResult.analysis.sourceImageIds);
   await expect(page.getByText('分析 v4', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '回到上传素材', exact: true }).click();
-  await page.getByLabel('分析模型', { exact: true }).selectOption('film-vision');
+  await analysisModel.selectOption('film-vision');
   const originalModel = page.waitForResponse(analysisPost);
   await page.getByRole('button', { name: /分析 2 份素材/ }).click();
   const originalModelResponse = await originalModel;
@@ -948,15 +957,30 @@ try {
   console.log('通过：两个素材框独立拖放；播放头同步预览和逐帧定位，切分后片源不变，合并恢复原区间。');
 
   stage = '候选生成、采用、撤销与恢复';
+  const inspector = page.getByRole('region', { name: '审片操作' });
   await page.getByText('返工设置', { exact: true }).click();
   await page.getByLabel('返工要求').fill('只换第二镜的人物动作，保留产品外观和整条原声。');
-  await page.getByLabel('返工参考素材').selectOption({ label: '场景样图.png' });
+  const reworkReferenceSelect = page.getByLabel('返工参考素材');
+  await expect(reworkReferenceSelect.locator('option', { hasText: '详情样图.png' })).toHaveCount(0);
+  await reworkReferenceSelect.selectOption({ label: '场景样图.png' });
+  await expect.poll(() => inspector.getByRole('img', { name: '场景样图.png', exact: true }).evaluate(image => image.naturalWidth)).toBeGreaterThan(0);
+  const reworkReferenceName = '宽幅返工参考.jpg';
+  const reworkReference = await sharp({ create: { width: 6200, height: 900, channels: 3, background: '#317951' } }).jpeg().toBuffer();
+  await page.getByLabel('添加图片或视频参考').setInputFiles({ name: reworkReferenceName, mimeType: 'image/jpeg', buffer: reworkReference });
+  const reworkPreview = page.getByRole('img', { name: reworkReferenceName, exact: true });
+  await expect(reworkPreview).toBeVisible();
+  await expect.poll(() => reworkPreview.evaluate(image => image.naturalWidth)).toBe(2048);
+  await page.getByRole('button', { name: `放大预览：${reworkReferenceName}` }).click();
+  const reworkDialog = page.getByRole('dialog', { name: reworkReferenceName });
+  await expect(reworkDialog.getByRole('img')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(reworkDialog).toHaveCount(0);
   await page.getByRole('button', { name: '重新生成片段' }).click();
   await page.getByRole('button', { name: /候选 1 · 可预览/ }).waitFor({ timeout: 120_000 });
-  assert.equal(submitted.at(-1).referenceDigest, digest(sceneImage), '补拍收到字节格式匹配的 PNG 参考');
+  assert.equal(submitted.at(-1).referenceDigests[0], digest(sceneImage), '补拍收到字节格式匹配的 PNG 参考');
+  assert.deepEqual(submitted.at(-1).referenceDimensions[1], [2069, 828], '宽幅参考须补边至模型允许的比例');
   await page.getByRole('button', { name: '循环预览接缝' }).click();
   await expect(page.getByLabel('接缝预览')).toBeVisible();
-  const inspector = page.getByRole('region', { name: '审片操作' });
   assert.equal(await inspector.evaluate((element) => getComputedStyle(element.closest('aside')).overflowY), 'auto');
   await page.getByRole('button', { name: '调整入点与出点' }).click();
   const trim = page.getByRole('dialog', { name: '调整候选片段' });
@@ -1319,6 +1343,9 @@ try {
   const autoCaption = (await readPackaging()).find((item) => item.entryCode === 'F01');
   assert.equal(autoCaption.subtitlesPrepared, true);
   assert.equal(autoCaption.subtitleCues[0].text, '这是原片旁白');
+  const projectState = await api.json(member, `/api/one-click-film/${projectId}`);
+  const projectName = projectState.project.name;
+  assert.match(projectName, /B店-OCF-16-AI种草-验收剪辑师/);
   const deliveries = await getExports();
   const history = page.locator('[class*="exportCard"]');
   await expect(history).toHaveCount(2);
@@ -1330,13 +1357,20 @@ try {
   const attachment = await api.raw(member, await mp4.getAttribute('href'));
   assert.equal(attachment.status, 200);
   assert.match(attachment.headers.get('Content-Disposition') ?? '', /attachment/i);
+  assert.match(decodeURIComponent(attachment.headers.get('Content-Disposition') ?? ''), new RegExp(projectName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(attachment.headers.get('Cache-Control') ?? '', /no-store/i);
   await attachment.body?.cancel();
-  for (const delivery of deliveries) await page.getByLabel(`选择 ${delivery.filename}`).check();
+  for (const delivery of deliveries) {
+    const seq = delivery.entryCode.replace(/^F/i, '').padStart(2, '0');
+    assert.equal(delivery.filename, `${projectName}-${seq}.mp4`);
+    await page.getByLabel(`选择 ${delivery.filename}`).check();
+  }
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: '下载所选 2 条为 ZIP' }).click();
+  const zipDownload = await download;
+  assert.equal(zipDownload.suggestedFilename(), `${projectName}-成片.zip`);
   const archive = path.join(root, '交付.zip');
-  await (await download).saveAs(archive);
+  await zipDownload.saveAs(archive);
   const zip = await JSZip.loadAsync(fs.readFileSync(archive), { checkCRC32: true });
   assert.equal(Object.keys(zip.files).length, 4);
   const files = [];
@@ -1440,6 +1474,7 @@ try {
   await confirmExport();
   await expect.poll(async () => (await getExports()).length, { timeout: 180_000 }).toBe(3);
   const projectDelivery = (await getExports()).find(item => item.entryCode === 'F02' && item.id !== oldF02.id);
+  assert.equal(projectDelivery.filename, `${projectName}-02-02.mp4`);
   assert.deepEqual(projectDelivery.versions.coverMedia, projectDraft.options.coverMedia);
   const projectFile = path.join(root, 'F02-project-cover.mp4');
   const projectBytes = await responseBytes(projectDelivery.url);
@@ -1475,6 +1510,7 @@ try {
   await expect.poll(async () => (await getExports()).length, { timeout: 180_000 }).toBe(4);
   assert.equal(digest(await responseBytes(oldF02.url)), oldF02.checksum);
   const withoutCover = (await getExports()).find((item) => item.title === 'F02 第二版交付');
+  assert.equal(withoutCover.filename, `${projectName}-02-03.mp4`);
   assert.notEqual(withoutCover.checksum, oldF02.checksum);
   assert.equal(withoutCover.versions.coverEnabled, false);
   assert.deepEqual(JSON.parse(fs.readFileSync(paletteLog, 'utf8').trim().split('\n').at(-1)), bodyPalette);

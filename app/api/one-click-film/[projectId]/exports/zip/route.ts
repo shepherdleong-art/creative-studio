@@ -3,7 +3,7 @@ import { getDb } from '@/lib/db';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { getRunForProject } from '@/lib/one-click-film/store';
-import { exportZipEntries } from '@/lib/one-click-film/exports';
+import { exportZipEntries, filmExportZipFilename } from '@/lib/one-click-film/exports';
 import { buildGenericZipStream } from '@/lib/zip-download';
 import { assertOneClickFilmApiReady, jsonError } from '@/lib/one-click-film/http';
 
@@ -23,11 +23,13 @@ async function __teamRoutePOST(
     const body = await request.json().catch(() => ({})) as { ids?: unknown };
     const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === 'string') : [];
     const entries = exportZipEntries(db, { run, ids });
+    const zipName = filmExportZipFilename(db, run);
     const stream = buildGenericZipStream(entries);
     return new NextResponse(stream, {
       headers: {
         'Content-Type': 'application/zip',
-        'Content-Disposition': `attachment; filename="one-click-film-${run.id.slice(0, 8)}.zip"`,
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+        'Cache-Control': 'no-store',
       },
     });
   } catch (error) {

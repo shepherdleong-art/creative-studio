@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
-import { listScriptProviderMeta } from '@/lib/script-providers/store';
+import { listScriptProviderAdminMeta } from '@/lib/script-providers/store';
 import { v4 as uuidv4 } from 'uuid';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
 async function __teamRouteGET() {
   try {
-    return NextResponse.json(listScriptProviderMeta());
+    return NextResponse.json(listScriptProviderAdminMeta());
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }
@@ -44,7 +44,7 @@ async function __teamRoutePOST(request: Request) {
       executionScope,
     );
 
-    return NextResponse.json(listScriptProviderMeta().find((p) => p.id === id));
+    return NextResponse.json(listScriptProviderAdminMeta().find((p) => p.id === id));
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

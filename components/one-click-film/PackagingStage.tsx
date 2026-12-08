@@ -37,6 +37,16 @@ type ResponseBody = {
   error?: string;
 };
 
+function filenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (star?.[1]) {
+    try { return decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')); } catch { /* fallback */ }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return plain?.[1]?.trim() || fallback;
+}
+
 function errorSummary(message: string) {
   if (/video-only\.webm/.test(message) && /permission denied/i.test(message)) return '包装临时视频写入失败，请重新确认导出。';
   if (message.includes('包装运行组件缺失')) return '本机缺少包装运行组件，请安装后重试。';
@@ -556,10 +566,13 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       if (!response.ok) await readResponse(response);
       const url = URL.createObjectURL(await response.blob());
       const anchor = document.createElement('a');
+      const fallback = state.project.name?.trim()
+        ? `${state.project.name.trim().replace(/[\\/:*?"<>|]/g, '_')}-成片.zip`
+        : `one-click-film-${state.project.id.slice(0, 8)}.zip`;
       anchor.href = url;
-      anchor.download = `one-click-film-${state.project.id.slice(0, 8)}.zip`;
+      anchor.download = filenameFromDisposition(response.headers.get('content-disposition'), fallback);
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (cause) { setError(message(cause)); }
   };
 

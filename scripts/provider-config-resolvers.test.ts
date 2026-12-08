@@ -39,6 +39,7 @@ assert.deepEqual(
       maxTokens: 1024,
     },
     {
+      name: '自定义 Gemini',
       baseUrl: 'https://db.internal.test',
       apiKey: 'db-key',
       model: 'db-model',
@@ -54,7 +55,7 @@ assert.deepEqual(
   ),
   {
     id: 'gemini',
-    name: 'Gemini',
+    name: '自定义 Gemini',
     apiStyle: 'openai-compatible',
     type: 'db-authentic-script-type',
     baseUrl: 'https://db.internal.test',

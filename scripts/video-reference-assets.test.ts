@@ -87,10 +87,11 @@ async function responseJson(response: Response): Promise<{ files?: AssetView[]; 
   return await response.json() as { files?: AssetView[]; error?: string; success?: boolean };
 }
 
-function uploadRequest(projectId: string, files: File[], claimedProjectId?: string) {
+function uploadRequest(projectId: string, files: File[], claimedProjectId?: string, imageProfile?: string) {
   const form = new FormData();
   for (const file of files) form.append('files', file);
   if (claimedProjectId) form.set('projectId', claimedProjectId);
+  if (imageProfile) form.set('imageProfile', imageProfile);
   return uploadRoute.POST(new Request(`http://local/api/projects/${projectId}/video-reference-assets`, {
     method: 'POST',
     body: form,
@@ -154,6 +155,23 @@ const invalidUpload = await uploadRequest('project-a', [
 assert.equal(invalidUpload.status, 400);
 assert.equal((db.prepare('SELECT COUNT(*) AS count FROM video_reference_assets').get() as { count: number }).count, 1, '失败上传不得留下数据库行');
 assert.deepEqual(fs.readdirSync(path.join(root, 'storage', 'video-references', 'project-a')), [path.basename(imageRow.path)], '失败上传不得留下临时文件或半成品');
+
+const wideReference = await sharp({ create: { width: 6200, height: 900, channels: 4, background: '#33669980' } })
+  .png({ compressionLevel: 0 }).toBuffer();
+const reworkUpload = await uploadRequest('project-a', [new File([Uint8Array.from(wideReference)], '宽幅参考.png')], undefined, 'film-rework');
+const reworkBody = await responseJson(reworkUpload);
+assert.equal(reworkUpload.status, 200, JSON.stringify(reworkBody));
+const reworkImage = reworkBody.files![0];
+assert.equal(reworkImage.filename, '宽幅参考.png');
+assert.equal(reworkImage.mimeType, 'image/webp', '返工上传应压缩大图并保留透明度');
+const reworkPreview = await assetRoute.GET(new Request(`http://local${reworkImage.url}`), params(reworkImage.id));
+assert.equal(reworkPreview.status, 200);
+assert.equal(reworkPreview.headers.get('content-type'), reworkImage.mimeType);
+const reworkBytes = Buffer.from(await reworkPreview.arrayBuffer());
+assert.equal(reworkBytes.length, reworkImage.byteSize);
+assert.ok(reworkBytes.length < 2 * 1024 * 1024);
+const { width, height, hasAlpha } = await sharp(reworkBytes).metadata();
+assert.deepEqual({ width, height, hasAlpha }, { width: 2048, height: 297, hasAlpha: true });
 
 const sampleVideo = path.join(root, 'sample.mp4');
 const sampleAudio = path.join(root, 'sample.wav');

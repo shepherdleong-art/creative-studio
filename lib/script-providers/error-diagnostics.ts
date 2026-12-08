@@ -89,6 +89,9 @@ export function safeProviderErrorHint(body: string): string {
         ? PROVIDER_RESPONSE_CONTENT_FILTER_HINT
         : PROVIDER_CONTENT_FILTER_HINT;
   }
+  if (/\binvalid model name passed in model\s*=/i.test(message)) {
+    return '请核对代理已加载的模型名称，模型列表中找不到所选模型';
+  }
   if (code === 'model_not_found' || /model.{0,60}(?:does not exist|not found)|no available (?:channel|deployment)/i.test(message)) {
     return '模型不存在或上游没有可用通道';
   }

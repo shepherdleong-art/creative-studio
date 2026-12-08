@@ -37,6 +37,7 @@ interface ScriptProvider {
   name: string;
   category: 'script';
   type: string;
+  baseUrl: string;
   model: string;
   apiStyle: ApiStyle;
   supportsVision: boolean;
@@ -108,6 +109,28 @@ function isFixedCompanyLuna(
     && apiStyle === 'openai-compatible'
     && type.trim() === 'openai-compatible'
     && model.trim() === FIXED_GPT_MODEL;
+}
+
+function isFixedCompanyScript(
+  providerId: string | null | undefined,
+  executionScope: ProviderExecutionScope,
+  model: string,
+  apiStyle: ApiStyle,
+  type: string,
+  baseUrl?: string,
+): boolean {
+  return isFixedCompanyLuna(providerId, executionScope, model, apiStyle, type)
+    || resolveCoreUsagePlan({
+      providerTable: 'script_providers',
+      providerId: providerId ?? '',
+      providerName: '',
+      providerType: type.trim(),
+      executionScope,
+      apiStyle,
+      configuredModel: model.trim(),
+      requestModel: model.trim(),
+      baseUrl,
+    }) !== null;
 }
 
 function isFixedDoubaoTts(
@@ -207,14 +230,16 @@ export default function SettingsPage() {
     setCreating(null);
     setEditing({ category, id: provider.id });
     const hasKey = provider.hasApiKey;
+    const apiStyle = 'apiStyle' in provider ? provider.apiStyle : 'openai-compatible';
+    const type = category === 'script' ? scriptProviderProtocolFields(apiStyle).type : provider.type;
     setForm({
       ...emptyForm,
       name: provider.name,
-      type: provider.type,
+      type,
       enabled: Boolean(provider.enabled),
       baseUrl: 'baseUrl' in provider ? provider.baseUrl : '',
       model: 'model' in provider ? provider.model : ('defaultModel' in provider ? provider.defaultModel : ''),
-      apiStyle: 'apiStyle' in provider ? provider.apiStyle : 'openai-compatible',
+      apiStyle,
       supportsVision: 'supportsVision' in provider ? Boolean(provider.supportsVision) : false,
       defaultCostPerImage: 'defaultCostPerImage' in provider ? provider.defaultCostPerImage || 0 : 0,
       defaultDurationSec: 'defaultDurationSec' in provider ? provider.defaultDurationSec || 5 : 5,
@@ -279,14 +304,15 @@ export default function SettingsPage() {
       };
     }
     if (category === 'script') {
+      const protocol = scriptProviderProtocolFields(form.apiStyle);
       return {
         ...base,
-        apiStyle: form.apiStyle,
+        ...protocol,
         baseUrl: form.baseUrl,
         model: form.model,
         maxTokens: form.maxTokens,
         supportsVision: form.supportsVision,
-        ...(isFixedCompanyLuna(editing?.id, form.executionScope, form.model, form.apiStyle, form.type) ? {} : { visionCostPerRequest: form.visionCostPerRequest }),
+        ...(isFixedCompanyScript(editing?.id, form.executionScope, form.model, protocol.apiStyle, protocol.type, form.baseUrl) ? {} : { visionCostPerRequest: form.visionCostPerRequest }),
         executionScope: form.executionScope,
         ...(realKey(form.apiKey) || clearSecret ? { apiKey: clearSecret ? '' : realKey(form.apiKey) } : {}),
       };
@@ -464,9 +490,9 @@ function ProviderCard({
   const model = 'model' in provider ? provider.model : provider.defaultModel;
   const baseUrl = 'baseUrl' in provider ? provider.baseUrl : '';
   const fixedImagePrice = category === 'image' && isFixedImageProvider(provider.id, provider.type, model);
-  const fixedCompanyLuna = category === 'script'
+  const fixedCompanyScript = category === 'script'
     && 'executionScope' in provider
-    && isFixedCompanyLuna(provider.id, provider.executionScope, provider.model, provider.apiStyle, provider.type);
+    && isFixedCompanyScript(provider.id, provider.executionScope, provider.model, provider.apiStyle, provider.type, baseUrl);
 
   return (
     <div className={`card p-5${editing ? ' border-accent/40' : ''}`}>
@@ -494,7 +520,7 @@ function ProviderCard({
             {category === 'image' && 'defaultCostPerImage' in provider && !fixedImagePrice && (
               <div><span className="text-ink-tertiary">成本:</span> ¥{provider.defaultCostPerImage || 0}/张</div>
             )}
-            {category === 'script' && 'visionCostPerRequest' in provider && provider.supportsVision && !fixedCompanyLuna && (
+            {category === 'script' && 'visionCostPerRequest' in provider && provider.supportsVision && !fixedCompanyScript && (
               <div><span className="text-ink-tertiary">视觉分析成本:</span> ¥{provider.visionCostPerRequest || 0}/次</div>
             )}
             {category === 'video' && 'defaultDurationSec' in provider && (
@@ -504,7 +530,7 @@ function ProviderCard({
           {missing.length > 0 && (
             <p className="mt-2 flex items-center gap-1.5 text-[12px] text-fail"><StatusDot tone="fail" />缺少配置：{missing.join(', ')}</p>
           )}
-          {(fixedImagePrice || fixedCompanyLuna) && (
+          {(fixedImagePrice || fixedCompanyScript) && (
             <p className="mt-2 text-[12px] text-ink-tertiary">固定单价由后台计算</p>
           )}
         </div>
@@ -533,7 +559,7 @@ function ProviderForm({
 }) {
   const isVideoKling = category === 'video' && form.type === 'kling';
   const fixedImagePrice = category === 'image' && isFixedImageProvider(providerId, form.type, form.model);
-  const fixedCompanyLuna = category === 'script' && isFixedCompanyLuna(providerId, form.executionScope, form.model, form.apiStyle, form.type);
+  const fixedCompanyScript = category === 'script' && isFixedCompanyScript(providerId, form.executionScope, form.model, form.apiStyle, form.type, form.baseUrl);
 
   return (
     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -647,7 +673,7 @@ function ProviderForm({
       )}
 
       {category === 'script' && (
-        <><Field label="最大输出 Token"><input type="number" min="512" step="512" value={form.maxTokens} onChange={(e) => onChange({ ...form, maxTokens: Number(e.target.value) || 8192 })} className="input-field" /></Field>{fixedCompanyLuna ? <p className="rounded-[11px] bg-group px-3 py-2.5 text-[13px] text-ink-secondary">固定单价由后台计算</p> : <Field label="视觉分析成本（元 / 次）"><input type="number" min="0" step="0.0001" value={form.visionCostPerRequest} onChange={(e) => onChange({ ...form, visionCostPerRequest: Math.max(0, Number(e.target.value) || 0) })} className="input-field" /></Field>}</>
+        <><Field label="最大输出 Token"><input type="number" min="512" step="512" value={form.maxTokens} onChange={(e) => onChange({ ...form, maxTokens: Number(e.target.value) || 8192 })} className="input-field" /></Field>{fixedCompanyScript ? <p className="rounded-[11px] bg-group px-3 py-2.5 text-[13px] text-ink-secondary">固定单价由后台计算</p> : <Field label="视觉分析成本（元 / 次）"><input type="number" min="0" step="0.0001" value={form.visionCostPerRequest} onChange={(e) => onChange({ ...form, visionCostPerRequest: Math.max(0, Number(e.target.value) || 0) })} className="input-field" /></Field>}</>
       )}
 
       {category === 'video' && (

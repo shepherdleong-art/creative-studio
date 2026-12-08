@@ -424,6 +424,7 @@ export async function drainVideoQueues(): Promise<number> {
 
 interface VideoJobReferenceAsset {
   id: string;
+  filename?: string;
   kind: VideoReferenceKind;
   path: string;
   mimeType: string;
@@ -434,7 +435,7 @@ interface VideoJobReferenceAsset {
 
 function readVideoJobReferenceAssets(db: ReturnType<typeof getDb>, job: Pick<VideoJobRecord, 'id' | 'projectId'>): VideoJobReferenceAsset[] {
   return db.prepare(`
-    SELECT asset.id, asset.kind, asset.path, asset.mimeType, asset.byteSize, asset.durationSec
+    SELECT asset.id, asset.filename, asset.kind, asset.path, asset.mimeType, asset.byteSize, asset.durationSec
     FROM video_job_references link
     JOIN video_reference_assets asset ON asset.id = link.assetId
     WHERE link.jobId = ? AND asset.projectId = ?
@@ -456,20 +457,25 @@ async function prepareReferenceSubmitRequest(
   const usesSourceReference = assets.length === 0;
   const isMiniMaxH3 = job.model === 'minimax-h3';
   const prepareThreeFour = supportsQiniuKling4Modes(providerType, job.model) && job.aspectRatio === '3:4';
-  if (usesSourceReference) {
-    const source = await readVideoSourceReference(db, job.sourceImageId, job.projectId);
-    let imageBuffer = job.model === SEEDANCE_25 ? await prepareSeedanceSourceReference(source.path, source.byteSize, signal) : undefined;
-    const mimeType = imageBuffer ? 'image/jpeg' : source.mimeType;
-    if (!isMiniMaxH3 && !prepareThreeFour && (imageBuffer?.length ?? source.byteSize) > capability.image.maxBytes) {
-      imageBuffer = await encodeImageWithinByteBudget(
-        imageBuffer ?? await fs.promises.readFile(source.path), mimeType, source.longestEdge, capability.image.maxBytes, signal,
-      );
-    }
-    assets.push(imageBuffer ? { ...source, imageBuffer, mimeType, byteSize: imageBuffer.length } : source);
-  }
+  const source = usesSourceReference ? await readVideoSourceReference(db, job.sourceImageId, job.projectId) : null;
+  if (source) assets.push(source);
   if (new Set(assets.map((asset) => asset.id)).size !== assets.length) throw new Error('全能参考素材不能重复');
 
   for (const asset of assets) {
+    if (job.model === SEEDANCE_25 && asset.kind === 'image' && capability.image.mimeTypes.includes(asset.mimeType)) {
+      const buffer = await prepareSeedanceSourceReference(asset.path, asset.byteSize, signal);
+      if (buffer) {
+        asset.imageBuffer = buffer;
+        asset.mimeType = 'image/jpeg';
+        asset.byteSize = buffer.length;
+      }
+    }
+    if (source && !isMiniMaxH3 && !prepareThreeFour && asset.byteSize > capability.image.maxBytes) {
+      asset.imageBuffer = await encodeImageWithinByteBudget(
+        asset.imageBuffer ?? await fs.promises.readFile(asset.path, { signal }), asset.mimeType, source.longestEdge, capability.image.maxBytes, signal,
+      );
+      asset.byteSize = asset.imageBuffer.length;
+    }
     if (prepareThreeFour && asset.kind === 'image' && capability.image.mimeTypes.includes(asset.mimeType)) {
       const copy = await prepareReferenceImageCopy(await fs.promises.readFile(asset.path, { signal }), asset.mimeType,
         capability.image.mimeTypes, capability.image.maxBytes, '3:4', signal);
@@ -501,7 +507,7 @@ async function prepareReferenceSubmitRequest(
       maxDurationSec: rule.maxDurationSec ?? null,
     });
     problems.push(...await precheckSeedanceReferenceMedia(media, job.model));
-    if (problems.length > 0) throw new Error(`参考素材 ${asset.id}：${problems.join('；')}`);
+    if (problems.length > 0) throw new Error(`参考素材 ${asset.filename || asset.id}：${problems.join('；')}`);
     asset.durationSec = media.durationSec;
   }
   const problems = validateVideoReferenceRequest({

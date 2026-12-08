@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
-import { listScriptProviderMeta } from '@/lib/script-providers/store';
+import { listScriptProviderAdminMeta } from '@/lib/script-providers/store';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 
@@ -74,7 +74,7 @@ async function __teamRoutePUT(
     values.push(id);
     db.prepare(`UPDATE script_providers SET ${updates.join(', ')} WHERE id = ?`).run(...values);
 
-    return NextResponse.json(listScriptProviderMeta().find((p) => p.id === id));
+    return NextResponse.json(listScriptProviderAdminMeta().find((p) => p.id === id));
   } catch (err) {
     return NextResponse.json({ error: String(err) }, { status: 500 });
   }

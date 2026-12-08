@@ -71,3 +71,14 @@ export function listScriptProviderMeta() {
     )
   );
 }
+
+/** 管理员设置页专用：附带解析后的 baseUrl，避免编辑保存时把已有 Base URL 覆盖成空串。 */
+export function listScriptProviderAdminMeta() {
+  return getScriptProviderRows().map((row) => {
+    const runtime = resolveScriptProviderRuntimeConfig(getScriptProviderDefaults(row.id), row);
+    return {
+      ...toScriptProviderMeta(runtime),
+      baseUrl: runtime.baseUrl,
+    };
+  });
+}

@@ -21,7 +21,7 @@ const {
 } = await import('../lib/one-click-film/packaging.ts');
 const { filmCaptionSvg, resolveFilmSubtitleStyle, splitSubtitleCues, packagingOverlayConfig, splitFilmCoverTitle, stickersForFilmPoints } = await import('../lib/one-click-film/packaging-edit.ts');
 const { mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
-const { exportEligibility, exportEntries, exportZipEntries, listExports, readExportCover } = await import('../lib/one-click-film/exports.ts');
+const { exportEligibility, exportEntries, exportZipEntries, filmExportZipFilename, listExports, readExportCover } = await import('../lib/one-click-film/exports.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { readFilmBody } = await import('../lib/one-click-film/composition.ts');
 const { composeCoverJpg } = await import('../lib/media-core/cover-compose.ts');
@@ -212,12 +212,14 @@ assert.match(eligibility[1]!.reason, /还没有包装|还没有生成原片|待�
 
 const first = exportEntries(db, { run, all: true });
 assert.deepEqual(first.exported.map((item) => item.entryCode), ['F01']);
+assert.equal(first.exported[0]!.filename, '云朵床项目-01.mp4');
 assert.equal(first.exported[0]!.versions.packagingRevision, 2);
 assert.equal(first.exported[0]!.versions.soundMode, 'native');
 assert.equal(first.exported[0]!.versions.coverMedia?.kind, 'auto_frame');
 assert.equal(first.exported[0]!.versions.coverMedia?.kind === 'auto_frame' && first.exported[0]!.versions.coverMedia.frame, 0);
 const firstChecksum = first.exported[0]!.checksum;
-assert.equal(first.exported[0]!.coverFilename, first.exported[0]!.filename.replace(/\.mp4$/i, '') + '-封面.jpg');
+assert.equal(first.exported[0]!.coverFilename, '云朵床项目-01-封面.jpg');
+assert.equal(filmExportZipFilename(db, run), '云朵床项目-成片.zip');
 assert.match(first.exported[0]!.coverChecksum ?? '', /^[a-f0-9]{64}$/);
 assert.match(first.exported[0]!.coverUrl ?? '', new RegExp(`[?&]exportId=${first.exported[0]!.id}[^?]*&asset=cover`));
 const firstPair = exportZipEntries(db, { run, ids: [first.exported[0]!.id] });
@@ -246,6 +248,8 @@ assert.throws(() => updatePackagingDraft(db, { run, entryCode: 'F01', expectedRe
 settleFixtureRender();
 const second = exportEntries(db, { run, codes: ['F01'] });
 assert.notEqual(second.exported[0]!.id, first.exported[0]!.id, '重新导出形成独立记录');
+assert.equal(second.exported[0]!.filename, '云朵床项目-01-02.mp4');
+assert.equal(second.exported[0]!.coverFilename, '云朵床项目-01-02-封面.jpg');
 assert.deepEqual(second.exported[0]!.versions.coverMedia, chosen);
 const all = listExports(db, run);
 assert.equal(all.length, 2);

@@ -239,9 +239,9 @@
 }
 .tile button { width: 28px; height: 28px; }
 
-.hint { font-size: var(--text-label); color: var(--color-ink-secondary); }
-.hintWarn { font-size: var(--text-label); color: var(--color-warn); }
-.hintFail { font-size: var(--text-label); color: var(--color-fail); }
+.hint { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-label); color: var(--color-ink-secondary); }
+.hintWarn { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-label); color: var(--color-warn); }
+.hintFail { min-width: 0; overflow-wrap: anywhere; font-size: var(--text-label); color: var(--color-fail); }
 
 .analysisTop { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px; }
 .analysisNotice {
@@ -688,10 +688,13 @@
 .reviewRight select, .reviewRight textarea, .reviewRight input { max-width: 100%; min-width: 0; }
 .reviewRight .editRow { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .redrawPromptField { width: 100%; min-width: 0; resize: vertical; }
-.reviewSection { border: 1px solid var(--color-hairline); border-radius: var(--radius-control); }
+.reviewSection { min-width: 0; border: 1px solid var(--color-hairline); border-radius: var(--radius-control); }
 .reviewSection > summary { padding: 8px 10px; cursor: pointer; font-size: var(--text-body); font-weight: 600; }
-.reviewSectionBody { display: grid; min-width: 0; gap: 9px; padding: 4px 10px 10px; }
-.candidateList { display: grid; gap: 4px; }
+.reviewSectionBody { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 9px; padding: 4px 10px 10px; }
+.reworkImagePreview { position: relative; height: 112px; border-radius: var(--radius-control); background: var(--color-preview); }
+.reworkImagePreview img { border-radius: inherit; }
+.reworkReferenceName { overflow-wrap: anywhere; }
+.candidateList { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 4px; }
 .candidateList > button { justify-content: space-between; min-width: 0; }
 .candidateList > button[aria-pressed='true'] { border-color: var(--color-accent); background: var(--color-run-tint); }
 .candidateTrim { display: grid; gap: 10px; }

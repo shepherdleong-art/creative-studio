@@ -76,6 +76,8 @@ const NARRATION_DIRECTION: Record<StoryStructure, string> = {
   problem: '第一句提出一个具体困扰，接着用真实的使用动作回应它。',
 };
 
+type ScriptResponseFields = Partial<Record<'title' | 'subtitle' | 'angle' | 'outline' | 'narration' | 'shots', unknown>>;
+
 export function normalizeFilmScriptTitleFields(
   titleValue: unknown,
   subtitleValue: unknown,
@@ -154,9 +156,7 @@ async function generateCopy(input: {
       : undefined;
     const userPrompt = JSON.stringify({ ...task, correction });
     const revision = createHash('sha256').update(JSON.stringify([SCRIPT_SYSTEM_PROMPT, userPrompt])).digest('hex');
-    const response = await completeJson<{
-      title?: unknown; subtitle?: unknown; angle?: unknown; outline?: unknown; narration?: unknown; shots?: unknown;
-    }>({
+    const raw = await completeJson<ScriptResponseFields & { output?: ScriptResponseFields }>({
       providerId: provider.id, systemPrompt: SCRIPT_SYSTEM_PROMPT, userPrompt,
       retryAfterBadRequest: true,
       retryAfterInvalidJson: true,
@@ -164,6 +164,8 @@ async function generateCopy(input: {
       executionContext: { taskId: input.run.id, step: `script-${input.code}`, inputRevision: revision,
         scope: { resourceType: 'project', resourceId: input.run.projectId } },
     });
+    // 部分模型沿用提示词中的 output 外层。解析时兼容旧回执，保留请求指纹以复用已完成的调用。
+    const response = Array.isArray(raw?.shots) ? raw : raw?.output ?? raw;
     const { title, subtitle } = normalizeFilmScriptTitleFields(
       response?.title,
       response?.subtitle,

@@ -144,6 +144,11 @@ try {
     },
     { status: 451, body: `<html>Unavailable For Legal Reasons. ${sensitiveEcho}</html>`, hint: '上游未提供可安全识别的原因', images: undefined },
     { body: JSON.stringify({ error: { code: 'model_not_found', message: sensitiveEcho } }), hint: '模型不存在', images: undefined },
+    {
+      body: JSON.stringify({ error: { message: `Invalid model name passed in model=DeepSeek-V4-1-Flash-OpenAi. Call /v1/models to view available models. ${sensitiveEcho}` } }),
+      hint: '请核对代理已加载的模型名称',
+      images: [{ mimeType: 'image/jpeg', imageUrl: 'https://example.test/image' }],
+    },
     { body: JSON.stringify({ error: { code: 'invalid_api_key', message: sensitiveEcho } }), hint: '上游鉴权失败', images: undefined },
     { body: JSON.stringify({ error: { message: `Request timed out. ${sensitiveEcho}` } }), hint: '上游请求超时', images: undefined },
     { body: JSON.stringify({ error: { message: `Unsupported parameter: 'max_tokens'. ${sensitiveEcho}` } }), hint: '不支持的参数：max_tokens', images: undefined },

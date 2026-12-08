@@ -7,13 +7,17 @@ import { REWORK_VIDEO_PROMPT_LIMIT } from '@/lib/one-click-film/contract';
 import { FINAL_EDIT_FPS, sourceFrameLimit } from '@/lib/media-core/render-contract';
 import { GroupHeading, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
+import ImagePreview from '@/components/media/ImagePreview';
+import type { VideoReferenceAsset } from '@/components/video-tail-frame-state';
 import { CandidateTrimDialog } from './CandidateTrimDialog';
-import type { FilmImage } from './types';
+import { SCENE_USAGE, type FilmImage } from './types';
 import styles from './one-click-film.module.css';
 
 const PURPOSES: Record<ReworkPurpose, string> = {
   appearance: '产品外观', person: '人物形象', action: '动作', camera: '运镜', scene: '场景',
 };
+
+type ReworkAttachment = ReworkReference & { label: string; url: string };
 
 export function ReworkPanel({ projectId, images, review, shot, reload, onCompare, onAdjustSound }: {
   projectId: string;
@@ -31,7 +35,7 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
   const [prompt, setPrompt] = useState('');
   const [referenceId, setReferenceId] = useState('');
   const [purpose, setPurpose] = useState<ReworkPurpose>('appearance');
-  const [attachments, setAttachments] = useState<ReworkReference[]>([]);
+  const [attachments, setAttachments] = useState<ReworkAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const [trimming, setTrimming] = useState(false);
   const [working, setWorking] = useState(false);
@@ -132,24 +136,27 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
     try {
       const form = new FormData();
       for (const file of files) form.append('files', file);
+      form.set('imageProfile', 'film-rework');
       const response = await fetch(`/api/projects/${projectId}/video-reference-assets`, { method: 'POST', body: form });
-      const result = await response.json() as { files?: Array<{ id: string; kind: string; filename: string }>; error?: string };
+      const result = await response.json() as { files?: VideoReferenceAsset[]; error?: string };
       if (!response.ok || !result.files) throw new Error(result.error || '参考素材上传失败');
-      const uploaded = result.files.flatMap((file): ReworkReference[] => file.kind === 'image' || file.kind === 'video'
-        ? [{ id: file.id, kind: file.kind, label: file.filename, purpose: 'appearance' }] : []);
+      const uploaded = result.files.flatMap((file): ReworkAttachment[] => file.kind === 'image' || file.kind === 'video'
+        ? [{ id: file.id, kind: file.kind, label: file.filename, purpose: 'appearance', url: file.url }] : []);
       if (uploaded.length !== result.files.length) setError('返工参考只支持图片或视频。');
       setAttachments((items) => [...items, ...uploaded]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setUploading(false); }
   };
+  const sceneImages = images.filter((image) => image.usage === SCENE_USAGE);
+  const projectReference = sceneImages.find((image) => image.id === referenceId);
   const submit = (target: string, redraw?: { requestKey: string; prompt: string | null }) => post({
     action: 'create', reviewJobId: review.jobId, shotId: target,
     prompt: redraw?.prompt != null ? '' : prompt,
     redrawPrompt: redraw?.prompt ?? undefined,
     requestKey: redraw?.requestKey ?? crypto.randomUUID(),
     references: [
-      ...(referenceId ? [{ id: referenceId, kind: 'image', purpose, label: images.find((image) => image.id === referenceId)?.filename }] : []),
-      ...attachments,
+      ...(projectReference ? [{ id: projectReference.id, kind: 'image', purpose, label: projectReference.filename }] : []),
+      ...attachments.map(({ id, kind, purpose, label }) => ({ id, kind, purpose, label })),
     ],
   });
   const frame = (us: number) => Math.round(us * FINAL_EDIT_FPS / 1e6);
@@ -175,12 +182,15 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
       <textarea aria-label="返工要求" className="input-field" value={prompt} onChange={(event) => setPrompt(event.target.value)} />
     </label>
     <label className={styles.editRow}>参考素材
-      <select aria-label="返工参考素材" className="input-field" value={referenceId} onChange={(event) => setReferenceId(event.target.value)}>
+      <select aria-label="返工参考素材" className="input-field" value={projectReference?.id ?? ''} onChange={(event) => setReferenceId(event.target.value)}>
         <option value="">无</option>
-        {images.map((image) => <option key={image.id} value={image.id}>{image.filename}</option>)}
+        {sceneImages.map((image) => <option key={image.id} value={image.id}>{image.filename}</option>)}
       </select>
     </label>
-    {referenceId ? <label className={styles.editRow}>参考用途
+    {projectReference ? <div className={styles.reworkImagePreview}>
+      <ImagePreview src={`${projectReference.url}?thumbnail=480`} zoomSrc={projectReference.url} alt={projectReference.filename} />
+    </div> : null}
+    {projectReference ? <label className={styles.editRow}>参考用途
       <select aria-label="参考用途" className="input-field" value={purpose} onChange={(event) => setPurpose(event.target.value as ReworkPurpose)}>
         {Object.entries(PURPOSES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
@@ -194,7 +204,12 @@ export function ReworkPanel({ projectId, images, review, shot, reload, onCompare
         }} />
     </label>
     {attachments.map((item) => <div key={item.id} className={styles.editBox}>
-      <a href={`/api/video-reference-assets/${item.id}`} target="_blank" rel="noreferrer">{item.label}</a>
+      {item.kind === 'image' ? <>
+        <div className={styles.reworkImagePreview}>
+          <ImagePreview src={item.url} alt={item.label} />
+        </div>
+        <span className={styles.reworkReferenceName}>{item.label}</span>
+      </> : <a className={styles.reworkReferenceName} href={item.url} target="_blank" rel="noreferrer">{item.label}</a>}
       <select className="input-field" aria-label={`${item.label} 的用途`} value={item.purpose} onChange={(event) => {
         const next = event.target.value as ReworkPurpose;
         setAttachments((items) => items.map((ref) => ref.id === item.id ? { ...ref, purpose: next } : ref));

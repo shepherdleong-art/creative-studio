@@ -322,15 +322,14 @@ export function ensureCompanyQiniuKling4Provider(db: ReturnType<typeof getDb>) {
 export function seedScriptProviders() {
   const db = getDb();
 
-  // 新库首次播种时，GPT 直接指向公司供应商（本机 LiteLLM + 公司模型），
-  // 开箱即用；ON CONFLICT 不更新 baseUrl/apiKey/model/executionScope/
+  // 新库首次播种时，GPT 与 DeepSeek V4.1 Flash 直接指向公司供应商（本机 LiteLLM + 公司模型），
+  // 开箱即用；ON CONFLICT 不更新 name/baseUrl/apiKey/model/executionScope/
   // supportsVision，已有库的用户配置保持不变。
   const insert = db.prepare(`
     INSERT INTO script_providers
       (id, name, type, apiStyle, baseUrl, apiKey, model, keyEnv, baseUrlEnv, modelEnv, defaultBaseUrl, defaultModel, maxTokens, enabled, isBuiltin, executionScope, supportsVision)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
-      name = excluded.name,
       keyEnv = excluded.keyEnv,
       baseUrlEnv = excluded.baseUrlEnv,
       modelEnv = excluded.modelEnv,
@@ -358,6 +357,37 @@ export function seedScriptProviders() {
       config.maxTokens,
       isCompanyGpt ? 'company' : 'external',
       isCompanyGpt ? 1 : 0
+    );
+  }
+  const companyDeepSeekId = 'company-deepseek-v4-1-flash-openai';
+  if (!db.prepare('SELECT 1 FROM script_provider_seed_suppressions WHERE providerId = ?').get(companyDeepSeekId)) {
+    // 团队服务器可能使用非 4000 的本机 LiteLLM 端口或自定义 master_key；优先沿用已有公司 gpt 行的回环连接配置。
+    const companyGpt = db.prepare(`
+      SELECT baseUrl, apiKey FROM script_providers
+      WHERE id = 'gpt' AND executionScope = 'company'
+    `).get() as { baseUrl?: string; apiKey?: string } | undefined;
+    const inheritedBaseUrl = (companyGpt?.baseUrl || '').trim();
+    const useInheritedBaseUrl = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(inheritedBaseUrl);
+    const deepSeekBaseUrl = useInheritedBaseUrl ? inheritedBaseUrl : COMPANY_LITELLM_BASE_URL;
+    const deepSeekApiKey = useInheritedBaseUrl && (companyGpt?.apiKey || '').trim()
+      ? companyGpt!.apiKey!.trim()
+      : COMPANY_LITELLM_PLACEHOLDER_KEY;
+    insert.run(
+      companyDeepSeekId,
+      'DeepSeek V4.1 Flash',
+      'openai-compatible',
+      'openai-compatible',
+      deepSeekBaseUrl,
+      deepSeekApiKey,
+      'DeepSeek-V4-1-Flash-OpenAi',
+      '',
+      '',
+      '',
+      deepSeekBaseUrl,
+      'DeepSeek-V4-1-Flash-OpenAi',
+      16384,
+      'company',
+      1,
     );
   }
   // 存量兼容：规范 gpt 行如果 type 为空，补种为 openai-compatible，保证用量身份可匹配。

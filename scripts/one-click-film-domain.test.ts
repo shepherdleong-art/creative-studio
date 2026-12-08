@@ -489,6 +489,40 @@ const reusable = await generatePlanCopies(db, {
   plan: { count: 2, plan: { mode: 'individual', choices: ['auto', 'problem'] }, soundMode: 'native' },
 });
 assert.equal(reusable.size, 0, '按原结构加回条目不重新调用模型');
+
+// F01 的 DeepSeek 回执把完整脚本放在 output 中；同批 F02 可直接返回脚本字段。
+const { getDb, closeDb } = await import('../lib/db.ts');
+const { seedScriptProviders } = await import('../lib/seed.ts');
+seedScriptProviders();
+getDb().prepare(`UPDATE script_providers SET apiStyle = 'openai-compatible', executionScope = 'external',
+  apiKey = 'fixture', baseUrl = 'https://script.test', model = 'fixture-model' WHERE id = 'gpt'`).run();
+const scriptInput = {
+  run, analysis: { ...analysis, providerId: 'gpt', confirmedProductName: '脚本解析测试产品' },
+  points: listSellingPoints(db, analysis.id),
+  plan: { count: 2, plan: { mode: 'auto' }, soundMode: 'native' },
+};
+const shots = Array.from({ length: 6 }, (_, index) => `中景｜侧跟｜动作 ${index + 1}`);
+const scriptFields = { title: '主标题', subtitle: '副标题', angle: '日常使用', outline: '进门后试坐', narration: '回家先坐下。', shots };
+const originalFetch = globalThis.fetch;
+try {
+  const replies = [{ output: scriptFields }, { ...scriptFields, narration: '靠背轻轻托住肩膀。' },
+    { output: { ...scriptFields, shots: shots.slice(0, 5) } }];
+  globalThis.fetch = async (url) => {
+    assert.equal(String(url), 'https://script.test/v1/chat/completions');
+    assert.ok(replies.length, '每条有效回执只调用一次模型');
+    return Response.json({ choices: [{ message: { content: JSON.stringify(replies.shift()) } }] });
+  };
+  const copies = await generatePlanCopies(db, scriptInput);
+  assert.deepEqual(copies.get(1), { title: '主标题', subtitle: '副标题', angle: '日常使用', story: '进门后试坐',
+    narration: scriptFields.narration, directions: shots });
+  assert.equal(copies.get(2)?.narration, '靠背轻轻托住肩膀。');
+  await assert.rejects(generatePlanCopies(db, scriptInput), /F01.*完整分镜/, '包装在 output 内的脚本仍须至少六镜');
+  assert.equal(replies.length, 0);
+} finally {
+  globalThis.fetch = originalFetch;
+  closeDb();
+}
+
 assert.deepEqual(reduced.kept, ['F01']);
 assert.equal(getEntry(db, run.id, 'F01').id, f01Before.id);
 assert.equal(getEntry(db, run.id, 'F01').outline, f01HandEdited.outline);

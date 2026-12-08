@@ -93,6 +93,25 @@ try {
   assert.ok(decodedSecond.equals(fs.readFileSync(referencePath)), '第二份素材必须保持请求顺序');
   assert.ok(!decodedFirst.equals(fs.readFileSync(posterPath)), '海报字节不得混入参考素材');
 
+  const widePath = path.join(root, 'wide-reference.png');
+  const wideBytes = await sharp({ create: { width: 2048, height: 297, channels: 3, background: '#336699' } }).png().toBuffer();
+  fs.writeFileSync(widePath, wideBytes);
+  referenceAsset('direct-wide', 'direct', 'image', widePath);
+  job({ id: 'direct-rework', projectId: 'direct', providerId: 'direct-25', model: 'doubao-seedance-2-5-260628' });
+  link('direct-rework', 0, 'direct-wide');
+  link('direct-rework', 1, 'direct-first');
+  directRequests.clear();
+  await queue.runVideoQueue({ projectId: 'direct', concurrency: 1, timeoutMs: 60_000 });
+  const reworkRequest = directRequests.get('doubao-seedance-2-5-260628');
+  assert.ok(reworkRequest, 'Seedance 2.5 的超宽显式参考图应规整后提交');
+  assert.equal(reworkRequest.references.length, 2);
+  const [wide, unchanged] = reworkRequest.references;
+  assert.equal(wide.mimeType, 'image/jpeg');
+  const { width: wideWidth, height: wideHeight } = await sharp(Buffer.from(wide.url.split(',')[1], 'base64')).metadata();
+  assert.deepEqual([wideWidth, wideHeight], [2069, 828]);
+  assert.ok(fs.readFileSync(widePath).equals(wideBytes), '交付副本不能覆盖已导入的参考图');
+  assert.ok(Buffer.from(unchanged.url.split(',')[1], 'base64').equals(fs.readFileSync(referencePath)));
+
   project('implicit');
   provider('implicit-20', 'jimeng', 'doubao-seedance-2-0-260128');
   job({ id: 'implicit-job', projectId: 'implicit', providerId: 'implicit-20', model: 'doubao-seedance-2-0-260128' });
