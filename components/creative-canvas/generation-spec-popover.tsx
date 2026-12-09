@@ -497,10 +497,10 @@ export function GenerationSpecPopover({
   const position = useCallback(() => {
     const trigger = triggerRef.current;
     const popover = popoverRef.current;
-    if (!trigger || !popover) return;
-    popover.style.maxHeight = 'none';
+    if (!trigger || !popover?.matches(':popover-open')) return;
     const anchorRect = trigger.getBoundingClientRect();
-    const panelHeight = popover.scrollHeight;
+    // scrollHeight 已包含被裁掉的内容。解除高度限制会把正在滚动的面板重置到顶部。
+    const panelHeight = popover.scrollHeight + (popover.offsetHeight - popover.clientHeight);
     const panelWidth = popover.getBoundingClientRect().width;
     const placement = canvasSpecPopoverPosition({
       anchor: { top: anchorRect.top, left: anchorRect.left, width: anchorRect.width, height: anchorRect.height },
@@ -559,19 +559,22 @@ export function GenerationSpecPopover({
         event.stopPropagation();
       }
     };
-    const resize = () => position();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
+    const onAncestorScroll = (event: Event) => {
+      const target = event.target;
+      if (target === window || (target instanceof Node && target.contains(triggerRef.current))) position();
+    };
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(position);
     observer?.observe(popover);
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', scopeKeyDown, true);
-    window.addEventListener('resize', resize);
-    window.addEventListener('scroll', resize, true);
+    window.addEventListener('resize', position);
+    window.addEventListener('scroll', onAncestorScroll, true);
     return () => {
       observer?.disconnect();
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('keydown', scopeKeyDown, true);
-      window.removeEventListener('resize', resize);
-      window.removeEventListener('scroll', resize, true);
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', onAncestorScroll, true);
     };
   }, [onClose, open, position, triggerRef]);
 

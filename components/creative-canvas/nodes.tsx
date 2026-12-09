@@ -6,7 +6,7 @@
  */
 
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { Handle, Position, useOnViewportChange, type NodeProps } from '@xyflow/react';
+import { Handle, NodeResizeControl, Position, useOnViewportChange, type NodeProps } from '@xyflow/react';
 import { CANVAS_DRAFT_FINAL_HANDLE, resolveCanvasMentions } from '@/lib/creative-canvas/graph';
 import { normalizeCanvasParameterValue } from '@/lib/creative-canvas/capabilities';
 import { qiniuKling4PortraitResolution, QINIU_KLING_4_PORTRAIT } from '@/lib/company-qiniu-kling-4';
@@ -23,6 +23,7 @@ import {
   type MentionQuery,
 } from '@/lib/creative-canvas/mention-completion';
 import { canvasModelOptions } from '@/lib/creative-canvas/model-options';
+import { PROMPT_NODE_RESIZE_LIMITS } from '@/lib/creative-canvas/node-kinds';
 import type { CanvasGenerationMode, CanvasReferenceSlot } from '@/lib/creative-canvas/types';
 import { canvasApi, canvasAssetThumbnailUrl, canvasAssetUrl } from './api';
 import type { CanvasFlowNode, CanvasEditorController } from './editor-store';
@@ -579,6 +580,14 @@ export const PromptNode = memo(function PromptNode({ id, data, selected, positio
         <CanvasPromptInput nodeId={id} data={data} field="text" />
       </div>
       <ConnectPort nodeId={id} type="source" position={Position.Right} />
+      <NodeResizeControl
+        position="bottom-right"
+        className="sc-canvas-prompt-resize nopan"
+        autoScale={false}
+        {...PROMPT_NODE_RESIZE_LIMITS}
+      >
+        <span className="sc-canvas-prompt-resize-grip" title="拖动调整提示词大小" aria-hidden="true" />
+      </NodeResizeControl>
     </div>
   );
 });
@@ -665,6 +674,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
   ));
   const inputRef = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
+    if (field === 'text') return;
     const input = inputRef.current;
     if (!input) return;
     const computed = window.getComputedStyle(input);
@@ -676,7 +686,7 @@ function CanvasPromptInput({ nodeId, data, field }: {
     const naturalHeight = input.scrollHeight;
     input.style.height = `${Math.min(naturalHeight, maxHeight)}px`;
     input.style.overflowY = naturalHeight > maxHeight + 1 ? 'auto' : 'hidden';
-  }, [ime.value, nodeId]);
+  }, [field, ime.value, nodeId]);
   const selectionAfterMention = useRef<number | null>(null);
   useLayoutEffect(() => {
     const input = inputRef.current;

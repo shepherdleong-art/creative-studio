@@ -24,8 +24,8 @@ function nodeRect(node: Node): Rect {
   return {
     x: node.position.x,
     y: node.position.y,
-    width: node.measured?.width ?? fallback.width,
-    height: node.measured?.height ?? fallback.height,
+    width: node.measured?.width ?? node.width ?? fallback.width,
+    height: node.measured?.height ?? node.height ?? fallback.height,
   };
 }
 

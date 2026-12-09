@@ -12,6 +12,7 @@ import type {
   CanvasGraphNode,
   CanvasMediaKind,
   CanvasNodeKind,
+  CanvasNodeSize,
 } from './types.ts';
 
 export interface CanvasNodeKindSpec {
@@ -24,7 +25,7 @@ export interface CanvasNodeKindSpec {
   acceptsInputKinds: ReadonlyArray<CanvasMediaKind | 'text'> | null;
   /** 新建节点的默认 data（编辑定义层，不含运行投影字段）。 */
   defaultData(): Record<string, unknown>;
-  /** 系统控制的节点宽度。 */
+  /** 节点的默认宽度。 */
   defaultWidth: number;
   /** measured 缺失时的统一高度估算。 */
   fallbackHeight: number;
@@ -51,8 +52,8 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
     staticOutputKind: 'text',
     acceptsInputKinds: null,
     defaultData: () => ({ title: '提示词', text: '' }),
-    defaultWidth: 260,
-    fallbackHeight: 200,
+    defaultWidth: 380,
+    fallbackHeight: 260,
     iconKey: 'prompt',
   },
   {
@@ -97,6 +98,7 @@ export const CANVAS_NODE_KIND_SPECS: ReadonlyArray<CanvasNodeKindSpec> = [
 
 const SPEC_BY_KIND = new Map(CANVAS_NODE_KIND_SPECS.map((spec) => [spec.kind, spec]));
 const DEFAULT_FALLBACK_SIZE = { width: 280, height: 260 } as const;
+export const PROMPT_NODE_RESIZE_LIMITS = { minWidth: 260, minHeight: 150, maxWidth: 2000, maxHeight: 2000 } as const;
 
 export function nodeKindSpec(kind: CanvasNodeKind): CanvasNodeKindSpec {
   const spec = SPEC_BY_KIND.get(kind);
@@ -119,6 +121,15 @@ export function canvasNodeFallbackSize(
   const knownKind = typeof kind === 'string' ? SPEC_BY_KIND.get(kind as CanvasNodeKind) : undefined;
   if (knownKind) return { width: nodeKindWidth(knownKind.kind, data), height: knownKind.fallbackHeight };
   return { ...DEFAULT_FALLBACK_SIZE };
+}
+
+export function canvasPromptNodeSize(size?: CanvasNodeSize): Required<CanvasNodeSize> {
+  const { defaultWidth, fallbackHeight } = nodeKindSpec('prompt');
+  const { minWidth, minHeight, maxWidth, maxHeight } = PROMPT_NODE_RESIZE_LIMITS;
+  return {
+    width: Math.min(maxWidth, Math.max(minWidth, size?.width ?? defaultWidth)),
+    height: Math.min(maxHeight, Math.max(minHeight, size?.height ?? fallbackHeight)),
+  };
 }
 
 /** 节点输出端口类型：素材节点输出自身媒体类型，提示词输出文本，生成节点输出结果媒体。 */

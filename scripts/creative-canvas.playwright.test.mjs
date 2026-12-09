@@ -33,9 +33,13 @@ import sharp from 'sharp';
 import Database from 'better-sqlite3';
 import { configuredCanvasImages } from '../lib/creative-canvas/adapters/configured-images.ts';
 import { configuredCanvasVideos } from '../lib/creative-canvas/adapters/configured-videos.ts';
+import {
+  COMPANY_CANVAS_UNIFIED_IMAGE2_CAPABILITY,
+  COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY,
+} from '../lib/creative-canvas/adapters/company-capabilities.ts';
 import { runFfmpeg } from '../lib/ffmpeg.ts';
 import { directSeedanceCapability } from '../lib/creative-canvas/adapters/seedance-capabilities.ts';
-import { SEEDANCE_20, SEEDANCE_25 } from '../lib/video-providers/seedance-contract.ts';
+import { SEEDANCE_20, SEEDANCE_25, SEEDANCE_FAST } from '../lib/video-providers/seedance-contract.ts';
 
 const SUITES = ['assets', 'interaction', 'editor', 'execution', 'recovery', 'export', 'performance', 'legacy', 'regression', 'seedance', 'mentions', 'all'];
 const IMPLEMENTED_SUITES = ['assets', 'interaction', 'editor', 'execution', 'recovery', 'export', 'performance', 'legacy', 'regression', 'seedance', 'mentions'];
@@ -465,6 +469,43 @@ async function closeSpecPanel(page) {
     await page.waitForFunction(
       () => document.querySelector('[data-testid="spec-popover"]')?.matches(':popover-open') === false,
     );
+  }
+}
+
+async function checkSpecPanelScroll(page, nodeId, model, mode, { mustOverflow = false } = {}) {
+  await selectModel(page, nodeId, model);
+  const node = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
+  if (mode) await node.getByTestId('mode-select').selectOption(mode);
+  const popover = await openSpecPanel(page, nodeId);
+  try {
+    const scrollRange = await popover.evaluate((panel) => panel.scrollHeight - panel.clientHeight);
+    if (mustOverflow) assert.ok(scrollRange > 0, `${model} 的生成规格必须溢出以覆盖滚动路径`);
+    if (scrollRange <= 0) return false;
+
+    const box = await popover.boundingBox();
+    assert.ok(box);
+    const canvasViewport = page.locator('.react-flow__viewport');
+    const transformBefore = await canvasViewport.evaluate((element) => element.style.transform);
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, scrollRange + 100);
+    await page.waitForFunction(() => {
+      const panel = document.querySelector('[data-testid="spec-popover"]:popover-open');
+      return panel && panel.scrollTop > 0 && panel.scrollHeight - panel.clientHeight - panel.scrollTop <= 1;
+    }, null, { timeout: 1500 });
+    assert.equal(await canvasViewport.evaluate((element) => element.style.transform), transformBefore,
+      `${model} 向下滚动生成规格时不得移动画布`);
+    await page.mouse.wheel(0, 100);
+    await page.mouse.wheel(0, -scrollRange - 100);
+    await page.waitForFunction(() => {
+      const panel = document.querySelector('[data-testid="spec-popover"]:popover-open');
+      return panel && panel.scrollTop === 0;
+    }, null, { timeout: 1500 });
+    assert.equal(await canvasViewport.evaluate((element) => element.style.transform), transformBefore,
+      `${model} 滚动生成规格时不得移动画布`);
+    assert.equal(await popover.isVisible(), true);
+    return true;
+  } finally {
+    await closeSpecPanel(page);
   }
 }
 
@@ -1051,6 +1092,7 @@ async function interactionSuite(page) {
   await specNode.waitFor({ state: 'detached' });
 
   const results = [];
+  const readNodeSize = (node) => node.evaluate((element) => ({ width: element.offsetWidth, height: element.offsetHeight }));
   for (const kind of ['prompt', 'image-generation', 'video-generation']) {
     const canvasId = await createCanvas(page, `系统尺寸-${kind}`);
     const id = await addNode(page, kind);
@@ -1060,12 +1102,12 @@ async function interactionSuite(page) {
     await page.waitForTimeout(300);
     const input = node.locator('textarea');
     await selectNode(page, id);
-    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${kind} 选中后不得出现缩放手柄`);
-    assert.equal(
-      await node.evaluate((element) => element.offsetWidth),
-      kind === 'prompt' ? 260 : 360,
-      `${kind} 必须使用系统宽度`,
-    );
+    const isPrompt = kind === 'prompt';
+    const resizeHandle = node.locator('.react-flow__resize-control');
+    const initialSize = await readNodeSize(node);
+    assert.equal(await resizeHandle.count(), isPrompt ? 1 : 0, '仅提示词节点显示拖拽手柄');
+    assert.equal(initialSize.width, isPrompt ? 380 : 360);
+    if (isPrompt) assert.equal(initialSize.height, 260);
     await input.fill(Array.from({ length: 80 }, (_, index) => `第 ${index + 1} 行：查看完整提示词内容`).join('\n'));
     await input.blur();
     const textareaLayout = await input.evaluate((element) => {
@@ -1080,11 +1122,13 @@ async function interactionSuite(page) {
         scrollHeight: element.scrollHeight,
       };
     });
-    assert.ok(textareaLayout.height > textareaLayout.lineHeight * 4, '多行提示词必须自动增高');
-    assert.ok(
-      textareaLayout.height <= textareaLayout.lineHeight * 8 + textareaLayout.padding + 2,
-      `提示词高度上限约为 8 行：${JSON.stringify(textareaLayout)}`,
-    );
+    const eightLineHeight = textareaLayout.lineHeight * 8 + textareaLayout.padding + 2;
+    if (isPrompt) {
+      assert.ok(textareaLayout.height > eightLineHeight, '提示词节点默认应显示超过 8 行');
+    } else {
+      assert.ok(textareaLayout.height > textareaLayout.lineHeight * 4, '多行生成提示词必须自动增高');
+      assert.ok(textareaLayout.height <= eightLineHeight, `生成提示词高度上限约为 8 行：${JSON.stringify(textareaLayout)}`);
+    }
     assert.equal(textareaLayout.overflowY, 'auto', '超过上限后必须在文本框内滚动');
     await input.evaluate((element) => { element.scrollTop = 0; });
     const viewport = await readViewportTransform(page);
@@ -1099,8 +1143,39 @@ async function interactionSuite(page) {
       await page.waitForTimeout(250);
       assertViewportClose(await readViewportTransform(page), viewport, '滚到文字边界也不得误缩放');
     }
-    await selectNode(page, id);
-    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${kind} 仍不得出现任何缩放控制`);
+    let customSize;
+    if (isPrompt) {
+      await selectNode(page, id);
+      const positionBefore = await node.locator('[data-node-kind="prompt"]').getAttribute('data-node-position');
+      const textBefore = await input.inputValue();
+      const historyBefore = Number((await page.getByTestId('undo').getAttribute('data-history')).split('/')[0]);
+      const handle = await resizeHandle.boundingBox();
+      const card = await node.boundingBox();
+      assert.ok(handle && card);
+      assert.ok(handle.x + handle.width <= card.x + card.width + 1
+        && handle.y + handle.height <= card.y + card.height + 1, '拖拽手柄应位于卡片右下角内侧');
+      const x = handle.x + handle.width / 2;
+      const y = handle.y + handle.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 126, y + 96, { steps: 10 });
+      await page.mouse.up();
+      customSize = await readNodeSize(node);
+      assert.ok(customSize.width > initialSize.width && customSize.height > initialSize.height, '拖动手柄同时放大节点宽高');
+      assert.ok(await input.evaluate((element) => element.clientHeight) > textareaLayout.height, '输入框应填满新增高度');
+      assert.equal(await input.inputValue(), textBefore, '调整尺寸须保留提示词内容');
+      assert.equal(await node.locator('[data-node-kind="prompt"]').getAttribute('data-node-position'), positionBefore);
+      assertViewportClose(await readViewportTransform(page), viewport, '调整节点尺寸不得移动或缩放画布');
+      assert.equal(Number((await page.getByTestId('undo').getAttribute('data-history')).split('/')[0]), historyBefore + 1,
+        '一次拖动只记录一个撤销步骤');
+      await waitSaved(page);
+      const resizedGraph = (await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json()).canvas.graph;
+      assert.deepEqual(resizedGraph.nodes.find((candidate) => candidate.id === id).size, customSize, '松手后立即纳入自动保存');
+      await page.getByTestId('undo').click();
+      assert.deepEqual(await readNodeSize(node), initialSize);
+      await page.getByTestId('redo').click();
+      assert.deepEqual(await readNodeSize(node), customSize);
+    }
     // Trackpad scrolling pans in both axes without changing zoom.
     const surface = await surfaceBox(page);
     const beforePan = await readViewportTransform(page);
@@ -1133,17 +1208,22 @@ async function interactionSuite(page) {
     await waitSaved(page);
     const graph = (await (await page.request.get(`${baseUrl}/api/canvas/${canvasId}`)).json()).canvas.graph;
     const saved = graph.nodes.find((candidate) => candidate.id === id);
-    assert.equal(saved.size, undefined, `${kind} 新保存不得再写 size`);
+    assert.deepEqual(saved.size, customSize, '仅手动调整过的提示词节点保存尺寸');
     await page.reload();
     await node.waitFor();
     assert.equal(
       await node.evaluate((element) => element.offsetWidth),
-      kind === 'prompt' ? 260 : 360,
-      `${kind} 刷新后仍由系统控制宽度`,
+      customSize?.width ?? 360,
+      `${kind} 刷新后须恢复宽度`,
     );
-    assert.equal(await node.evaluate((element) => element.style.height), '', `${kind} 不得保存固定高度`);
+    if (customSize) {
+      assert.deepEqual(await readNodeSize(node), customSize);
+      assert.equal(await input.inputValue(), saved.data.text);
+    } else {
+      assert.equal(await node.evaluate((element) => element.style.height), '', `${kind} 不得保存固定高度`);
+    }
     await selectNode(page, id);
-    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${kind} 刷新后仍不得出现缩放控制`);
+    assert.equal(await resizeHandle.count(), isPrompt ? 1 : 0);
     if (kind !== 'prompt') {
       await node.locator('[data-testid="run-node"]').waitFor();
       const restoredModel = kind === 'video-generation' ? 'external-jimeng-seedance-2-5' : 'fixture-image-edit';
@@ -1154,11 +1234,10 @@ async function interactionSuite(page) {
     await page.waitForTimeout(350);
     const screenshot = path.join(repoRoot, 'outputs', 'canvas-validation', `system-sizing-${kind}.png`);
     await page.screenshot({ path: screenshot });
-    results.push({ kind, width: kind === 'prompt' ? 260 : 360, savedSize: saved.size });
+    results.push({ kind, width: customSize?.width ?? 360, savedSize: saved.size });
   }
 
-  // Historical size fields stay readable by the server, but the editor ignores them on load
-  // and the next save drops them for every node kind.
+  // 历史尺寸仅在提示词节点恢复，素材与生成节点继续使用系统尺寸。
   const portrait = path.join(fixtureDir, 'portrait.png');
   const landscape = path.join(fixtureDir, 'landscape.png');
   fs.writeFileSync(portrait, await sharp({ create: { width: 300, height: 400, channels: 3, background: '#8a6f4e' } }).png().toBuffer());
@@ -1203,12 +1282,13 @@ async function interactionSuite(page) {
     assert.ok(Math.abs(metrics.renderedRatio - metrics.mediaRatio) < 0.02, '素材必须保持原始比例');
   };
   await assertMaterialFits();
-  for (const [nodeId, width] of [[materialId, 260], [promptId, 260], [imageId, 360], [videoId, 360]]) {
+  for (const [nodeId, width] of [[materialId, 260], [promptId, 500], [imageId, 360], [videoId, 360]]) {
     await selectNode(page, nodeId);
     const node = page.locator(`.react-flow__node[data-id="${nodeId}"]`);
-    assert.equal(await node.evaluate((element) => element.offsetWidth), width, `${nodeId} 必须忽略历史尺寸`);
-    assert.equal(await node.locator('.react-flow__resize-control').count(), 0, `${nodeId} 不得渲染缩放控制`);
-    assert.ok((await node.boundingBox()).height < 900, `${nodeId} 不得保留历史高度空白`);
+    assert.equal(await node.evaluate((element) => element.offsetWidth), width);
+    assert.equal(await node.locator('.react-flow__resize-control').count(), nodeId === promptId ? 1 : 0);
+    if (nodeId === promptId) assert.equal((await readNodeSize(node)).height, 820);
+    else assert.ok((await readNodeSize(node)).height < 900, `${nodeId} 不得保留历史高度空白`);
   }
   await material.locator('[data-testid="material-file-input"]').setInputFiles(landscape);
   await page.waitForFunction((id) => {
@@ -1219,7 +1299,9 @@ async function interactionSuite(page) {
   await moveNode(page, promptId, { x: 760, y: 520 });
   await waitSaved(page);
   const savedGraph = (await (await page.request.get(`${baseUrl}/api/canvas/${materialCanvasId}`)).json()).canvas.graph;
-  assert.ok(savedGraph.nodes.every((node) => node.size === undefined), '任意节点重新保存都不得写 size');
+  for (const node of savedGraph.nodes) {
+    assert.deepEqual(node.size, node.id === promptId ? { width: 500, height: 820 } : undefined);
+  }
   await page.reload();
   await material.locator('img').waitFor();
   await page.waitForFunction((id) => document.querySelector(`.react-flow__node[data-id="${id}"] img`)?.naturalWidth === 400, materialId);
@@ -1234,8 +1316,8 @@ async function interactionSuite(page) {
     results,
     scrollIsolated: true,
     edgeScrollIsolated: true,
-    promptGrows: true,
-    noResizeControls: true,
+    promptResizes: true,
+    onlyPromptHasResizeControl: true,
     legacySizeCompatible: true,
     screenshot,
   };
@@ -1266,13 +1348,48 @@ async function seedanceSuite(page) {
   }
   const nativeVideos = configuredCanvasVideos(providerDb).filter((capability) => ['minimax-h3', 'wan-3.0'].includes(capability.modelAlias));
   providerDb.close();
+  const videoOptions = [
+    ...[SEEDANCE_25, SEEDANCE_20, SEEDANCE_FAST].map(directSeedanceCapability),
+    ...companyVideos, kling4Video, kling25Video, ...nativeVideos, COMPANY_CANVAS_UNIFIED_KLING3_CAPABILITY,
+  ];
   let imageOptions = companyImages;
   // UI-only capabilities over the fixture server. No generation API is exercised here.
   await page.route('**/api/canvas/models', async (route) => {
     const response = await route.fetch();
     const value = await response.json();
-    await route.fulfill({ response, json: { ...value, models: [...value.models, directSeedanceCapability(SEEDANCE_20), directSeedanceCapability(SEEDANCE_25), ...imageOptions, ...companyVideos, kling4Video, kling25Video, ...nativeVideos] } });
+    await route.fulfill({ response, json: { ...value, models: [...value.models, ...imageOptions, COMPANY_CANVAS_UNIFIED_IMAGE2_CAPABILITY, ...videoOptions] } });
   });
+  const viewport = page.viewportSize();
+  assert.ok(viewport);
+  const scrollResults = { scrolled: [], fits: [] };
+  const scrollFailures = [];
+  try {
+    await page.setViewportSize({ width: 1024, height: 460 });
+    for (const [kind, capabilities] of [
+      ['video-generation', videoOptions],
+      ['image-generation', [...companyImages, COMPANY_CANVAS_UNIFIED_IMAGE2_CAPABILITY]],
+    ]) {
+      await createCanvas(page, `生成规格滚动-${kind}`);
+      const nodeId = await addNode(page, kind);
+      for (const capability of capabilities) {
+        const mode = capability.modes.includes('reference-to-video') ? 'reference-to-video' : capability.modes[0];
+        const label = `${capability.displayName} (${capability.modelAlias}, ${mode})`;
+        try {
+          const scrolled = await checkSpecPanelScroll(page, nodeId, capability.key, mode, {
+            mustOverflow: capability.key === 'external-jimeng-seedance-2-5',
+          });
+          scrollResults[scrolled ? 'scrolled' : 'fits'].push(label);
+        } catch (error) {
+          scrollFailures.push(`${label}: ${error.message}`);
+        }
+      }
+    }
+  } finally {
+    await page.setViewportSize(viewport);
+  }
+  assert.deepEqual(scrollFailures, [], `生成规格滚动失败。成功或无需滚动的模型：${JSON.stringify(scrollResults)}`);
+  console.log(`短窗口生成规格检查：${JSON.stringify(scrollResults)}`);
+
   await createCanvas(page, 'Seedance 参数验收');
   const id = await addNode(page, 'video-generation');
   await selectModel(page, id, 'external-jimeng-seedance-2-5');
@@ -1482,7 +1599,7 @@ async function mentionsSuite(page) {
         { id: 'image-e', kind: 'material', position: { x: 0, y: 520 }, data: { title: '第五张', assetId: null, mediaKind: 'image' } },
         { id: 'clip', kind: 'material', position: { x: 0, y: 600 }, data: { title: '参考片段', assetId: null, mediaKind: 'video' } },
         { id: 'voice', kind: 'material', position: { x: 0, y: 750 }, data: { title: '环境声', assetId: null, mediaKind: 'audio' } },
-        { id: 'prompt', kind: 'prompt', position: { x: 0, y: 460 }, data: { title: '提示词', text: '' } },
+        { id: 'prompt', kind: 'prompt', position: { x: 290, y: 230 }, data: { title: '提示词', text: '' } },
         { id: 'video', kind: 'video-generation', position: { x: 500, y: 0 }, data: {
           title: '视频', modelKey: 'fixture-video', generationMode: 'image-to-video', prompt: '',
           parameters: {}, references: [], referenceLabelCounter: 0,

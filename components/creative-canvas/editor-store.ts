@@ -22,6 +22,7 @@ import {
   type EdgeChange,
   type Node,
   type NodeChange,
+  type NodeDimensionChange,
   type XYPosition,
 } from '@xyflow/react';
 import {
@@ -30,7 +31,7 @@ import {
   reconcileCanvasGraph,
   reorderCanvasReferenceSlots,
 } from '@/lib/creative-canvas/graph';
-import { nodeKindSpec, nodeKindWidth } from '@/lib/creative-canvas/node-kinds';
+import { canvasPromptNodeSize, nodeKindSpec, nodeKindWidth } from '@/lib/creative-canvas/node-kinds';
 import type {
   CanvasGenerationMode,
   CanvasGraph,
@@ -359,6 +360,12 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   const onNodesChange = useCallback((changes: NodeChange<CanvasFlowNode>[]) => {
     const dragging = changes.some((change) => change.type === 'position' && change.dragging === true);
     const dragEnded = changes.some((change) => change.type === 'position' && change.dragging === false);
+    const resize = changes.find((change): change is NodeDimensionChange => (
+      change.type === 'dimensions' && change.resizing !== undefined
+    ));
+    const resizedPrompt = resize && nodesRef.current.find((node) => node.id === resize.id && node.type === 'prompt');
+    const resizeEnded = resize?.resizing === false && resizedPrompt?.resizing;
+    if (resize?.resizing && resizedPrompt && !resizedPrompt.resizing) pushHistory();
     if (dragEnded && dragSnapshotRef.current) {
       pushHistorySnapshot(dragSnapshotRef.current);
       dragSnapshotRef.current = null;
@@ -366,11 +373,11 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     const next = applyNodeChanges(changes, nodesRef.current);
     nodesRef.current = next;
     setNodes(next);
-    if (dragging || dragEnded) {
+    if (dragging || dragEnded || resizeEnded) {
       markDirty();
       scheduleSave();
     }
-  }, [markDirty, pushHistorySnapshot, scheduleSave]);
+  }, [markDirty, pushHistory, pushHistorySnapshot, scheduleSave]);
 
   const onEdgesChange = useCallback((changes: EdgeChange[]) => {
     const next = applyEdgeChanges(changes, edgesRef.current);
@@ -390,7 +397,8 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
     const id = `n-${crypto.randomUUID()}`;
     // 默认 data 来自注册表（node-kinds.ts 单一事实源）
     const data = nodeKindSpec(kind).defaultData() as CanvasFlowNodeData;
-    const node: CanvasFlowNode = { id, type: kind, position, data, style: { width: nodeKindWidth(kind, data) } };
+    const style = kind === 'prompt' ? canvasPromptNodeSize() : { width: nodeKindWidth(kind, data) };
+    const node: CanvasFlowNode = { id, type: kind, position, data, style };
     let nextEdges = edgesRef.current;
     if (options?.connectFrom) {
       const edgeId = `e-${crypto.randomUUID()}`;

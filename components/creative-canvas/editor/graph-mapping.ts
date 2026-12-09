@@ -7,7 +7,7 @@
  */
 
 import { MarkerType, type Edge } from '@xyflow/react';
-import { nodeKindWidth } from '@/lib/creative-canvas/node-kinds';
+import { canvasPromptNodeSize, nodeKindWidth } from '@/lib/creative-canvas/node-kinds';
 import type {
   CanvasGenerationMode,
   CanvasGraph,
@@ -35,7 +35,7 @@ export function cloneEdges(edges: Edge[]): Edge[] {
 
 export function toFlowNode(node: CanvasGraphNode): CanvasFlowNode {
   const style = {
-    // Historical size fields are accepted by the server but never replayed in the editor.
+    // 素材与生成节点忽略历史 size，继续按系统尺寸布局。
     width: nodeKindWidth(node.kind, node.data),
   };
   if (node.kind === 'material') {
@@ -52,7 +52,8 @@ export function toFlowNode(node: CanvasGraphNode): CanvasFlowNode {
       id: node.id,
       type: 'prompt',
       position: { ...node.position },
-      style,
+      style: canvasPromptNodeSize(),
+      ...(node.size ? canvasPromptNodeSize(node.size) : {}),
       data: { title: node.data.title, text: node.data.text,
         ...(node.data.references ? { references: node.data.references.map((slot) => ({ ...slot })) } : {}) },
     };
@@ -93,6 +94,7 @@ export function toGraphNode(node: CanvasFlowNode): CanvasGraphNode {
       id: node.id,
       kind: 'prompt',
       position: { x: node.position.x, y: node.position.y },
+      ...(node.width !== undefined ? { size: canvasPromptNodeSize({ width: node.width, height: node.height }) } : {}),
       data: { title: String(node.data.title ?? ''), text: String(node.data.text ?? ''),
         ...(node.data.references ? { references: node.data.references.map((slot) => ({ ...slot })) } : {}) },
     };

@@ -1306,14 +1306,22 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
   }
   /* Apply the content floor to both the React Flow wrapper (handles/edges) and the card.
    * This also repairs saved heights that became too small after a model/status change. */
-  .react-flow__node:has(> .sc-canvas-node:not([data-node-kind="material"])),
-  .sc-canvas-node:not([data-node-kind="material"]) {
+  .react-flow__node:has(> .sc-canvas-node:not([data-node-kind="material"], [data-node-kind="prompt"])),
+  .sc-canvas-node:not([data-node-kind="material"], [data-node-kind="prompt"]) {
     min-height: min-content;
   }
-  .sc-canvas-node:not([data-node-kind="material"]) > .sc-canvas-node-body {
+  .sc-canvas-node:not([data-node-kind="material"], [data-node-kind="prompt"]) > .sc-canvas-node-body {
     min-height: min-content;
     overflow: visible;
   }
+  .sc-canvas-node[data-node-kind="prompt"] {
+    height: 100%;
+    padding-bottom: 24px;
+  }
+  .sc-canvas-node[data-node-kind="prompt"] > .sc-canvas-node-body > .sc-canvas-prompt-area {
+    flex: 1;
+  }
+  .sc-canvas-node[data-node-kind="prompt"] .sc-canvas-prompt-text { min-height: 0; }
   .sc-canvas-node-selected { border-color: var(--color-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 28%, transparent); }
   .sc-canvas-input {
     color: var(--color-ink);
@@ -2279,6 +2287,40 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
 @keyframes sc-canvas-edge-dash { to { stroke-dashoffset: -10; } }
 /* 连接端口必须写在未分层区域：React Flow 的 6px 默认手柄同样未分层，
  * 放进 @layer 会被压回小黑点。外层 28px 是抓取热区，内层 20px 才是视觉圆点。 */
+.react-flow__resize-control.handle.bottom.right.sc-canvas-prompt-resize {
+  top: auto;
+  left: auto;
+  right: 0;
+  bottom: 0;
+  translate: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-control);
+  border-bottom-right-radius: var(--radius-card);
+  background: transparent;
+  color: var(--color-ink-tertiary);
+  touch-action: none;
+}
+.react-flow__resize-control.handle.bottom.right.sc-canvas-prompt-resize:hover {
+  color: var(--color-accent);
+  background: var(--color-surface-hover);
+}
+.sc-canvas-prompt-resize-grip { position: absolute; inset: 0; }
+.sc-canvas-prompt-resize-grip::before,
+.sc-canvas-prompt-resize-grip::after {
+  content: '';
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 10px;
+  height: 10px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  border-bottom-right-radius: 2px;
+}
+.sc-canvas-prompt-resize-grip::after { width: 5px; height: 5px; }
+
 .sc-canvas-node .react-flow__handle.sc-canvas-port {
   width: 28px;
   height: 28px;
