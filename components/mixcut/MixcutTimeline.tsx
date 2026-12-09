@@ -234,8 +234,11 @@ export function MixcutTimeline({
     if (disabled || !draggedMaterial || !event.dataTransfer.types.includes(MATERIAL_DRAG_TYPE)) return null;
     const x = event.clientX - event.currentTarget.getBoundingClientRect().left;
     if (x < introPx || x >= (INTRO_FRAMES + variant.timeline.bodyFrames) / FPS * pxPerSecond) return null;
-    if (!(event.target instanceof Element)) return null;
-    const block = event.target.closest<HTMLElement>('[data-clip-id], [data-gap-start]');
+    const targetElement = event.target instanceof Element
+      ? event.target
+      : event.target instanceof Node ? event.target.parentElement : null;
+    if (!targetElement) return null;
+    const block = targetElement.closest<HTMLElement>('[data-clip-id], [data-gap-start]');
     if (block?.dataset.clipId) return { kind: 'clip', clipId: block.dataset.clipId };
     const gap = insertableGaps.find((item) => item.startFrame === Number(block?.dataset.gapStart));
     if (gap) return { kind: 'gap', ...gap };

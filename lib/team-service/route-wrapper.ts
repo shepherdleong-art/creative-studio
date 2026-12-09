@@ -263,7 +263,18 @@ function addReference(
   // 脚本领域的 templateId 是内置文案模板标识，不是视频提示词模板资源。
   if (key === 'templateId' && (route.startsWith('/api/projects/[id]/script') || route.startsWith('/api/script-studio/'))) return;
   const resolved = contextualResource(route, key, resourceType);
-  if (typeof value === 'string' && value.trim()) references.push({ resourceType: resolved, resourceId: value });
+  if (typeof value === 'string' && value.trim()) {
+    // 混剪时间轴与分析接口复用 videoJobId 字段承载外部素材（external-asset-<id>），
+    // 授权时必须映射回 final_external_asset 而不是去 video_jobs 查找。
+    if (resolved === 'video_job' && route.includes('/final-edit') && value.startsWith('external-asset-')) {
+      const externalAssetId = value.slice('external-asset-'.length);
+      if (externalAssetId.trim()) {
+        references.push({ resourceType: 'final_external_asset', resourceId: externalAssetId });
+        return;
+      }
+    }
+    references.push({ resourceType: resolved, resourceId: value });
+  }
   if (Array.isArray(value)) {
     for (const item of value) addReference(references, route, key, resolved, item);
   } else if (value && typeof value === 'object') {
@@ -396,13 +407,21 @@ function assertSameAuthorizedRoot(
       }
     }
   }
-  if (primary.resourceType === 'shot_set' || primary.resourceType === 'final_group') {
+  if (primary.resourceType === 'shot_set' || primary.resourceType === 'final_group' || primary.resourceType === 'final_variant') {
     const shotSetId = primary.resourceType === 'shot_set' ? primary.resourceId
-      : (db.prepare('SELECT shotSetId FROM final_edit_groups WHERE id = ?').get(primary.resourceId) as { shotSetId?: string } | undefined)?.shotSetId;
+      : primary.resourceType === 'final_group'
+        ? (db.prepare('SELECT shotSetId FROM final_edit_groups WHERE id = ?').get(primary.resourceId) as { shotSetId?: string } | undefined)?.shotSetId
+        : (db.prepare('SELECT g.shotSetId FROM final_edit_variants v JOIN final_edit_groups g ON g.id = v.groupId WHERE v.id = ?').get(primary.resourceId) as { shotSetId?: string } | undefined)?.shotSetId;
     for (const scope of scopes.filter((scope) => scope.resourceType === 'video_job')) {
       const row = db.prepare('SELECT shotSetId FROM video_jobs WHERE id = ?').get(scope.resourceId) as { shotSetId?: string | null } | undefined;
       if (!shotSetId || row?.shotSetId !== shotSetId) {
         throw new ResourceAccessError('resource_forbidden', '视频素材不属于当前分镜组。', 403);
+      }
+    }
+    for (const scope of scopes.filter((scope) => scope.resourceType === 'final_external_asset')) {
+      const row = db.prepare('SELECT shotSetId FROM final_edit_external_assets WHERE id = ?').get(scope.resourceId) as { shotSetId?: string | null } | undefined;
+      if (!shotSetId || row?.shotSetId !== shotSetId) {
+        throw new ResourceAccessError('resource_forbidden', '外部素材不属于当前分镜组。', 403);
       }
     }
   }

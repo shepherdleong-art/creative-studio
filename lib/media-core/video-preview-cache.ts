@@ -129,12 +129,16 @@ export async function materializeVideoFrame(input: {
   frameUs: number;
   outputSize?: { width: number; height: number };
   preserveSource?: boolean;
+  /** 仅用于已通过写鉴权的外部素材首次导入：源文件刚落盘、尚未在事务内登记 team_files。 */
+  skipSourceAuthorization?: boolean;
   signal?: AbortSignal;
 }): Promise<{ absolutePath: string; relativePath: string }> {
   throwIfAborted(input.signal);
   const sourceRelativePath = toStorageRelativePath(input.storageRoot, input.sourcePath);
   const sourceAbsolutePath = resolveStoragePath(input.storageRoot, sourceRelativePath);
-  const originalFileId = authorizeManagedFileRead(sourceAbsolutePath)?.fileId ?? null;
+  const originalFileId = input.skipSourceAuthorization
+    ? null
+    : (authorizeManagedFileRead(sourceAbsolutePath)?.fileId ?? null);
   if (!fs.existsSync(sourceAbsolutePath)) throw new Error('视频素材文件不存在');
   const safeKey = crypto.createHash('sha256').update(input.cacheKey).digest('hex');
   const relativePath = path.join('final-edits', 'previews', input.cacheNamespace, `${safeKey}.jpg`);

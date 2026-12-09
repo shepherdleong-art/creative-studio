@@ -1096,7 +1096,9 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
     db,
     storageRoot,
     probeVideo: deps.probeVideo,
-    materializeThumbnail: (input: { sourcePath: string; cacheNamespace: string; cacheKey: string; frameUs: number }) => materializeVideoFrame({ storageRoot, ...input }),
+    // 外部素材导入先校验 shot_set 写权限，再抽缩略图，随后在事务内原子登记原文件与派生缩略图。
+    materializeThumbnail: (input: { sourcePath: string; cacheNamespace: string; cacheKey: string; frameUs: number }) =>
+      materializeVideoFrame({ storageRoot, ...input, skipSourceAuthorization: true }),
   };
   const translateMaterialError = (error: unknown): never => {
     if (error instanceof MaterialImportError) throw new FinalEditError(error.code, error.message, error.status, error.details);
