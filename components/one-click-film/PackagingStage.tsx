@@ -4,7 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { EmptyState, GroupHeading, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
-import { mergePackagingDraftChanges, type PackagingRecord } from '@/lib/one-click-film/packaging';
+import { mergePackagingDraftChanges } from '@/lib/one-click-film/packaging-draft-merge';
+import type { PackagingRecord } from '@/lib/one-click-film/packaging';
 import type { HdPlan } from '@/lib/one-click-film/hd';
 import {
   resolveEditorFilmStatus,
