@@ -50,6 +50,7 @@ let fileDownloads = 0;
 let receiptAttempts = 0;
 let failNextReceipt = true;
 let releaseFirstPart = deferred();
+let delayedListing;
 const session = {
   cookies: {
     async get() {
@@ -91,6 +92,7 @@ const session = {
     if (pathname.includes('/parts/')) return Response.json({ replayed: false });
     if (pathname.endsWith('/complete')) return Response.json({ state: 'ready' });
     if (pathname === '/api/team/downloads') {
+      await delayedListing?.promise;
       return Response.json({ items: [{ manifest: downloadManifest, deliveryState: 'pending' }], nextCursor: 1 });
     }
     if (pathname === '/api/team/files/file-a') {
@@ -205,6 +207,9 @@ try {
   assert.equal(receiptAttempts, receiptsBeforeMismatch, '内容不符时不得补交错误回执');
 
   const clearsBeforeLogout = session.cacheClears;
+  delayedListing = deferred();
+  const oldAccountListing = controller.syncDeliveries();
+  await new Promise(resolve => setImmediate(resolve));
   authenticated = false;
   await controller.synchronizeIdentity();
   assert.equal(session.cacheClears, clearsBeforeLogout + 1, '登出必须清除前账号缓存');
@@ -216,6 +221,8 @@ try {
   account = 'user-b';
   authenticated = true;
   await controller.synchronizeIdentity();
+  delayedListing.resolve();
+  assert.deepEqual(await oldAccountListing, [], '换账号后才返回的旧清单不得创建新账号的下载');
   assert.deepEqual(controller.listTransfers(), [], '登出后换账号不得恢复前账号传输或下载');
   console.log('team client remote transfer tests passed');
 } finally {

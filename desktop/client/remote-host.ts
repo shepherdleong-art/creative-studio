@@ -84,7 +84,8 @@ function validateCapabilities(value: unknown): Capabilities {
 export class RemoteClientController {
   private capabilities: Capabilities | null = null;
   private transfers: RemoteTransferController | null = null;
-  private identityTimer: ReturnType<typeof setInterval> | null = null;
+  private transferPollTimer?: ReturnType<typeof setTimeout>;
+  private updateGateTimer?: ReturnType<typeof setInterval>;
   private readonly diagnostics: ClientDiagnosticReporter;
   private updateStarting = false;
   private readonly background?: BackgroundClientUpdate;
@@ -120,16 +121,13 @@ export class RemoteClientController {
     if (!this.capabilities!.compatible || this.capabilities!.maintenance || this.updateGateBlocked()) {
       await this.transfers.pauseForUpdate();
     }
-    await this.transfers.synchronizeIdentity();
-    void this.transfers.syncDeliveries().catch(() => undefined);
+    await this.pollTransfers(this.transfers);
     this.session.cookies.on('changed', (_event, cookie) => this.onSessionCookieChanged(cookie));
-    this.identityTimer = setInterval(() => {
+    // 本地升级闸门必须在网络请求未返回时也能暂停传输。
+    this.updateGateTimer = setInterval(() => {
       void this.syncUpdateGate().catch(() => undefined);
-      void this.transfers?.synchronizeIdentity()
-        .then(() => this.transfers?.syncDeliveries())
-        .catch(() => undefined);
     }, 1000);
-    this.identityTimer.unref();
+    this.updateGateTimer.unref();
     if (this.background) {
       const check = async () => {
         if (this.updateStarting || this.background?.notice.phase === 'installing' || this.updateGateBlocked()) return;
@@ -140,6 +138,23 @@ export class RemoteClientController {
       void check().catch(() => undefined);
       this.updateTimer = setInterval(() => { void check().catch(() => undefined); }, 30 * 60_000);
       this.updateTimer.unref();
+    }
+  }
+
+  private async pollTransfers(transfers: RemoteTransferController): Promise<void> {
+    const scheduleNext = (delayMs: number) => {
+      if (this.transfers !== transfers) return;
+      this.transferPollTimer = setTimeout(() => void this.pollTransfers(transfers), delayMs);
+      this.transferPollTimer.unref();
+    };
+    try {
+      const user = await transfers.currentUser();
+      if (this.transfers !== transfers) return;
+      // 窗口启动只等身份检查，下一轮轮询则必须等本次交付清单读完。
+      const deliveries = user ? transfers.syncDeliveries() : Promise.resolve();
+      void deliveries.then(() => scheduleNext(1000), () => scheduleNext(5000));
+    } catch {
+      scheduleNext(5000);
     }
   }
 
@@ -304,9 +319,11 @@ export class RemoteClientController {
   async stop(): Promise<void> {
     clearInterval(this.updateTimer);
     this.background?.stop();
-    if (this.identityTimer) clearInterval(this.identityTimer);
-    this.identityTimer = null;
-    await this.transfers?.stop();
+    clearInterval(this.updateGateTimer);
+    clearTimeout(this.transferPollTimer);
+    const transfers = this.transfers;
+    this.transfers = null;
+    await transfers?.stop();
   }
 }
 

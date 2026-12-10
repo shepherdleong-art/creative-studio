@@ -233,6 +233,7 @@ export class RemoteTransferController {
   private readonly running = new Map<string, Promise<void>>();
   private readonly aborts = new Map<string, AbortController>();
   private updateBlocked = false;
+  private readonly pollLifetime = new AbortController();
   private synchronizing: Promise<void> | null = null;
   private csrfToken: string | null = null;
   private readonly diagnostics: RemoteTransferOptions['diagnostics'];
@@ -408,11 +409,17 @@ export class RemoteTransferController {
     if (this.accountKey) this.save();
   }
 
+  private pollSignal(): AbortSignal {
+    return AbortSignal.any([this.pollLifetime.signal, AbortSignal.timeout(15_000)]);
+  }
+
   async synchronizeIdentity(): Promise<void> {
     if (this.synchronizing) return this.synchronizing;
     this.synchronizing = (async () => {
-      const response = await this.request('/api/team/auth/session', { csrf: false });
+      const signal = this.pollSignal();
+      const response = await this.request('/api/team/auth/session', { csrf: false, signal });
       const body = await response.json() as { authenticated?: boolean; user?: { id?: unknown } };
+      signal.throwIfAborted();
       const userId = body.authenticated && typeof body.user?.id === 'string' ? body.user.id : null;
       this.diagnostics?.setIdentity(userId);
       if (userId) void this.diagnostics?.flush().catch(() => undefined);
@@ -426,6 +433,7 @@ export class RemoteTransferController {
         await this.session.clearStorageData({
           storages: ['cachestorage', 'serviceworkers', 'indexdb', 'localstorage'],
         });
+        this.pollLifetime.signal.throwIfAborted();
       }
       if (!userId) {
         this.accountKey = null;
@@ -604,6 +612,8 @@ export class RemoteTransferController {
 
   private async serverDeviceId(signal?: AbortSignal): Promise<string> {
     if (this.account.serverDeviceId) return this.account.serverDeviceId;
+    const account = this.account;
+    const user = this.currentUserId;
     const response = await this.request('/api/team/devices', {
       method: 'POST', signal, headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -611,6 +621,8 @@ export class RemoteTransferController {
       }),
     });
     const body = await response.json() as { id?: unknown };
+    signal?.throwIfAborted();
+    if (this.account !== account || this.currentUserId !== user) throw new Error('登录账号已切换');
     if (typeof body.id !== 'string' || !body.id) throw new Error('设备登记响应无效');
     this.account.serverDeviceId = body.id;
     this.save();
@@ -809,11 +821,16 @@ export class RemoteTransferController {
 
   async syncDeliveries(): Promise<string[]> {
     this.requireActive();
-    const deviceId = await this.serverDeviceId();
-    const response = await this.request(`/api/team/downloads?deviceId=${encodeURIComponent(deviceId)}`);
+    const signal = this.pollSignal();
+    const account = this.account;
+    const user = this.currentUserId;
+    const deviceId = await this.serverDeviceId(signal);
+    const response = await this.request(`/api/team/downloads?deviceId=${encodeURIComponent(deviceId)}`, { signal });
     const body = await response.json() as {
       items?: Array<{ manifest?: TeamFileDownloadManifest; deliveryState?: string }>;
     };
+    signal.throwIfAborted();
+    if (account !== this.account || user !== this.currentUserId) return [];
     if (!Array.isArray(body.items)) throw new Error('设备交付清单响应无效');
     const manifests = body.items
       .filter((item) => item.deliveryState !== 'suppressed' && item.manifest)
@@ -897,6 +914,7 @@ export class RemoteTransferController {
   }
 
   async stop(): Promise<void> {
+    this.pollLifetime.abort();
     if (!this.updateBlocked) this.pauseForIdentity();
     await this.waitForIdle();
     this.accountKey = null;

@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { mock } from 'node:test';
 import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
@@ -100,6 +101,94 @@ const folderHost = new RemoteClientController({ origin: 'https://studio.example.
 const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: '*',
   compatible: true, maintenance: true, uploadConstraints: { partSize: 1 },
   update: { manifestUrl: 'https://studio.example.test/client-updates/current.manifest.json' } };
+
+// 从真实 host.start 进入，慢响应只挂住本轮，恢复时不补发积压的交付查询。
+{
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'team-client-poll-'));
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  // Node 的原生 AbortSignal.timeout 不使用 mock 时钟。
+  const deadline = mock.method(AbortSignal, 'timeout', ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms).unref();
+    return controller.signal;
+  });
+  const PollHost = load('desktop/client/remote-host.ts', {
+    ...remoteHostModules,
+    './remote-transfer': require('../dist-desktop/client/remote-transfer.js'),
+    './client-diagnostic-reporter': require('../dist-desktop/client/client-diagnostic-reporter.js'),
+  }, { setTimeout, clearTimeout, setInterval, clearInterval }).RemoteClientController;
+  let identityReads = 0, deliveryReads = 0;
+  let holdIdentity, holdDelivery, deliverySignal;
+  let offline = false;
+  const pollHost = new PollHost({ origin: 'https://studio.example.test', stateRoot }, {
+    cookies: { get: async () => [], on() {} },
+    async fetch(url, init) {
+      switch (new URL(url).pathname) {
+        case '/api/team/client-capabilities': return Response.json({ ...updateCaps, maintenance: false });
+        case '/api/team/auth/session':
+          identityReads++;
+          await holdIdentity?.promise;
+          return Response.json({ authenticated: true, user: { id: 'poll-user' } });
+        case '/api/team/auth/csrf': return Response.json({ csrfToken: 'fixture' });
+        case '/api/team/devices': return Response.json({ id: 'poll-device' });
+        case '/api/team/downloads':
+          deliveryReads++;
+          deliverySignal = init.signal;
+          if (offline) return new Response(null, { status: 503 });
+          await holdDelivery?.promise;
+          return Response.json({ items: [] });
+        default: throw new Error('Unexpected fixture route');
+      }
+    },
+  });
+  async function advance(ms) { mock.timers.tick(ms); await tick(); }
+  try {
+    holdDelivery = Promise.withResolvers();
+    await pollHost.start();
+    await tick();
+    assert.equal(deliveryReads, 1);
+    await advance(4000);
+    assert.equal(deliveryReads, 1, '启动时的交付请求也必须计入正在执行的轮询');
+    holdDelivery.resolve();
+    await tick();
+    holdIdentity = Promise.withResolvers();
+    await advance(1000);
+    await advance(6000);
+    assert.equal(identityReads, 2);
+    holdIdentity.resolve();
+    await tick();
+    assert.equal(deliveryReads, 2, '慢会话恢复只能触发一次交付查询');
+    offline = true;
+    await advance(1000);
+    assert.equal(deliveryReads, 3);
+    offline = false;
+    await advance(4000);
+    assert.equal(deliveryReads, 3, '暂时断线后应延迟重试');
+    await advance(1000);
+    assert.equal(deliveryReads, 4);
+    holdDelivery = Promise.withResolvers();
+    await advance(1000);
+    assert.equal(deliveryReads, 5, '恢复后回到正常间隔');
+    await advance(15000);
+    assert.ok(deliverySignal.aborted, '卡住的清单请求应有超时上限');
+    holdDelivery.resolve();
+    holdDelivery = Promise.withResolvers();
+    await advance(4999);
+    assert.equal(deliveryReads, 5);
+    await advance(1);
+    assert.equal(deliveryReads, 6);
+    await pollHost.stop();
+    assert.ok(deliverySignal.aborted, '退出应取消尚未返回的交付请求');
+    holdDelivery.resolve();
+    await tick();
+    await advance(10000);
+    assert.equal(deliveryReads, 6, '迟到响应不得重新启动轮询');
+  } finally {
+    deadline.mock.restore();
+    mock.timers.reset();
+    fs.rmSync(stateRoot, { recursive: true, force: true });
+  }
+}
 const policyHost = new RemoteClientController({ origin: 'https://studio.example.test', stateRoot: 'fake-electron',
   installRoot: 'fake-install', installUpdate: async () => { throw Error('maintenance must block install'); } },
   { fetch: async () => Response.json(updateCaps) });
