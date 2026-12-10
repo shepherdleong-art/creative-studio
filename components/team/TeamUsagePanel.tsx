@@ -448,7 +448,15 @@ function AttemptUsageTable({ items, canViewTeam, onOpenDetail }: {
  * 摘要（`section=summary`）与当前页签明细各自请求、各自 loading/error；翻页只请求
  * 指定 section 的指定页，不会下载全部列表，也不会清空图表或金额。
  */
-export default function TeamUsagePanel() {
+export default function TeamUsagePanel({
+  initialSummary,
+  initialTasks,
+  revalidate = false,
+}: {
+  initialSummary?: UsageSummaryResponse;
+  initialTasks?: UsageListResponse;
+  revalidate?: boolean;
+} = {}) {
   const server = useSyncExternalStore(subscribe, isServer, serverSnapshot);
   const teamRole = useTeamRole();
 
@@ -467,16 +475,24 @@ export default function TeamUsagePanel() {
   const [pageSize, setPageSize] = useState<TeamPageSize>(DEFAULT_TEAM_PAGE_SIZE);
 
   const summaryQuery = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember }).toString();
-  const [loadedSummary, setLoadedSummary] = useState<{ query: string; data: UsageSummaryResponse } | null>(null);
+  const firstSummaryQuery = useMemo(
+    () => businessUsageParams({ period: 'month', from: initial.from, to: initial.to, model: '', outcome: '', scope: 'self', selectedMember: null }).toString(),
+    [initial.from, initial.to],
+  );
+  const [loadedSummary, setLoadedSummary] = useState<{ query: string; data: UsageSummaryResponse } | null>(
+    initialSummary ? { query: firstSummaryQuery, data: initialSummary } : null,
+  );
   const summary = loadedSummary?.query === summaryQuery ? loadedSummary.data : null;
-  const [summaryLoading, setSummaryLoading] = useState(true);
+  const [summaryLoading, setSummaryLoading] = useState(!initialSummary);
   const [summaryError, setSummaryError] = useState('');
   const [summaryNonce, setSummaryNonce] = useState(0);
 
-  const [list, setList] = useState<UsageListResponse | null>(null);
-  const [listLoading, setListLoading] = useState(true);
+  const [list, setList] = useState<UsageListResponse | null>(initialTasks ?? null);
+  const [listLoading, setListLoading] = useState(!initialTasks);
   const [listError, setListError] = useState('');
   const [listNonce, setListNonce] = useState(0);
+  /** 首屏已注入默认视角的摘要与明细时，跳过各自的挂载期首轮请求。 */
+  const seedRef = useRef({ summary: Boolean(initialSummary), list: Boolean(initialTasks) });
 
   const [detail, setDetail] = useState<DetailState>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
@@ -487,6 +503,10 @@ export default function TeamUsagePanel() {
   // ── 摘要：业务筛选变化时重新请求；翻页/切 section 不会碰它 ─────────────────
   useEffect(() => {
     if (!server) return;
+    if (seedRef.current.summary) {
+      seedRef.current.summary = false;
+      if (!revalidate) return;
+    }
     const controller = new AbortController();
     let active = true;
     void Promise.resolve().then(() => {
@@ -508,11 +528,15 @@ export default function TeamUsagePanel() {
       })
       .finally(() => { if (active) setSummaryLoading(false); });
     return () => { active = false; controller.abort(); };
-  }, [server, summaryQuery, summaryNonce]);
+  }, [server, summaryQuery, summaryNonce, revalidate]);
 
   // ── 明细：只请求当前页签对应的 section 的当前页 ────────────────────────────
   useEffect(() => {
     if (!server) return;
+    if (seedRef.current.list) {
+      seedRef.current.list = false;
+      if (!revalidate) return;
+    }
     const controller = new AbortController();
     let active = true;
     void Promise.resolve().then(() => {
@@ -540,7 +564,7 @@ export default function TeamUsagePanel() {
       })
       .finally(() => { if (active) setListLoading(false); });
     return () => { active = false; controller.abort(); };
-  }, [server, period, from, to, model, outcome, scope, selectedMember, section, page, pageSize, listNonce]);
+  }, [server, period, from, to, model, outcome, scope, selectedMember, section, page, pageSize, listNonce, revalidate]);
 
   const member = summary?.member;
   const waiting = member?.waitingReason ? WAITING_LABELS[member.waitingReason] ?? member.waitingReason : null;

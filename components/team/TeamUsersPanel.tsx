@@ -62,8 +62,20 @@ function memberState(member: Member): { tone: 'ok' | 'warn' | 'fail' | 'idle'; l
  * 成员与账号（团队版）。14 号票只换外观：工具栏、分组列表、标签、状态点、
  * 空状态与对话框外壳换成 02 号票的共用部件；接口、字段、权限与交互不变。
  */
-export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRole }) {
-  const [users, setUsers] = useState<Member[]>([]);
+export default function TeamUsersPanel({
+  role: viewerRole,
+  initialMembers,
+  initialModelOptions,
+  initialConcurrencyPolicy,
+  revalidate = false,
+}: {
+  role: WorkspaceRole;
+  initialMembers?: { items: Member[]; modelOptions?: TeamModelOption[] };
+  initialModelOptions?: TeamModelOption[];
+  initialConcurrencyPolicy?: TeamConcurrencyPolicy;
+  revalidate?: boolean;
+}) {
+  const [users, setUsers] = useState<Member[]>(initialMembers?.items ?? []);
   const [employeeId, setEmployeeId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [role, setRole] = useState<'employee' | 'admin'>('employee');
@@ -78,18 +90,24 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
   const [unlimited, setUnlimited] = useState(false);
   const [concurrency, setConcurrency] = useState(0);
   const [concurrencyMode, setConcurrencyMode] = useState<'inherit' | 'fixed'>('inherit');
-  const [teamPolicy, setTeamPolicy] = useState<TeamConcurrencyPolicy | null>(null);
-  const [teamDefault, setTeamDefault] = useState('0');
-  const [teamMode, setTeamMode] = useState<'auto' | 'manual'>('auto');
+  const [teamPolicy, setTeamPolicy] = useState<TeamConcurrencyPolicy | null>(initialConcurrencyPolicy ?? null);
+  const [teamDefault, setTeamDefault] = useState(
+    () => (initialConcurrencyPolicy ? String(initialConcurrencyPolicy.manualDefaultConcurrency) : '0'),
+  );
+  const [teamMode, setTeamMode] = useState<'auto' | 'manual'>(initialConcurrencyPolicy?.mode ?? 'auto');
   const [teamPolicyBusy, setTeamPolicyBusy] = useState(false);
   const [teamPolicyError, setTeamPolicyError] = useState('');
   const [teamPolicyNotice, setTeamPolicyNotice] = useState('');
   const [paused, setPaused] = useState(false);
-  const [modelOptions, setModelOptions] = useState<TeamModelOption[]>([]);
+  const [modelOptions, setModelOptions] = useState<TeamModelOption[]>(
+    initialModelOptions ?? initialMembers?.modelOptions ?? [],
+  );
   const [allModels, setAllModels] = useState(true);
   const [allowedModels, setAllowedModels] = useState<string[]>([]);
   const [customModel, setCustomModel] = useState('');
-  const teamPolicyDraftInitialized = useRef(false);
+  const teamPolicyDraftInitialized = useRef(Boolean(initialConcurrencyPolicy));
+  /** 首屏已注入成员列表与团队默认时跳过首轮重复拉取；暖切回来再静默刷新。 */
+  const seededRef = useRef(Boolean(initialMembers));
   const teamModeSelect = useRef<HTMLSelectElement>(null);
   const policyForm = useRef<HTMLFormElement>(null);
 
@@ -116,8 +134,13 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
   }, [attentionOnly, search]);
 
   useEffect(() => {
+    // 首屏已注入成员列表与团队默认时跳过首轮重复拉取；从别的页面暖切回来时后台静默刷新。
+    if (seededRef.current) {
+      seededRef.current = false;
+      if (!revalidate) return;
+    }
     void Promise.resolve().then(refresh).catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取成员列表'));
-  }, [refresh]);
+  }, [refresh, revalidate]);
 
   async function run(action: () => Promise<Response>, success?: () => void) {
     setBusy(true);

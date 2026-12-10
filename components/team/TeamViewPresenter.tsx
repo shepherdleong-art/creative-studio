@@ -3,7 +3,7 @@
 import { Suspense, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import dynamic from 'next/dynamic';
 import { usePathname } from 'next/navigation';
-import { TeamViewCache, teamProjectPath } from '@/lib/team-view-cache';
+import { ADMIN_VIEW_PROJECTION_KEYS as ADMIN_KEYS, TeamViewCache, teamProjectPath } from '@/lib/team-view-cache';
 import type { EmployeeDashboard } from '@/lib/team-service/dashboard';
 import type { ConsoleOverviewView } from '@/lib/team-service/console-overview';
 import type { ProjectListItem } from '@/lib/project-list-item';
@@ -15,12 +15,75 @@ import { workspaceBadgeCounts } from '@/lib/workspace-navigation';
 
 const ProjectsHome = dynamic(() => import('@/components/ProjectsHome'));
 const ProjectDetailPage = dynamic(() => import('@/components/workbench/ProjectDetailPage'));
+const TeamPoolsPanel = dynamic(() => import('./TeamPoolsPanel'));
+const TeamUsersPanel = dynamic(() => import('./TeamUsersPanel'));
+const TeamPublicResourcesPanel = dynamic(() => import('./TeamPublicResourcesPanel'));
+const TeamUsagePanel = dynamic(() => import('./TeamUsagePanel'));
+const SettingsProvidersPanel = dynamic(() => import('@/components/settings/SettingsProvidersPanel'));
+
+/** 管理员五个板块：暖切缓存名与路由一一对应，写后失效按同一组常量。 */
+export type AdminViewKind = 'pools' | 'members' | 'resources' | 'usage' | 'providers';
+
+export const ADMIN_VIEW_PATHS: Record<AdminViewKind, string> = {
+  pools: '/team/admin/pools',
+  members: '/team/admin/users',
+  resources: '/team/admin/resources',
+  usage: '/usage',
+  providers: '/settings',
+};
+
+export function adminViewForPath(path: string): AdminViewKind | undefined {
+  return (Object.keys(ADMIN_VIEW_PATHS) as AdminViewKind[]).find((kind) => ADMIN_VIEW_PATHS[kind] === path);
+}
+
+/**
+ * 每个管理页的暖切投影与首屏数据字段的映射：提交快照、拼装冷开 seed、写后失效三处共用，
+ * 避免各页各写一份 key 而漏失效（01 号票）。
+ */
+export const ADMIN_VIEW_PROJECTIONS: Record<AdminViewKind, Array<[string, string]>> = {
+  pools: [
+    [ADMIN_KEYS.pools, 'pools'],
+    [ADMIN_KEYS.channelHealth, 'channelHealth'],
+  ],
+  members: [
+    [ADMIN_KEYS.members, 'members'],
+    [ADMIN_KEYS.modelOptions, 'modelOptions'],
+    [ADMIN_KEYS.concurrencyPolicy, 'concurrencyPolicy'],
+  ],
+  resources: [[ADMIN_KEYS.resources, 'candidates']],
+  usage: [
+    [ADMIN_KEYS.usageSummary, 'summary'],
+    [ADMIN_KEYS.usageTasks, 'tasks'],
+  ],
+  providers: [
+    [ADMIN_KEYS.providers, 'providers'],
+    [ADMIN_KEYS.companyStatus, 'companyStatus'],
+  ],
+};
+
+/** 从暖切缓存拼一次「冷开 seed」：任一投影缺失就整体按冷开处理。 */
+function adminSeed(view: AdminViewKind, data: AdminViewData): TeamViewSeedData {
+  return { kind: 'admin', view, data, warm: true };
+}
+
+function peekAdminData(cache: TeamViewCache, view: AdminViewKind): AdminViewData | undefined {
+  const entries = ADMIN_VIEW_PROJECTIONS[view];
+  const data: AdminViewData = {};
+  for (const [projection, field] of entries) {
+    const value = cache.peek(projection);
+    if (value === undefined) return undefined;
+    data[field] = value;
+  }
+  return data;
+}
+
+export type AdminViewData = { [key: string]: unknown };
 
 export type TeamViewSeedData =
   | { kind: 'home'; displayName: string; canvasEnabled: boolean; dashboard?: EmployeeDashboard; overview?: ConsoleOverviewView }
   | { kind: 'projects'; projects?: ProjectListItem[]; models?: ImageModelSummary }
-  | { kind: 'project'; id: string; bundle?: ProjectWorkbenchBundle };
-
+  | { kind: 'project'; id: string; bundle?: ProjectWorkbenchBundle }
+  | { kind: 'admin'; view: AdminViewKind; data: AdminViewData; warm?: boolean };
 interface Selection {
   href: string;
   originalPath: string;
@@ -33,6 +96,38 @@ interface Selection {
 }
 
 const homeProjection = (identity: TeamViewIdentity) => identity.role === 'admin' ? 'overview' : 'dashboard';
+
+function AdminView({ view, data, warm }: { view: AdminViewKind; data: AdminViewData; warm?: boolean }) {
+  switch (view) {
+    case 'pools':
+      return <TeamPoolsPanel
+        initialPools={data.pools as never}
+        initialChannelHealth={data.channelHealth as never}
+        revalidate={warm}
+      />;
+    case 'members':
+      return <TeamUsersPanel role="admin"
+        initialMembers={data.members as never}
+        initialModelOptions={data.modelOptions as never}
+        initialConcurrencyPolicy={data.concurrencyPolicy as never}
+        revalidate={warm}
+      />;
+    case 'resources':
+      return <TeamPublicResourcesPanel role="admin" initialCandidates={data.candidates as never} revalidate={warm} />;
+    case 'usage':
+      return <TeamUsagePanel
+        initialSummary={data.summary as never}
+        initialTasks={data.tasks as never}
+        revalidate={warm}
+      />;
+    case 'providers':
+      return <SettingsProvidersPanel
+        initialProviders={data.providers as never}
+        initialCompanyStatus={data.companyStatus as never}
+        revalidate={warm}
+      />;
+  }
+}
 
 function View({ seed, identity, href, revalidate = false }: {
   seed: TeamViewSeedData;
@@ -49,6 +144,8 @@ function View({ seed, identity, href, revalidate = false }: {
         initialProviderStatus={seed.models} revalidate={revalidate} />;
     case 'project':
       return <ProjectDetailPage id={seed.id} session={identity} initialBundle={seed.bundle} navigationHref={href} />;
+    case 'admin':
+      return <AdminView view={seed.view} data={seed.data} warm={seed.warm} />;
   }
 }
 
@@ -75,7 +172,9 @@ export function TeamRouteView({ seed, identity, requestStamp }: {
   if (!liveIdentity || view?.outlet) return null;
   const cold = safe ? seed : seed.kind === 'home'
     ? { kind: 'home' as const, displayName: seed.displayName, canvasEnabled: seed.canvasEnabled }
-    : seed.kind === 'projects' ? { kind: 'projects' as const } : { kind: 'project' as const, id: seed.id };
+    : seed.kind === 'projects' ? { kind: 'projects' as const }
+      : seed.kind === 'admin' ? { kind: 'admin' as const, view: seed.view, data: {} }
+        : { kind: 'project' as const, id: seed.id };
   return <View seed={cold} identity={identity} />;
 }
 
@@ -149,7 +248,8 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
   const applyRouteSeed = useCallback((seed: TeamViewSeedData, stamp?: string) => {
     if (!identity || !cache.acceptsRoute(stamp)) return;
     const current = selectionRef.current;
-    const path = seed.kind === 'home' ? '/' : seed.kind === 'projects' ? '/projects' : '/projects/' + encodeURIComponent(seed.id);
+    const path = seed.kind === 'home' ? '/' : seed.kind === 'projects' ? '/projects'
+      : seed.kind === 'admin' ? ADMIN_VIEW_PATHS[seed.view] : '/projects/' + encodeURIComponent(seed.id);
     if (current && current.targetPath !== path) return;
     const entries: Array<[string, unknown]> = [];
     let complete = false;
@@ -162,6 +262,15 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
       if (seed.projects) entries.push(['projects', seed.projects]);
       if (seed.models) entries.push(['model-summary', seed.models]);
       complete = Boolean(seed.projects);
+    } else if (seed.kind === 'admin') {
+      const projections = ADMIN_VIEW_PROJECTIONS[seed.view];
+      let filled = 0;
+      for (const [projection, field] of projections) {
+        if (seed.data[field] === undefined) continue;
+        entries.push([projection, seed.data[field]]);
+        filled += 1;
+      }
+      complete = filled > 0;
     }
     cache.publishRoute(stamp, entries);
     if (current?.seed && complete && !current.seededRoute) updateSelection({ ...current, seededRoute: true });
@@ -231,6 +340,12 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
       if (bundle) {
         cache.visit(projectId);
         seed = { kind: 'project', id: projectId, bundle };
+      }
+    } else {
+      const adminView = adminViewForPath(targetPath);
+      if (adminView) {
+        const data = peekAdminData(cache, adminView);
+        if (data) seed = adminSeed(adminView, data);
       }
     }
     if (!seed && targetPath === pathname && !history) {

@@ -1,12 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { teamError, teamWrite } from './client';
 import PageToolbar from './PageToolbar';
 import { GroupHeading, GroupList, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
 import ChannelHealthPanel from './ChannelHealthPanel';
+import type { TeamChannelHealthView } from '@/lib/team-service/channel-health';
 import {
   buildPoolAdminView,
   buildPoolChange,
@@ -61,15 +62,29 @@ function capacityError(value: string): string | null {
   return null;
 }
 
-export default function TeamPoolsPanel() {
-  const [state, setState] = useState<PoolAdminState | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+export default function TeamPoolsPanel({
+  initialPools,
+  initialChannelHealth,
+  revalidate = false,
+}: {
+  initialPools?: PoolAdminState;
+  initialChannelHealth?: { items: TeamChannelHealthView[]; failureThreshold: number };
+  revalidate?: boolean;
+} = {}) {
+  const [state, setState] = useState<PoolAdminState | null>(initialPools ?? null);
+  const [drafts, setDrafts] = useState<Record<string, Draft>>(() => (initialPools
+    ? Object.fromEntries(buildPoolAdminView(initialPools).rows.map((row) => [row.id, draftFor(row)]))
+    : {}));
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [thresholdDraft, setThresholdDraft] = useState('30');
+  const [thresholdDraft, setThresholdDraft] = useState(
+    () => (initialPools ? String(initialPools.unifiedImageCongestion.imageCongestionThresholdSec) : '30'),
+  );
   const [settingsBusy, setSettingsBusy] = useState(false);
+  /** 首屏已注入名额池状态时跳过首轮重复拉取；暖切回来再静默刷新一次。 */
+  const seededRef = useRef(Boolean(initialPools));
   /** 待确认的变化预览：保存前先让管理员看到「容量从几改到几、版本从几变到几」。 */
   const [pending, setPending] = useState<{
     row: PoolViewRow;
@@ -98,8 +113,13 @@ export default function TeamPoolsPanel() {
   }, [applyState]);
 
   useEffect(() => {
+    // 首屏已注入名额池状态时跳过首轮重复拉取；从别的页面暖切回来时后台静默刷新。
+    if (seededRef.current) {
+      seededRef.current = false;
+      if (!revalidate) return;
+    }
     void Promise.resolve().then(refresh).catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取名额池状态'));
-  }, [refresh]);
+  }, [refresh, revalidate]);
 
   const view: PoolAdminView | null = useMemo(() => (state ? buildPoolAdminView(state) : null), [state]);
 
@@ -343,7 +363,7 @@ export default function TeamPoolsPanel() {
         </section>
       ) : null}
 
-      <ChannelHealthPanel />
+      <ChannelHealthPanel initialData={initialChannelHealth} />
 
       {view && view.warnings.length > 0 ? (
         <section className={styles.warning} role="status" aria-label="同一凭据被分到多个名额池">
