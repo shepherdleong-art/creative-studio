@@ -6,6 +6,12 @@ export const COMPANY_PROVIDER_HEALTH_URL = 'http://127.0.0.1:4000/health/livelin
 export const COMPANY_PROVIDER_HEALTH_TIMEOUT_MS = 5_000;
 export const COMPANY_PROVIDER_HEALTH_RETRY_DELAY_MS = 250;
 export const COMPANY_PROVIDER_READY_CACHE_TTL_MS = 10_000;
+/**
+ * 管理侧（页面首屏、健康接口、手动刷新）的**总**等待预算：包含等待在途探测、重试与退避。
+ * 到期即返回降级状态，供应商列表照常可读（05 号票）。生产执行门禁不受这个预算约束，
+ * 沿用 `COMPANY_PROVIDER_HEALTH_TIMEOUT_MS` 与自己的重试策略。
+ */
+export const COMPANY_PROVIDER_MANAGE_BUDGET_MS = 1_500;
 
 export type CompanyProviderStatus = 'not_configured' | 'stopped' | 'unavailable' | 'ready';
 
@@ -277,17 +283,19 @@ export async function inspectCompanyProviderRuntime({
 }
 
 const READY_CACHE_KEY = Symbol.for('creative-studio.company-provider-runtime-cache');
+const MANAGE_PROBE_KEY = Symbol.for('creative-studio.company-provider-manage-probe');
 const MAX_CACHE_ENTRIES = 64;
 
 interface CachedRuntimeEntry {
   readyStatus?: CompanyProviderRuntimeStatus;
   expiresAt: number;
   inFlight?: Promise<CompanyProviderRuntimeStatus>;
+  budgetMs?: number;
 }
 
-function runtimeCacheMap(): Map<string, CachedRuntimeEntry> {
-  const scope = globalThis as typeof globalThis & { [READY_CACHE_KEY]?: Map<string, CachedRuntimeEntry> };
-  return (scope[READY_CACHE_KEY] ??= new Map());
+function runtimeCacheMap(key: typeof READY_CACHE_KEY | typeof MANAGE_PROBE_KEY = READY_CACHE_KEY): Map<string, CachedRuntimeEntry> {
+  const scope = globalThis as typeof globalThis & { [k: symbol]: Map<string, CachedRuntimeEntry> | undefined };
+  return (scope[key] ??= new Map());
 }
 
 function runtimeCacheKey(root: string, env: Record<string, string | undefined>): string {
@@ -318,6 +326,8 @@ export interface InspectCompanyProviderRuntimeCachedOptions
 
 export function clearCompanyProviderRuntimeCache(): void {
   runtimeCacheMap().clear();
+  // 管理侧的 in-flight 探测同样要清掉：否则一次挂起的探测会继续被后续读取单飞复用。
+  runtimeCacheMap(MANAGE_PROBE_KEY).clear();
 }
 
 /**
@@ -363,4 +373,69 @@ export async function inspectCompanyProviderRuntimeCached(
     });
   entry.inFlight = probe;
   return await probe;
+}
+
+const MANAGE_DEGRADED_STATUS: CompanyProviderRuntimeStatus = {
+  status: 'unavailable',
+  reason: '公司供应商本机探测未在预算内返回，先按不可用展示。',
+  proxyAvailable: false,
+  cosConfigured: false,
+  startedAt: null,
+};
+
+export interface InspectCompanyProviderRuntimeForManageOptions
+  extends Omit<InspectCompanyProviderRuntimeCachedOptions, 'signal' | 'cacheTtlMs' | 'timeoutMs'> {
+  /** `?fresh=1`（或点击「刷新」）时发起新的实时探测并取代旧的管理侧结果。 */
+  fresh?: boolean;
+  /** 总预算（含等待在途探测、重试与退避）；默认 `COMPANY_PROVIDER_MANAGE_BUDGET_MS`。 */
+  budgetMs?: number;
+}
+
+/**
+ * 管理侧（供应商配置首屏、健康接口、手动刷新）专用的探测入口（05 号票）。
+ *
+ * - 普通读取复用短时 `ready`，同部署、同预算的并发读取合并成一次本机探测；
+ * - 总预算默认 1,500 ms，到期立刻返回降级状态，供应商列表照常可读；
+ * - `fresh` 会开一次新探测并替换缓存条目，更早的探测晚到时不会把旧 `ready` 写回来；
+ * - 与生产执行门禁完全分开：不共享 in-flight、截止时间或取消信号。
+ */
+export async function inspectCompanyProviderRuntimeForManage(
+  options: InspectCompanyProviderRuntimeForManageOptions,
+): Promise<CompanyProviderRuntimeStatus> {
+  const env = options.env ?? process.env;
+  const now = options.now ?? Date.now;
+  const budgetMs = Number.isFinite(options.budgetMs) && (options.budgetMs ?? 0) > 0
+    ? Math.min(options.budgetMs!, 30_000)
+    : COMPANY_PROVIDER_MANAGE_BUDGET_MS;
+  const cache = runtimeCacheMap(MANAGE_PROBE_KEY);
+  const key = runtimeCacheKey(options.root, env);
+  const previous = cache.get(key);
+  if (!options.fresh && previous) {
+    if (previous.readyStatus && now() < previous.expiresAt) {
+      return { ...previous.readyStatus, cosConfigured: isCosMediaConfigured() };
+    }
+    if (previous.inFlight && previous.budgetMs === budgetMs) return previous.inFlight;
+  }
+
+  // 替换整条记录。旧请求即使迟到也只能写回自己已经脱离缓存的条目。
+  const entry: CachedRuntimeEntry = { expiresAt: 0, budgetMs };
+  const signal = AbortSignal.timeout(Math.ceil(budgetMs));
+  const probe = inspectCompanyProviderRuntime({ ...options, timeoutMs: budgetMs, signal })
+    .then(status => {
+      if (signal.aborted) return MANAGE_DEGRADED_STATUS;
+      if (status.status === 'ready') {
+        entry.readyStatus = status;
+        entry.expiresAt = now() + COMPANY_PROVIDER_READY_CACHE_TTL_MS;
+      }
+      return status;
+    })
+    .catch(() => MANAGE_DEGRADED_STATUS)
+    .finally(() => {
+      entry.inFlight = undefined;
+      pruneRuntimeCache(cache);
+    });
+  entry.inFlight = probe;
+  cache.set(key, entry);
+  pruneRuntimeCache(cache);
+  return probe;
 }

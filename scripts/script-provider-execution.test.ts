@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { register } from 'node:module';
+import { mock } from 'node:test';
 import type { ResourceAccessContext } from '../lib/media-core/access-context.ts';
 
 register('./typescript-extension-loader.mjs', import.meta.url);
@@ -370,6 +371,63 @@ try {
   assert.equal(missing.actualMinor, null);
   assert.equal(db.prepare('SELECT status FROM usage_call_events WHERE executionAttemptId = ?').pluck().get(missing.id), 'uncertain');
   assert.equal(db.prepare('SELECT COUNT(*) FROM usage_ledger WHERE executionAttemptId = ?').pluck().get(missing.id), 0);
+
+  // v31 首稿先排队；升级后按冻结参数发出一次，再次进入时使用同一回执。
+  const replayActor = 'user-c';
+  const replayPolicy = { actorId: replayActor, monthlyLimitMinor: null, personalConcurrency: 1 };
+  const paused = updateActorPolicy(db, { ...replayPolicy, paused: true, expectedVersion: 0 });
+  const legacyTask = 'deepseek-v31-draft';
+  const getSnapshot = db.prepare<[string], { inputSnapshotJson: string; inputHash: string }>(
+    'SELECT inputSnapshotJson, inputHash FROM execution_operations WHERE taskId = ?',
+  );
+  const replayBodies: Array<{ max_tokens: number; extra_body?: unknown }> = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+    replayBodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ message: { content: '{"draft":"saved"}' } }] });
+  };
+  await assert.rejects(call(replayActor, legacyTask, { maxTokens: 8192, thinking: 'disabled' }), LlmExecutionDeferredError);
+  const legacySnapshot = getSnapshot.get(legacyTask)!;
+  const legacyRequest = JSON.parse(legacySnapshot.inputSnapshotJson).request;
+  assert.equal(Object.hasOwn(legacyRequest.executionContext, 'preserveRequestLimits'), false);
+  assert.equal(Object.hasOwn(legacyRequest, 'timeoutMs'), false);
+  assert.equal(replayBodies.length, 0);
+  updateActorPolicy(db, { ...replayPolicy, paused: false, expectedVersion: paused.version });
+  const currentLimits = { maxTokens: 16_384, timeoutMs: 240_000 };
+  const upgradedInput = (taskId: string) => ({
+    ...currentLimits,
+    executionContext: {
+      taskId, step: 'complete:1', scope: { resourceType: 'project', resourceId: replayActor + '-project' },
+      preserveRequestLimits: true,
+    },
+  });
+  const timer = mock.method(globalThis, 'setTimeout');
+  try {
+    assert.deepEqual(await call(replayActor, legacyTask, upgradedInput(legacyTask)), { draft: 'saved' });
+    const timeouts = timer.mock.calls.map((call) => call.arguments[1]);
+    assert.ok(timeouts.includes(120_000), '旧首稿沿用适配器默认 120 秒超时');
+    assert.ok(!timeouts.includes(240_000));
+  } finally {
+    timer.mock.restore();
+  }
+  assert.deepEqual(replayBodies[0].extra_body, { thinking: { type: 'disabled' } });
+  assert.equal(replayBodies[0].max_tokens, 8192);
+  assert.deepEqual(await call(replayActor, legacyTask, upgradedInput(legacyTask)), { draft: 'saved' });
+  await assert.rejects(call(replayActor, legacyTask, { ...upgradedInput(legacyTask), userPrompt: 'changed' }),
+    { code: 'idempotency_conflict' });
+  assert.deepEqual(getSnapshot.get(legacyTask), legacySnapshot);
+  assert.equal(replayBodies.length, 1);
+
+  // 已部署 v32 的快照带标记；相同请求即使省略标记也能读取原回执。
+  const currentTask = 'deepseek-v32-draft';
+  assert.deepEqual(await call(replayActor, currentTask, upgradedInput(currentTask)), { draft: 'saved' });
+  const currentSnapshot = getSnapshot.get(currentTask)!;
+  assert.equal(JSON.parse(currentSnapshot.inputSnapshotJson).request.executionContext.preserveRequestLimits, true);
+  assert.equal(replayBodies[1].max_tokens, 16_384);
+  assert.equal(replayBodies[1].extra_body, undefined);
+  assert.deepEqual(await call(replayActor, currentTask, currentLimits), { draft: 'saved' });
+  assert.deepEqual(getSnapshot.get(currentTask), currentSnapshot);
+  assert.equal(replayBodies.length, 2);
 
   let deepSeekEmptyPosts = 0;
   globalThis.fetch = async (url, init) => {

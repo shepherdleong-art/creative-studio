@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
 import { connection } from "next/server";
-import { cookies } from "next/headers";
 import Header, { type HeaderPrincipal } from "@/components/Header";
 import TeamFetchBridge from "@/components/TeamFetchBridge";
 import ClientDiagnostics from "@/components/team/ClientDiagnostics";
@@ -9,8 +8,7 @@ import WorkspacePageChrome from "@/components/team/WorkspacePageChrome";
 import { canvasFeatureEnabled } from "@/lib/creative-canvas/config";
 import { applicationTitle, BRAND_SUBTITLE } from "@/lib/brand";
 import { readRuntimeConfig } from "@/lib/team-service/config";
-import { TEAM_SESSION_COOKIE } from "@/lib/team-service/auth/request";
-import { getTeamAuthService } from "@/lib/team-service/auth/runtime";
+import { readCurrentTeamPrincipal } from "@/lib/team-service/auth/session-request";
 import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
 import TeamViewPresenter, { TeamViewHeader, TeamViewOutlet } from '@/components/team/TeamViewPresenter';
 import type { TeamViewIdentity } from '@/components/team/TeamViewContext';
@@ -24,8 +22,7 @@ export async function generateMetadata(): Promise<Metadata> {
   let title = applicationTitle(null, config.mode);
   if (config.mode === 'server') {
     try {
-      const token = (await cookies()).get(TEAM_SESSION_COOKIE)?.value;
-      const resolved = token ? getTeamAuthService().resolveSession(token) : null;
+      const resolved = await readCurrentTeamPrincipal();
       title = applicationTitle(resolved ? { role: resolved.role } : null, config.mode);
     } catch {
       // 身份结构不可用时使用正式写法。
@@ -63,8 +60,7 @@ async function RuntimeWorkspace({ children }: { children: React.ReactNode }) {
   let principal: HeaderPrincipal | null = null;
   let identity: TeamViewIdentity | null = null;
   try {
-    const token = (await cookies()).get(TEAM_SESSION_COOKIE)?.value;
-    const resolved = token ? getTeamAuthService().resolveSession(token) : null;
+    const resolved = await readCurrentTeamPrincipal();
     if (resolved) {
       if (!resolved.mustChangePassword) identity = {
         scope: teamViewSessionScope(resolved), role: resolved.role, expiresAt: resolved.absoluteExpiresAt,

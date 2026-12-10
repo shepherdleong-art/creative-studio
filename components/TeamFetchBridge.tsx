@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { useTeamView } from '@/components/team/TeamViewContext';
 import { isTeamProductionSubmission, teamSubmissionCommand } from '@/lib/team-production-submission';
 import { withTeamCsrf } from '@/lib/team-fetch-client';
+import { adminInvalidationTargets } from '@/lib/team-view-cache';
 import { TEAM_SESSION_CONFIG_HEADER, teamSessionConfigMutation } from '@/lib/team-session-config';
 
 let csrfToken: string | null = null;
@@ -147,6 +148,12 @@ export default function TeamFetchBridge() {
         } else if (/^\/api\/team\/errors\/[^/]+\/resolve$/.test(path) || path === '/api/team/tasks/retry') {
           cache?.invalidateBusiness();
           refreshCounts?.(true);
+        }
+        // 管理员五板块的写后精确失效：保存供应商/名额池/成员策略/发布资源后，
+        // 只撤下受影响的那几块暖切快照，其余管理页继续暖切。
+        const adminTargets = adminInvalidationTargets(path, method);
+        if (adminTargets.length > 0 && cache?.generation() === session) {
+          cache?.invalidateAdminViews(adminTargets);
         }
       }
       return response;

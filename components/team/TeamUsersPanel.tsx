@@ -62,8 +62,20 @@ function memberState(member: Member): { tone: 'ok' | 'warn' | 'fail' | 'idle'; l
  * 成员与账号（团队版）。14 号票只换外观：工具栏、分组列表、标签、状态点、
  * 空状态与对话框外壳换成 02 号票的共用部件；接口、字段、权限与交互不变。
  */
-export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRole }) {
-  const [users, setUsers] = useState<Member[]>([]);
+export default function TeamUsersPanel({
+  role: viewerRole,
+  initialMembers,
+  initialModelOptions,
+  initialConcurrencyPolicy,
+  revalidate = false,
+}: {
+  role: WorkspaceRole;
+  initialMembers?: { items: Member[]; modelOptions?: TeamModelOption[] };
+  initialModelOptions?: TeamModelOption[];
+  initialConcurrencyPolicy?: TeamConcurrencyPolicy;
+  revalidate?: boolean;
+}) {
+  const [users, setUsers] = useState<Member[]>(initialMembers?.items ?? []);
   const [employeeId, setEmployeeId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [role, setRole] = useState<'employee' | 'admin'>('employee');
@@ -78,22 +90,30 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
   const [unlimited, setUnlimited] = useState(false);
   const [concurrency, setConcurrency] = useState(0);
   const [concurrencyMode, setConcurrencyMode] = useState<'inherit' | 'fixed'>('inherit');
-  const [teamPolicy, setTeamPolicy] = useState<TeamConcurrencyPolicy | null>(null);
-  const [teamDefault, setTeamDefault] = useState('0');
-  const [teamMode, setTeamMode] = useState<'auto' | 'manual'>('auto');
+  const [teamPolicy, setTeamPolicy] = useState<TeamConcurrencyPolicy | null>(initialConcurrencyPolicy ?? null);
+  const [teamDefault, setTeamDefault] = useState(
+    () => (initialConcurrencyPolicy ? String(initialConcurrencyPolicy.manualDefaultConcurrency) : '0'),
+  );
+  const [teamMode, setTeamMode] = useState<'auto' | 'manual'>(initialConcurrencyPolicy?.mode ?? 'auto');
   const [teamPolicyBusy, setTeamPolicyBusy] = useState(false);
   const [teamPolicyError, setTeamPolicyError] = useState('');
   const [teamPolicyNotice, setTeamPolicyNotice] = useState('');
   const [paused, setPaused] = useState(false);
-  const [modelOptions, setModelOptions] = useState<TeamModelOption[]>([]);
+  const [modelOptions, setModelOptions] = useState<TeamModelOption[]>(
+    initialModelOptions ?? initialMembers?.modelOptions ?? [],
+  );
   const [allModels, setAllModels] = useState(true);
   const [allowedModels, setAllowedModels] = useState<string[]>([]);
   const [customModel, setCustomModel] = useState('');
-  const teamPolicyDraftInitialized = useRef(false);
+  const draftVersion = useRef<number | null>(null);
+  const refreshSequence = useRef(0);
+  /** 首屏已注入成员列表与团队默认时跳过首轮重复拉取；暖切回来再静默刷新。 */
+  const seededRef = useRef(Boolean(initialMembers && (initialModelOptions ?? initialMembers.modelOptions) && initialConcurrencyPolicy));
   const teamModeSelect = useRef<HTMLSelectElement>(null);
   const policyForm = useRef<HTMLFormElement>(null);
 
   const refresh = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     const params = new URLSearchParams();
     if (search.trim()) params.set('search', search.trim());
     if (attentionOnly) params.set('attentionOnly', '1');
@@ -105,19 +125,24 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
     if (!policyResponse.ok) throw new Error(await teamError(policyResponse, '无法读取团队并发默认'));
     const body = await response.json() as { items: Member[]; modelOptions: TeamModelOption[] };
     const policy = await policyResponse.json() as TeamConcurrencyPolicy;
+    if (sequence !== refreshSequence.current) return;
     setUsers(body.items);
     setModelOptions(body.modelOptions);
     setTeamPolicy(policy);
-    if (!teamPolicyDraftInitialized.current) {
-      teamPolicyDraftInitialized.current = true;
+    if (draftVersion.current === null) {
       setTeamMode(policy.mode);
       setTeamDefault(String(policy.manualDefaultConcurrency));
     }
   }, [attentionOnly, search]);
 
   useEffect(() => {
+    // 首屏已注入成员列表与团队默认时跳过首轮重复拉取；从别的页面暖切回来时后台静默刷新。
+    if (seededRef.current) {
+      seededRef.current = false;
+      if (!revalidate) return;
+    }
     void Promise.resolve().then(refresh).catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取成员列表'));
-  }, [refresh]);
+  }, [refresh, revalidate]);
 
   async function run(action: () => Promise<Response>, success?: () => void) {
     setBusy(true);
@@ -161,9 +186,16 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
     try {
       const response = await teamWrite('/api/team/concurrency-policy', {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: selectedMode, manualDefaultConcurrency, expectedVersion: teamPolicy.version }),
+        body: JSON.stringify({ mode: selectedMode, manualDefaultConcurrency, expectedVersion: draftVersion.current ?? teamPolicy.version }),
       });
-      if (!response.ok) throw new Error(await teamError(response, '团队并发默认保存失败'));
+      if (!response.ok) {
+        if (response.status === 409) {
+          draftVersion.current = null;
+          await refresh();
+        }
+        throw new Error(await teamError(response, '团队并发默认保存失败'));
+      }
+      draftVersion.current = null;
       setTeamPolicyNotice(selectedMode === 'auto' ? '团队自动公平共享已启用。按实际排队与运行需求分配容量，不按在线人数分配。' : '团队手动固定默认已保存。仅后续准入使用新值。');
       await refresh();
     } catch (cause) {
@@ -245,14 +277,20 @@ export default function TeamUsersPanel({ role: viewerRole }: { role: WorkspaceRo
             <p className="mt-1.5 text-[13px] leading-6 text-ink-secondary">自动模式按各共享池的合格排队与真实运行需求公平分配容量；单人可借用空闲名额，多人按顺序轮转。手动模式使用固定的团队个人默认。两者都不是保留席位，也不放宽权限、费用或暂停状态。</p>
           </div>
           <label className="text-[12px] text-ink-secondary">团队并发模式
-            <select ref={teamModeSelect} name="team-concurrency-mode" aria-label="团队并发模式" className="input-field mt-1" value={teamMode} disabled={!teamPolicy || teamPolicyBusy} onChange={event => setTeamMode(event.target.value as 'auto' | 'manual')}>
+            <select ref={teamModeSelect} name="team-concurrency-mode" aria-label="团队并发模式" className="input-field mt-1" value={teamMode} disabled={!teamPolicy || teamPolicyBusy} onChange={event => {
+              draftVersion.current ??= teamPolicy?.version ?? null;
+              setTeamMode(event.target.value as 'auto' | 'manual');
+            }}>
               <option value="auto">自动公平共享</option><option value="manual">手动固定默认</option>
             </select>
           </label>
         </div>
         <form onSubmit={saveTeamPolicy} className="mt-4 flex flex-wrap items-end gap-3">
           <label className="block text-[12px] text-ink-secondary">团队手动默认上限
-            <input aria-label="团队手动默认上限" className="input-field mt-1 w-44" type="number" min="0" step="1" value={teamDefault} disabled={teamMode === 'auto'} onChange={event => setTeamDefault(event.target.value)} required={teamMode === 'manual'} />
+            <input aria-label="团队手动默认上限" className="input-field mt-1 w-44" type="number" min="0" step="1" value={teamDefault} disabled={teamMode === 'auto' || teamPolicyBusy} onChange={event => {
+              draftVersion.current ??= teamPolicy?.version ?? null;
+              setTeamDefault(event.target.value);
+            }} required={teamMode === 'manual'} />
           </label>
           <ToolbarButton type="submit" variant="primary" disabled={teamPolicyBusy || !teamPolicy}>保存团队默认</ToolbarButton>
         </form>

@@ -23,7 +23,7 @@ import type { EvidenceReprobe } from '../lib/script-studio/adapters/reprobe.ts';
 import type { FrozenViralTemplateSpec, ScriptStudioScriptContent } from '../lib/script-studio/types.ts';
 const { charBoundsForTarget, scriptCnLen, templatePlanFingerprint } = await import('../lib/script-studio/template-rewrite.ts');
 const { validateScriptContent } = await import('../lib/script-studio/validation.ts');
-const { ExecutionTransportFailure } = await import('../lib/media-core/execution/transport-failure.ts');
+const { COMPANY_DEEPSEEK_SCRIPT_LIMITS, COMPANY_DEEPSEEK_SCRIPT_MODEL } = await import('../lib/script-studio/provider-selection.ts');
 
 /**
  * 爆文模板改写模式全链行为测试（迁移方案 §7：A04–A12、A14）。
@@ -277,7 +277,11 @@ function makeTaskDeps(
 ): ScriptStudioRunDeps {
   const task = getTask(db, 'p1', taskId)!;
   const budget = createScriptRequestBudget({ db, taskId, requestedCount, now: FIXED_NOW });
-  const generator = createScriptGenerator(llm.completeJson, { id: 'fake-text', model: (JSON.parse(task.inputSnapshotJson) as { providerModel: string }).providerModel }, { budget });
+  const { providerModel } = JSON.parse(task.inputSnapshotJson) as { providerModel: string };
+  const generator = createScriptGenerator(llm.completeJson, { id: 'fake-text', model: providerModel }, {
+    budget,
+    draftLimits: providerModel === COMPANY_DEEPSEEK_SCRIPT_MODEL ? COMPANY_DEEPSEEK_SCRIPT_LIMITS : undefined,
+  });
   return {
     db,
     projectId: 'p1',
@@ -310,23 +314,37 @@ async function freshEnv(name: string): Promise<{ db: Database.Database; root: st
 }
 
 {
-  const { db } = await freshEnv('deepseek-first-draft');
+  const { db } = await freshEnv('deepseek-reasoning');
   const library = await seedLibrary(db);
-  const taskId = createRewriteTask(db, library.id, [makeTemplate()], 'deepseek-first-draft', 20, 'DeepSeek-V4-1-Flash-OpenAi');
-  const llm = makeFakeLlm();
+  const taskId = createRewriteTask(db, library.id, [makeTemplate()], 'deepseek-reasoning', 60, COMPANY_DEEPSEEK_SCRIPT_MODEL);
+  let draftNumber = 0;
+  const llm = makeFakeLlm({
+    draftSegments: () => ++draftNumber === 1
+      ? [{ label: '钩子', text: '短稿只有几十个字', refs: ['1'] }]
+      : [
+          { label: '钩子', text: SEG_OK_1.repeat(3), refs: ['1'] },
+          { label: '卖点', text: SEG_OK_2.repeat(3), refs: ['2'] },
+          { label: '逼单', text: SEG_OK_1, refs: ['1'] },
+        ],
+  });
   const respond = llm.completeJson;
   llm.completeJson = async (request) => {
-    if (request.systemPrompt.includes('带货文案改写专家') && !request.userPrompt.includes('【当前稿件')
-      && request.thinking !== 'disabled') {
-      throw new ExecutionTransportFailure('llm_response_empty');
+    if (request.systemPrompt.includes('带货文案改写专家')
+      && (request.thinking || (request.maxTokens ?? 0) <= 8_192)) {
+      throw new Error('DeepSeek 未保留推理或可用正文预算不足');
     }
     return respond(request);
   };
   const result = await executeScriptStudioTask(makeTaskDeps(db, taskId, llm, 1));
   assert.equal(result.status, 'succeeded', result.errorMessage);
   assert.ok(savedRewriteContents(db)[0]?.fullScript.trim());
-  assert.deepEqual(llm.calls.filter((request) => request.thinking === 'disabled').map((request) => request.systemPrompt),
-    [llm.calls.find((request) => request.systemPrompt.includes('带货文案改写专家'))?.systemPrompt]);
+  const draftCalls = llm.calls.filter((request) => request.systemPrompt.includes('带货文案改写专家'));
+  assert.ok(draftCalls.some((request) => request.userPrompt.includes('【当前稿件')));
+  for (const call of draftCalls) {
+    assert.equal(call.thinking, undefined);
+    assert.equal(call.maxTokens, 16_384);
+    assert.equal(call.timeoutMs, 240_000);
+  }
   db.close();
 }
 

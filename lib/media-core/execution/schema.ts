@@ -442,7 +442,113 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         );
     `,
   },
+  {
+    // 管理员读路径索引（执行域 v14，只追加不改历史条目）。
+    //
+    // 五张管理视图（成员与账号、团队用量、模型与名额、供应商配置、公共资源）的日常
+    // 读路径此前只能沿 `permitId`/`actorId` 前缀扫全历史：
+    // - 团队用量的日期范围 / 今日费用 / 明细分页 → 尝试时间索引；
+    // - 员工本人与管理员按成员下钻 → 成员 + 时间复合索引；
+    // - 统一制作任务的日期范围与分页 → 媒体任务时间索引；
+    // - 成片成本按项目定向聚合 → 操作归属索引；
+    // - 按账期批量汇总全部成员费用与模块分布 → 预留表类型 + 账期复合索引；
+    // - 名额池占额 / 成员当前并发 / 活跃成员 / 待核账标记 → 三条部分索引，只触达在飞记录。
+    version: 14,
+    sql: `
+      CREATE INDEX idx_execution_attempts_created
+        ON execution_attempts(createdAt DESC, id DESC);
+      CREATE INDEX idx_execution_attempts_actor_created
+        ON execution_attempts(actorId, createdAt DESC, id DESC);
+      CREATE INDEX idx_execution_attempts_operation
+        ON execution_attempts(operationId, createdAt DESC);
+      CREATE INDEX idx_execution_media_tasks_created
+        ON execution_media_tasks(createdAt DESC, id DESC);
+      CREATE INDEX idx_execution_operations_scope
+        ON execution_operations(scopeType, scopeId);
+      CREATE INDEX idx_execution_reservations_period
+        ON execution_reservations(kind, accountingPeriod, state, actorId);
+      -- 成员费用批量汇总的覆盖索引。**必须是部分索引**：加 WHERE kind = 'cost' 之后
+      -- 并发预留（kind = 'concurrency'，accountingPeriod 为 NULL）的查询永远不会误用它，
+      -- 十万条历史并发预留也不会被拉进这条读路径。
+      CREATE INDEX idx_execution_reservations_member_cost
+        ON execution_reservations(accountingPeriod, actorId, state, operationId, costState,
+          reservedMinor, actualMinor)
+        WHERE kind = 'cost';
+      CREATE INDEX idx_execution_reservations_active_concurrency
+        ON execution_reservations(poolKey, actorId)
+        WHERE kind = 'concurrency' AND state = 'held';
+      CREATE INDEX idx_execution_reservations_concurrency_operation
+        ON execution_reservations(operationId)
+        WHERE kind = 'concurrency' AND operationId IS NOT NULL;
+      CREATE INDEX idx_execution_reservations_concurrency_attempt
+        ON execution_reservations(attemptId)
+        WHERE kind = 'concurrency' AND attemptId IS NOT NULL;
+      CREATE INDEX idx_execution_reservations_unknown_cost
+        ON execution_reservations(actorId)
+        WHERE kind = 'cost' AND costState = 'unknown' AND state IN ('held', 'settled');
+    `,
+  },
+  {
+    version: 15,
+    sql: `
+      CREATE INDEX idx_execution_operations_pending_identity
+        ON execution_operations(status, id)
+        WHERE status IN ('pending', 'deferred');
+      CREATE INDEX idx_execution_attempts_inflight_identity
+        ON execution_attempts(submissionState, id)
+        WHERE submissionState IN ('not_sent', 'maybe_sent', 'accepted');
+      CREATE INDEX idx_execution_operations_standalone_scope
+        ON execution_operations(scopeType, scopeId)
+        WHERE mediaTaskId IS NULL;
+    `,
+  },
+  {
+    version: 16,
+    sql: `
+      CREATE INDEX idx_execution_cost_month_attempt
+        ON execution_reservations(accountingPeriod, attemptId, actorId,
+          CASE WHEN state = 'held' THEN COALESCE(reservedMinor, 0)
+            WHEN state = 'settled' THEN COALESCE(actualMinor,
+              CASE WHEN costState = 'unknown' THEN reservedMinor ELSE 0 END, 0)
+            ELSE 0 END,
+          CASE WHEN state = 'settled' AND costState = 'settled' THEN actualMinor END,
+          CASE WHEN state = 'held' THEN reservedMinor END)
+        WHERE kind = 'cost';
+      CREATE INDEX idx_execution_attempt_id_operation ON execution_attempts(id, operationId);
+      CREATE INDEX idx_execution_operation_id_module ON execution_operations(id, module);
+      CREATE INDEX idx_execution_member_wait_reason ON execution_operations(actorId, updatedAt DESC, waitReason)
+        WHERE status IN ('pending', 'deferred') AND waitReason IS NOT NULL;
+    `,
+  },
 ];
+
+/** v14 新增索引的权威清单：启动结构校验与迁移回归测试共用。 */
+export const EXECUTION_READ_PATH_INDEXES = [
+  'idx_execution_attempts_created',
+  'idx_execution_attempts_actor_created',
+  'idx_execution_attempts_operation',
+  'idx_execution_media_tasks_created',
+  'idx_execution_operations_scope',
+  'idx_execution_reservations_period',
+  'idx_execution_reservations_member_cost',
+  'idx_execution_reservations_active_concurrency',
+  'idx_execution_reservations_concurrency_operation',
+  'idx_execution_reservations_concurrency_attempt',
+  'idx_execution_reservations_unknown_cost',
+] as const;
+
+export const EXECUTION_ACTIVE_READ_INDEXES = [
+  'idx_execution_operations_pending_identity',
+  'idx_execution_attempts_inflight_identity',
+  'idx_execution_operations_standalone_scope',
+] as const;
+
+export const EXECUTION_MEMBER_READ_INDEXES = [
+  'idx_execution_cost_month_attempt',
+  'idx_execution_attempt_id_operation',
+  'idx_execution_operation_id_module',
+  'idx_execution_member_wait_reason',
+] as const;
 
 export type ExecutionSchemaReadiness = VersionedSchemaReadiness;
 export type ExecutionSchemaFailureCode = VersionedSchemaFailureCode;
@@ -559,6 +665,28 @@ function validateExecutionSchema(db: Database.Database): void {
     for (const indexName of ['idx_execution_operations_updated', 'idx_execution_operations_activity']) {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
         throw new Error(`execution 缺少任务查询索引 ${indexName}`);
+      }
+    }
+  }
+
+  if (schemaVersion >= 14) {
+    for (const indexName of EXECUTION_READ_PATH_INDEXES) {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
+        throw new Error(`execution 缺少管理读路径索引 ${indexName}`);
+      }
+    }
+  }
+  if (schemaVersion >= 15) {
+    for (const indexName of EXECUTION_ACTIVE_READ_INDEXES) {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
+        throw new Error(`execution 缺少活跃记录读取索引 ${indexName}`);
+      }
+    }
+  }
+  if (schemaVersion >= 16) {
+    for (const indexName of EXECUTION_MEMBER_READ_INDEXES) {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
+        throw new Error(`execution 缺少成员汇总索引 ${indexName}`);
       }
     }
   }
