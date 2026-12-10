@@ -22,6 +22,8 @@ export interface BatchReviewPreviewDockProps {
   coverPreviewRequest?: number;
   sourceSession?: SourceMonitorSession | null;
   onSourceApply?: (planId: string, edit: Record<string, unknown>) => Promise<boolean>;
+  arrangementStatus?: 'loading' | 'ready' | 'error';
+  onRetryArrangement?: () => void;
   projectId: string;
   batchId: string;
   outputPreset: OutputPresetId;
@@ -50,6 +52,8 @@ export default function BatchReviewPreviewDock({
   coverPreviewRequest = 0,
   sourceSession,
   onSourceApply,
+  arrangementStatus = 'ready',
+  onRetryArrangement,
   projectId,
   batchId,
   outputPreset,
@@ -231,6 +235,19 @@ export default function BatchReviewPreviewDock({
       </div>
 
       {reviewError && <p role="alert" className="shrink-0 bg-fail/10 px-3 py-2 text-xs text-fail">{reviewError}</p>}
+      {!previewAsset && previewFilm && arrangementStatus === 'error' && (
+        <p role="alert" className="flex shrink-0 items-center justify-between gap-2 bg-fail/10 px-3 py-2 text-xs text-fail">
+          <span>成片安排更新失败，当前显示上次可用画面。</span>
+          {onRetryArrangement && (
+            <button type="button" className="shrink-0 underline" onClick={onRetryArrangement}>重试</button>
+          )}
+        </p>
+      )}
+      {!previewAsset && previewFilm?.arrangement && arrangementStatus === 'loading' && (
+        <p role="status" className="shrink-0 bg-surface-subtle px-3 py-2 text-xs text-ink-secondary">
+          正在更新成片安排，播放器保持当前位置…
+        </p>
+      )}
       {!previewAsset && !!previewFilm?.sourceWarnings?.length && (
         <p role="status" className="shrink-0 bg-warn/10 px-3 py-2 text-xs text-warn">{previewFilm.sourceWarnings.join('；')}</p>
       )}

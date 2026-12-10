@@ -10,6 +10,7 @@ import { ensureBatchSchemaReady } from '../lib/batch-production/schema.ts';
 import { createBatchTask } from '../lib/batch-production/tasks.ts';
 import { listBatchBgmTracks } from '../lib/batch-production/bgm.ts';
 import { createArrangementLoader } from '../components/batch-production/review/arrangement-loader.ts';
+import { batchReviewRevisions } from '../components/batch-production/review/review-memory.ts';
 import { createLocalAccessContext, runWithAccessContext } from '../lib/media-core/access-context.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-batch-workspace-'));
@@ -165,7 +166,7 @@ try {
     apply: (_id, tracks) => { visibleMusic = tracks; },
   });
   const pollMusic = async () => {
-    musicLoader.update(getBatchWorkspace(db, 'p1', 'b1').cards[0].arrangementRevision!, ['plan1']);
+    musicLoader.update(batchReviewRevisions(getBatchWorkspace(db, 'p1', 'b1')), ['plan1']);
     await new Promise<void>(resolve => setImmediate(resolve));
   };
   await pollMusic();
