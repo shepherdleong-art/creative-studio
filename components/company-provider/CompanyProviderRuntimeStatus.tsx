@@ -26,9 +26,9 @@ const EMPTY_STATUS: RuntimeStatus = {
   startedAt: null,
 };
 
-async function fetchRuntimeStatus(signal?: AbortSignal): Promise<RuntimeStatus> {
+async function fetchRuntimeStatus(signal?: AbortSignal, fresh = false): Promise<RuntimeStatus> {
   try {
-    const response = await fetch('/api/company-provider/health', { cache: 'no-store', signal });
+    const response = await fetch(`/api/company-provider/health${fresh ? '?fresh=1' : ''}`, { cache: 'no-store', signal });
     const data = await response.json().catch(() => null);
     return response.ok && data && typeof data.status === 'string'
       ? data as RuntimeStatus
@@ -38,8 +38,8 @@ async function fetchRuntimeStatus(signal?: AbortSignal): Promise<RuntimeStatus> 
   }
 }
 
-export default function CompanyProviderRuntimeStatus() {
-  const [status, setStatus] = useState<RuntimeStatus | null>(null);
+export default function CompanyProviderRuntimeStatus({ initialStatus }: { initialStatus?: RuntimeStatus | null }) {
+  const [status, setStatus] = useState<RuntimeStatus | null>(initialStatus ?? null);
   const [refreshing, setRefreshing] = useState(false);
   const requestIdRef = useRef(0);
   const mountedRef = useRef(true);
@@ -47,7 +47,8 @@ export default function CompanyProviderRuntimeStatus() {
   const refresh = useCallback(async () => {
     const requestId = ++requestIdRef.current;
     setRefreshing(true);
-    const nextStatus = await fetchRuntimeStatus();
+    // 手动刷新显式走一次新的实时本机探测，不复用管理侧正向缓存。
+    const nextStatus = await fetchRuntimeStatus(undefined, true);
     if (mountedRef.current && requestId === requestIdRef.current) {
       setStatus(nextStatus);
       setRefreshing(false);
@@ -56,6 +57,8 @@ export default function CompanyProviderRuntimeStatus() {
 
   useEffect(() => {
     mountedRef.current = true;
+    // 首屏已随服务端注入过状态时不再重复首轮探测。
+    if (initialStatus) return () => { mountedRef.current = false; };
     const controller = new AbortController();
     const requestId = ++requestIdRef.current;
     void (async () => {
@@ -68,7 +71,7 @@ export default function CompanyProviderRuntimeStatus() {
       mountedRef.current = false;
       controller.abort();
     };
-  }, []);
+  }, [initialStatus]);
 
   const current = status ?? EMPTY_STATUS;
   return (

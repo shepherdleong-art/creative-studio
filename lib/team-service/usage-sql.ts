@@ -25,6 +25,8 @@ export interface UsageAttemptSqlSources {
   model: string;
   /** 统一模型 key：jobs / video_jobs / providerSnapshot 三者按列存在情况回退。 */
   unifiedModel: string;
+  mappedUnifiedModel: string;
+  standaloneOperation: string;
   quoteKind: string;
   /** 与 `TeamUsageAttempt['costStatus']` 同口径。 */
   costStatus: string;
@@ -64,6 +66,26 @@ export function tableHasColumn(db: Database.Database, table: string, column: str
   }
 }
 
+/**
+ * 索引存在性探测（与 `tableExists` 同风格）。
+ *
+ * v14 的部分索引对「只扫活跃集合」的读路径是决定性的：没有提示时 SQLite 在缺统计信息
+ * （未 `ANALYZE`）的情况下会挑错索引，把 10 万条历史已释放预留也扫进来。这里只用于
+ * 生成**可选**的 `INDEXED BY` 提示——索引不存在时退回不带提示的 SQL，绝不因为旧库而报错。
+ */
+export function hasIndex(db: Database.Database, index: string): boolean {
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(index));
+  } catch {
+    return false;
+  }
+}
+
+/** 索引存在时返回 `INDEXED BY <name>`，否则返回空串。名字只能是本文件内的常量。 */
+export function indexHint(db: Database.Database, index: string): string {
+  return hasIndex(db, index) ? `INDEXED BY ${index}` : '';
+}
+
 export function attemptCostExpressions() {
   const quoteKind = `CASE WHEN json_valid(o.quoteJson) THEN json_extract(o.quoteJson, '$.kind') ELSE 'unpriced' END`;
   const costStatus = `CASE
@@ -91,17 +113,15 @@ export function attemptCostExpressions() {
  */
 export function attemptSqlSources(
   db: Database.Database,
-  options: { parentScopedToAttemptActor: boolean },
+  options: { parentScopedToAttemptActor: boolean; standaloneFirst?: boolean },
 ): UsageAttemptSqlSources {
   const hasImageUnifiedModel = tableHasColumn(db, 'jobs', 'unifiedModel');
   const hasVideoUnifiedModel = tableHasColumn(db, 'video_jobs', 'unifiedModel');
   const snapshotUnified = `CASE WHEN json_valid(a.providerSnapshotJson)
     THEN json_extract(a.providerSnapshotJson, '$.unifiedModel') END`;
-  const unifiedModel = `COALESCE(
-    ${hasImageUnifiedModel ? 'j.unifiedModel' : 'NULL'},
-    ${hasVideoUnifiedModel ? 'v.unifiedModel' : 'NULL'},
-    ${snapshotUnified}
-  )`;
+  const mappedUnifiedModel = `COALESCE(${hasImageUnifiedModel ? 'j.unifiedModel' : 'NULL'},
+    ${hasVideoUnifiedModel ? 'v.unifiedModel' : 'NULL'})`;
+  const unifiedModel = `COALESCE(${mappedUnifiedModel}, ${snapshotUnified})`;
   const model = `COALESCE(
     CASE WHEN json_valid(a.pricingSnapshotJson) THEN json_extract(a.pricingSnapshotJson, '$.coreModelKey') END,
     CASE WHEN json_valid(a.providerSnapshotJson) THEN json_extract(a.providerSnapshotJson, '$.coreModelKey') END,
@@ -123,15 +143,23 @@ export function attemptSqlSources(
       OR (o.module = 'alignment' AND o.step GLOB 'one-click-film-subtitles:*'))))`;
   const noUnifiedIdentity = `o.mediaTaskId IS NULL AND ${unifiedModel} IS NULL`;
   const productionOperation = `a.actorId = o.actorId AND ${standaloneSource}`;
-  return {
-    from: `FROM execution_attempts a
+  const standaloneIndex = options.standaloneFirst && indexHint(db, 'idx_execution_operations_standalone_scope');
+  const operationsAndAttempts = standaloneIndex
+    ? `FROM execution_operations o ${standaloneIndex}
+      CROSS JOIN team_users u ON u.id = o.actorId
+      CROSS JOIN execution_attempts a ${indexHint(db, 'idx_execution_attempts_operation')} ON a.operationId = o.id`
+    : `FROM execution_attempts a
       JOIN execution_operations o ON o.id = a.operationId
-      JOIN team_users u ON u.id = a.actorId
+      JOIN team_users u ON u.id = a.actorId`;
+  return {
+    from: `${operationsAndAttempts}
       ${hasImageUnifiedModel ? "LEFT JOIN jobs j ON o.module = 'image' AND j.id = o.taskId" : ''}
       ${hasVideoUnifiedModel ? "LEFT JOIN video_jobs v ON o.module = 'video' AND v.id = o.taskId" : ''}
       ${parentJoin}`,
     model,
     unifiedModel,
+    mappedUnifiedModel,
+    standaloneOperation: productionOperation,
     ...costs,
     channels: 'pt.id IS NOT NULL',
     standalone: `${noUnifiedIdentity} AND (${productionOperation})`,

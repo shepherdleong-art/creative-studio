@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import type { PublicResourceCandidate } from '@/lib/team-service/resource-candidates';
 import { cleanBgmCategory, MAX_BGM_CATEGORY_CHARS } from '@/lib/media-core/bgm-category';
@@ -16,9 +16,14 @@ type ResourceAction = 'publish' | 'withdraw' | 'trash';
  * 资源分类与发布（团队版）。14 号票只换外观：分类折叠、分页与逐项操作
  * 的结构不动，标签、状态点、按钮与空状态换成 02 号票的共用部件。
  */
-export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?: number }) {
-  const [candidates, setCandidates] = useState<TeamResourceCandidate[]>([]);
-  const [loaded, setLoaded] = useState(false);
+export default function TeamResourceCandidates({ refreshKey = 0, initialCandidates, revalidate = false }: {
+  refreshKey?: number;
+  initialCandidates?: TeamResourceCandidate[];
+  revalidate?: boolean;
+}) {
+  const [candidates, setCandidates] = useState<TeamResourceCandidate[]>(initialCandidates ?? []);
+  const [loaded, setLoaded] = useState(Boolean(initialCandidates));
+  const seededRef = useRef(Boolean(initialCandidates));
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -40,6 +45,12 @@ export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?
   }
 
   useEffect(() => {
+    // 首屏已随服务端注入候选列表时跳过首轮重复拉取（`refreshKey` 变化是本次页面内的写后刷新）。
+    if (seededRef.current && refreshKey === 0) {
+      seededRef.current = false;
+      if (!revalidate) return;
+    }
+    seededRef.current = false;
     const controller = new AbortController();
     void fetch('/api/team/public-resources', { cache: 'no-store', signal: controller.signal })
       .then(async response => {
@@ -50,7 +61,7 @@ export default function TeamResourceCandidates({ refreshKey = 0 }: { refreshKey?
       .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '资源读取失败'); })
       .finally(() => { if (!controller.signal.aborted) setLoaded(true); });
     return () => controller.abort();
-  }, [refreshKey]);
+  }, [refreshKey, revalidate]);
 
   async function update(candidate: TeamResourceCandidate, action: ResourceAction) {
     if (action === 'withdraw' && !window.confirm(`撤回「${candidate.name}」的团队发布？撤回后成员不能在新创作中选用，可稍后重新发布。`)) return;

@@ -1,9 +1,7 @@
-import { cookies } from 'next/headers';
 import { connection } from 'next/server';
 import WorkspacePageHeader from '@/components/team/WorkspacePageHeader';
 import { readRuntimeConfig } from '@/lib/team-service/config';
-import { TEAM_SESSION_COOKIE } from '@/lib/team-service/auth/request';
-import { getTeamAuthService } from '@/lib/team-service/auth/runtime';
+import { readCurrentTeamPrincipal } from '@/lib/team-service/auth/session-request';
 
 /**
  * 团队版每页标题（05 号票）的服务端入口。
@@ -20,8 +18,7 @@ export default async function WorkspacePageChrome() {
   if (readRuntimeConfig().mode !== 'server') return null;
   let role: 'employee' | 'admin' | null = null;
   try {
-    const token = (await cookies()).get(TEAM_SESSION_COOKIE)?.value;
-    const resolved = token ? getTeamAuthService().resolveSession(token) : null;
+    const resolved = await readCurrentTeamPrincipal();
     if (resolved && !resolved.mustChangePassword) role = resolved.role;
   } catch {
     // 身份结构不可用时不出标题；业务入口由运行时 readiness 继续关闭。

@@ -215,6 +215,8 @@ function taskQueryShape(db: Database.Database): TaskQueryShape {
   return shape;
 }
 
+const OWNED_TASKS = 'execution_operations o JOIN team_users u ON u.id = o.actorId';
+
 function computeTaskSource(db: Database.Database): TaskQuerySource {
   const hasImageUnified = tableHasColumn(db, 'jobs', 'unifiedModel');
   const hasVideoUnified = tableHasColumn(db, 'video_jobs', 'unifiedModel');
@@ -272,8 +274,7 @@ function computeTaskSource(db: Database.Database): TaskQuerySource {
         AND successor.actorId = o.actorId AND successor.scopeType = o.scopeType AND successor.scopeId = o.scopeId
         AND successor.readySeq > o.readySeq
     )`;
-  const joins = `execution_operations o
-    JOIN team_users u ON u.id = o.actorId
+  const joins = `${OWNED_TASKS}
     LEFT JOIN jobs j ON o.module = 'image' AND j.id = o.taskId
     LEFT JOIN video_jobs v ON o.module = 'video' AND v.id = o.taskId
     ${hasResourceScopes ? 'LEFT JOIN team_resource_scopes task_scope ON task_scope.resourceType = o.scopeType AND task_scope.resourceId = o.scopeId' : ''}
@@ -283,8 +284,7 @@ function computeTaskSource(db: Database.Database): TaskQuerySource {
     LEFT JOIN execution_actor_policies policy ON policy.actorId = o.actorId`;
   // 聚合/选组只需要分组身份与有效状态：项目、画布、输入素材、并发策略都不参与。
   // 保留 team_users 内连接以维持「成员已失效的任务不可见」这一既有可见范围语义。
-  const groupJoins = `execution_operations o
-    JOIN team_users u ON u.id = o.actorId
+  const groupJoins = `${OWNED_TASKS}
     LEFT JOIN jobs j ON o.module = 'image' AND j.id = o.taskId
     LEFT JOIN video_jobs v ON o.module = 'video' AND v.id = o.taskId`;
   return {
@@ -416,15 +416,19 @@ function buildSearchConditions(db: Database.Database, source: TaskQuerySource, n
  * 员工指定别人的 `actorUserId` 直接 403。计数、选页、搜索、聚合都从这里取条件，
  * 不另写一套可见范围。
  */
+function visibleTaskActor(viewer: TeamViewer, actorUserId?: string): string | undefined {
+  if (viewer.role !== 'admin' && actorUserId && actorUserId !== viewer.userId) {
+    throw new TeamUsageError(403, 'task_query_forbidden', '只能查询本人的任务。');
+  }
+  return viewer.role === 'admin' ? actorUserId : viewer.userId;
+}
+
 function resolveTaskScope(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamTaskListFilters,
 ): ResolvedTaskScope {
-  if (viewer.role !== 'admin' && filters.actorUserId && filters.actorUserId !== viewer.userId) {
-    throw new TeamUsageError(403, 'task_query_forbidden', '只能查询本人的任务。');
-  }
-  const actorUserId = viewer.role === 'admin' ? filters.actorUserId : viewer.userId;
+  const actorUserId = visibleTaskActor(viewer, filters.actorUserId);
   const authClauses: string[] = [];
   const authValues: unknown[] = [];
   if (actorUserId) { authClauses.push('o.actorId = ?'); authValues.push(actorUserId); }
@@ -769,6 +773,27 @@ export function listTeamTasks(
     };
   });
   return run.deferred();
+}
+
+/**
+ * 侧栏角标专用：全可见范围的**执行记录条数**，不再顺带算制作任务分组数。
+ *
+ * 口径与 `countTeamTasks().records` 完全一致（同一份授权条件、同一份有效成员内连接），
+ * 但跳过分组表达式与 `COUNT(DISTINCT groupId)`：无筛选条件下角标只需要「多少条记录」，
+ * 那个分组数已经没有任何入口消费（任务列表自己有分页总数）。
+ */
+export function countTeamTaskRecords(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: { actorUserId?: string } = {},
+): number {
+  const actor = visibleTaskActor(viewer, filters.actorUserId);
+  const row = db.prepare(`
+    SELECT COUNT(*) AS records
+    FROM ${OWNED_TASKS}
+    ${actor ? 'WHERE o.actorId = ?' : ''}
+  `).get(...(actor ? [actor] : [])) as { records: number } | undefined;
+  return Number(row?.records ?? 0);
 }
 
 /**

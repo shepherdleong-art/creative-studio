@@ -3,7 +3,7 @@
 import { useEffect, useId, useSyncExternalStore } from 'react';
 import { useTeamPathname } from './TeamViewContext';
 import { PageToolbar as SharedPageToolbar } from '@/components/ui/Appearance';
-import { workspacePageTitle, type WorkspaceRole } from '@/lib/workspace-navigation';
+import { adminViewForPath, workspacePageTitle, type WorkspaceRole } from '@/lib/workspace-navigation';
 import {
   claimPageToolbar,
   readPageToolbarClaimed,
@@ -29,8 +29,8 @@ export default function WorkspacePageHeader({ role }: { role: WorkspaceRole }) {
   const pathname = useTeamPathname();
   const claimed = useSyncExternalStore(subscribePageToolbarClaim, readPageToolbarClaimed, readPageToolbarClaimedOnServer);
   if (claimed) return null;
-  // Both versions of the team home render their own toolbar on the server.
-  if (pathname === '/') return null;
+  // Home and the seeded management pages own their title even before hydration.
+  if (pathname === '/' || adminViewForPath(pathname)) return null;
   if (FULL_BLEED.some((pattern) => pattern.test(pathname))) return null;
   const title = workspacePageTitle(pathname, role);
   if (!title) return null;
