@@ -14,6 +14,8 @@ import { getScriptStudioLimits } from './limits.ts';
 import {
   pinRuntimeProviderModel,
   selectScriptStudioRuntimeProviders,
+  COMPANY_DEEPSEEK_SCRIPT_LIMITS,
+  COMPANY_DEEPSEEK_SCRIPT_MODEL,
   type ScriptStudioRuntimeProvider,
 } from './provider-selection.ts';
 import {
@@ -54,7 +56,7 @@ function providerCompleteJson(
   projectId: string,
   taskId: string,
   refType: string,
-  execution: { requestedCount: number; attempt: { id: string; number: number } },
+  execution: { requestedCount: number; attempt: { id: string; number: number }; preserveRequestLimits?: boolean },
 ) {
   let sequence = 0;
   return (input: ScriptStudioCompleteJsonRequest) => completeJson({
@@ -73,6 +75,7 @@ function providerCompleteJson(
       scope: { resourceType: 'project', resourceId: projectId },
       inputRevision: execution.attempt.id,
       businessAttempt: execution.attempt,
+      preserveRequestLimits: execution.preserveRequestLimits,
       ...(input.executionBudget ? {
         requestBudget: {
           kind: 'script-studio-text' as const,
@@ -109,8 +112,9 @@ export function createRuntimeDeps(
     ? inputSnapshot.providerId
     : null;
   // 执行模型以任务快照为准：排队期间供应商配置从模型 A 改为 B，实际调用仍用快照里的 A。
+  const availableProviders = getAvailableProviders();
   const providers = pinRuntimeProviderModel(
-    resolveRuntimeProviders(requestedProviderId),
+    selectScriptStudioRuntimeProviders(availableProviders, requestedProviderId),
     inputSnapshot.providerModel,
   );
   const projectId = task.projectId;
@@ -123,14 +127,20 @@ export function createRuntimeDeps(
     }
   })();
   const attemptNumber = Math.max(1, Number(task.attemptCount || 1));
+  const deepSeekLimits = providers.vision.model === COMPANY_DEEPSEEK_SCRIPT_MODEL
+    && availableProviders.some((provider) => provider.id === providers.vision.id && provider.executionScope === 'company')
+    ? COMPANY_DEEPSEEK_SCRIPT_LIMITS
+    : undefined;
   const execution = {
     requestedCount,
+    ...(deepSeekLimits ? { preserveRequestLimits: true } : {}),
     attempt: { id: `${taskId}:attempt:${attemptNumber}`, number: attemptNumber },
   };
   const limits = getScriptStudioLimits();
   const visionExtractor = createDirectVisionExtractor(
     providerCompleteJson(providers.vision.id, providers.vision.model, projectId, taskId, 'script-studio-vision', execution),
     providers.vision,
+    deepSeekLimits,
   );
   const reprobe = createVisionClosedQuestionReprobe(
     providerCompleteJson(providers.text.id, providers.text.model, projectId, taskId, 'script-studio-reprobe', execution),
@@ -140,6 +150,7 @@ export function createRuntimeDeps(
     providers.text,
     {
       maxTokens: limits.maxTokensPerPage,
+      draftLimits: deepSeekLimits,
       // 请求预算（方案 §2.2）：每方案 8 次、标题修复 2 次、任务总额 requestedCount×8；
       // 计数持久化，任务中断恢复时延续余额。
       budget: createScriptRequestBudget({

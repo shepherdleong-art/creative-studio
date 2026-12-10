@@ -131,6 +131,8 @@ export interface LlmExecutionContext {
   requiredPools?: readonly string[];
   businessAttempt?: { id: string; number: number };
   requestBudget?: LlmExecutionRequestBudget;
+  /** 已冻结的请求保留原有输出额度与请求超时。 */
+  preserveRequestLimits?: boolean;
 }
 
 type LlmRequestBudgetReserver = (db: ReturnType<typeof getDb>, budget: LlmExecutionRequestBudget) => void;
@@ -318,7 +320,12 @@ async function executeLlmGrant(
     persistCheckpoint: (attemptId, rawText) => writeLlmExecutionCheckpoint(grant.operation.id, attemptId, rawText),
   };
   const input = liveInput
-    ? { ...liveInput, maxTokens: snapshot.request.maxTokens, thinking: snapshot.request.thinking }
+    ? {
+      ...liveInput,
+      maxTokens: snapshot.request.maxTokens,
+      thinking: snapshot.request.thinking,
+      timeoutMs: snapshot.request.timeoutMs,
+    }
     : snapshot.request;
   try {
     const requestBudget = input.executionContext?.requestBudget;
@@ -404,8 +411,13 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   const comparable = (request: CompleteJsonInput) => JSON.stringify({ ...persistentRequest(request), model: undefined });
   while (existing) {
     const persisted = JSON.parse(existing.inputSnapshotJson) as LlmOperationSnapshot;
-    // Already queued operations keep their original thinking mode across executor upgrades.
-    const resumed = { ...input, maxTokens: input.maxTokens ?? persisted.request.maxTokens, thinking: persisted.request.thinking };
+    // Replaying the same Script Studio step after an upgrade keeps its original request limits.
+    const resumed = {
+      ...input,
+      maxTokens: context.preserveRequestLimits ? persisted.request.maxTokens : input.maxTokens ?? persisted.request.maxTokens,
+      thinking: persisted.request.thinking,
+      timeoutMs: context.preserveRequestLimits ? persisted.request.timeoutMs : input.timeoutMs,
+    };
     const sameRequest = comparable(resumed) === comparable(persisted.request);
 
     let retryable = input.retryAfterBadRequest && existing.status === 'failed' && existing.terminalState === 'failed'

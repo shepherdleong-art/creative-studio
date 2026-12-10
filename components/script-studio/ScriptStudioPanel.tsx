@@ -27,6 +27,10 @@ import {
   summarizeSellingPoints,
 } from '@/lib/script-studio/panel-rules';
 import { readTeamModels } from '@/lib/team-session-config';
+import {
+  COMPANY_DEEPSEEK_SCRIPT_MODEL,
+  preferredScriptStudioCompanyProvider,
+} from '@/lib/script-studio/provider-selection';
 
 interface Props {
   projectId: string;
@@ -74,7 +78,7 @@ interface ScriptProviderView {
 }
 
 function providerStorageKey(projectId: string): string {
-  return `script-studio-provider:${projectId}`;
+  return `script-studio-provider-v2:${projectId}`;
 }
 
 function providerOptionLabel(provider: ScriptProviderView, hideTechnicalDetails: boolean): string {
@@ -566,20 +570,20 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     setProviders(next);
     setProviderId((current) => {
       if (available.some((provider) => provider.id === current)) return current;
-      let remembered = '';
+      const defaultProvider = preferredScriptStudioCompanyProvider(available);
       try {
-        remembered = localStorage.getItem(providerStorageKey(projectId)) ?? '';
+        const remembered = localStorage.getItem(providerStorageKey(projectId));
+        if (available.some((provider) => provider.id === remembered)) return remembered!;
+        const legacyId = localStorage.getItem(`script-studio-provider:${projectId}`);
+        const legacyProvider = available.find((provider) => provider.id === legacyId);
+        if (legacyProvider && !(defaultProvider?.model === COMPANY_DEEPSEEK_SCRIPT_MODEL
+          && legacyProvider.executionScope === 'company' && legacyProvider.model === 'GPT-5-6-Luna-Standard')) {
+          return legacyProvider.id;
+        }
       } catch {
         // 隐私模式下不持久化选择。
       }
-      if (available.some((provider) => provider.id === remembered)) return remembered;
-      return available.find((provider) => (
-        provider.executionScope === 'company'
-        && `${provider.name} ${provider.model}`.toLocaleLowerCase().includes('luna')
-      ))?.id
-        ?? available.find((provider) => provider.executionScope === 'company')?.id
-        ?? available[0]?.id
-        ?? '';
+      return defaultProvider?.id ?? available[0]?.id ?? '';
     });
     loadedProviderVersion.current = `${cache?.modelVersion() ?? 'local'}`;
   }, [cache, projectId]);
@@ -1729,7 +1733,9 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                     : task.status === 'cancelled'
                       ? '任务已手动停止；已保存的脚本仍可使用。'
                       : extractOnlyTask
-                        ? '卖点库已保存。选择「爆文模板改写」生产模式，即可在本页挑选爆文模板并生成脚本。'
+                        ? (task.libraryRevisionId
+                          ? '卖点库已保存。选择「爆文模板改写」生产模式，即可在本页挑选爆文模板并生成脚本。'
+                          : '本次未生成卖点库，可返回素材或重试提取。')
                         : '中间结果已保留；继续再生成时会复用产品卖点库。'}
                 </p>
                 {asText(task.inputSnapshot.providerModel) && (

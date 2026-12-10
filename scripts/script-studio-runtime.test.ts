@@ -35,6 +35,13 @@ const companyVisionModel = provider({
   executionScope: 'company',
 });
 
+const companyDeepSeek = provider({
+  id: 'company-deepseek',
+  name: 'DeepSeek V4.1 Flash',
+  model: 'DeepSeek-V4-1-Flash-OpenAi',
+  executionScope: 'company',
+});
+
 const selected = selectScriptStudioRuntimeProviders([externalGpt, companyLuna]);
 assert.deepEqual(selected, {
   vision: { id: companyLuna.id, model: companyLuna.model },
@@ -42,12 +49,12 @@ assert.deepEqual(selected, {
 }, '外部 GPT 即使排在前面，详情页智能脚本也必须只选择公司 Luna');
 
 assert.deepEqual(
-  selectScriptStudioRuntimeProviders([companyVisionModel, companyLuna]),
+  selectScriptStudioRuntimeProviders([companyVisionModel, companyLuna, companyDeepSeek]),
   {
-    vision: { id: companyLuna.id, model: companyLuna.model },
-    text: { id: companyLuna.id, model: companyLuna.model },
+    vision: { id: companyDeepSeek.id, model: companyDeepSeek.model },
+    text: { id: companyDeepSeek.id, model: companyDeepSeek.model },
   },
-  '存在多个公司视觉模型时，默认值必须优先选择 Luna',
+  '公司 DeepSeek 有效时必须优先于 Luna 和其他公司视觉模型',
 );
 
 assert.throws(

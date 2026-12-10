@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createDirectVisionExtractor } from '../lib/script-studio/adapters/direct-vision.ts';
 import type { VisionExtractInput } from '../lib/script-studio/adapters/vision-extract.ts';
 import { runEvidenceGate } from '../lib/script-studio/evidence-gate.ts';
+import { COMPANY_DEEPSEEK_SCRIPT_LIMITS, COMPANY_DEEPSEEK_SCRIPT_MODEL } from '../lib/script-studio/provider-selection.ts';
 
 const input = (count: number): VisionExtractInput => ({ pages: Array.from({ length: count }, (_, pageIndex) => ({
   pageIndex, imageAssetId: `asset-${pageIndex}`, filename: `${pageIndex}.jpg`, sourceWidth: 1200, sourceHeight: 800,
@@ -33,6 +34,14 @@ for (const count of [2, 50, 55, 101]) {
   assert.equal(result.sellingPoints.at(-1)!.evidenceRefs!.at(-1)!.pageIndex, count - 1, '后续批次必须映射回原页码');
   if (count === 55) assert.deepEqual(sizes, [28, 27]);
 }
+const deepSeekExtractor = createDirectVisionExtractor(async (request) => {
+  assert.equal(request.thinking, undefined);
+  assert.equal(request.maxTokens, 16_384);
+  assert.equal(request.timeoutMs, 240_000);
+  return response();
+}, { id: 'deepseek', model: COMPANY_DEEPSEEK_SCRIPT_MODEL }, COMPANY_DEEPSEEK_SCRIPT_LIMITS);
+assert.equal((await deepSeekExtractor.extract(input(8))).sellingPoints.length, 1);
+
 let attempts = 0;
 const retries = createDirectVisionExtractor(async () => { attempts++; return response(attempts === 1 ? [99] : [1]); }, { id: 'luna', model: 'test' });
 await retries.extract(input(2));
