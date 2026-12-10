@@ -547,7 +547,13 @@ export default function BatchUnifiedReviewWorkspace({
   // Unified film states
   const films: UnifiedFilmState[] = useMemo(() => {
     return workspace.cards.map((card) => {
-      const status = arrangementStatus[card.planId] ?? 'ready';
+      const status: ArrangementStatus = arrangementStatus[card.planId] === 'error'
+        ? 'error'
+        : arrangementStatus[card.planId] === 'loading'
+          ? 'loading'
+          : arrangementState.revisions[card.planId] === arrangementRevisions[card.planId]
+            ? 'ready'
+            : 'loading';
       const cachedArrangement = arrangements[card.planId] ?? null;
       // 新详情到达前保留当前播放器画面；但修订未确认时停止编辑，
       // 避免把旧修订的 expectedEditRevision 提交回服务端。
@@ -583,7 +589,7 @@ export default function BatchUnifiedReviewWorkspace({
         subtitleOverride: card.subtitleOverride,
       };
     });
-  }, [workspace.cards, arrangements, arrangementStatus, eyeMap]);
+  }, [workspace.cards, arrangements, arrangementStatus, arrangementState.revisions, arrangementRevisions, eyeMap]);
 
   const latestFilmsRef = useRef(films);
   useEffect(() => { latestFilmsRef.current = films; }, [films]);

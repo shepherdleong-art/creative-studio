@@ -65,22 +65,38 @@ export default function PackagingOverlay({
   const syncRemovedLayers = useCallback(() => {
     const doc = frame.current?.contentDocument;
     if (!doc) return;
+    const hide = (element: HTMLElement) => {
+      if (element.dataset.layerRemoved === '1') return;
+      element.dataset.layerRemoved = '1';
+      element.dataset.layerDisplay = element.style.display;
+      element.style.display = 'none';
+    };
+    const show = (element: HTMLElement) => {
+      if (element.dataset.layerRemoved !== '1') return;
+      element.style.display = element.dataset.layerDisplay ?? '';
+      delete element.dataset.layerRemoved;
+      delete element.dataset.layerDisplay;
+    };
     if (pointCues) {
       const byId = new Map(pointCues.map((cue) => [cue.id, cue]));
       doc.querySelectorAll<HTMLElement>('[data-point-id^="cue:"]').forEach((element) => {
         const id = element.dataset.pointId?.slice(4) ?? '';
         const cue = byId.get(id);
         if (!cue) {
-          element.remove();
+          // 保留 DOM 节点，撤销删除时才能原地恢复；直接 remove 会让
+          // 同 id 同内容的撤销无法重建图层。
+          hide(element);
           return;
         }
+        show(element);
         if (element.textContent !== cue.text) element.textContent = cue.text;
       });
     }
     if (assetStickers) {
       const ids = new Set(assetStickers.map((sticker) => sticker.id));
       doc.querySelectorAll<HTMLElement>('.packaging-sticker[data-sticker-id]').forEach((element) => {
-        if (!ids.has(element.dataset.stickerId ?? '')) element.remove();
+        if (!ids.has(element.dataset.stickerId ?? '')) hide(element);
+        else show(element);
       });
     }
   }, [assetStickers, pointCues]);

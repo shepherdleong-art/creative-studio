@@ -59,7 +59,9 @@ export function mergePackagingDraftChanges(
     }
   }
   return {
-    ...current,
+    // 服务端回包拥有 revision/status/canExport 等权威字段；本地只覆盖
+    // 本次仍在草稿里的编辑，避免保存后继续用旧 revision 触发 409。
+    ...next,
     title: next.title !== previous.title ? next.title : current.title,
     template: next.template !== previous.template ? next.template : current.template,
     subtitleCues: mergeDraftRows(current.subtitleCues, previous.subtitleCues, next.subtitleCues),

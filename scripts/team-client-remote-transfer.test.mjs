@@ -185,6 +185,7 @@ try {
     '设备清单重放不得创建重复下载');
   const download = controller.listTransfers().find((item) => item.id === downloadId);
   assert.equal(download.state, 'ready');
+  assert.deepEqual(await controller.syncDeliveries(), [], '已完成的下载不得被当作活跃交付');
   assert.equal(await controller.revealDownload(downloadId), true);
   assert.equal(revealed.length, 1);
   assert.ok(path.resolve(revealed[0]).startsWith(path.resolve(root) + path.sep));

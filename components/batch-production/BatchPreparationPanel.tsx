@@ -373,6 +373,8 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
           if (signal?.aborted) return;
           setPreparation(null);
           setBatches([]);
+          setBatchesLoading(false);
+          setModelPending({ script: false, tts: false });
           setError(loadError instanceof Error ? loadError.message : '无法读取批量准备区');
         },
         onPreparation: (result) => {

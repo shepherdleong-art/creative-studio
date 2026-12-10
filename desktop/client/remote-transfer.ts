@@ -864,7 +864,7 @@ export class RemoteTransferController {
     // 否则清单每次重放都会把轮询固定在 1 秒。
     return ids.filter((id) => {
       const record = this.account.transfers.find((candidate) => candidate.id === id);
-      return record?.state === 'queued' || record?.state === 'running' || record?.state === 'ready';
+      return record?.state === 'queued' || record?.state === 'running';
     });
   }
 

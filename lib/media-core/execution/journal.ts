@@ -6,6 +6,7 @@ import { ExecutionError, type ExecutionJournal, type ExecutionJournalRecord } fr
 
 type JournalInput = Parameters<ExecutionJournal['appendIntent']>[0];
 type ReceiptInput = Parameters<ExecutionJournal['appendReceipt']>[0];
+const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 
 export interface FileExecutionJournal extends ExecutionJournal { readonly directory: string }
 
@@ -198,12 +199,57 @@ function syncDirectory(directory: string, fsync: (fd: number) => void): void {
   }
 }
 
+/**
+ * 追加是「读尾 → 算 seq/hash → 写一行」的复合操作。进程内同步执行
+ * 仍不足以阻止两个进程同时读到同一尾记录，因此用目录级独占锁把整段
+ * 临界区串行化；崩溃遗留的锁按 mtime 判定过期。
+ */
+function acquireAppendLock(directory: string, timeoutMs: number, staleMs: number): () => void {
+  const lockPath = path.join(directory, '.append.lock');
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try { fs.unlinkSync(lockPath); } catch { /* 已被清理 */ }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw new ExecutionError('execution_journal_unavailable', 'execution journal 写入锁不可用。');
+      }
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          try { fs.unlinkSync(lockPath); } catch { /* 其他进程已清理 */ }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new ExecutionError('execution_journal_unavailable', 'execution journal 写入等待超时。');
+      }
+      Atomics.wait(LOCK_WAIT, 0, 0, 5);
+    }
+  }
+}
+
 export function createExecutionJournal(options: {
   deploymentId: string;
   directory?: string;
   maxSegmentBytes?: number;
   now?: () => Date;
   fsync?: (fd: number) => void;
+  lockTimeoutMs?: number;
+  lockStaleMs?: number;
 }): FileExecutionJournal {
   if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/.test(options.deploymentId) || options.deploymentId.includes('..')) {
     throw new ExecutionError('invalid_journal_deployment', 'execution journal deploymentId 无效。');
@@ -215,99 +261,106 @@ export function createExecutionJournal(options: {
   }
   const now = options.now ?? (() => new Date());
   const fsync = options.fsync ?? fs.fsyncSync;
+  const lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
+  const lockStaleMs = options.lockStaleMs ?? 30_000;
   const cache: JournalCache = { valid: false, segments: [], records: [] };
 
   function append(eventType: 'submit_intent' | 'receipt', input: JournalInput | ReceiptInput): ExecutionJournalRecord {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const state = read(directory, options.deploymentId, true, cache);
-    if (!state.valid) throw new ExecutionError('execution_journal_unavailable', 'execution journal 校验失败，拒绝追加。');
-    const previous = state.records.at(-1);
-    const receipt = eventType === 'receipt' ? input as ReceiptInput : null;
-    const unsigned: Omit<ExecutionJournalRecord, 'hash'> = {
-      schemaVersion: 1,
-      deploymentId: options.deploymentId,
-      seq: (previous?.seq ?? 0) + 1,
-      prevHash: previous?.hash ?? null,
-      eventType,
-      at: input.at ?? now().toISOString(),
-      ...identity(input),
-      costState: input.costState as ExecutionJournalRecord['costState'],
-      ...(receipt ? {
-        remoteId: receipt.remoteId,
-        resultRef: receipt.resultRef,
-        terminalState: receipt.terminalState,
-        actualCost: receipt.actualCost,
-        costState: receipt.costState,
-        errorCode: receipt.errorCode,
-        reconciliationSource: receipt.reconciliationSource,
-      } : {}),
-    };
-    const record: ExecutionJournalRecord = { ...unsigned, hash: hashRecord(unsigned) };
-    const line = `${JSON.stringify(record)}\n`;
-    const names = segmentNames(directory);
-    let name = names.at(-1);
-    if (!name) name = '000001.jsonl';
-    let filePath = path.join(directory, name);
-    const size = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
-    let newSegment = !fs.existsSync(filePath);
-    const lineBytes = Buffer.byteLength(line);
-    if (size > 0 && size + lineBytes > maxSegmentBytes) {
-      name = `${String(Number(name.slice(0, 6)) + 1).padStart(6, '0')}.jsonl`;
-      filePath = path.join(directory, name);
-      newSegment = true;
-    }
-    const fd = fs.openSync(filePath, 'a', 0o600);
-    const before = fs.fstatSync(fd, { bigint: true });
+    const release = acquireAppendLock(directory, lockTimeoutMs, lockStaleMs);
     try {
-      fs.writeFileSync(fd, line, { encoding: 'utf8' });
-      fsync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    if (newSegment) syncDirectory(directory, fsync);
-    let after: fs.BigIntStats;
-    try {
-      after = fs.statSync(filePath, { bigint: true });
-    } catch {
-      invalidate(cache);
-      return record;
-    }
-    if ((!newSegment && before.size !== BigInt(size))
-      || (newSegment && before.size !== BigInt(0))
-      || after.dev !== before.dev || after.ino !== before.ino
-      || after.size !== before.size + BigInt(lineBytes)) {
-      invalidate(cache);
-      return record;
-    }
-    const afterFingerprint = fingerprint(filePath);
-    if (!afterFingerprint) {
-      invalidate(cache);
-      return record;
-    }
-    if (newSegment) {
-      cache.segments.push({
-        name,
-        fingerprint: afterFingerprint,
-        startSeq: record.seq,
-        startPrevHash: record.prevHash,
-        endSeq: record.seq,
-        endHash: record.hash,
-        records: [record],
-      });
-    } else {
-      const last = cache.segments.at(-1);
-      if (!last || last.name !== name || last.endSeq !== record.seq - 1 || last.endHash !== record.prevHash) {
+      const state = read(directory, options.deploymentId, true, cache);
+      if (!state.valid) throw new ExecutionError('execution_journal_unavailable', 'execution journal 校验失败，拒绝追加。');
+      const previous = state.records.at(-1);
+      const receipt = eventType === 'receipt' ? input as ReceiptInput : null;
+      const unsigned: Omit<ExecutionJournalRecord, 'hash'> = {
+        schemaVersion: 1,
+        deploymentId: options.deploymentId,
+        seq: (previous?.seq ?? 0) + 1,
+        prevHash: previous?.hash ?? null,
+        eventType,
+        at: input.at ?? now().toISOString(),
+        ...identity(input),
+        costState: input.costState as ExecutionJournalRecord['costState'],
+        ...(receipt ? {
+          remoteId: receipt.remoteId,
+          resultRef: receipt.resultRef,
+          terminalState: receipt.terminalState,
+          actualCost: receipt.actualCost,
+          costState: receipt.costState,
+          errorCode: receipt.errorCode,
+          reconciliationSource: receipt.reconciliationSource,
+        } : {}),
+      };
+      const record: ExecutionJournalRecord = { ...unsigned, hash: hashRecord(unsigned) };
+      const line = `${JSON.stringify(record)}\n`;
+      const names = segmentNames(directory);
+      let name = names.at(-1);
+      if (!name) name = '000001.jsonl';
+      let filePath = path.join(directory, name);
+      const size = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+      let newSegment = !fs.existsSync(filePath);
+      const lineBytes = Buffer.byteLength(line);
+      if (size > 0 && size + lineBytes > maxSegmentBytes) {
+        name = `${String(Number(name.slice(0, 6)) + 1).padStart(6, '0')}.jsonl`;
+        filePath = path.join(directory, name);
+        newSegment = true;
+      }
+      const fd = fs.openSync(filePath, 'a', 0o600);
+      const before = fs.fstatSync(fd, { bigint: true });
+      try {
+        fs.writeFileSync(fd, line, { encoding: 'utf8' });
+        fsync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (newSegment) syncDirectory(directory, fsync);
+      let after: fs.BigIntStats;
+      try {
+        after = fs.statSync(filePath, { bigint: true });
+      } catch {
         invalidate(cache);
         return record;
       }
-      last.records.push(record);
-      last.endSeq = record.seq;
-      last.endHash = record.hash;
-      last.fingerprint = afterFingerprint;
+      if ((!newSegment && before.size !== BigInt(size))
+        || (newSegment && before.size !== BigInt(0))
+        || after.dev !== before.dev || after.ino !== before.ino
+        || after.size !== before.size + BigInt(lineBytes)) {
+        invalidate(cache);
+        return record;
+      }
+      const afterFingerprint = fingerprint(filePath);
+      if (!afterFingerprint) {
+        invalidate(cache);
+        return record;
+      }
+      if (newSegment) {
+        cache.segments.push({
+          name,
+          fingerprint: afterFingerprint,
+          startSeq: record.seq,
+          startPrevHash: record.prevHash,
+          endSeq: record.seq,
+          endHash: record.hash,
+          records: [record],
+        });
+      } else {
+        const last = cache.segments.at(-1);
+        if (!last || last.name !== name || last.endSeq !== record.seq - 1 || last.endHash !== record.prevHash) {
+          invalidate(cache);
+          return record;
+        }
+        last.records.push(record);
+        last.endSeq = record.seq;
+        last.endHash = record.hash;
+        last.fingerprint = afterFingerprint;
+      }
+      cache.records.push(record);
+      cache.valid = true;
+      return record;
+    } finally {
+      release();
     }
-    cache.records.push(record);
-    cache.valid = true;
-    return record;
   }
 
   return {

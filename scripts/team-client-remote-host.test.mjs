@@ -229,17 +229,17 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
     await advance(1);
     assert.equal(deliveryReads, 10, '有交付时回到 1 秒轮询');
     assert.equal(fileDownloads, 1, '清单重放不得重复下载');
-    itemsByAccount.set('poll-user', []);
     await advance(1000);
-    assert.equal(deliveryReads, 11);
-    await advance(999);
+    assert.equal(deliveryReads, 11, '下载完成后下一轮仍按 1 秒空闲起点');
+    itemsByAccount.set('poll-user', []);
+    await advance(1999);
     assert.equal(deliveryReads, 11);
     await advance(1);
-    assert.equal(deliveryReads, 12, '清空后重新从 1 秒开始退避');
-    await advance(1999);
+    assert.equal(deliveryReads, 12, '终态 ready 不得被当作活跃交付');
+    await advance(3999);
     assert.equal(deliveryReads, 12);
     await advance(1);
-    assert.equal(deliveryReads, 13);
+    assert.equal(deliveryReads, 13, '清空后按 2/4 秒继续退避');
 
     // 失败：5s → 10s → 20s → 30s 上限；503 不得触发会话重读。
     offline = true;
@@ -267,7 +267,7 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
     offline = false;
     await advance(30000);
     assert.equal(deliveryReads, 19);
-    await advance(7999);
+    await advance(15999);
     assert.equal(deliveryReads, 19);
     await advance(1);
     assert.equal(deliveryReads, 20);

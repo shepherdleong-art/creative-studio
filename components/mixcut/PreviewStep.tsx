@@ -1529,7 +1529,11 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     if (!timing) return;
     const selected = group.variants.find((item) => item.id === previewVariantId);
     const resolution = group.packaging.layoutResolution;
-    if (!selected || resolution?.status !== 'resolved' || resolution.inputHash !== selected.layoutInputHash) return;
+    // v1 布局没有 layoutResolution；只要保存回包与乐观选择一致就视为稳定，
+    // 否则「正在完成精确排版」会永久停留。
+    const layoutReady = !resolution
+      || (resolution.status === 'resolved' && resolution.inputHash === selected?.layoutInputHash);
+    if (!selected || !layoutReady) return;
     if (!packagingPreviewConfigMatches(group.packaging, previewPackagingConfig)) return;
     packagingLayoutReadyRef.current = true;
     const frame = window.requestAnimationFrame(() => {

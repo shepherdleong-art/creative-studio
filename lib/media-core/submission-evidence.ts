@@ -289,7 +289,8 @@ export function submissionEmployeeCopy(
     return {
       label: '未创建',
       detail: rejectionDetail ?? '供应商未创建任务，可重新提交。',
-      actionLabel: '重新提交',
+      // 原样片通道凭据不可用时重复提交只会再次失败；引导联系管理员。
+      actionLabel: error?.code === 'provider_draft_task_rejected' ? null : '重新提交',
     };
   }
   if (state === 'accepted') {
@@ -405,7 +406,7 @@ function classifyFailure(identity: SubmissionEvidenceIdentity, input: Submission
       issue: 'submit_rejected',
       remoteId,
       error,
-      allowedActions: ['retry_submit'],
+      allowedActions: error.code === 'provider_draft_task_rejected' ? [] : ['retry_submit'],
       occupancy: { remote: 'release', local: 'release', releaseWhen: 'confirmed_not_created' },
     });
   }
@@ -458,7 +459,7 @@ export function classifySubmissionOutcome(input: SubmissionOutcomeInput): Submis
   if (input.outcome === 'confirmed_not_created') {
     return evidence(identity, {
       state: 'confirmed_not_created', issue: 'submit_rejected', remoteId, error,
-      allowedActions: ['retry_submit'],
+      allowedActions: error?.code === 'provider_draft_task_rejected' ? [] : ['retry_submit'],
       occupancy: { remote: 'release', local: 'release', releaseWhen: 'confirmed_not_created' },
     });
   }

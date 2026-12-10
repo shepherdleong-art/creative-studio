@@ -59,6 +59,9 @@ const staleNext: PackagingRecord = {
 const merged = mergePackagingDraftChanges(current, previous, staleNext);
 assert.deepEqual(merged.pointCues, [], '连续删除花字后不得恢复旧元素');
 assert.deepEqual(merged.options.assetStickers, [], '连续删除贴纸后不得恢复旧元素');
+assert.equal(merged.revision, staleNext.revision, '保存回包的 revision 必须采用服务端权威值');
+assert.equal(merged.status, staleNext.status, '保存回包的状态必须采用服务端权威值');
+assert.equal(merged.canExport, staleNext.canExport, '保存回包的导出资格必须采用服务端权威值');
 
 // 新增与删除并发时，保留新增项并应用本次删除。
 const withNewPoint: PackagingRecord = {

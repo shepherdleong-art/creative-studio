@@ -177,6 +177,24 @@ try {
     fs.readFileSync(firstScaleSegment, 'utf8').replace('"attemptId":"attempt-scale"', '"attemptId":"tampered"'), 'utf8');
   assert.equal(scale.verify().valid, false, '替换或篡改较早 segment 必须使缓存整体失效');
 
+  const lockDirectory = path.join(fixtureRoot, 'lock-journal');
+  const lockJournal = createExecutionJournal({
+    deploymentId: 'deployment-lock', directory: lockDirectory, lockTimeoutMs: 40, lockStaleMs: 1_000,
+  });
+  fs.mkdirSync(lockDirectory, { recursive: true });
+  const lockPath = path.join(lockDirectory, '.append.lock');
+  fs.writeFileSync(lockPath, 'stale', 'utf8');
+  const staleAt = new Date(Date.now() - 5_000);
+  fs.utimesSync(lockPath, staleAt, staleAt);
+  assert.equal(lockJournal.appendIntent(identity).seq, 1, '崩溃遗留的过期锁必须可恢复');
+  assert.equal(fs.existsSync(lockPath), false, '追加完成后必须释放锁');
+  fs.writeFileSync(lockPath, 'held', 'utf8');
+  assert.throws(() => lockJournal.appendIntent({ ...identity, attemptId: 'attempt-lock' }),
+    /写入等待超时/, '另一个进程持锁时必须等待超时而不是破坏哈希链');
+  fs.unlinkSync(lockPath);
+  assert.equal(lockJournal.appendIntent({ ...identity, attemptId: 'attempt-lock' }).seq, 2,
+    '释放锁后必须基于最新尾记录追加');
+
   const failing = createExecutionJournal({
     deploymentId: 'deployment-fsync', fsync: () => { throw new Error('injected fsync failure'); },
   });

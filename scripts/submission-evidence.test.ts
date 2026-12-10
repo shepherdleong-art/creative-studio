@@ -26,6 +26,8 @@ const signedUrl = 'https://media.example.test/result.png?token=signed-secret';
   assert.equal(evidence.state, 'confirmed_not_created');
   assert.equal(evidence.error?.code, 'provider_draft_task_rejected');
   assert.equal(evidence.employee.detail, VIDEO_DRAFT_CHANNEL_UNAVAILABLE_HINT);
+  assert.equal(evidence.employee.actionLabel, null, '原样片通道不可用时不得引导重新提交');
+  assert.deepEqual(evidence.allowedActions, [], '原样片通道不可用时不得提供 retry_submit');
   assert.match(evidence.employee.detail, /原样片通道凭据不可用/);
   assert.match(evidence.employee.detail, /联系管理员/);
   assert.equal(JSON.stringify(evidence).includes(secret), false, '已知 400 不得回传密钥');
