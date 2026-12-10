@@ -14,10 +14,10 @@ import type { WorkspaceRole } from '@/lib/workspace-navigation';
  *
  * 未登录或本地版返回 null：此时各页不渲染团队版工具栏。
  */
-export function useTeamRole(): WorkspaceRole | null {
+export function useTeamRole(knownRole?: WorkspaceRole): WorkspaceRole | null {
   const [role, setRole] = useState<WorkspaceRole | null>(null);
   useEffect(() => {
-    if (document.documentElement.dataset.deploymentMode !== 'server') return undefined;
+    if (knownRole || document.documentElement.dataset.deploymentMode !== 'server') return undefined;
     let active = true;
     void fetch('/api/team/auth/session', { cache: 'no-store', credentials: 'same-origin' })
       .then(async (response) => {
@@ -28,6 +28,6 @@ export function useTeamRole(): WorkspaceRole | null {
       })
       .catch(() => {});
     return () => { active = false; };
-  }, []);
-  return role;
+  }, [knownRole]);
+  return knownRole ?? role;
 }

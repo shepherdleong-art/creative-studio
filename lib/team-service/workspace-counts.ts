@@ -1,18 +1,17 @@
 import type Database from 'better-sqlite3';
 import { listTeamErrors, type TeamViewer } from './diagnostics.ts';
-import { countTeamTasks } from './tasks.ts';
+import { countTeamTaskRecords } from './tasks.ts';
 import type { WorkspaceBadgeKey } from '../workspace-navigation.ts';
 
 /**
  * 侧栏数量角标；由 /api/team/workspace-counts 提供，沿用页面的全范围计数。
  *
- * 口径的唯一来源仍是页面自己用的查询：`countTeamTasks`（我的任务 / 全员任务页）和
- * `listTeamErrors`（出错的任务页）。这里刻意**不写 SQL、不改可见范围**——那会让角标和
- * 页面条目数漂移，或在员工端出现越权取数。
+ * 口径的唯一来源仍是页面自己用的查询：任务侧是 `countTeamTaskRecords`（= `countTeamTasks().records`，
+ * 全可见范围的执行记录数），错误侧是 `listTeamErrors`（出错的任务页）。这里刻意**不写第二套 SQL、
+ * 不改可见范围**——那会让角标和页面条目数漂移，或在员工端出现越权取数。
  *
- * 任务列表改为服务端分页后，角标**不能再数一页的 `items.length`**：改成
- * `countTeamTasks().records` —— 全可见范围的执行记录数（505 条就是 505，不是 25 或 500）。
- * 用 COUNT/DISTINCT 聚合，不加载页面明细。
+ * 无筛选条件下任务角标只做 `COUNT(*)`：不再连接业务任务表、不再 `COUNT(DISTINCT groupId)`
+ * 为废弃的分组数做全库去重（01 号票）。
  */
 export interface WorkspaceBadgeCounts {
   tasks: number | null;
@@ -36,7 +35,7 @@ export function readWorkspaceBadgeCounts(
   if (!viewer) return { tasks: null, errors: null };
   const actorUserId = filters.actorUserId?.trim() || undefined;
   return {
-    tasks: countSafely(() => countTeamTasks(db, viewer, { actorUserId }).records),
+    tasks: countSafely(() => countTeamTaskRecords(db, viewer, { actorUserId })),
     errors: countSafely(() => listTeamErrors(db, viewer, { actorUserId, actionableOnly: true }).items.length),
   };
 }
@@ -51,6 +50,6 @@ export function readWorkspaceBadgeCount(
   if (!viewer) return null;
   const actorUserId = filters.actorUserId?.trim() || undefined;
   return badge === 'tasks'
-    ? countSafely(() => countTeamTasks(db, viewer, { actorUserId }).records)
+    ? countSafely(() => countTeamTaskRecords(db, viewer, { actorUserId }))
     : countSafely(() => listTeamErrors(db, viewer, { actorUserId, actionableOnly: true }).items.length);
 }

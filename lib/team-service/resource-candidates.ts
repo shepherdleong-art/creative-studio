@@ -4,7 +4,7 @@ import { hasBgmCategory } from '../media-core/bgm-catalog.ts';
 import { dataRoot } from '../data-root.ts';
 import { resolveStoragePath } from '../media-core/storage-path.ts';
 import type { AuthPrincipal } from './auth/types.ts';
-import { findTeamVersionedRoot } from '../script-studio/team-publications.ts';
+import { findTeamVersionedRoot, type TeamVersionedResourceKind } from '../script-studio/team-publications.ts';
 
 function managedFileAvailable(relativePath: string): boolean {
   try {
@@ -137,7 +137,8 @@ function listVersionedCandidates(db: Database.Database, adminUserId: string): Pu
       (SELECT COUNT(*) FROM script_studio_visual_hook_templates e WHERE e.revisionId = r.id) AS visualCount,
       (SELECT COUNT(*) FROM script_studio_template_assets a WHERE a.revisionId = r.id) AS assetCount,
       (SELECT COALESCE((SELECT e.canonicalName FROM script_studio_strategy_entries e WHERE e.revisionId = r.id ORDER BY e.normalizedModelKey LIMIT 1), '')) AS strategyPreview,
-      (SELECT COALESCE((SELECT e.name FROM script_studio_framework_templates e WHERE e.revisionId = r.id ORDER BY e.sourceRow LIMIT 1), '')) AS frameworkPreview
+      (SELECT COALESCE((SELECT e.name FROM script_studio_framework_templates e WHERE e.revisionId = r.id ORDER BY e.sourceRow LIMIT 1), '')) AS frameworkPreview,
+      s.visibility AS scopeVisibility
     FROM script_studio_catalog_revisions r
     JOIN script_studio_catalogs c ON c.id = r.catalogId
     JOIN team_resource_scopes s ON s.resourceType = 'script_catalog_revision' AND s.resourceId = r.id
@@ -148,19 +149,26 @@ function listVersionedCandidates(db: Database.Database, adminUserId: string): Pu
     SELECT r.*, l.ownerKey,
       (SELECT COUNT(*) FROM script_studio_viral_tpl_entries e WHERE e.revisionId = r.id) AS entryCount,
       (SELECT COALESCE((SELECT e.name FROM script_studio_viral_tpl_entries e WHERE e.revisionId = r.id ORDER BY e.sourceRow LIMIT 1), '')) AS firstName,
-      (SELECT COALESCE((SELECT e.refText FROM script_studio_viral_tpl_entries e WHERE e.revisionId = r.id ORDER BY e.sourceRow LIMIT 1), '')) AS firstText
+      (SELECT COALESCE((SELECT e.refText FROM script_studio_viral_tpl_entries e WHERE e.revisionId = r.id ORDER BY e.sourceRow LIMIT 1), '')) AS firstText,
+      s.visibility AS scopeVisibility
     FROM script_studio_viral_tpl_revisions r
     JOIN script_studio_viral_tpl_libraries l ON l.id = r.libraryId
     JOIN team_resource_scopes s ON s.resourceType = 'viral_template_revision' AND s.resourceId = r.id
     WHERE (l.ownerKey = ? OR s.visibility = 'public') AND s.deletedAt IS NULL
     ORDER BY r.revisionNumber DESC
   `).all(adminUserId) as Array<Record<string, unknown>>;
+  // 三种类型各读一次团队已发布根：可见性列与当前根都直接复用上面两条查询的结果，
+  // 不再按修订版本逐条查库（06 号票）。
+  const teamRoots = new Map<TeamVersionedResourceKind, string | null>([
+    ['strategy', findTeamVersionedRoot(db, 'strategy')?.revisionId ?? null],
+    ['template', findTeamVersionedRoot(db, 'template')?.revisionId ?? null],
+    ['viral', findTeamVersionedRoot(db, 'viral')?.revisionId ?? null],
+  ]);
   const results: PublicResourceCandidate[] = [];
   for (const row of [...catalogRows, ...viralRows]) {
     const viral = typeof row.libraryId === 'string';
     const kind = viral ? 'viral' : String(row.kind) as 'strategy' | 'template';
-    const team = findTeamVersionedRoot(db, kind);
-    const currentRevisionId = team?.revisionId ?? null;
+    const currentRevisionId = teamRoots.get(kind) ?? null;
     const count = viral ? Number(row.entryCount) : kind === 'strategy' ? Number(row.strategyCount)
       : Number(row.frameworkCount) + Number(row.copyCount) + Number(row.visualCount);
     const preview = viral ? String(row.firstText || row.firstName)
@@ -175,8 +183,7 @@ function listVersionedCandidates(db: Database.Database, adminUserId: string): Pu
       sourceInfo: `源文件：${String(row.sourceFilename)} · 版本 v${Number(row.revisionNumber)} · ${count} 条`,
       sourceFilename: String(row.sourceFilename),
       published: currentRevisionId === String(row.id),
-      previouslyPublished: (db.prepare(`SELECT visibility FROM team_resource_scopes WHERE resourceType = ? AND resourceId = ?`)
-        .pluck().get(viral ? 'viral_template_revision' : 'script_catalog_revision', String(row.id)) as string) === 'public',
+      previouslyPublished: row.scopeVisibility === 'public',
       currentRevisionId,
       revisionNumber: Number(row.revisionNumber),
       entryCount: count,

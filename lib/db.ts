@@ -15,7 +15,8 @@ let db: Database.Database | null = null;
 
 export function getDb(): Database.Database {
   if (!db) {
-    assertDeploymentDataRootAccess(dataRoot(), readRuntimeConfig());
+    const runtime = readRuntimeConfig();
+    assertDeploymentDataRootAccess(dataRoot(), runtime);
     // Ensure data directory exists
     const dataDir = path.dirname(DB_PATH);
     if (!fs.existsSync(dataDir)) {
@@ -25,9 +26,9 @@ export function getDb(): Database.Database {
     db = new Database(DB_PATH);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
-    // Bound the shared connection's page cache in KiB. The SQLite default
-    // (~2 MiB) churns on concurrent task pages with 64 KiB historical snapshots.
-    db.pragma('cache_size = -32768');
+    // The team service reuses pages across attempt, operation and cost scans.
+    // Keep one bounded SQLite cache and preserve the local workspace budget.
+    db.pragma(`cache_size = ${runtime.mode === 'server' ? -131_072 : -32_768}`);
     initTables(db);
     try {
       const usageReadiness = initUsageSchema(db);

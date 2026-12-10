@@ -11,6 +11,20 @@
 
 export type WorkspaceRole = 'employee' | 'admin';
 
+export const ADMIN_VIEW_PATHS = {
+  pools: '/team/admin/pools',
+  members: '/team/admin/users',
+  resources: '/team/admin/resources',
+  usage: '/usage',
+  providers: '/settings',
+} as const;
+
+export type AdminViewKind = keyof typeof ADMIN_VIEW_PATHS;
+
+export function adminViewForPath(pathname: string): AdminViewKind | undefined {
+  return (Object.keys(ADMIN_VIEW_PATHS) as AdminViewKind[]).find(kind => ADMIN_VIEW_PATHS[kind] === pathname);
+}
+
 export const WORKSPACE_PROJECT_CREATE_ENTRIES = {
   complex_product: { name: '常规项目', text: '场景、分镜到成片', icon: 'film', href: '/projects/new' },
   one_click_film: { name: '一键成片', badge: 'Beta', text: '从素材到成片一次做完', icon: 'grid', href: '/one-click-film/new' },
@@ -90,7 +104,7 @@ const EMPLOYEE_GROUPS: WorkspaceNavGroup[] = [
   {
     title: '账目',
     items: [
-      { href: '/usage', label: '我的用量', icon: 'table' },
+      { href: ADMIN_VIEW_PATHS.usage, label: '我的用量', icon: 'table' },
     ],
   },
 ];
@@ -116,16 +130,16 @@ const ADMIN_GROUPS: WorkspaceNavGroup[] = [
   {
     title: '资源',
     items: [
-      { href: '/team/admin/pools', label: '模型与名额', icon: 'cpu' },
-      { href: '/settings', label: '供应商配置', icon: 'settings' },
-      { href: '/team/admin/resources', label: '公共资源', icon: 'image' },
+      { href: ADMIN_VIEW_PATHS.pools, label: '模型与名额', icon: 'cpu' },
+      { href: ADMIN_VIEW_PATHS.providers, label: '供应商配置', icon: 'settings' },
+      { href: ADMIN_VIEW_PATHS.resources, label: '公共资源', icon: 'image' },
     ],
   },
   {
     title: '团队',
     items: [
-      { href: '/team/admin/users', label: '成员与账号', icon: 'users' },
-      { href: '/usage', label: '团队用量', icon: 'table' },
+      { href: ADMIN_VIEW_PATHS.members, label: '成员与账号', icon: 'users' },
+      { href: ADMIN_VIEW_PATHS.usage, label: '团队用量', icon: 'table' },
     ],
   },
   {

@@ -43,7 +43,7 @@ async function stopServer(server, signal = 'SIGTERM') {
   }
 }
 
-export async function withLocalService(action, { configure, restartable = false } = {}) {
+export async function withLocalService(action, { configure, restartable = false, monitorEventLoop = false, mode = 'server' } = {}) {
   const standalone = path.resolve(process.env.TEAM_ACCEPTANCE_STANDALONE_DIR ?? '.next/standalone');
   if (!fs.existsSync(path.join(standalone, 'server.js'))) throw new Error('需要现有的生产构建。先运行 npm run build。');
   const buildId = fs.readFileSync(path.join(standalone, '.next', 'BUILD_ID'), 'utf8').trim();
@@ -64,20 +64,23 @@ export async function withLocalService(action, { configure, restartable = false 
     PORT: String(port),
     CREATIVE_STUDIO_PORT: String(port),
     CREATIVE_STUDIO_DATA_ROOT: root,
-    CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
+    CREATIVE_STUDIO_DEPLOYMENT_MODE: mode,
     CREATIVE_STUDIO_DEPLOYMENT_ID: 'speed-benchmark-' + randomUUID(),
     CREATIVE_STUDIO_TRUSTED_ORIGIN: origin,
     CREATIVE_STUDIO_TEAM_LOCAL_HTTP: '1',
     CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: '0',
     CREATIVE_STUDIO_PRODUCTION_IMAGE_PREPROCESS_ENABLED: 'false',
   };
+  if (monitorEventLoop) {
+    env.NODE_OPTIONS += ' --require=' + JSON.stringify(path.resolve('scripts/team-server/event-loop-probe.cjs'));
+  }
   let server;
   async function restart() {
     if (server) await stopServer(server, 'SIGKILL');
     const instanceId = restartable ? randomUUID() : undefined;
     server = spawn(process.execPath, ['server.js'], {
       cwd: standalone, env: instanceId ? { ...env, CREATIVE_STUDIO_INSTANCE_ID: instanceId } : env,
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, stdio: monitorEventLoop ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
     });
     let startupError;
     let log = '';
@@ -88,7 +91,7 @@ export async function withLocalService(action, { configure, restartable = false 
     const deadline = Date.now() + 90_000;
     for (;;) {
       if (startupError || server.exitCode !== null) throw new Error('隔离服务启动失败 ' + (startupError?.code ?? server.exitCode) + '\n' + log);
-      const response = await fetch(origin + '/api/team/health/ready', {
+      const response = await fetch(origin + (mode === 'server' ? '/api/team/health/ready' : '/'), {
         redirect: 'error', signal: AbortSignal.timeout(3_000),
       }).catch(() => null);
       await response?.body?.cancel();
@@ -97,11 +100,34 @@ export async function withLocalService(action, { configure, restartable = false 
       await sleep(250);
     }
   }
+  async function eventLoop(command) {
+    const timeout = AbortSignal.timeout(30_000);
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        timeout.removeEventListener('abort', expired);
+        server.off('message', reply);
+      };
+      const expired = () => { cleanup(); reject(new Error('隔离服务事件循环探针超时')); };
+      const reply = message => {
+        if (message?.eventLoop !== command) return;
+        cleanup();
+        resolve(message.result);
+      };
+      timeout.addEventListener('abort', expired, { once: true });
+      server.on('message', reply);
+      server.send({ eventLoop: command }, error => {
+        if (!error) return;
+        cleanup();
+        reject(error);
+      });
+    });
+  }
   try {
     if (configure) await configure({ root, env });
     const instanceId = await restart();
     const openDb = () => new Database(path.join(root, 'data', 'workbench.db'), { timeout: 5_000 });
-    await action({ origin, root, env, buildId, openDb, ...(restartable ? { instanceId, restart } : {}) });
+    return await action({ origin, root, env, buildId, openDb, ...(restartable ? { instanceId, restart } : {}),
+      ...(monitorEventLoop ? { eventLoop } : {}) });
   } finally {
     if (server) await stopServer(server);
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 300 });

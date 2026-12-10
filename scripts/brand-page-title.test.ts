@@ -42,7 +42,10 @@ assert.doesNotMatch(layout, /export const metadata\b/, '根布局不得再导出
 assert.match(layout, /export async function generateMetadata/, '根布局必须用 generateMetadata 按端生成标题');
 assert.match(layout, /applicationTitle\(/, '标题必须来自 lib/brand.ts 的 applicationTitle');
 assert.match(layout, /readRuntimeConfig\(\)/, '标题必须按运行时模式（local/server）决定');
-assert.match(layout, /TEAM_SESSION_COOKIE/, '团队版必须按会话解析身份');
+assert.match(layout, /await readCurrentTeamPrincipal\(\)/, '团队版必须按会话解析身份');
+assert.match(read('lib/team-service/auth/session-request.ts'),
+  /\(await cookies\(\)\)\.get\(TEAM_SESSION_COOKIE\)\?\.value;\s*return resolveTeamSession\(token\)/,
+  '共享会话入口必须从 Cookie 中解析身份');
 assert.match(layout, /resolved\.role/, '必须把身份角色交给标题决策');
 
 // 身份结构不可用时不能把页面拖挂：generateMetadata 里必须兜住异常。

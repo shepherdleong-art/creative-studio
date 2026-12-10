@@ -29,6 +29,10 @@ function isSessionConfigProjection(projection: string) {
   return isModelProjection(projection) || projection === 'video-prompt-templates';
 }
 
+function isWarmSharedProjection(projection: string) {
+  return isSessionConfigProjection(projection) || projection === 'counts';
+}
+
 function abortedRead() {
   return Object.assign(new Error('projection read superseded'), { name: 'AbortError' });
 }
@@ -201,6 +205,21 @@ export class TeamViewCache {
     this.invalidate();
   }
 
+  /**
+   * 写操作后精确失效管理员暖切投影（01 号票）。
+   *
+   * 只删掉受影响的那几块快照，其余管理页的有效快照继续暖切；同时递增 `revision`
+   * （让核对旧修订的迟到响应一律拒写）并取消对应在途读取。普通业务 403 只撤下受拒数据，
+   * 身份变更走 `bind(null)` 整仓清空。
+   */
+  invalidateAdminViews(projections: readonly string[]) {
+    if (!this.isBound() || projections.length === 0) return;
+    const targets = new Set(projections);
+    for (const projection of targets) this.values.delete(projection);
+    this.cancelReads((read) => targets.has(read.projection));
+    this.invalidate();
+  }
+
   observeSessionConfigVersion(value: string): boolean {
     if (!this.isBound()) return false;
     const match = /^([a-f0-9-]{36})\/(\d+)\/(\d+)$/.exec(value);
@@ -230,8 +249,9 @@ export class TeamViewCache {
   }
 
   beginRead(projection: string, projectId?: string): TeamViewRead {
-    // Counts and model options are shared between navigation targets.
-    const prefix = projection === 'counts' || isSessionConfigProjection(projection) ? 'shared:' : 'view:';
+    // Counts and model options are shared between navigation targets; admin warm views are
+    // cached across the window too, so a stale slower read must not be cancelled by navigation.
+    const prefix = isWarmSharedProjection(projection) || isAdminProjection(projection) ? 'shared:' : 'view:';
     const key = prefix + JSON.stringify([projection, projectId ?? null]);
     this.reads.get(key)?.controller.abort();
     const controller = new AbortController();
@@ -349,4 +369,69 @@ export function teamProjectPath(path: string) {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 管理员五板块的窗口暖切投影名（01 号票的公共入口）。
+ *
+ * 只在这里声明一次：页面首屏提交快照、路由缓存键、写后失效都用同一组常量，
+ * 避免各页各写一份字符串而漏失效。
+ */
+export const ADMIN_VIEW_PROJECTION_KEYS = {
+  pools: 'admin:pools',
+  channelHealth: 'admin:channel-health',
+  members: 'admin:members',
+  modelOptions: 'admin:model-options',
+  concurrencyPolicy: 'admin:concurrency-policy',
+  resources: 'admin:resources',
+  usageSummary: 'admin:usage-summary',
+  usageTasks: 'admin:usage-tasks',
+  providers: 'admin:providers',
+  companyStatus: 'admin:company-status',
+} as const;
+
+export const ADMIN_VIEW_PROJECTIONS = ADMIN_VIEW_PROJECTION_KEYS;
+
+export type AdminViewProjection = typeof ADMIN_VIEW_PROJECTION_KEYS[keyof typeof ADMIN_VIEW_PROJECTION_KEYS];
+
+const ADMIN_PROJECTION_NAMES = new Set<string>(Object.values(ADMIN_VIEW_PROJECTION_KEYS));
+
+/** 某次写操作影响到的暖切投影：保存/启停/删除某类配置后按此精确失效。 */
+export function adminInvalidationTargets(pathname: string, method: string): AdminViewProjection[] {
+  if (method === 'GET' || method === 'HEAD') return [];
+  const targets = new Set<AdminViewProjection>();
+  const providers = /^\/api\/providers(?:\/|$)/.test(pathname);
+  const members = /^\/api\/team\/(?:users|members)(?:\/|$)/.test(pathname)
+    || pathname === '/api/team/concurrency-policy';
+  const pools = pathname === '/api/team/pools' || pathname === '/api/team/channel-health';
+  const resources = pathname === '/api/team/public-resources' || pathname === '/api/team/public-resources/bgm'
+    || pathname === '/api/video-prompt-templates' || pathname.startsWith('/api/video-prompt-templates/')
+    || pathname === '/api/final-edit/title-presets' || pathname.startsWith('/api/final-edit/title-presets/')
+    || pathname === '/api/final-edit-bgm' || pathname.startsWith('/api/final-edit-bgm/')
+    || pathname.startsWith('/api/batch-production/luts') || pathname === '/api/batch-production/bgm'
+    || pathname.startsWith('/api/script-studio/');
+  if (providers) {
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.providers);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.companyStatus);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.pools);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.members);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.modelOptions);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.usageSummary);
+  }
+  if (pools) {
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.pools);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.channelHealth);
+  }
+  if (members) {
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.members);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.modelOptions);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.concurrencyPolicy);
+    targets.add(ADMIN_VIEW_PROJECTION_KEYS.usageSummary);
+  }
+  if (resources) targets.add(ADMIN_VIEW_PROJECTION_KEYS.resources);
+  return [...targets];
+}
+
+export function isAdminProjection(name: string) {
+  return ADMIN_PROJECTION_NAMES.has(name);
 }
