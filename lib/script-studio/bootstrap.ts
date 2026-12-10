@@ -44,7 +44,8 @@ import {
 // v30：统一执行 deferred 续跑、准入后预算占用与稳定子请求身份。
 // v31：公司 DeepSeek 爆文模板首稿关闭推理，避免用完输出预算。
 // v32：公司 DeepSeek 默认保留推理，提高识图及正文请求的输出上限与超时。
-const SCRIPT_STUDIO_SCHEDULER_EXECUTOR_VERSION = 32;
+// v33：恢复升级前冻结的调用，普通正文修复沿用首稿额度。
+const SCRIPT_STUDIO_SCHEDULER_EXECUTOR_VERSION = 33;
 const SCRIPT_STUDIO_SCHEDULER_VERSION_KEY = Symbol.for('creative-studio.script-studio-scheduler-version');
 const SCRIPT_STUDIO_SCHEDULER_START_KEY = Symbol.for('creative-studio.script-studio-scheduler-start');
 

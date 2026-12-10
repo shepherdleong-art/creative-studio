@@ -408,7 +408,12 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   `);
   let existing = findOperation.get(access.actor.userId, operationKey);
   let retry = 0;
-  const comparable = (request: CompleteJsonInput) => JSON.stringify({ ...persistentRequest(request), model: undefined });
+  // preserveRequestLimits controls replay. v31 snapshots omit it and deployed v32 snapshots can include it.
+  const comparable = (request: CompleteJsonInput) => JSON.stringify({
+    ...persistentRequest(request),
+    model: undefined,
+    executionContext: request.executionContext && { ...request.executionContext, preserveRequestLimits: undefined },
+  });
   while (existing) {
     const persisted = JSON.parse(existing.inputSnapshotJson) as LlmOperationSnapshot;
     // Replaying the same Script Studio step after an upgrade keeps its original request limits.

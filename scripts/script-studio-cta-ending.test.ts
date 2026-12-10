@@ -29,6 +29,7 @@ import {
 import { checkScriptEndingQuality, parseScriptEndingReview } from '../lib/script-studio/cta-policy.ts';
 import { adaptFrameworkStructureToDuration } from '../lib/script-studio/framework-adaptation.ts';
 import { createScriptRequestBudget } from '../lib/script-studio/request-budget.ts';
+import { COMPANY_DEEPSEEK_SCRIPT_LIMITS, COMPANY_DEEPSEEK_SCRIPT_MODEL } from '../lib/script-studio/provider-selection.ts';
 import { serializeKnowledgeContext, type FrozenKnowledgeContext } from '../lib/script-studio/knowledge-context.ts';
 import type { KnowledgePlanRecommendation } from '../lib/script-studio/template-catalog.ts';
 import { buildScriptDurationBudget } from '../lib/script-duration-policy.ts';
@@ -211,6 +212,15 @@ function savedContent(): { content: ScriptStudioScriptContent; validation: Recor
   });
   assert.equal(result.status, 'succeeded', `孤立标签收尾经修复后必须能保存：${getTask(db, 'p1', taskIdA1)?.errorMessage || ''}`);
   assert.equal(captured.repairInputs.length, 1, '必须触发一次受约束正文修复（不再本地补字）');
+  const deepSeek = createScriptGenerator(async (request) => {
+    assert.equal(request.maxTokens, 16_384);
+    assert.equal(request.timeoutMs, 240_000);
+    assert.equal(request.thinking, undefined);
+    return { segments: [] };
+  }, { id: 'company-deepseek', model: COMPANY_DEEPSEEK_SCRIPT_MODEL }, {
+    maxTokens: 8_000, draftLimits: COMPANY_DEEPSEEK_SCRIPT_LIMITS,
+  });
+  assert.deepEqual(await deepSeek.repairScriptContent!(captured.repairInputs[0]!), { segments: [] });
   assert.ok(
     captured.repairInputs[0]!.qualityIssues.includes('ending_bare_selling_point')
       || captured.repairInputs[0]!.qualityIssues.includes('cta_ending_missing'),

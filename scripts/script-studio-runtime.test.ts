@@ -57,6 +57,12 @@ assert.deepEqual(
   '公司 DeepSeek 有效时必须优先于 Luna 和其他公司视觉模型',
 );
 
+for (const unavailable of [[], [{ ...companyDeepSeek, configured: false }], [{ ...companyDeepSeek, supportsVision: false }]]) {
+  const fallback = selectScriptStudioRuntimeProviders([...unavailable, externalGemini, companyVisionModel, companyLuna]);
+  assert.deepEqual(fallback.vision, { id: companyLuna.id, model: companyLuna.model }, '无可用 DeepSeek 时优先公司 Luna');
+  assert.deepEqual(fallback.text, fallback.vision);
+}
+
 assert.throws(
   () => selectScriptStudioRuntimeProviders([externalGpt]),
   /公司 API|公司供应商/,

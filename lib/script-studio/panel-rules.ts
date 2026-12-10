@@ -19,6 +19,56 @@ import {
   estimateNarrationDurationSec,
 } from '../script-duration-policy.ts';
 import { SCRIPT_GENERATION_MAX_COUNT } from './generation-contract.ts';
+import type { ProviderMeta } from '../script-providers/types.ts';
+import { COMPANY_DEEPSEEK_SCRIPT_MODEL, preferredScriptStudioCompanyProvider } from './provider-selection.ts';
+import type { ScriptStudioTaskSnapshot } from './types.ts';
+
+type PanelProvider = Pick<ProviderMeta, 'id' | 'name' | 'model' | 'configured' | 'supportsVision' | 'executionScope'>;
+
+export function providerStorageKey(projectId: string): string {
+  return `script-studio-provider-v2:${projectId}`;
+}
+
+export function initialPanelProviderId(
+  available: readonly PanelProvider[],
+  projectId: string,
+  readPreference: (key: string) => string | null,
+): string {
+  const preferred = preferredScriptStudioCompanyProvider(available);
+  const fallbackId = preferred?.id ?? available[0]?.id ?? '';
+  try {
+    const remembered = readPreference(providerStorageKey(projectId));
+    if (remembered !== null) {
+      return available.some((provider) => provider.id === remembered) ? remembered : fallbackId;
+    }
+    const legacyId = readPreference(`script-studio-provider:${projectId}`);
+    const legacy = available.find((provider) => provider.id === legacyId);
+    if (legacy?.executionScope === 'company' && legacy.model === 'GPT-5-6-Luna-Standard'
+      && preferred?.model === COMPANY_DEEPSEEK_SCRIPT_MODEL) return preferred.id;
+    return legacy?.id ?? fallbackId;
+  } catch {
+    // 隐私模式可能禁止访问 localStorage。
+    return fallbackId;
+  }
+}
+
+type LibraryStage = Pick<ScriptStudioTaskSnapshot['stages'][number], 'stage' | 'status' | 'payload'>;
+
+export function hasLibraryRevisionReceipt(stage: LibraryStage): boolean {
+  return (stage.stage === 'save_library' || stage.stage === 'load_library')
+    && stage.status === 'succeeded'
+    && typeof stage.payload.libraryRevisionId === 'string'
+    && stage.payload.libraryRevisionId.trim().length > 0;
+}
+
+export function extractionResultMessage(stages: readonly LibraryStage[]): string {
+  const stage = stages.find(hasLibraryRevisionReceipt);
+  if (stage?.stage === 'save_library') {
+    return '卖点库已保存。选择「爆文模板改写」生产模式，即可在本页挑选爆文模板并生成脚本。';
+  }
+  if (stage?.stage === 'load_library') return '已读取已有卖点库，可继续挑选爆文模板并生成脚本。';
+  return '本次未确认卖点库已保存，可返回素材查看。';
+}
 
 // ---------------------------------------------------------------------------
 // 1. 字数与预计时长

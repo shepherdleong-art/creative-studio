@@ -789,6 +789,7 @@ export function createScriptGenerator(
         userPrompt: prompt.userPrompt,
         temperature: 1,
         maxTokens: options.maxTokens ?? 8000,
+        ...options.draftLimits,
         signal: input.signal,
       });
     },

@@ -23,14 +23,14 @@ import SellingPointEvidence from './SellingPointEvidence';
 import { diffMarkWords } from '@/lib/script-studio/diff-mark';
 import {
   describeTemplateSelection,
+  extractionResultMessage,
+  hasLibraryRevisionReceipt,
+  initialPanelProviderId,
+  providerStorageKey,
   scriptLiveMetrics,
   summarizeSellingPoints,
 } from '@/lib/script-studio/panel-rules';
 import { readTeamModels } from '@/lib/team-session-config';
-import {
-  COMPANY_DEEPSEEK_SCRIPT_MODEL,
-  preferredScriptStudioCompanyProvider,
-} from '@/lib/script-studio/provider-selection';
 
 interface Props {
   projectId: string;
@@ -75,10 +75,6 @@ interface ScriptProviderView {
   configured: boolean;
   supportsVision: boolean;
   executionScope: 'external' | 'company';
-}
-
-function providerStorageKey(projectId: string): string {
-  return `script-studio-provider-v2:${projectId}`;
 }
 
 function providerOptionLabel(provider: ScriptProviderView, hideTechnicalDetails: boolean): string {
@@ -301,7 +297,7 @@ function stageMessage(stage: StageView): string {
       if (payload.manualReview === true) return `候选 ${payload.total ?? 0} 条：可用 ${payload.usable ?? 0} 条，排除 ${payload.failed ?? 0} 条 · 来源复核按需手动进行`;
       return `候选 ${payload.total ?? 0} 条：可用 ${payload.usable ?? 0} 条，排除 ${payload.failed ?? 0} 条，其中 ${payload.highRiskVerified ?? 0} 条高风险卖点通过二次证据检查`;
     case 'save_library':
-      return `卖点库已保存为 V${payload.revisionNumber ?? '-'}，后续生成直接复用`;
+      return hasLibraryRevisionReceipt(stage) ? `卖点库已保存为 V${payload.revisionNumber ?? '-'}，后续生成直接复用` : '';
     case 'organize':
       return `已将 ${payload.factCount ?? 0} 条支撑事实整理为 ${payload.sellingPointCount ?? 0} 条核心卖点与详解`;
     case 'load_library':
@@ -394,6 +390,9 @@ function stageArtifact(stage: StageView | undefined, task: ScriptStudioTaskSnaps
         ],
       };
     case 'save_library':
+      if (!hasLibraryRevisionReceipt(stage)) {
+        return { ...base, title: running ? '正在保存卖点库' : '暂无卖点库保存记录', items: [] };
+      }
       return {
         ...base,
         title: '卖点已保存为产品资产',
@@ -570,20 +569,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     setProviders(next);
     setProviderId((current) => {
       if (available.some((provider) => provider.id === current)) return current;
-      const defaultProvider = preferredScriptStudioCompanyProvider(available);
-      try {
-        const remembered = localStorage.getItem(providerStorageKey(projectId));
-        if (available.some((provider) => provider.id === remembered)) return remembered!;
-        const legacyId = localStorage.getItem(`script-studio-provider:${projectId}`);
-        const legacyProvider = available.find((provider) => provider.id === legacyId);
-        if (legacyProvider && !(defaultProvider?.model === COMPANY_DEEPSEEK_SCRIPT_MODEL
-          && legacyProvider.executionScope === 'company' && legacyProvider.model === 'GPT-5-6-Luna-Standard')) {
-          return legacyProvider.id;
-        }
-      } catch {
-        // 隐私模式下不持久化选择。
-      }
-      return defaultProvider?.id ?? available[0]?.id ?? '';
+      return initialPanelProviderId(available, projectId, (key) => localStorage.getItem(key));
     });
     loadedProviderVersion.current = `${cache?.modelVersion() ?? 'local'}`;
   }, [cache, projectId]);
@@ -694,7 +680,9 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
           if (next.inputSnapshot?.extractOnly === true) {
             // 仅提取卖点库的前置任务：建库后进入第 2 步挑选爆文模板。
             setStep(2);
-            setNotice('卖点库已建好，请在下方挑选爆文模板并选择每个模板生成几条');
+            setNotice(next.stages.some(hasLibraryRevisionReceipt)
+              ? '卖点库已就绪，请在下方挑选爆文模板并选择每个模板生成几条'
+              : extractionResultMessage(next.stages));
           } else {
             setStep(3);
           }
@@ -1733,9 +1721,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                     : task.status === 'cancelled'
                       ? '任务已手动停止；已保存的脚本仍可使用。'
                       : extractOnlyTask
-                        ? (task.libraryRevisionId
-                          ? '卖点库已保存。选择「爆文模板改写」生产模式，即可在本页挑选爆文模板并生成脚本。'
-                          : '本次未生成卖点库，可返回素材或重试提取。')
+                        ? extractionResultMessage(task.stages)
                         : '中间结果已保留；继续再生成时会复用产品卖点库。'}
                 </p>
                 {asText(task.inputSnapshot.providerModel) && (

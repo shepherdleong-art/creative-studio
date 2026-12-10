@@ -4,13 +4,15 @@ import { ScriptStudioError } from './errors.ts';
 export const COMPANY_DEEPSEEK_SCRIPT_MODEL = 'DeepSeek-V4-1-Flash-OpenAi';
 export const COMPANY_DEEPSEEK_SCRIPT_LIMITS = { maxTokens: 16_384, timeoutMs: 240_000 } as const;
 
-type ScriptStudioProviderOption = Pick<ProviderMeta, 'configured' | 'executionScope' | 'model' | 'supportsVision'>;
+type ScriptStudioProviderOption = Pick<ProviderMeta, 'configured' | 'executionScope' | 'name' | 'model' | 'supportsVision'>;
 
 export function preferredScriptStudioCompanyProvider<T extends ScriptStudioProviderOption>(providers: readonly T[]): T | undefined {
   const candidates = providers.filter((provider) => (
     provider.configured && provider.executionScope === 'company' && provider.supportsVision
   ));
-  return candidates.find((provider) => provider.model === COMPANY_DEEPSEEK_SCRIPT_MODEL) ?? candidates[0];
+  return candidates.find((provider) => provider.model === COMPANY_DEEPSEEK_SCRIPT_MODEL)
+    ?? candidates.find((provider) => /luna/i.test(`${provider.name} ${provider.model}`))
+    ?? candidates[0];
 }
 
 export interface ScriptStudioRuntimeProvider {

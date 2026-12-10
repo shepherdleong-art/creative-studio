@@ -37,7 +37,7 @@ assert.match(panel, /data-testid="script-studio-upload-dropzone"/, '空素材区
 assert.match(panel, /拖拽图片到此处，或点击选择/, '上传框必须明确支持拖拽与点击选择');
 assert.match(panel, /脚本模型/, '必须提供任务级脚本模型选择');
 assert.match(panel, /需要公司内网/, '公司模型必须明确标注需要公司内网');
-assert.match(panel, /preferredScriptStudioCompanyProvider\(available\)/, '界面与服务端共用公司默认模型选择');
+assert.match(panel, /initialPanelProviderId\(available, projectId,/, '界面使用按项目恢复偏好及默认模型的规则');
 assert.match(panel, /await readTeamModels(?:<[^>]+>)?\(cache, 'script', signal\)/, '模型选择必须读取脚本类型的模型配置');
 assert.ok(sessionConfig.includes('fetch(`/api/team/models?kind=${kind}`'), '共享读取器必须向模型接口传入所选类型');
 assert.match(panel, /providerId,/, '创建任务时必须提交用户显式选择的模型');
@@ -92,7 +92,8 @@ assert.doesNotMatch(panel, /原创率\s*[:：]|原创率\s*\d|爆款概率|转�
 // 第 1 步分析建库（extractOnly 前置任务）→ 第 2 步挑选模板（每模板可选多条变体）→ 第 3 步卖点+脚本。
 assert.match(panel, /分析图片，提取卖点/, '无卖点库时必须提供一键提取卖点入口');
 assert.match(panel, /extractOnly: true/, '一键提取必须向服务端提交 extractOnly 标记');
-assert.match(panel, /卖点库已建好，请在下方挑选爆文模板并选择每个模板生成几条/, '建库完成后必须引导到第 2 步挑选模板');
+assert.match(panel, /next\.stages\.some\(hasLibraryRevisionReceipt\)\s*\? '卖点库已就绪，请在下方挑选爆文模板并选择每个模板生成几条'/, '有修订回执才能提示卖点库就绪并引导挑选模板');
+assert.match(panel, /extractOnlyTask\s*\? extractionResultMessage\(task\.stages\)/, '建库结果使用阶段回执判断');
 assert.match(panel, /仅提取卖点建库，不生成脚本/, '过程页阶段必须如实标注仅提取、不生成');
 assert.match(panel, /extractOnlyTask \? 6/, '仅提取任务包含事实组织，共 6 个阶段');
 assert.match(panel, /下一步：挑选爆文模板/, '已有卖点库时第 1 步必须直达第 2 步挑选模板');
