@@ -60,6 +60,7 @@ export interface ChatOptions {
   userPrompt: string;
   temperature?: number;
   maxTokens?: number;
+  thinking?: 'disabled';
   responseFormat?: 'json_object' | 'text';
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -128,6 +129,9 @@ export async function chatCompletion(
 
   if (options.responseFormat === 'json_object') {
     body.response_format = { type: 'json_object' };
+  }
+  if (options.thinking === 'disabled' && runtime?.executionScope === 'company') {
+    body.extra_body = { thinking: { type: 'disabled' } };
   }
   const streaming = Boolean(options.stream || options.onTextDelta || options.onReasoningDelta);
   if (streaming) {

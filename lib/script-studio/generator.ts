@@ -961,6 +961,7 @@ export function createScriptGenerator(
           ...buildDraftRequest({ ...draftBase, ...extra }),
           temperature: 1,
           maxTokens: TEMPLATE_REWRITE_MAX_TOKENS,
+          thinking: purpose === 'generate' && provider.model === 'DeepSeek-V4-1-Flash-OpenAi' ? 'disabled' : undefined,
           signal,
         });
         const parsed = parseDraftResponse(raw);

@@ -371,6 +371,29 @@ try {
   assert.equal(db.prepare('SELECT status FROM usage_call_events WHERE executionAttemptId = ?').pluck().get(missing.id), 'uncertain');
   assert.equal(db.prepare('SELECT COUNT(*) FROM usage_ledger WHERE executionAttemptId = ?').pluck().get(missing.id), 0);
 
+  let deepSeekEmptyPosts = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(body.response_format, { type: 'json_object' });
+    if (body.extra_body) {
+      assert.deepEqual(body.extra_body, { thinking: { type: 'disabled' } });
+      assert.equal(body.max_tokens, 8192);
+      return Response.json({ choices: [{ message: { content: '{"script":"有正文的首稿"}' } }] });
+    }
+    deepSeekEmptyPosts += 1;
+    return Response.json({ choices: [{ message: { content: '   ' }, finish_reason: 'stop' }] });
+  };
+  assert.deepEqual(await call('user-b', 'deepseek-first-draft', { thinking: 'disabled', maxTokens: 8192 }), { script: '有正文的首稿' });
+  assert.equal(db.prepare("SELECT json_extract(inputSnapshotJson, '$.request.thinking') FROM execution_operations WHERE taskId = 'deepseek-first-draft'").pluck().get(), 'disabled');
+  for (const thinking of [undefined, 'disabled'] as const) {
+    await assert.rejects(call('user-b', 'deepseek-empty-json', { thinking }), {
+      code: 'llm_execution_unknown',
+      message: 'LLM 调用结果尚未核清，未自动重提（模型服务返回了空内容）',
+    });
+  }
+  assert.equal(deepSeekEmptyPosts, 1);
+
   console.log('script provider execution tests passed');
 } finally {
   clearExecutionModuleRuntime();

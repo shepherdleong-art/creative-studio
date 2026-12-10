@@ -42,7 +42,8 @@ import {
 // v23：普通长图切片复用一次整页缩放结果，避免每张切片重复缩放/编码整页。
 // v28：模板执行模块保留部分失败检查点，并统一恢复身份与冻结白名单。
 // v30：统一执行 deferred 续跑、准入后预算占用与稳定子请求身份。
-const SCRIPT_STUDIO_SCHEDULER_EXECUTOR_VERSION = 30;
+// v31：公司 DeepSeek 爆文模板首稿关闭推理，避免用完输出预算。
+const SCRIPT_STUDIO_SCHEDULER_EXECUTOR_VERSION = 31;
 const SCRIPT_STUDIO_SCHEDULER_VERSION_KEY = Symbol.for('creative-studio.script-studio-scheduler-version');
 const SCRIPT_STUDIO_SCHEDULER_START_KEY = Symbol.for('creative-studio.script-studio-scheduler-start');
 

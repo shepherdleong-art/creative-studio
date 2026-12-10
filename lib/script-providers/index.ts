@@ -149,6 +149,8 @@ export interface CompleteJsonInput {
   userPrompt: string;
   temperature?: number;
   maxTokens?: number;
+  /** Opt-in for company OpenAI-compatible routes verified to accept disabled thinking. */
+  thinking?: 'disabled';
   timeoutMs?: number;
   signal?: AbortSignal;
   images?: Array<{ mimeType: string; imageBase64: string }>;
@@ -238,6 +240,7 @@ async function completeJsonDirect<T>(
     userPrompt: input.userPrompt,
     temperature: input.temperature,
     maxTokens: input.maxTokens,
+    thinking: input.thinking,
     timeoutMs: input.timeoutMs,
     signal: input.signal,
     images,
@@ -293,6 +296,7 @@ function persistentRequest(input: CompleteJsonInput): CompleteJsonInput {
     userPrompt: input.userPrompt,
     temperature: input.temperature,
     maxTokens: input.maxTokens,
+    thinking: input.thinking,
     timeoutMs: input.timeoutMs,
     images: input.images,
     preserveImageBytes: input.preserveImageBytes,
@@ -313,7 +317,9 @@ async function executeLlmGrant(
     quote: grant.operation.quote,
     persistCheckpoint: (attemptId, rawText) => writeLlmExecutionCheckpoint(grant.operation.id, attemptId, rawText),
   };
-  const input = liveInput ? { ...liveInput, maxTokens: snapshot.request.maxTokens } : snapshot.request;
+  const input = liveInput
+    ? { ...liveInput, maxTokens: snapshot.request.maxTokens, thinking: snapshot.request.thinking }
+    : snapshot.request;
   try {
     const requestBudget = input.executionContext?.requestBudget;
     if (requestBudget && grant.attempt.submitRound === 1) {
@@ -398,8 +404,8 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   const comparable = (request: CompleteJsonInput) => JSON.stringify({ ...persistentRequest(request), model: undefined });
   while (existing) {
     const persisted = JSON.parse(existing.inputSnapshotJson) as LlmOperationSnapshot;
-    // Resuming an operation without a new override keeps the token limit frozen for that operation.
-    const resumed = { ...input, maxTokens: input.maxTokens ?? persisted.request.maxTokens };
+    // Already queued operations keep their original thinking mode across executor upgrades.
+    const resumed = { ...input, maxTokens: input.maxTokens ?? persisted.request.maxTokens, thinking: persisted.request.thinking };
     const sameRequest = comparable(resumed) === comparable(persisted.request);
 
     let retryable = input.retryAfterBadRequest && existing.status === 'failed' && existing.terminalState === 'failed'

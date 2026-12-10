@@ -23,6 +23,7 @@ import type { EvidenceReprobe } from '../lib/script-studio/adapters/reprobe.ts';
 import type { FrozenViralTemplateSpec, ScriptStudioScriptContent } from '../lib/script-studio/types.ts';
 const { charBoundsForTarget, scriptCnLen, templatePlanFingerprint } = await import('../lib/script-studio/template-rewrite.ts');
 const { validateScriptContent } = await import('../lib/script-studio/validation.ts');
+const { ExecutionTransportFailure } = await import('../lib/media-core/execution/transport-failure.ts');
 
 /**
  * 爆文模板改写模式全链行为测试（迁移方案 §7：A04–A12、A14）。
@@ -308,6 +309,27 @@ async function freshEnv(name: string): Promise<{ db: Database.Database; root: st
   return { db, root };
 }
 
+{
+  const { db } = await freshEnv('deepseek-first-draft');
+  const library = await seedLibrary(db);
+  const taskId = createRewriteTask(db, library.id, [makeTemplate()], 'deepseek-first-draft', 20, 'DeepSeek-V4-1-Flash-OpenAi');
+  const llm = makeFakeLlm();
+  const respond = llm.completeJson;
+  llm.completeJson = async (request) => {
+    if (request.systemPrompt.includes('带货文案改写专家') && !request.userPrompt.includes('【当前稿件')
+      && request.thinking !== 'disabled') {
+      throw new ExecutionTransportFailure('llm_response_empty');
+    }
+    return respond(request);
+  };
+  const result = await executeScriptStudioTask(makeTaskDeps(db, taskId, llm, 1));
+  assert.equal(result.status, 'succeeded', result.errorMessage);
+  assert.ok(savedRewriteContents(db)[0]?.fullScript.trim());
+  assert.deepEqual(llm.calls.filter((request) => request.thinking === 'disabled').map((request) => request.systemPrompt),
+    [llm.calls.find((request) => request.systemPrompt.includes('带货文案改写专家'))?.systemPrompt]);
+  db.close();
+}
+
 // ---------------------------------------------------------------------------
 // S1：全链成功（A04/A06/A08/A11/A12/A14）
 // ---------------------------------------------------------------------------
@@ -343,6 +365,7 @@ async function freshEnv(name: string): Promise<{ db: Database.Database; root: st
   const draftCalls = llm.calls.filter((call) => call.systemPrompt?.includes('带货文案改写专家'));
   assert.ok(draftCalls.length >= 2);
   const firstDraft = draftCalls[0]!;
+  assert.equal(firstDraft.thinking, undefined, '其他模型沿用原有请求');
   assert.ok(firstDraft.userPrompt.includes(LONG_REF.slice(-60)), '首稿收到完整参考全文（非截断）');
   assert.ok(firstDraft.userPrompt.includes('痛点精简'), '首稿含 TPL_GEN_HINT 原约束');
   assert.ok(firstDraft.userPrompt.includes('"coverTitleParts"'), '首稿要求同时生成主副标题');

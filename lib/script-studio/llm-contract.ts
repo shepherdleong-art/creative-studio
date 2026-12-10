@@ -11,6 +11,7 @@ export interface ScriptStudioCompleteJsonRequest {
   userPrompt: string;
   temperature?: number;
   maxTokens?: number;
+  thinking?: 'disabled';
   timeoutMs?: number;
   signal?: AbortSignal;
   images?: Array<{ mimeType: string; imageBase64: string }>;
