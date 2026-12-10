@@ -21,6 +21,20 @@ export type PackagingAutoLayoutFailure = {
 };
 export type PackagingAutoLayoutResult = PackagingLayoutResolution | PackagingAutoLayoutFailure;
 
+const AUTO_LAYOUT_CACHE_KEY = Symbol.for('creative-studio.packaging-auto-layout-cache');
+const AUTO_LAYOUT_CACHE_MAX = 32;
+
+function autoLayoutCache(): Map<string, PackagingLayoutResolution> {
+  const globals = globalThis as Record<PropertyKey, unknown>;
+  if (!globals[AUTO_LAYOUT_CACHE_KEY]) globals[AUTO_LAYOUT_CACHE_KEY] = new Map();
+  return globals[AUTO_LAYOUT_CACHE_KEY] as Map<string, PackagingLayoutResolution>;
+}
+
+/** 测试与运行时配置切换使用；正常编辑只按完整输入哈希复用。 */
+export function clearPackagingAutoLayoutCache(): void {
+  autoLayoutCache().clear();
+}
+
 export async function resolveInitialPackagingStickers(
   input: Parameters<typeof resolvePackagingAutoLayout>[0] & { bodyFrames: number },
   resolveLayout = resolvePackagingAutoLayout,
@@ -140,6 +154,16 @@ export async function resolvePackagingAutoLayout(input: {
   const inputHash = packagingAutoLayoutInputHash(input);
   const chrome = packagingLayoutEngineExecutable(manifest);
   const geometryManifestHash = manifest.geometryManifestHash;
+  const cacheKey = JSON.stringify([
+    inputHash,
+    geometryManifestHash,
+    input.outputWidth,
+    input.outputHeight,
+    input.config.layoutRuntimeBundleVersion ?? 2,
+    input.maxNodes ?? null,
+  ]);
+  const cached = autoLayoutCache().get(cacheKey);
+  if (cached) return structuredClone(cached);
 
   const requestRoot = path.join(dataRoot(), 'storage', 'packaging', 'layout-requests');
   fs.mkdirSync(requestRoot, { recursive: true });
@@ -214,6 +238,9 @@ export async function resolvePackagingAutoLayout(input: {
             if (result.inputHash !== inputHash || result.geometryManifestHash !== geometryManifestHash) {
               throw new PackagingError('layout_hash_mismatch', '自动布局结果与当前输入或资源不一致', 409);
             }
+            const cache = autoLayoutCache();
+            cache.set(cacheKey, structuredClone(result));
+            if (cache.size > AUTO_LAYOUT_CACHE_MAX) cache.delete(cache.keys().next().value!);
             finish(undefined, result);
           } else if (result.status === 'infeasible' || result.status === 'budget_exceeded') finish(undefined, result);
           else throw new PackagingError('layout_failed', `自动布局失败：${resultMessage || '未知错误'}`, 409);
