@@ -3,7 +3,14 @@ import { executionModelIdentity } from '../media-core/execution/pools.ts';
 
 export interface TeamModelOption { model: string; label: string; category: string }
 
-/** Admin-only catalog: project no credentials or endpoint configuration. */
+/**
+ * Admin-only catalog: project no credentials or endpoint configuration.
+ *
+ * 02 号票：历史模型枚举原先对**每一行** `execution_operations` 各做一次 `JSON.parse`。
+ * 模型配置变更时成员页搜索会反复触发这条读，历史越长越慢。这里先在 SQL 层
+ * `SELECT DISTINCT providerSnapshotJson` 去重（重复快照只解析一次），语义不变
+ * （同样只按解析出的模型身份去重），把解析成本从「历史记录数」降到「不同快照数」。
+ */
 export function listTeamModelOptions(db: Database.Database): TeamModelOption[] {
   const options = new Map<string, TeamModelOption>();
   const add = (model: string | null, label: string, category: string) => {
@@ -27,7 +34,13 @@ export function listTeamModelOptions(db: Database.Database): TeamModelOption[] {
   add('whisper-1', '字幕对齐', '语音识别');
   add(process.env.CREATIVE_STUDIO_VOLC_ASR_RESOURCE_ID?.trim() || 'volc.seedasr.auc', '豆包语音识别', '语音识别');
   for (const row of db.prepare('SELECT DISTINCT providerSnapshotJson FROM execution_operations').all() as Array<{ providerSnapshotJson: string }>) {
-    add(executionModelIdentity(JSON.parse(row.providerSnapshotJson)), '曾使用的模型', '其他');
+    let identity: string | null = null;
+    try {
+      identity = executionModelIdentity(JSON.parse(row.providerSnapshotJson));
+    } catch {
+      identity = null;
+    }
+    add(identity, '曾使用的模型', '其他');
   }
   return [...options.values()].sort((a, b) => a.category.localeCompare(b.category, 'zh-CN') || a.model.localeCompare(b.model));
 }

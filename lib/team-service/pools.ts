@@ -251,12 +251,32 @@ function mappingFingerprints(mapping: unknown): string[] {
     : [];
 }
 
+/**
+ * 一次预加载的名额池与绑定映射（04 号票）。
+ *
+ * `listPoolRequirements` 以前对每个供应商逐条 `readExecutionPool` / `readExecutionPoolBinding`，
+ * 几十个供应商就是几十次单行查库。现在整张表各读一次，其余判定完全走内存映射；
+ * `readPoolAdminState` 也直接复用同一份快照，不再重复查两次。
+ */
+interface PoolLookupSnapshot {
+  pools: Map<string, ExecutionPoolSummary>;
+  bindings: Map<string, ExecutionPoolBinding>;
+}
+
+function loadPoolLookup(db: Database.Database): PoolLookupSnapshot {
+  return {
+    pools: new Map(listExecutionPools(db).map((pool) => [pool.poolKey, pool])),
+    bindings: new Map(listExecutionPoolBindings(db).map((binding) => [binding.bindingKey, binding])),
+  };
+}
+
 function poolStatusFor(input: {
   poolKey: string;
   mappingSnapshot: Record<string, unknown>;
   providerEnabled: boolean;
   credentialPresent: boolean;
   db: Database.Database;
+  lookup?: PoolLookupSnapshot;
 }): { status: PoolRequirementStatus; message: string | null; version: number | null } {
   if (!input.providerEnabled) {
     return { status: 'provider_disabled', message: '供应商已停用；启用后才会提交付费任务。', version: null };
@@ -264,10 +284,17 @@ function poolStatusFor(input: {
   if (!input.credentialPresent) {
     return { status: 'credential_missing', message: '供应商凭据未配置，无法生成资源池映射。', version: null };
   }
-  let pool;
-  try {
-    pool = readExecutionPool(input.db, input.poolKey);
-  } catch {
+  let pool: Pick<ExecutionPoolSummary, 'enabled' | 'mappingSnapshot' | 'version'> | undefined;
+  if (input.lookup) {
+    pool = input.lookup.pools.get(input.poolKey);
+  } else {
+    try {
+      pool = readExecutionPool(input.db, input.poolKey);
+    } catch {
+      pool = undefined;
+    }
+  }
+  if (!pool) {
     return {
       status: 'missing',
       message: `资源池 ${input.poolKey} 尚未配置；请由管理员在资源池配置中确认容量与映射。`,
@@ -300,12 +327,15 @@ function requirementFromProvider(
   credential: ProviderCredential,
   entityId: string,
   poolKey?: string,
+  lookup?: PoolLookupSnapshot,
 ): PoolRequirement {
   const fingerprint = credential.credentialIdentity
     ? legacyMediaProviderCredentialFingerprint(credential.baseUrl, credential.credentialIdentity)
     : '';
-  const binding = fingerprint
-    ? readExecutionPoolBinding(db, mediaUpstreamBindingKey(fingerprint))
+  const bindingKey = fingerprint ? mediaUpstreamBindingKey(fingerprint) : '';
+  // 绑定关系与池状态都从同一份预加载映射里取，不再逐供应商单行查库。
+  const binding = bindingKey
+    ? (lookup ? lookup.bindings.get(bindingKey) : readExecutionPoolBinding(db, bindingKey))
     : undefined;
   const resolvedPoolKey = poolKey ?? binding?.poolKey
     ?? (fingerprint ? legacyMediaProviderPoolKey(credential.baseUrl, credential.credentialIdentity) : '');
@@ -323,6 +353,7 @@ function requirementFromProvider(
       mappingSnapshot: mapping,
       providerEnabled: credential.enabled,
       credentialPresent: true,
+      lookup,
     })
     : { status: 'credential_missing' as const, message: '供应商凭据未配置，无法生成资源池映射。', version: null };
   return {
@@ -348,6 +379,7 @@ function moduleRequirement(
   mapping: Record<string, unknown>,
   providerCount: number,
   moduleEnabled: boolean,
+  lookup?: PoolLookupSnapshot,
 ): PoolRequirement {
   if (providerCount === 0) {
     return {
@@ -356,7 +388,7 @@ function moduleRequirement(
     };
   }
   const status = poolStatusFor({
-    db, poolKey, mappingSnapshot: mapping, providerEnabled: moduleEnabled, credentialPresent: true,
+    db, poolKey, mappingSnapshot: mapping, providerEnabled: moduleEnabled, credentialPresent: true, lookup,
   });
   return {
     key: `${entityType}:${entityId}`, entityType, entityId, label, poolKey, kind: 'remote', mappingSnapshot: mapping,
@@ -365,7 +397,10 @@ function moduleRequirement(
 }
 
 /** 枚举所有调用面需要的池：图片、视频、LLM、TTS、画布（已配置能力）。 */
-export function listPoolRequirements(db: Database.Database): PoolRequirement[] {
+export function listPoolRequirements(
+  db: Database.Database,
+  lookup: PoolLookupSnapshot = loadPoolLookup(db),
+): PoolRequirement[] {
   const requirements: PoolRequirement[] = [];
   if (tableExists(db, 'providers')) {
     const rows = db.prepare('SELECT id, name, baseUrl, apiKey, enabled FROM providers ORDER BY name, id')
@@ -376,7 +411,7 @@ export function listPoolRequirements(db: Database.Database): PoolRequirement[] {
       requirements.push(requirementFromProvider(db, 'image', {
         label: row.name || row.id, enabled: Boolean(row.enabled), baseUrl: row.baseUrl ?? '',
         credentialIdentity: (row.apiKey ?? '').trim(),
-      }, row.id));
+      }, row.id, undefined, lookup));
     }
   }
   if (tableExists(db, 'video_providers')) {
@@ -393,7 +428,7 @@ export function listPoolRequirements(db: Database.Database): PoolRequirement[] {
         credentialIdentity: row.type === 'kling'
           ? `${(row.accessKey ?? '').trim()}\0${(row.secretKey ?? '').trim()}`
           : (row.apiKey ?? '').trim(),
-      }, row.id));
+      }, row.id, undefined, lookup));
     }
   }
   const scriptCount = tableExists(db, 'script_providers')
@@ -401,13 +436,13 @@ export function listPoolRequirements(db: Database.Database): PoolRequirement[] {
     : 0;
   requirements.push(moduleRequirement(db, 'script', 'llm', '脚本 / LLM', 'llm:remote', {
     protocol: 'llm-remote/1', modules: ['script', 'script-studio', 'batch', 'canvas-semantic'],
-  }, scriptCount, scriptCount > 0));
+  }, scriptCount, scriptCount > 0, lookup));
   const ttsCount = tableExists(db, 'final_edit_tts_providers')
     ? Number(db.prepare('SELECT COUNT(*) FROM final_edit_tts_providers WHERE enabled = 1').pluck().get() ?? 0)
     : 0;
   requirements.push(moduleRequirement(db, 'tts', 'tts', 'TTS / 字幕对齐', 'tts:remote', {
     protocol: 'tts-remote/1', modules: ['tts', 'alignment'],
-  }, ttsCount, ttsCount > 0));
+  }, ttsCount, ttsCount > 0, lookup));
   if (tableExists(db, 'creative_canvas_tasks')) {
     const historical = db.prepare(`
       SELECT DISTINCT json_extract(providerSnapshot, '$.providerIdentity') AS providerIdentity
@@ -444,6 +479,7 @@ export function listPoolRequirements(db: Database.Database): PoolRequirement[] {
         mappingSnapshot: requirements[index].mappingSnapshot,
         providerEnabled: true,
         credentialPresent: true,
+        lookup,
       });
       requirements[index] = {
         ...requirements[index],
@@ -456,52 +492,109 @@ export function listPoolRequirements(db: Database.Database): PoolRequirement[] {
   return requirements;
 }
 
+/**
+ * 名额池当前占用与活跃成员（04 号票）。
+ *
+ * 只触达**在飞**记录，不再按池扫全历史并发预留：
+ * - 占用数（已占 / 已受理 / 可能已发 / 未发）只统计 `kind='concurrency' AND state='held'`
+ *   的当前持仓，走 `idx_execution_reservations_active_concurrency` 部分索引；
+ * - 活跃成员取三小块活跃集合的并集——当前持仓的并发预留、关联等待/延迟态操作的并发预留、
+ *   关联未发/可能已发/已受理态尝试的并发预留——因此「未知占额释放但尝试仍在飞」这类边界状态
+ *   依然会被算成活跃成员，但已释放且已终结的历史记录一条都不碰。
+ */
 function readPoolOccupancy(db: Database.Database): PoolAdminState['occupancy'] {
-  return db.prepare(`
-    SELECT p.poolKey, p.capacity,
-      (SELECT COUNT(*) FROM execution_reservations r
-        WHERE r.kind = 'concurrency' AND r.poolKey = p.poolKey AND r.state = 'held') AS held,
-      (SELECT COUNT(*) FROM execution_attempts a
-        WHERE a.submissionState = 'accepted' AND EXISTS (
-          SELECT 1 FROM execution_reservations r
-          WHERE r.attemptId = a.id AND r.kind = 'concurrency' AND r.poolKey = p.poolKey AND r.state = 'held')) AS accepted,
-      (SELECT COUNT(*) FROM execution_attempts a
-        WHERE a.submissionState = 'maybe_sent' AND EXISTS (
-          SELECT 1 FROM execution_reservations r
-          WHERE r.attemptId = a.id AND r.kind = 'concurrency' AND r.poolKey = p.poolKey AND r.state = 'held')) AS maybeSent,
-      (SELECT COUNT(*) FROM execution_attempts a
-        WHERE a.submissionState = 'not_sent' AND EXISTS (
-          SELECT 1 FROM execution_reservations r
-          WHERE r.attemptId = a.id AND r.kind = 'concurrency' AND r.poolKey = p.poolKey AND r.state = 'held')) AS notSent
-    FROM execution_pools p ORDER BY p.poolKey
-  `).all().map((row) => {
-    const pool = row as { poolKey: string; capacity: number; held: number; accepted: number; maybeSent: number; notSent: number };
-    const activeMembers = db.prepare(`
-      SELECT r.actorId,
-        SUM(CASE WHEN r.state = 'held' THEN 1 ELSE 0 END) AS held,
-        SUM(CASE WHEN o.status IN ('pending', 'deferred') THEN 1 ELSE 0 END) AS pending,
-        SUM(CASE WHEN a.submissionState IN ('not_sent', 'maybe_sent', 'accepted') THEN 1 ELSE 0 END) AS running
+  const pools = db.prepare('SELECT poolKey, capacity FROM execution_pools ORDER BY poolKey')
+    .all() as Array<{ poolKey: string; capacity: number }>;
+  if (pools.length === 0) return [];
+  const heldRows = db.prepare(`
+    SELECT r.poolKey, r.actorId, r.attemptId, a.submissionState AS submissionState
+    FROM execution_reservations r
+    LEFT JOIN execution_attempts a ON a.id = r.attemptId
+    WHERE r.kind = 'concurrency' AND r.state = 'held'
+  `).all() as Array<{ poolKey: string; actorId: string; attemptId: string | null; submissionState: string | null }>;
+  const members = db.prepare(`
+    WITH active AS (
+      SELECT r.id, r.poolKey, r.actorId, r.operationId, r.attemptId
+      FROM execution_reservations r
+      WHERE r.kind = 'concurrency' AND r.state = 'held'
+      UNION
+      SELECT r.id, r.poolKey, r.actorId, r.operationId, r.attemptId
       FROM execution_reservations r
       JOIN execution_operations o ON o.id = r.operationId
-      LEFT JOIN execution_attempts a ON a.id = r.attemptId
-      WHERE r.kind = 'concurrency' AND r.poolKey = ?
-      GROUP BY r.actorId
-      HAVING held > 0 OR pending > 0 OR running > 0
-      ORDER BY r.actorId
-    `).all(pool.poolKey) as PoolAdminState['occupancy'][number]['activeMembers'];
-    return { ...pool, activeMembers };
+      WHERE r.kind = 'concurrency' AND o.status IN ('pending', 'deferred')
+      UNION
+      SELECT r.id, r.poolKey, r.actorId, r.operationId, r.attemptId
+      FROM execution_reservations r
+      JOIN execution_attempts a ON a.id = r.attemptId
+      WHERE r.kind = 'concurrency' AND a.submissionState IN ('not_sent', 'maybe_sent', 'accepted')
+    )
+    SELECT active.poolKey, active.actorId,
+      SUM(CASE WHEN o.status IN ('pending', 'deferred') THEN 1 ELSE 0 END) AS pending,
+      SUM(CASE WHEN a.submissionState IN ('not_sent', 'maybe_sent', 'accepted') THEN 1 ELSE 0 END) AS running
+    FROM active
+    LEFT JOIN execution_operations o ON o.id = active.operationId
+    LEFT JOIN execution_attempts a ON a.id = active.attemptId
+    GROUP BY active.poolKey, active.actorId
+    ORDER BY active.poolKey, active.actorId
+  `).all() as Array<{ poolKey: string; actorId: string; pending: number; running: number }>;
+
+  const heldByPool = new Map<string, number>();
+  const submissionByPool = new Map<string, { accepted: Set<string>; maybeSent: Set<string>; notSent: Set<string> }>();
+  for (const row of heldRows) {
+    heldByPool.set(row.poolKey, (heldByPool.get(row.poolKey) ?? 0) + 1);
+    const bucket = submissionByPool.get(row.poolKey)
+      ?? { accepted: new Set<string>(), maybeSent: new Set<string>(), notSent: new Set<string>() };
+    if (row.attemptId) {
+      if (row.submissionState === 'accepted') bucket.accepted.add(row.attemptId);
+      else if (row.submissionState === 'maybe_sent') bucket.maybeSent.add(row.attemptId);
+      else if (row.submissionState === 'not_sent') bucket.notSent.add(row.attemptId);
+    }
+    submissionByPool.set(row.poolKey, bucket);
+  }
+  const activeByPool = new Map<string, Map<string, { held: number; pending: number; running: number }>>();
+  const heldByActor = new Map<string, number>();
+  for (const row of heldRows) {
+    const key = `${row.poolKey}\u0000${row.actorId}`;
+    heldByActor.set(key, (heldByActor.get(key) ?? 0) + 1);
+  }
+  for (const row of members) {
+    const held = heldByActor.get(`${row.poolKey}\u0000${row.actorId}`) ?? 0;
+    if (held <= 0 && row.pending <= 0 && row.running <= 0) continue;
+    const byActor = activeByPool.get(row.poolKey) ?? new Map();
+    byActor.set(row.actorId, { held, pending: Number(row.pending), running: Number(row.running) });
+    activeByPool.set(row.poolKey, byActor);
+  }
+
+  return pools.map((pool) => {
+    const bucket = submissionByPool.get(pool.poolKey);
+    const byActor = activeByPool.get(pool.poolKey);
+    return {
+      poolKey: pool.poolKey,
+      capacity: pool.capacity,
+      held: heldByPool.get(pool.poolKey) ?? 0,
+      accepted: bucket?.accepted.size ?? 0,
+      maybeSent: bucket?.maybeSent.size ?? 0,
+      notSent: bucket?.notSent.size ?? 0,
+      activeMembers: byActor
+        ? [...byActor.entries()]
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([actorId, value]) => ({ actorId, ...value }))
+        : [],
+    };
   });
 }
 
 export function readPoolAdminState(db: Database.Database, viewer: TeamViewer): PoolAdminState {
   assertAdmin(viewer);
-  const requirements = listPoolRequirements(db);
+  const lookup = loadPoolLookup(db);
+  const requirements = listPoolRequirements(db, lookup);
   const blockers = requirements
     .filter((requirement) => requirement.status !== 'ready' && requirement.status !== 'provider_disabled')
     .map((requirement) => `${requirement.label}：${requirement.message ?? requirement.status}`);
   return {
-    pools: listExecutionPools(db),
-    bindings: listExecutionPoolBindings(db),
+    // 需求枚举已经一次读全了池与绑定，这里直接复用同一份内存快照，不再查第二次。
+    pools: [...lookup.pools.values()].sort((left, right) => left.poolKey.localeCompare(right.poolKey)),
+    bindings: [...lookup.bindings.values()].sort((left, right) => left.bindingKey.localeCompare(right.bindingKey)),
     requirements,
     ready: blockers.length === 0,
     blockers,

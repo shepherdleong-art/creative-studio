@@ -772,6 +772,26 @@ export function listTeamTasks(
 }
 
 /**
+ * 侧栏角标专用：全可见范围的**执行记录条数**，不再顺带算制作任务分组数。
+ *
+ * 口径与 `countTeamTasks().records` 完全一致（同一份授权条件、同一份有效成员内连接），
+ * 但跳过分组表达式与 `COUNT(DISTINCT groupId)`：无筛选条件下角标只需要「多少条记录」，
+ * 那个分组数已经没有任何入口消费（任务列表自己有分页总数）。
+ */
+export function countTeamTaskRecords(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: { actorUserId?: string } = {},
+): number {
+  const scope = resolveTaskScope(db, viewer, { actorUserId: filters.actorUserId });
+  const row = scope.db.prepare(`
+    SELECT COUNT(*) AS records
+    FROM ${scope.source.groupJoins}${scope.authWhere ? ` WHERE ${scope.authWhere}` : ''}
+  `).get(...scope.authValues) as { records: number } | undefined;
+  return Number(row?.records ?? 0);
+}
+
+/**
  * 全可见范围的任务计数（侧栏角标、总览分母）。
  *
  * 不接状态/关键词：角标与总览表示「全可见范围」。`records` 是执行记录数（侧栏口径），

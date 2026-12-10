@@ -6,6 +6,12 @@ export const COMPANY_PROVIDER_HEALTH_URL = 'http://127.0.0.1:4000/health/livelin
 export const COMPANY_PROVIDER_HEALTH_TIMEOUT_MS = 5_000;
 export const COMPANY_PROVIDER_HEALTH_RETRY_DELAY_MS = 250;
 export const COMPANY_PROVIDER_READY_CACHE_TTL_MS = 10_000;
+/**
+ * 管理侧（页面首屏、健康接口、手动刷新）的**总**等待预算：包含等待在途探测、重试与退避。
+ * 到期即返回降级状态，供应商列表照常可读（05 号票）。生产执行门禁不受这个预算约束，
+ * 沿用 `COMPANY_PROVIDER_HEALTH_TIMEOUT_MS` 与自己的重试策略。
+ */
+export const COMPANY_PROVIDER_MANAGE_BUDGET_MS = 1_500;
 
 export type CompanyProviderStatus = 'not_configured' | 'stopped' | 'unavailable' | 'ready';
 
@@ -277,12 +283,27 @@ export async function inspectCompanyProviderRuntime({
 }
 
 const READY_CACHE_KEY = Symbol.for('creative-studio.company-provider-runtime-cache');
+const MANAGE_PROBE_KEY = Symbol.for('creative-studio.company-provider-manage-probe');
 const MAX_CACHE_ENTRIES = 64;
 
 interface CachedRuntimeEntry {
   readyStatus?: CompanyProviderRuntimeStatus;
   expiresAt: number;
   inFlight?: Promise<CompanyProviderRuntimeStatus>;
+}
+
+/**
+ * 管理侧探测的独立状态：**不**与生产执行门禁共用 in-flight、截止时间或取消信号。
+ * `generation` 每来一次 `?fresh=1` 就 +1；更早的探测即使晚到也不能把旧 `ready` 写回来。
+ */
+interface ManageProbeState {
+  inFlight?: Promise<CompanyProviderRuntimeStatus>;
+  generation: number;
+}
+
+function manageProbeMap(): Map<string, ManageProbeState> {
+  const scope = globalThis as typeof globalThis & { [MANAGE_PROBE_KEY]?: Map<string, ManageProbeState> };
+  return (scope[MANAGE_PROBE_KEY] ??= new Map());
 }
 
 function runtimeCacheMap(): Map<string, CachedRuntimeEntry> {
@@ -363,4 +384,98 @@ export async function inspectCompanyProviderRuntimeCached(
     });
   entry.inFlight = probe;
   return await probe;
+}
+
+const MANAGE_DEGRADED_STATUS: CompanyProviderRuntimeStatus = {
+  status: 'unavailable',
+  reason: '公司供应商本机探测未在预算内返回，先按不可用展示。',
+  proxyAvailable: false,
+  cosConfigured: false,
+  startedAt: null,
+};
+
+export interface InspectCompanyProviderRuntimeForManageOptions
+  extends Omit<InspectCompanyProviderRuntimeCachedOptions, 'signal' | 'cacheTtlMs' | 'timeoutMs'> {
+  /** `?fresh=1`（或点击「刷新」）时发起新的实时探测并取代旧的管理侧结果。 */
+  fresh?: boolean;
+  /** 总预算（含等待在途探测、重试与退避）；默认 `COMPANY_PROVIDER_MANAGE_BUDGET_MS`。 */
+  budgetMs?: number;
+}
+
+/**
+ * 管理侧（供应商配置首屏、健康接口、手动刷新）专用的探测入口（05 号票）。
+ *
+ * - 普通读取复用短时 `ready`，同部署、同预算的并发读取合并成一次本机探测；
+ * - 总预算默认 1,500 ms，到期立刻返回降级状态，供应商列表照常可读；
+ * - `fresh` 会开一次新探测并递增代数，更早的探测晚到时不会把旧 `ready` 写回来；
+ * - 与生产执行门禁完全分开：不共享 in-flight、截止时间或取消信号。
+ */
+export async function inspectCompanyProviderRuntimeForManage(
+  options: InspectCompanyProviderRuntimeForManageOptions,
+): Promise<CompanyProviderRuntimeStatus> {
+  const env = options.env ?? process.env;
+  const now = options.now ?? Date.now;
+  const budgetMs = Number.isFinite(options.budgetMs) && (options.budgetMs ?? 0) > 0
+    ? Math.min(options.budgetMs!, 30_000)
+    : COMPANY_PROVIDER_MANAGE_BUDGET_MS;
+  const cache = runtimeCacheMap();
+  const key = runtimeCacheKey(options.root, env);
+  let entry = cache.get(key);
+  if (!entry) {
+    entry = { expiresAt: 0 };
+    cache.set(key, entry);
+    pruneRuntimeCache(cache);
+  }
+  if (!options.fresh && entry.readyStatus && now() < entry.expiresAt) {
+    return { ...entry.readyStatus, cosConfigured: isCosMediaConfigured() };
+  }
+  const probes = manageProbeMap();
+  let probeState = probes.get(key);
+  if (!probeState) {
+    probeState = { generation: 0 };
+    probes.set(key, probeState);
+  }
+  const generation = options.fresh ? ++probeState.generation : probeState.generation;
+  if (!options.fresh && probeState.inFlight) {
+    return await withBudget(probeState.inFlight, budgetMs);
+  }
+  if (options.fresh) {
+    // 主动刷新：先清掉管理侧旧 ready，失败/超时后普通读取必须重新探测。
+    entry.readyStatus = undefined;
+    entry.expiresAt = 0;
+  }
+  const deadline = Date.now() + budgetMs;
+  const probe = inspectCompanyProviderRuntime({ ...options, timeoutMs: budgetMs })
+    .then((status) => {
+      if (status.status === 'ready' && generation === probeState.generation && Date.now() < deadline) {
+        entry.readyStatus = status;
+        entry.expiresAt = Date.now() + COMPANY_PROVIDER_READY_CACHE_TTL_MS;
+      } else if (generation === probeState.generation) {
+        entry.readyStatus = undefined;
+        entry.expiresAt = 0;
+      }
+      return status;
+    })
+    .catch(() => MANAGE_DEGRADED_STATUS)
+    .finally(() => {
+      if (probeState.inFlight === probe) probeState.inFlight = undefined;
+    });
+  probeState.inFlight = probe;
+  return await withBudget(probe, budgetMs);
+}
+
+function withBudget(
+  probe: Promise<CompanyProviderRuntimeStatus>,
+  budgetMs: number,
+): Promise<CompanyProviderRuntimeStatus> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(MANAGE_DEGRADED_STATUS), budgetMs);
+    void probe.then((status) => {
+      clearTimeout(timer);
+      resolve(status);
+    }, () => {
+      clearTimeout(timer);
+      resolve(MANAGE_DEGRADED_STATUS);
+    });
+  });
 }

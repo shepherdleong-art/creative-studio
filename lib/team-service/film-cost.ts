@@ -208,6 +208,14 @@ function projectCostCte(db: Database.Database): string {
   const sources = attemptCostExpressions();
   const hasShotSets = tableHasColumn(db, 'shot_sets', 'projectId');
   const projectId = hasShotSets ? 'COALESCE(ss.projectId, o.scopeId)' : 'o.scopeId';
+  const shotSetMatch = hasShotSets
+    ? `OR (o.scopeType = 'shot_set' AND EXISTS (
+      SELECT 1 FROM shot_sets ssx WHERE ssx.id = o.scopeId AND ssx.projectId = tp.projectId
+    ))`
+    : '';
+  // 03 号票：先由 `target_projects` 圈定当前账期 + 权限内的项目，再只用
+  // `idx_execution_operations_scope` 定向聚合这些项目（及其下属分镜组）的操作成本，
+  // 不再对 `execution_operations` 做全表扫描。软删除项目仍留账（`target_projects` 不过滤已删）。
   return `project_cost AS (
   SELECT ${projectId} AS projectId,
     COALESCE(SUM(${sources.chargedMinor}), 0) AS chargedMinor,
@@ -215,10 +223,13 @@ function projectCostCte(db: Database.Database): string {
     COALESCE(SUM(${sources.estimatedMinor}), 0) AS estimatedMinor,
     COALESCE(SUM(${sources.uncertainCount}), 0) AS uncertainCount,
     COALESCE(SUM(${sources.unpricedCount}), 0) AS unpricedCount
-  FROM execution_attempts a
-  JOIN execution_operations o ON o.id = a.operationId
+  FROM target_projects tp
+  JOIN execution_operations o ON (
+    (o.scopeType = 'project' AND o.scopeId = tp.projectId)
+    ${shotSetMatch}
+  )
+  JOIN execution_attempts a ON a.operationId = o.id
   ${hasShotSets ? "LEFT JOIN shot_sets ss ON o.scopeType = 'shot_set' AND ss.id = o.scopeId" : ''}
-  WHERE o.scopeType = 'project' ${hasShotSets ? 'OR ss.projectId IS NOT NULL' : ''}
   GROUP BY ${projectId}
 )`;
 }
@@ -228,11 +239,13 @@ function oneClickFilmCte(db: Database.Database): string {
   // 去重键必须是 entryId：改包装/重渲会换 requestKey 生成新行，但同一条成片只算 1 条。
   // 最近发布时间直接取导出行的 `createdAt`：内容相同的重发会复用同一行（`exports.ts` 先查
   // requestKey 再插入），内容变化会追加新行且自带新的 `createdAt`，所以 MAX 就是最近一次发布。
+  // 03 号票：只统计当前账期目标项目集合（`target_projects`）。
   return `one_click_film AS (
   SELECT e.projectId AS projectId,
     COUNT(DISTINCT e.entryId) AS filmCount,
     MAX(e.createdAt) AS lastExportedAt
   FROM one_click_film_exports e
+  JOIN target_projects tp ON tp.projectId = e.projectId
   GROUP BY e.projectId
 )`;
 }
@@ -243,11 +256,13 @@ function regularFilmCte(db: Database.Database): string {
   const hasBindings = tableHasColumn(db, 'final_edit_film_bindings', 'variantId');
   const keys = [...(hasJobs ? ['j.variantId'] : []), ...(hasBindings ? ['b.variantId'] : []), 'pa.id'];
   const filmId = keys.length > 1 ? `COALESCE(${keys.join(', ')})` : 'pa.id';
+  // 03 号票：只统计当前账期目标项目集合的去重成片条数。
   return `regular_film AS (
   SELECT pa.projectId AS projectId,
     COUNT(DISTINCT ${filmId}) AS filmCount,
     MAX(${hasJobs ? 'MAX(COALESCE(j.finishedAt, pa.createdAt), pa.createdAt)' : 'pa.createdAt'}) AS lastExportedAt
   FROM project_artifacts pa
+  JOIN target_projects tp ON tp.projectId = pa.projectId
   ${hasJobs ? 'LEFT JOIN final_edit_jobs j ON j.id = pa.sourceJobId' : ''}
   ${hasBindings ? `LEFT JOIN final_edit_film_bindings b ON pa.sourceJobId LIKE 'import:%'
     AND b.id = substr(pa.sourceJobId, 8) AND b.projectId = pa.projectId` : ''}
@@ -500,16 +515,25 @@ export function queryTeamFilmCost(
   const textExpr = (column: string) => (has(column) ? `p.${column}` : "''");
   const dateExpr = projectDateExpression(has('namingDate'));
 
-  // 性能取舍（有意为之，改之前先确认这三条还成立）：
-  // 1. `project_cost` 是 `execution_operations` 的全表扫描——该表没有
-  //    `(scopeType, scopeId)` 前导索引，而本功能的红线是**零数据库迁移**，
-  //    只归集项目及其分镜组下的尝试。
+  // 口径与性能取舍（有意为之，改之前先确认还成立）：
+  // 1. `target_projects` 先按北京时间归属日（冻结命名日优先，回退创建日）与成员权限圈定
+  //    当前账期的目标项目集合；下游 `project_cost` / `one_click_film` / `regular_film`
+  //    一律只针对这个集合聚合，走 v14 的 `(scopeType, scopeId)` 索引，
+  //    不再对 `execution_operations` 做全表扫描（03 号票）。软删除项目不参与过滤，留账并标记。
   // 2. `projects` 数组**有意整表下发**（服务端不分页）：项目成本区块的导出状态/片型/
   //    关键词筛选与四字段排序都在客户端完成，避免第三次请求与服务端排序口径分裂。
-  //    单次响应因此随项目数线性增长，属已知代价。
   // 3. 成片条数与最近发布时间分别来自两张可选表，缺表时用空 CTE 降级，绝不抛错。
+  const targetProjectsCte = `
+    target_projects AS (
+      SELECT p.id AS projectId
+      FROM projects p
+      ${scopeJoin}
+      WHERE ${dateExpr} >= ? AND ${dateExpr} <= ?
+        ${scope.sql}
+    )`;
   const rows = db.prepare(`
-    WITH ${projectCostCte(db)},
+    WITH ${targetProjectsCte},
+    ${projectCostCte(db)},
     ${oneClickFilmCte(db)},
     ${regularFilmCte(db)}
     SELECT p.id AS projectId,
@@ -534,16 +558,17 @@ export function queryTeamFilmCost(
         THEN COALESCE(oc.filmCount, 0) ELSE COALESCE(rg.filmCount, 0) END AS exportedFilmCount,
       CASE WHEN ${workflowTypeExpr} = 'one_click_film'
         THEN oc.lastExportedAt ELSE rg.lastExportedAt END AS lastExportedAt
-    FROM projects p
+    FROM target_projects tp
+    JOIN projects p ON p.id = tp.projectId
     ${scopeJoin}
     ${usersJoin}
     LEFT JOIN project_cost pc ON pc.projectId = p.id
     LEFT JOIN one_click_film oc ON oc.projectId = p.id
     LEFT JOIN regular_film rg ON rg.projectId = p.id
-    WHERE ${dateExpr} >= ? AND ${dateExpr} <= ?
-      ${scope.sql}
     ORDER BY projectDateKey DESC, chargedMinor DESC, projectId ASC
-  `).all(...[fromDay.replaceAll('-', ''), toDay.replaceAll('-', ''), ...scope.values]) as ProjectRow[];
+  `).all(
+    ...[fromDay.replaceAll('-', ''), toDay.replaceAll('-', ''), ...scope.values],
+  ) as ProjectRow[];
 
   const projects = rows.map(mapProjectRow);
   const hasOther = projects.some((project) => project.category === 'regular_other');
