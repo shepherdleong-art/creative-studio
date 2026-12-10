@@ -294,6 +294,8 @@ const STICKER_INSTANCE_PATHS: Record<string, readonly string[]> = {
   '/api/batch-production/batches/[id]/outputs/[planId]/clips': [
     'config.stickers[]', 'packaging.stickers[]', 'snapshot.packaging.stickers[]', 'candidatePayload.stickers[]',
   ],
+  // 草稿预览只读取包装配置；内置贴纸的 assetId 是目录键，不是私有素材。
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-preview': ['config.stickers[]'],
   '/api/batch-production/batches/[id]/outputs/sticker-copy': ['targets[].snapshot.stickers[]'],
 };
 
