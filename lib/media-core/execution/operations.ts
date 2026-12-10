@@ -83,6 +83,36 @@ export function enqueueOperation(
         || (operation.channelKey ?? null) !== (input.channelKey?.trim() || null)) {
         throw new ExecutionError('idempotency_conflict', '同一执行键的操作身份或输入已经变化。');
       }
+      if (input.retryFailed && operation.status === 'failed') {
+        if (options.maintenance()) throw new ExecutionError('maintenance', '维护状态只阻止新阶段。');
+        if (!options.actorAllowed(input.actor.userId)) {
+          throw new ExecutionError('actor_disabled', '发起人已停用，只保留既有结果回收。');
+        }
+        if (!options.scopeAllowed(input.actor.userId, input.scope)) {
+          throw new ExecutionError('scope_forbidden', '发起人无权在该 scope 开始新阶段。');
+        }
+        const changed = options.db.prepare(`
+          UPDATE execution_operations
+          SET status = 'pending', waitReason = NULL, waitDetail = NULL,
+              currentPermitId = NULL, currentAttemptId = NULL, updatedAt = ?
+          WHERE id = ? AND status = 'failed'
+        `).run(now.toISOString(), operation.id);
+        if (changed.changes !== 1) {
+          const current = mapOperation(options.db.prepare('SELECT * FROM execution_operations WHERE id = ?')
+            .get(operation.id) as Parameters<typeof mapOperation>[0]);
+          return {
+            kind: ['succeeded', 'failed'].includes(current.status) ? 'completed' : 'deferred',
+            operation: current,
+            replayed: true,
+          };
+        }
+        return {
+          kind: 'deferred',
+          operation: mapOperation(options.db.prepare('SELECT * FROM execution_operations WHERE id = ?')
+            .get(operation.id) as Parameters<typeof mapOperation>[0]),
+          replayed: false,
+        };
+      }
       return {
         kind: ['succeeded', 'failed'].includes(operation.status) ? 'completed' : 'deferred',
         operation,
