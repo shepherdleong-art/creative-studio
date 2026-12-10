@@ -167,6 +167,7 @@ try {
   const downloadId = downloads[0].id;
   assert.equal(controller.listTransfers().find((item) => item.id === downloadId).state, 'failed',
     '已发布文件的回执失败应保留可重试状态');
+  assert.deepEqual(await controller.syncDeliveries(), [], '失败下载不得被当作活跃交付');
   const downloadsBeforeReceiptRetry = fileDownloads;
   controller.resumeTransfer(downloadId);
   await controller.waitForIdle();

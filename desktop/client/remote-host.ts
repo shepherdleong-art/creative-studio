@@ -19,6 +19,16 @@ import type { ClientDiagnosticInput } from '../bridge-types';
 
 export type RemoteClientConfig = { mode: 'local' } | { mode: 'remote'; origin: string };
 
+/** 有交付时的轮询间隔。 */
+export const TRANSFER_POLL_ACTIVE_MS = 1_000;
+/** 空闲退避的起点；连续查空时按 1s → 2s → 4s → 8s → 16s → 30s 增长。 */
+export const TRANSFER_POLL_IDLE_INITIAL_MS = 1_000;
+/** 空闲退避上限；新文件最迟在这个时间（加一次请求耗时）内被发现。 */
+export const TRANSFER_POLL_IDLE_MAX_MS = 30_000;
+/** 失败退避起点；连续失败时按 5s → 10s → 20s → 30s 增长。 */
+export const TRANSFER_POLL_FAILURE_INITIAL_MS = 5_000;
+export const TRANSFER_POLL_FAILURE_MAX_MS = 30_000;
+
 export function readRemoteClientConfig(env: Record<string, string | undefined> = process.env): RemoteClientConfig {
   const mode = env.CREATIVE_STUDIO_CLIENT_MODE?.trim() || 'local';
   if (mode === 'local') return { mode };
@@ -86,6 +96,10 @@ export class RemoteClientController {
   private capabilities: Capabilities | null = null;
   private transfers: RemoteTransferController | null = null;
   private transferPollTimer?: ReturnType<typeof setTimeout>;
+  private transferPolling = false;
+  private transferPollWake = false;
+  private idlePollDelay = TRANSFER_POLL_IDLE_INITIAL_MS;
+  private failurePollDelay = TRANSFER_POLL_FAILURE_INITIAL_MS;
   private updateGateTimer?: ReturnType<typeof setInterval>;
   private readonly diagnostics: ClientDiagnosticReporter;
   private updateStarting = false;
@@ -122,6 +136,7 @@ export class RemoteClientController {
     if (!this.capabilities!.compatible || this.capabilities!.maintenance || this.updateGateBlocked()) {
       await this.transfers.pauseForUpdate();
     }
+    this.resetTransferBackoff();
     await this.pollTransfers(this.transfers);
     this.session.cookies.on('changed', (_event, cookie) => this.onSessionCookieChanged(cookie));
     // 本地升级闸门必须在网络请求未返回时也能暂停传输。
@@ -143,19 +158,96 @@ export class RemoteClientController {
   }
 
   private async pollTransfers(transfers: RemoteTransferController): Promise<void> {
+    if (this.transfers !== transfers || this.transferPolling) return;
+    this.transferPolling = true;
     const scheduleNext = (delayMs: number) => {
+      this.transferPolling = false;
       if (this.transfers !== transfers) return;
+      if (this.transferPollWake) {
+        this.transferPollWake = false;
+        delayMs = 0;
+      }
+      clearTimeout(this.transferPollTimer);
       this.transferPollTimer = setTimeout(() => void this.pollTransfers(transfers), delayMs);
       this.transferPollTimer.unref();
     };
     try {
-      const user = await transfers.currentUser();
-      if (this.transfers !== transfers) return;
+      if (!transfers.identityReady) {
+        const user = await transfers.currentUser();
+        if (this.transfers !== transfers) { this.transferPolling = false; return; }
+        if (!user) {
+          scheduleNext(this.nextIdleDelay());
+          return;
+        }
+      }
+      if (!transfers.authenticatedUserId) {
+        scheduleNext(this.nextIdleDelay());
+        return;
+      }
       // 窗口启动只等身份检查，下一轮轮询则必须等本次交付清单读完。
-      const deliveries = user ? transfers.syncDeliveries() : Promise.resolve();
-      void deliveries.then(() => scheduleNext(1000), () => scheduleNext(5000));
+      const deliveries = transfers.syncDeliveries();
+      void deliveries.then(
+        (ids) => {
+          if (this.transfers !== transfers) { this.transferPolling = false; return; }
+          this.failurePollDelay = TRANSFER_POLL_FAILURE_INITIAL_MS;
+          if (ids.length > 0) {
+            this.idlePollDelay = TRANSFER_POLL_IDLE_INITIAL_MS;
+            scheduleNext(TRANSFER_POLL_ACTIVE_MS);
+          } else {
+            scheduleNext(this.nextIdleDelay());
+          }
+        },
+        (error: unknown) => {
+          if (this.transfers !== transfers) { this.transferPolling = false; return; }
+          void this.recoverTransferIdentity(transfers, error).finally(() => {
+            scheduleNext(this.nextFailureDelay());
+          });
+        },
+      );
+    } catch (error) {
+      if (this.transfers !== transfers) { this.transferPolling = false; return; }
+      void this.recoverTransferIdentity(transfers, error).finally(() => {
+        scheduleNext(this.nextFailureDelay());
+      });
+    }
+  }
+
+  private nextIdleDelay(): number {
+    const delay = this.idlePollDelay;
+    this.idlePollDelay = Math.min(this.idlePollDelay * 2, TRANSFER_POLL_IDLE_MAX_MS);
+    return delay;
+  }
+
+  private nextFailureDelay(): number {
+    const delay = this.failurePollDelay;
+    this.failurePollDelay = Math.min(this.failurePollDelay * 2, TRANSFER_POLL_FAILURE_MAX_MS);
+    return delay;
+  }
+
+  private resetTransferBackoff(): void {
+    this.idlePollDelay = TRANSFER_POLL_IDLE_INITIAL_MS;
+    this.failurePollDelay = TRANSFER_POLL_FAILURE_INITIAL_MS;
+  }
+
+  private wakeTransferPoll(transfers: RemoteTransferController): void {
+    if (this.transfers !== transfers) return;
+    if (this.transferPolling) {
+      this.transferPollWake = true;
+      return;
+    }
+    clearTimeout(this.transferPollTimer);
+    void this.pollTransfers(transfers);
+  }
+
+  private async recoverTransferIdentity(transfers: RemoteTransferController, error: unknown): Promise<void> {
+    const statusCode = error && typeof error === 'object' ? (error as { statusCode?: unknown }).statusCode : undefined;
+    const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+    if (statusCode !== 401 && statusCode !== 403 && code !== 'http_401' && code !== 'http_403'
+      && code !== 'not_authenticated') return;
+    try {
+      await transfers.synchronizeIdentity();
     } catch {
-      scheduleNext(5000);
+      // 断网时保留原身份；下一轮失败退避会再次尝试。
     }
   }
 
@@ -165,7 +257,12 @@ export class RemoteClientController {
       : '__Host-team_session';
     if (cookie.name !== sessionCookie) return;
     void this.session.clearCache().catch(() => undefined);
-    void this.transfers?.synchronizeIdentity().catch(() => undefined);
+    const transfers = this.transfers;
+    if (!transfers) return;
+    void transfers.synchronizeIdentity().then(() => {
+      this.resetTransferBackoff();
+      this.wakeTransferPoll(transfers);
+    }).catch(() => undefined);
   }
 
   private updateGateBlocked(): boolean {
@@ -330,6 +427,8 @@ export class RemoteClientController {
     this.background?.stop();
     clearInterval(this.updateGateTimer);
     clearTimeout(this.transferPollTimer);
+    this.transferPollWake = false;
+    this.transferPolling = false;
     const transfers = this.transfers;
     this.transfers = null;
     await transfers?.stop();
