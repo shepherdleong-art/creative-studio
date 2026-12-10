@@ -13,9 +13,7 @@ import { DEFAULT_TEAM_PAGE_SIZE } from './pagination.ts';
 import { getShanghaiUsagePeriods } from '../usage-query.ts';
 import type { TeamChannelHealthView } from './channel-health.ts';
 
-/**
- * 绠＄悊鍛樹簲涓澘鍧楃殑鏈嶅姟绔灞忔暟鎹紙01 鍙风エ鐨勫叕鍏卞叆鍙ｏ紝02鈥?6 鍚勯〉澶嶇敤锛夈€? *
- * 姣忎釜璇诲彇鍣ㄩ兘鍦?`waitForTeamReadTurn()` 涔嬪唴鎵ц锛屽苟涓庨椤?椤圭洰绌洪棿涓€鑷寸殑闄嶇骇绛栫暐锛? * **浠讳綍鑱氬悎寮傚父閮戒笉鎶涚粰椤甸潰**锛岃繑鍥?`undefined`锛岀敱瀹㈡埛绔寜鍘熸湁鐨勬媺鍙栬矾寰勮ˉ鍙栥€? * 杩欐牱鏈嶅姟绔彁閫熸案杩滀笉浼氭垚涓鸿繘鍏ラ〉闈㈢殑闃诲鏉′欢銆? */
+/** 管理页首屏读数使用统一读轮次。读取失败时由客户端重试。 */
 async function readAdminSeed<T>(read: (db: Database.Database) => T): Promise<T | undefined> {
   await waitForTeamReadTurn();
   try {
@@ -70,9 +68,7 @@ export type UsageAdminSeed = {
   tasks?: ReturnType<typeof readTeamUsageTasksResponse>;
 }
 
-/**
- * 鍥㈤槦鐢ㄩ噺榛樿瑙嗚锛歚period=month`銆乣scope=self`銆乣section=summary` 涓?`section=tasks` 绗?1 椤碉紝
- * 娌跨敤鏃㈡湁榛樿椤靛ぇ灏忋€傚彧鍙栨湰浜烘憳瑕侊紙绠＄悊鍛樹篃鐪嬭嚜宸憋級锛屽垏銆屽叏鍥㈤槦銆嶆垨涓嬮捇鏃跺鎴风鎸夐渶瀹炴椂鎷夊彇銆? */
+/** 首屏展示当前成员的本月用量和第一页制作任务。 */
 export async function readUsageAdminSeed(principal: AuthPrincipal, now = new Date()): Promise<UsageAdminSeed> {
   const viewer = { userId: principal.userId, role: principal.role };
   const range = getShanghaiUsagePeriods(now).month;

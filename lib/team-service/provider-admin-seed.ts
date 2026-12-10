@@ -1,9 +1,10 @@
 import type { AuthPrincipal } from './auth/types.ts';
 import { readRuntimeConfig } from './config.ts';
+import { waitForTeamReadTurn } from './read-turn.ts';
+import { dataRoot } from '../data-root.ts';
 import { getDb } from '../db.ts';
 import { seedProviders } from '../seed.ts';
-import { isPlaceholderValue } from '../video-auth.ts';
-import { isVisibleImageProvider } from '../provider-list-visibility.ts';
+import { listImageProviderAdminMeta } from '../image-provider-admin.ts';
 import { isVisibleVideoProvider } from '../provider-list-visibility.ts';
 import { describeVideoProvider } from '../video-model-capabilities.ts';
 import { listScriptProviderAdminMeta } from '../script-providers/store.ts';
@@ -18,29 +19,9 @@ import type { CompanyProviderRuntimeStatus } from '../company-provider-runtime.t
  * `secretKey` 一律置空，只保留 `hasApiKey`/`configured`）。
  */
 export interface ProvidersAdminSeed {
-  imageProviders: unknown[];
+  imageProviders: ReturnType<typeof listImageProviderAdminMeta>;
   scriptProviders: unknown[];
   videoProviders: unknown[];
-}
-
-function isRealKey(value: string | undefined | null): boolean {
-  const trimmed = (value || '').trim();
-  return Boolean(trimmed) && !isPlaceholderValue(trimmed);
-}
-
-function readImageProviders(): unknown[] {
-  const providers = getDb().prepare('SELECT * FROM providers ORDER BY name').all();
-  return (providers as Array<Record<string, unknown> & { id: string; name: string; type: string; baseUrl: string }>)
-    .filter(isVisibleImageProvider)
-    .map((provider) => ({
-      ...provider,
-      category: 'image',
-      configured: isRealKey(provider.apiKey as string),
-      missing: isRealKey(provider.apiKey as string) ? [] : ['API Key'],
-      apiKeyEnv: undefined,
-      apiKey: undefined,
-      hasApiKey: isRealKey(provider.apiKey as string),
-    }));
 }
 
 function readVideoProviders(): unknown[] {
@@ -55,17 +36,18 @@ export async function readProvidersAdminSeed(principal: AuthPrincipal | null): P
   providers?: ProvidersAdminSeed;
   companyStatus?: CompanyProviderRuntimeStatus;
 }> {
-  if (readRuntimeConfig().mode !== 'server' || principal?.role !== 'admin') return {};
+  if (readRuntimeConfig().mode !== 'server' || principal?.role !== 'admin' || principal.mustChangePassword) return {};
   try {
+    await waitForTeamReadTurn();
     seedProviders();
     const providers: ProvidersAdminSeed = {
-      imageProviders: readImageProviders(),
+      imageProviders: listImageProviderAdminMeta(getDb()),
       scriptProviders: listScriptProviderAdminMeta() as unknown[],
       videoProviders: readVideoProviders(),
     };
     let companyStatus: CompanyProviderRuntimeStatus | undefined;
     try {
-      companyStatus = await inspectCompanyProviderRuntimeForManage({ root: process.cwd() });
+      companyStatus = await inspectCompanyProviderRuntimeForManage({ root: dataRoot() });
     } catch {
       // 探测失败不阻塞供应商列表：卡片按降级状态展示。
     }

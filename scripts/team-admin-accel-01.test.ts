@@ -61,7 +61,8 @@ const { getDb, closeDb } = await import('../lib/db.ts');
 const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
 const { checkExecutionReadiness } = await import('../lib/media-core/execution/readiness.ts');
 const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
-const { EXECUTION_MIGRATIONS, EXECUTION_READ_PATH_INDEXES, EXECUTION_ACTIVE_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
+const { EXECUTION_MIGRATIONS, EXECUTION_READ_PATH_INDEXES, EXECUTION_ACTIVE_READ_INDEXES,
+  EXECUTION_MEMBER_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
@@ -101,8 +102,8 @@ assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(r
 assert.equal(db.prepare('SELECT COUNT(*) FROM execution_schema_migrations').pluck().get(), migrationCount,
   'restart must not replay migrations');
 
-// 模拟 v13 旧库，验证两个追加版本的索引都由升级闸门重建。
-const upgradeIndexes = [...EXECUTION_READ_PATH_INDEXES, ...EXECUTION_ACTIVE_READ_INDEXES];
+// 模拟 v13 旧库，验证所有后续读路径索引都由升级闸门重建。
+const upgradeIndexes = [...EXECUTION_READ_PATH_INDEXES, ...EXECUTION_ACTIVE_READ_INDEXES, ...EXECUTION_MEMBER_READ_INDEXES];
 db.prepare('DELETE FROM execution_schema_migrations WHERE version >= 14').run();
 for (const indexName of upgradeIndexes) db.prepare(`DROP INDEX IF EXISTS ${indexName}`).run();
 assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available, true);

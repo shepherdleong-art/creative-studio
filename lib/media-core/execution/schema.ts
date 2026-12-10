@@ -502,6 +502,24 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         WHERE mediaTaskId IS NULL;
     `,
   },
+  {
+    version: 16,
+    sql: `
+      CREATE INDEX idx_execution_cost_month_attempt
+        ON execution_reservations(accountingPeriod, attemptId, actorId,
+          CASE WHEN state = 'held' THEN COALESCE(reservedMinor, 0)
+            WHEN state = 'settled' THEN COALESCE(actualMinor,
+              CASE WHEN costState = 'unknown' THEN reservedMinor ELSE 0 END, 0)
+            ELSE 0 END,
+          CASE WHEN state = 'settled' AND costState = 'settled' THEN actualMinor END,
+          CASE WHEN state = 'held' THEN reservedMinor END)
+        WHERE kind = 'cost';
+      CREATE INDEX idx_execution_attempt_id_operation ON execution_attempts(id, operationId);
+      CREATE INDEX idx_execution_operation_id_module ON execution_operations(id, module);
+      CREATE INDEX idx_execution_member_wait_reason ON execution_operations(actorId, updatedAt DESC, waitReason)
+        WHERE status IN ('pending', 'deferred') AND waitReason IS NOT NULL;
+    `,
+  },
 ];
 
 /** v14 新增索引的权威清单：启动结构校验与迁移回归测试共用。 */
@@ -523,6 +541,13 @@ export const EXECUTION_ACTIVE_READ_INDEXES = [
   'idx_execution_operations_pending_identity',
   'idx_execution_attempts_inflight_identity',
   'idx_execution_operations_standalone_scope',
+] as const;
+
+export const EXECUTION_MEMBER_READ_INDEXES = [
+  'idx_execution_cost_month_attempt',
+  'idx_execution_attempt_id_operation',
+  'idx_execution_operation_id_module',
+  'idx_execution_member_wait_reason',
 ] as const;
 
 export type ExecutionSchemaReadiness = VersionedSchemaReadiness;
@@ -655,6 +680,13 @@ function validateExecutionSchema(db: Database.Database): void {
     for (const indexName of EXECUTION_ACTIVE_READ_INDEXES) {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
         throw new Error(`execution 缺少活跃记录读取索引 ${indexName}`);
+      }
+    }
+  }
+  if (schemaVersion >= 16) {
+    for (const indexName of EXECUTION_MEMBER_READ_INDEXES) {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
+        throw new Error(`execution 缺少成员汇总索引 ${indexName}`);
       }
     }
   }

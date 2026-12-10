@@ -25,6 +25,8 @@ export interface UsageAttemptSqlSources {
   model: string;
   /** 统一模型 key：jobs / video_jobs / providerSnapshot 三者按列存在情况回退。 */
   unifiedModel: string;
+  mappedUnifiedModel: string;
+  standaloneOperation: string;
   quoteKind: string;
   /** 与 `TeamUsageAttempt['costStatus']` 同口径。 */
   costStatus: string;
@@ -117,11 +119,9 @@ export function attemptSqlSources(
   const hasVideoUnifiedModel = tableHasColumn(db, 'video_jobs', 'unifiedModel');
   const snapshotUnified = `CASE WHEN json_valid(a.providerSnapshotJson)
     THEN json_extract(a.providerSnapshotJson, '$.unifiedModel') END`;
-  const unifiedModel = `COALESCE(
-    ${hasImageUnifiedModel ? 'j.unifiedModel' : 'NULL'},
-    ${hasVideoUnifiedModel ? 'v.unifiedModel' : 'NULL'},
-    ${snapshotUnified}
-  )`;
+  const mappedUnifiedModel = `COALESCE(${hasImageUnifiedModel ? 'j.unifiedModel' : 'NULL'},
+    ${hasVideoUnifiedModel ? 'v.unifiedModel' : 'NULL'})`;
+  const unifiedModel = `COALESCE(${mappedUnifiedModel}, ${snapshotUnified})`;
   const model = `COALESCE(
     CASE WHEN json_valid(a.pricingSnapshotJson) THEN json_extract(a.pricingSnapshotJson, '$.coreModelKey') END,
     CASE WHEN json_valid(a.providerSnapshotJson) THEN json_extract(a.providerSnapshotJson, '$.coreModelKey') END,
@@ -158,6 +158,8 @@ export function attemptSqlSources(
       ${parentJoin}`,
     model,
     unifiedModel,
+    mappedUnifiedModel,
+    standaloneOperation: productionOperation,
     ...costs,
     channels: 'pt.id IS NOT NULL',
     standalone: `${noUnifiedIdentity} AND (${productionOperation})`,

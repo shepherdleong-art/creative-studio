@@ -12,6 +12,7 @@
 // - 只写 os.tmpdir() 下的独立数据根，**绝不**触碰仓库的 data/、storage/；
 // - 运行结束（含异常）自动删除临时目录；
 // - 不连接任何外部服务；供应商探测一律走降级路径。
+import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import module from 'node:module';
@@ -93,7 +94,7 @@ const { getDb, closeDb } = await import('../lib/db.ts');
 const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
 const { checkExecutionReadiness } = await import('../lib/media-core/execution/readiness.ts');
 const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
-const { EXECUTION_ACTIVE_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
+const { EXECUTION_ACTIVE_READ_INDEXES, EXECUTION_MEMBER_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
@@ -106,7 +107,7 @@ const { readPoolAdminState } = await import('../lib/team-service/pools.ts');
 const { readWorkspaceBadgeCounts } = await import('../lib/team-service/workspace-counts.ts');
 const { listTeamModelOptions } = await import('../lib/team-service/model-permissions.ts');
 const { getShanghaiUsagePeriods } = await import('../lib/usage-query.ts');
-const { readModelOptionsCached } = await import('../lib/team-service/model-option-cache.ts');
+
 
 const db = getDb();
 if (!(await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available) {
@@ -269,7 +270,7 @@ for (let start = 0; start < ATTEMPTS; start += ATTEMPT_BATCH) {
         ? monthStart + Math.floor(random() * (monthEnd - monthStart - 60_000)) + 60_000
         : monthStart - Math.floor(random() * monthSpan * HISTORY_MONTHS) - 86_400_000;
       const createdAt = iso(createdAtMs);
-      const period = inMonth ? periods.month.from.slice(0, 7) : createdAt.slice(0, 7);
+      const period = iso(createdAtMs + 8 * 60 * 60 * 1_000).slice(0, 7);
       const operationId = `bench-op-${index}`;
       const attemptId = `bench-attempt-${index}`;
       // 1/11 仍在排队，其余已终结。
@@ -333,6 +334,9 @@ db.transaction(() => {
 })();
 
 // ── 采样 ────────────────────────────────────────────────────────────────────
+const currentPeriod = iso(monthStart + 8 * 60 * 60 * 1_000).slice(0, 7);
+assert.equal(db.prepare("SELECT COUNT(*) FROM execution_reservations WHERE kind = 'cost' AND accountingPeriod = ?")
+  .pluck().get(currentPeriod), ATTEMPTS - Math.ceil(ATTEMPTS / 5));
 process.stderr.write('[bench] fixture ready\n');
 if (seedOnly) {
   closeDb();
@@ -367,8 +371,7 @@ function sample(label, run, limitMs) {
 }
 
 const monthFilters = { from: periods.month.from, to: periods.month.to };
-const modelOptionScope = `bench:${admin.userId}`;
-readModelOptionsCached(db, modelOptionScope, () => listTeamModelOptions(db));
+
 
 const results = [];
 // Keep the first isolated pool read independent of the larger usage scans.
@@ -391,15 +394,15 @@ results.push(sample('readWorkspaceBadgeCounts', () => {
 let firstModelOptionMs;
 {
   const startedAt = performance.now();
-  readModelOptionsCached(db, `${modelOptionScope}:cold`, () => listTeamModelOptions(db));
+  listTeamModelOptions(db);
   firstModelOptionMs = Number((performance.now() - startedAt).toFixed(2));
 }
 results.push(sample('team-model-options-cached', () => {
-  readModelOptionsCached(db, modelOptionScope, () => listTeamModelOptions(db));
+  listTeamModelOptions(db);
 }, 100));
 results.push(sample('members-http-get', () => {
   listTeamMembers(db, viewer, { now });
-  readModelOptionsCached(db, modelOptionScope, () => listTeamModelOptions(db));
+  listTeamModelOptions(db);
 }, 100));
 results.push(sample('members-ssr-seed', () => {
   listTeamMembers(db, viewer, { now });
@@ -427,20 +430,27 @@ if (wantPlans) {
     const statements = [];
     db.prepare = function (sql) {
       const statement = prepare.call(this, sql);
+      const record = (start, values) => {
+        const elapsedMs = performance.now() - start;
+        if (elapsedMs < 2) return;
+        const details = prepare.call(db, `EXPLAIN QUERY PLAN ${sql}`).all(...values).map(row => row.detail);
+        statements.push({ elapsedMs: Number(elapsedMs.toFixed(2)), details });
+      };
       for (const name of ['get', 'all']) {
         const execute = statement[name];
         statement[name] = function (...values) {
           const started = performance.now();
           const value = execute.apply(this, values);
-          const elapsedMs = performance.now() - started;
-          if (elapsedMs >= 2) {
-            const details = prepare.call(db, `EXPLAIN QUERY PLAN ${sql}`)
-              .all(...values).map(row => row.detail);
-            statements.push({ elapsedMs: Number(elapsedMs.toFixed(2)), details });
-          }
+          record(started, values);
           return value;
         };
       }
+      const iterate = statement.iterate;
+      statement.iterate = function* (...values) {
+        const started = performance.now();
+        yield* iterate.apply(this, values);
+        record(started, values);
+      };
       return statement;
     };
     try { run(); } finally { db.prepare = prepare; }
@@ -458,7 +468,7 @@ if (wantPlans) {
     activeConcurrency: plan("SELECT poolKey, COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'held' GROUP BY poolKey"),
     releasedConcurrencyIgnored: plan("SELECT COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'released'"),
     memberCostByPeriod: plan("SELECT actorId, SUM(reservedMinor) FROM execution_reservations WHERE kind = 'cost' AND accountingPeriod = ? AND state IN ('held','settled') GROUP BY actorId",
-      [periods.month.from.slice(0, 7)]),
+      [currentPeriod]),
     poolRead: profileReads(() => readPoolAdminState(db, viewer)),
     usageSummary: profileReads(() => queryTeamUsageSummary(db, viewer, monthFilters, now)),
     taskPage: profileReads(() => listTeamUsageTasks(db, viewer, monthFilters, { page: 1, pageSize: 25 })),
@@ -472,9 +482,10 @@ const versionRows = {
 };
 
 function measureIndexImpact() {
+  const measured = [...EXECUTION_ACTIVE_READ_INDEXES, ...EXECUTION_MEMBER_READ_INDEXES];
   const indexes = db.prepare(`SELECT name, SUM(pgsize) AS bytes FROM dbstat
-    WHERE name IN (${EXECUTION_ACTIVE_READ_INDEXES.map(() => '?').join(', ')})
-    GROUP BY name ORDER BY name`).all(...EXECUTION_ACTIVE_READ_INDEXES);
+    WHERE name IN (${measured.map(() => '?').join(', ')})
+    GROUP BY name ORDER BY name`).all(...measured);
   // 触达真实索引维护路径。每轮回滚，保留相同记录与状态分布。
   const operationIds = db.prepare("SELECT id FROM execution_operations WHERE status = 'pending' LIMIT 1000").pluck().all();
   const attemptIds = db.prepare("SELECT id FROM execution_attempts WHERE submissionState = 'not_sent' LIMIT 1000").pluck().all();
@@ -492,7 +503,7 @@ function measureIndexImpact() {
     }
   };
   const withIndexesMs = Array.from({ length: 5 }, transition);
-  for (const name of EXECUTION_ACTIVE_READ_INDEXES) db.exec(`DROP INDEX ${name}`);
+  for (const name of measured) db.exec(`DROP INDEX ${name}`);
   return {
     indexes, operationTransitions: operationIds.length, attemptTransitions: attemptIds.length,
     withIndexesMs, withoutIndexesMs: Array.from({ length: 5 }, transition),
@@ -556,3 +567,4 @@ if (jsonOnly) {
   }
   process.stdout.write(lines.join('\n') + '\n');
 }
+if (results.some(row => !row.pass)) process.exitCode = 1;

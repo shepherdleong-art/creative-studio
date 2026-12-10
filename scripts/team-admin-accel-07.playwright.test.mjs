@@ -306,6 +306,31 @@ async function verifyWrites(page, origin, api, fixtures) {
   report.writes.push('公共资源发布和撤回回切');
 }
 
+async function verifyPolicyConflict(page, origin, api, session) {
+  await visit(page, origin, members);
+  await page.waitForLoadState('networkidle');
+  const endpoint = '/api/team/concurrency-policy';
+  const current = await api.json(session, endpoint);
+  const mode = page.getByLabel('团队并发模式', { exact: true });
+  const limit = page.getByLabel('团队手动默认上限');
+  await mode.selectOption('manual');
+  await limit.fill('7');
+  await api.json(session, endpoint, 'PATCH', {
+    expectedVersion: current.version, mode: 'manual', manualDefaultConcurrency: 9,
+  });
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === endpoint);
+  await page.getByPlaceholder('姓名 / 工号').fill('0000');
+  await refreshed;
+  await page.waitForLoadState('networkidle');
+  await expect(limit).toHaveValue('7');
+  const save = page.waitForResponse(response => response.request().method() === 'PATCH'
+    && new URL(response.url()).pathname === endpoint);
+  await page.getByRole('button', { name: '保存团队默认' }).click();
+  assert.equal((await save).status(), 409);
+  await expect(limit).toHaveValue('9');
+  report.writes.push('并发策略草稿保留起始版本，冲突后显示服务器设置');
+}
+
 async function prime(page, origin) {
   await page.goto(origin);
   await shown(page, overview);
@@ -466,6 +491,7 @@ try {
           }
         }
         await verifyWrites(page, origin, api, fixtures);
+        await verifyPolicyConflict(page, origin, api, session);
       } finally {
         await context.close();
       }

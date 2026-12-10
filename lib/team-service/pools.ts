@@ -570,14 +570,6 @@ function readPoolOccupancy(db: Database.Database): PoolAdminState['occupancy'] {
   for (const row of active.values()) {
     const key = `${row.poolKey}\u0000${row.actorId}`;
     actorKeys.add(key);
-    if (row.attemptId) {
-      const bucket = submissionByPool.get(row.poolKey)
-        ?? { accepted: new Set<string>(), maybeSent: new Set<string>(), notSent: new Set<string>() };
-      if (row.submissionState === 'accepted') bucket.accepted.add(row.attemptId);
-      else if (row.submissionState === 'maybe_sent') bucket.maybeSent.add(row.attemptId);
-      else if (row.submissionState === 'not_sent') bucket.notSent.add(row.attemptId);
-      submissionByPool.set(row.poolKey, bucket);
-    }
     if (row.operationStatus === 'pending' || row.operationStatus === 'deferred') {
       pendingByActor.set(key, (pendingByActor.get(key) ?? 0) + 1);
     }
@@ -588,6 +580,14 @@ function readPoolOccupancy(db: Database.Database): PoolAdminState['occupancy'] {
   }
   // 持仓数仍按「当前仍持有的并发预留」统计，与并集里的其它两块无关。
   for (const row of heldRows) {
+    if (row.attemptId) {
+      const bucket = submissionByPool.get(row.poolKey)
+        ?? { accepted: new Set<string>(), maybeSent: new Set<string>(), notSent: new Set<string>() };
+      if (row.submissionState === 'accepted') bucket.accepted.add(row.attemptId);
+      else if (row.submissionState === 'maybe_sent') bucket.maybeSent.add(row.attemptId);
+      else if (row.submissionState === 'not_sent') bucket.notSent.add(row.attemptId);
+      submissionByPool.set(row.poolKey, bucket);
+    }
     heldByPool.set(row.poolKey, (heldByPool.get(row.poolKey) ?? 0) + 1);
     const key = `${row.poolKey}\u0000${row.actorId}`;
     heldByActor.set(key, (heldByActor.get(key) ?? 0) + 1);

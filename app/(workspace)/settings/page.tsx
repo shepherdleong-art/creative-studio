@@ -1,6 +1,5 @@
 import { headers } from 'next/headers';
-import { readRuntimeConfig } from '@/lib/team-service/config';
-import { readCurrentTeamPrincipal } from '@/lib/team-service/auth/session-request';
+import { requireTeamPageAccess } from '@/lib/team-service/page-guard';
 import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
 import { readProvidersAdminSeed } from '@/lib/team-service/provider-admin-seed';
 import SettingsProvidersPanel from '@/components/settings/SettingsProvidersPanel';
@@ -16,9 +15,8 @@ export const dynamic = 'force-dynamic';
  * 个人本地版：不注入任何数据，继续走原有客户端读取与交互路径（零回归）。
  */
 export default async function SettingsPage() {
-  if (readRuntimeConfig().mode !== 'server') return <SettingsProvidersPanel />;
-  const principal = await readCurrentTeamPrincipal();
-  if (!principal || principal.mustChangePassword) return <SettingsProvidersPanel />;
+  const principal = await requireTeamPageAccess({ admin: true });
+  if (!principal) return <SettingsProvidersPanel />;
   const seed = await readProvidersAdminSeed(principal);
   return <TeamRouteView
     requestStamp={(await headers()).get('x-creative-studio-route-read') ?? undefined}

@@ -363,7 +363,7 @@ export default function TeamPoolsPanel({
         </section>
       ) : null}
 
-      <ChannelHealthPanel initialData={initialChannelHealth} />
+      <ChannelHealthPanel initialData={initialChannelHealth} revalidate={revalidate} />
 
       {view && view.warnings.length > 0 ? (
         <section className={styles.warning} role="status" aria-label="同一凭据被分到多个名额池">

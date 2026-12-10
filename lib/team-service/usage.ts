@@ -39,7 +39,7 @@ import { queryTeamFilmCost, type TeamFilmCostMemberSummary, type TeamFilmCostPro
 import { PRIMARY_FILM_CATEGORIES, filmWorkflowLabel, formatShanghaiTimestamp, hasExportedFilm, unitCostValue } from '../team-film-cost.ts';
 import type { TeamUsageCostExportView } from './usage-request.ts';
 import { TeamUsageError } from './usage-error.ts';
-import { readModelOptionsCached } from './model-option-cache.ts';
+import { createTeamReadCache, readModelOptionsCached } from './model-option-cache.ts';
 
 // `TeamUsageError` 的定义已下沉到 `usage-error.ts` 以打断与 `film-cost.ts` 的循环依赖。
 // 这里 re-export，保证既有 `from './usage.ts'` 的导入与 `instanceof` 全部不变。
@@ -509,7 +509,7 @@ function buildModelUsage(
  * 03 号票：候选集按「连接 + 授权范围」缓存，指纹不一致时立即回退实时查询
  * （见 `model-option-cache.ts`），不会返回无法证明仍然有效的清单。
  */
-function queryModelOptions(db: Database.Database, viewer: TeamViewer): string[] {
+function queryModelOptions(db: Database.Database, viewer: TeamViewer, ownReadTransaction = false): string[] {
   const actorUserId = scopedActor(viewer);
   return readModelOptionsCached(db, `usage:${viewer.role}:${actorUserId ?? 'all'}`, () => {
     const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin' });
@@ -527,7 +527,7 @@ function queryModelOptions(db: Database.Database, viewer: TeamViewer): string[] 
     for (const row of attemptRows) names.add(reportingModelName(row.unifiedModel, row.model ?? '未定价模型'));
     for (const row of taskRows) names.add(reportingModelName(row.unifiedModel, row.unifiedModel));
     return [...names].sort();
-  });
+  }, ownReadTransaction);
 }
 
 /**
@@ -538,20 +538,20 @@ function queryModelOptions(db: Database.Database, viewer: TeamViewer): string[] 
  * `execution_attempts`（走 v14 的时间/成员索引），把每行的必要列取回来后在内存里一次算出
  * 上述全部指标：
  *
- * - 金额与分类口径继续由 `attemptCostExpressions()` 定义的同一组 SQL 表达式求值，
- *   所以 `costStatus`/`chargedMinor` 的语义与逐条 SQL 完全一致；
+ * - 金额分类沿用 `attemptCostExpressions()` 的优先级，操作归属条件来自共享 SQL；
  * - 报价快照（`o.quoteJson`）**按需**解析：已释放、已结算、已终结未知三种状态根本不需要它，
  *   这也正是原 CASE 的短路顺序；
  * - 同一份快照字符串在一次扫描内做有界 memoization，重复模型/报价不再反复 JSON.parse；
  * - 按日归桶仍交给 SQLite 的 `date(createdAt,'+8 hours')`，逐日语义与趋势 SQL 一致。
  */
-const QUOTE_MEMO_LIMIT = 1024;
+const SNAPSHOT_MEMO_LIMIT = 1024;
 
 type StreamedAttemptRow = [
   actorUserId: string, operationId: string, taskId: string | null, module: string,
   costState: string, actualMinor: number | null, terminalState: string | null,
-  reservedMinor: number, quoteJson: string | null, unifiedModel: string | null, model: string | null,
-  classification: number, day: string | null,
+  reservedMinor: number, quoteJson: string | null, mappedUnifiedModel: string | null,
+  providerJson: string | null, pricingJson: string | null, parentState: number,
+  day: string | null,
 ];
 
 /** 与 `attemptCostExpressions()` 逐项等价的 JS 版本；只在需要时才解析报价快照。 */
@@ -583,50 +583,67 @@ interface AttemptModelGroups {
 }
 
 function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): StreamedAggregates {
+  if (query.dateClauseCount && !db.inTransaction) {
+    return db.transaction(() => streamAttemptAggregates(db, query)).deferred();
+  }
   const { sources, clauses, values, dateClauseCount } = query;
-  // 全团队日期范围先从窄索引取 rowid，按物理顺序访问尝试表；成员筛选继续走成员时间索引。
-  const scan = dateClauseCount ? [
-    `a.rowid IN (SELECT a.rowid FROM execution_attempts a WHERE ${clauses.slice(0, dateClauseCount).join(' AND ')})`,
-    ...clauses.slice(dateClauseCount),
-  ] : clauses;
+  let scan = clauses;
+  let scanValues = values;
+  if (dateClauseCount) {
+    const dates = clauses.slice(0, dateClauseCount).join(' AND ');
+    const bounds = db.prepare(`SELECT MIN(a.rowid) AS first, MAX(a.rowid) AS last, COUNT(*) AS hits
+      FROM execution_attempts a WHERE ${dates}`).get(...values.slice(0, dateClauseCount)) as {
+      first: number | null; last: number | null; hits: number;
+    };
+    // 连续写入的账期通常覆盖相邻物理行。密集时顺序扫描，并逐行保留日期筛选。
+    if (bounds.first !== null && bounds.last !== null && bounds.last - bounds.first + 1 <= 2 * bounds.hits) {
+      scan = ['a.rowid BETWEEN ? AND ?', ...clauses];
+      scanValues = [bounds.first, bounds.last, ...values];
+    } else {
+      scan = [`a.rowid IN (SELECT a.rowid FROM execution_attempts a WHERE ${dates})`, ...clauses.slice(dateClauseCount)];
+    }
+  }
   const from = dateClauseCount ? sources.from
+    .replace('FROM execution_attempts a', 'FROM execution_attempts a NOT INDEXED')
     .replace('JOIN execution_operations', 'CROSS JOIN execution_operations')
     .replace('JOIN team_users', 'CROSS JOIN team_users') : sources.from;
   const rows = db.prepare(`
     SELECT a.actorId, o.id, o.taskId, o.module, a.costState, a.actualMinor, a.terminalState,
-      a.reservedMinor, o.quoteJson, ${sources.unifiedModel}, ${sources.model},
-      CASE WHEN ${sources.channels} THEN 1 WHEN ${sources.unmapped} THEN 2
-        WHEN ${sources.standalone} THEN 3 WHEN ${sources.legacy} THEN 4 ELSE 0 END,
+      a.reservedMinor, CASE WHEN a.costState = 'released'
+        OR (a.costState = 'settled' AND a.actualMinor IS NOT NULL)
+        OR (a.costState = 'unknown' AND a.terminalState IS NOT NULL) THEN NULL ELSE o.quoteJson END,
+      ${sources.mappedUnifiedModel}, a.providerSnapshotJson, a.pricingSnapshotJson,
+      CASE WHEN pt.id IS NOT NULL THEN 1 WHEN o.mediaTaskId IS NOT NULL THEN 2
+        WHEN ${sources.standaloneOperation} THEN 3 ELSE 4 END,
       date(a.createdAt, '+8 hours')
     ${from}
     ${attemptWhere(scan)}
-  `).raw().all(...values) as StreamedAttemptRow[];
+  `).raw().iterate(...scanValues) as Iterable<StreamedAttemptRow>;
 
-  // 有界 memo：同一份报价快照只解析一次；超过上限直接丢弃缓存，绝不无限增长。
-  const quotes = new Map<string, string | null>();
-  const quoteKind = (json: string | null): string | null => {
-    if (json === null) return null;
-    const cached = quotes.get(json);
-    if (cached !== undefined) return cached;
-    let kind: string | null = null;
-    try {
-      const parsed = JSON.parse(json) as unknown;
-      if (parsed !== null && typeof parsed === 'object') {
-        const value = (parsed as { kind?: unknown }).kind;
-        kind = typeof value === 'string' ? value : null;
-      }
-    } catch {
-      kind = 'unpriced';
+  // 许多尝试复用同一份供应商、定价或报价快照。只保留本次扫描的一小批解析结果。
+  const snapshots = new Map<string, Record<string, string | null>>();
+  const empty = {};
+  const invalid = { kind: 'unpriced' };
+  function snapshot(json: string | null): Record<string, string | null> {
+    if (json === null) return invalid;
+    const cached = snapshots.get(json);
+    if (cached) return cached;
+    let parsed;
+    try { parsed = JSON.parse(json) ?? empty; } catch { parsed = invalid; }
+    const fields = typeof parsed === 'object' ? parsed : empty;
+    if (json.length <= 4096) {
+      if (snapshots.size >= SNAPSHOT_MEMO_LIMIT) snapshots.clear();
+      snapshots.set(json, fields);
     }
-    if (quotes.size >= QUOTE_MEMO_LIMIT) quotes.clear();
-    quotes.set(json, kind);
-    return kind;
-  };
+    return fields;
+  }
+  const quoteKind = (json: string | null) => snapshot(json).kind ?? null;
 
   let settledMinor = 0;
   let estimatedMinor = 0;
   let unpricedCount = 0;
   let uncertainCount = 0;
+  let attemptCount = 0;
   let channelCalls = 0;
   let legacyAttempts = 0;
   let unmappedAttempts = 0;
@@ -637,7 +654,13 @@ function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): St
   const legacyTasks = new Map<string, Set<string>>();
   const ranges = new Map<string, { tasks: Set<string | null>; standalone: Set<string>; callCount: number; rangeChargedMinor: number }>();
   for (const [actorUserId, operationId, taskId, moduleKey, costState, actualMinor, terminalState,
-    reservedMinor, quoteJson, unifiedModel, model, classification, attemptDay] of rows) {
+    reservedMinor, quoteJson, mappedUnifiedModel, providerJson, pricingJson, parentState, attemptDay] of rows) {
+    const provider = snapshot(providerJson);
+    const unifiedModel = mappedUnifiedModel ?? provider.unifiedModel ?? null;
+    const model = snapshot(pricingJson).coreModelKey ?? provider.coreModelKey ?? provider.requestModel
+      ?? provider.model ?? provider.modelAlias ?? provider.resourceId ?? null;
+    const classification = parentState >= 3 && unifiedModel !== null ? 2 : parentState;
+    attemptCount++;
     const costStatus = streamedCostStatus(costState, actualMinor, terminalState, quoteJson, quoteKind);
     const chargedMinor = costStatus === 'settled'
       ? (actualMinor ?? 0)
@@ -709,7 +732,7 @@ function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): St
     channelCalls,
     legacyAttempts,
     unmappedAttempts,
-    attemptCount: rows.length,
+    attemptCount,
     modelRows,
     trendRows,
     legacyTaskRows: [...legacyTasks.entries()].map(([model, tasks]) => ({ model, taskCount: tasks.size })),
@@ -729,6 +752,7 @@ export function queryTeamUsageAnalytics(
   filters: TeamUsageFilters = {},
   now = new Date(),
   precomputed?: {
+    ownReadTransaction?: boolean;
     aggregates?: StreamedAggregates;
     productionRows?: Array<{ unifiedModel: string | null; model: string; taskCount: number }>;
     generationTasks?: number;
@@ -759,7 +783,7 @@ export function queryTeamUsageAnalytics(
     .reduce((sum, count) => sum + count, 0);
   const defaults = getShanghaiUsagePeriods(now).month;
   const trend = usageTrend(filters.from ?? defaults.from, filters.to ?? defaults.to, aggregates.trendRows);
-  const modelOptions = queryModelOptions(db, viewer);
+  const modelOptions = queryModelOptions(db, viewer, precomputed?.ownReadTransaction);
   if (viewer.role !== 'admin') {
     return {
       models, trend, members: [], teamQuota: null, modelOptions, taskCount,
@@ -801,22 +825,30 @@ export function queryTeamUsageAnalytics(
  * 排行、趋势、尝试总数、非统一模型任务数与按成员统计全部从这一遍里出；制作任务按模型
  * 只统计一次，总制作任务数直接由其各模型计数求和，不再额外调一次总计数。
  */
+const lastAttemptAggregates = createTeamReadCache(1);
+
 export function queryTeamUsageSummary(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
   now = new Date(),
+  options: { reuseAttemptAggregates?: boolean } = {},
 ): TeamUsageSummary {
   // 成片汇总只认账期与成员范围；缺省账期与趋势图同源（`getShanghaiUsagePeriods()`）。
   const defaultPeriods = getShanghaiUsagePeriods(now).month;
   const query = attemptQuery(db, viewer, filters);
   // 摘要包含多个聚合查询：放进同一个延迟读事务，保证响应内金额/计数/排行的读视图一致。
+  const ownReadTransaction = !db.inTransaction;
   const run = db.transaction((): TeamUsageSummary => {
-    const aggregates = streamAttemptAggregates(db, query);
+    const load = () => streamAttemptAggregates(db, query);
+    // 连续刷新只复用同一身份、筛选和数据库版本的尝试统计。成员策略、额度与成片仍按当前账期读取。
+    const aggregates = options.reuseAttemptAggregates
+      ? lastAttemptAggregates(db, JSON.stringify([viewer.role, viewer.userId, filters]), load, ownReadTransaction)
+      : load();
     const productionRows = countProductionUsageTasksByModel(db, viewer, filters);
     const generationTasks = productionRows.reduce((sum, row) => sum + Number(row.taskCount), 0);
     return {
-      totals: aggregates.totals,
+      totals: { ...aggregates.totals },
       counts: {
         generationTasks,
         channelCalls: aggregates.channelCalls,
@@ -824,7 +856,7 @@ export function queryTeamUsageSummary(
         unmappedAttempts: aggregates.unmappedAttempts,
       },
       ...queryTeamUsageAnalytics(db, viewer, filters, now, {
-        aggregates, productionRows, generationTasks,
+        aggregates, productionRows, generationTasks, ownReadTransaction,
       }),
       filmCost: queryTeamFilmCost(db, viewer, {
         from: filters.from ?? defaultPeriods.from,
@@ -1014,50 +1046,36 @@ function memberSummariesBatch(
   `).all(...ids) as StoredActorPolicyRow[];
   const policies = new Map<string, StoredActorPolicyRow>(policyRows.map((row) => [row.actorId, row]));
 
-  // 当月费用 / 已结算 / 待结算预留 + 模块分布（03 号票）：
-  // 同一份「账期内该成员的费用预留」只扫一遍，按 `(actorId, module, state)` 一次分组拿全。
-  //
-  // 两个口径必须同时成立，所以这里用 LEFT JOIN 而不是 INNER JOIN：
-  // - 金额合计覆盖**全部**账期内费用预留（含没有操作关联的孤立行，原实现不做连接）；
-  // - 模块分布只统计能定位到操作的预留（原实现经 `execution_attempts` → 操作取 module）。
-  // `module IS NULL` 的行只进金额、不进模块分项。
+  // 总额包含孤立预留；只有经尝试找到操作时才有模块归属。
   const monthRows = db.prepare(`
-    SELECT r.actorId AS actorId, o.module AS module, r.state AS state,
-      COALESCE(SUM(${chargedCostExpression()}), 0) AS chargedMinor,
-      COALESCE(SUM(CASE WHEN r.state = 'settled' AND r.costState = 'settled' THEN r.actualMinor ELSE 0 END), 0) AS settledMinor
-    FROM execution_reservations r ${indexHint(db, 'idx_execution_reservations_member_cost')}
-    LEFT JOIN execution_attempts a ON a.id = r.attemptId
-    LEFT JOIN execution_operations o ON o.id = COALESCE(r.operationId, a.operationId)
+    SELECT r.actorId, o.module,
+      SUM(${chargedCostExpression()}) AS chargedMinor,
+      SUM(CASE WHEN r.state = 'settled' AND r.costState = 'settled' THEN r.actualMinor END) AS settledMinor,
+      SUM(CASE WHEN r.state = 'held' THEN r.reservedMinor END) AS heldMinor
+    FROM execution_reservations r ${indexHint(db, 'idx_execution_cost_month_attempt')}
+    LEFT JOIN execution_attempts a ${indexHint(db, 'idx_execution_attempt_id_operation')} ON a.id = r.attemptId
+    LEFT JOIN execution_operations o ${indexHint(db, 'idx_execution_operation_id_module')} ON o.id = a.operationId
     WHERE r.kind = 'cost' AND r.accountingPeriod = ?
-    GROUP BY r.actorId, o.module, r.state
+    GROUP BY r.actorId, o.module
+    ORDER BY r.actorId, chargedMinor DESC, o.module
   `).all(period) as Array<{
-    actorId: string; module: string | null; state: string; chargedMinor: number; settledMinor: number;
+    actorId: string; module: string | null; chargedMinor: number; settledMinor: number | null; heldMinor: number | null;
   }>;
 
   const month = new Map<string, { chargedMinor: number; settledMinor: number; heldMinor: number }>();
   const modules = new Map<string, Array<{ module: string; chargedMinor: number }>>();
-  // 模块分布按模块累加、按金额降序（同额按模块名），与逐条 SQL 的 ORDER BY 一致。
-  const moduleTotals = new Map<string, Map<string, number>>();
   for (const row of monthRows) {
     if (!idSet.has(row.actorId)) continue;
-    const chargedMinor = Number(row.chargedMinor ?? 0);
-    const settledMinor = Number(row.settledMinor ?? 0);
     const bucket = month.get(row.actorId) ?? { chargedMinor: 0, settledMinor: 0, heldMinor: 0 };
-    // `chargedCostExpression()` 对 held 计预留、对 settled 计实付；分组后 SUM 即原口径。
-    bucket.chargedMinor += chargedMinor;
-    bucket.settledMinor += settledMinor;
-    if (row.state === 'held') bucket.heldMinor += chargedMinor;
+    bucket.chargedMinor += row.chargedMinor;
+    bucket.settledMinor += row.settledMinor ?? 0;
+    bucket.heldMinor += row.heldMinor ?? 0;
     month.set(row.actorId, bucket);
-    // 没有操作归属的孤立预留只进金额口径，不进模块分项（与原实现一致）。
-    if (row.module === null) continue;
-    const byModule = moduleTotals.get(row.actorId) ?? new Map<string, number>();
-    byModule.set(row.module, (byModule.get(row.module) ?? 0) + chargedMinor);
-    moduleTotals.set(row.actorId, byModule);
-  }
-  for (const [actorId, byModule] of moduleTotals) {
-    modules.set(actorId, [...byModule.entries()]
-      .map(([module, chargedMinor]) => ({ module, chargedMinor }))
-      .sort((left, right) => right.chargedMinor - left.chargedMinor || left.module.localeCompare(right.module)));
+    if (row.module !== null) {
+      const items = modules.get(row.actorId) ?? [];
+      items.push({ module: row.module, chargedMinor: row.chargedMinor });
+      modules.set(row.actorId, items);
+    }
   }
 
   // 今日已计：由尝试时间索引筛出当日尝试，再按唯一索引关联费用预留，不再扫个人全历史。
@@ -1084,13 +1102,13 @@ function memberSummariesBatch(
 
   // 排队等待原因：每位成员取最近一条带原因的排队/延迟操作。
   const waitingRows = db.prepare(`
-    SELECT actorId, waitReason FROM (
-      SELECT o.actorId AS actorId, o.waitReason AS waitReason,
-        ROW_NUMBER() OVER (PARTITION BY o.actorId ORDER BY o.updatedAt DESC) AS rank
-      FROM execution_operations o WHERE o.actorId IN (${placeholders})
-        AND o.status IN ('pending', 'deferred') AND o.waitReason IS NOT NULL
-    ) WHERE rank = 1
-  `).all(...ids) as Array<{ actorId: string; waitReason: string }>;
+    SELECT u.id AS actorId, (
+      SELECT o.waitReason FROM execution_operations o
+        ${indexHint(db, 'idx_execution_member_wait_reason')}
+      WHERE o.actorId = u.id AND o.status IN ('pending', 'deferred') AND o.waitReason IS NOT NULL
+      ORDER BY o.updatedAt DESC LIMIT 1
+    ) AS waitReason FROM team_users u WHERE u.id IN (${placeholders})
+  `).all(...ids) as Array<{ actorId: string; waitReason: string | null }>;
   const waiting = new Map(waitingRows.map((row) => [row.actorId, row.waitReason]));
 
   // 待核账标记：受理不明的费用预留（待核账部分索引）。

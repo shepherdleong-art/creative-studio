@@ -1,8 +1,6 @@
 import { headers } from 'next/headers';
 import UsageDashboard from '@/components/UsageDashboard';
-import TeamUsagePanel from '@/components/team/TeamUsagePanel';
-import { readRuntimeConfig } from '@/lib/team-service/config';
-import { readCurrentTeamPrincipal } from '@/lib/team-service/auth/session-request';
+import { requireTeamPageAccess } from '@/lib/team-service/page-guard';
 import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
 import { readUsageAdminSeed } from '@/lib/team-service/admin-view-seed';
 import { TeamRouteView } from '@/components/team/TeamViewPresenter';
@@ -17,9 +15,8 @@ export const dynamic = 'force-dynamic';
  * 个人本地版：保持原样渲染本地用量看板（零回归）。
  */
 export default async function UsagePage() {
-  if (readRuntimeConfig().mode !== 'server') return <UsageDashboard />;
-  const principal = await readCurrentTeamPrincipal();
-  if (!principal) return <TeamUsagePanel />;
+  const principal = await requireTeamPageAccess();
+  if (!principal) return <UsageDashboard />;
   const seed = await readUsageAdminSeed(principal);
   return <TeamRouteView
     requestStamp={(await headers()).get('x-creative-studio-route-read') ?? undefined}

@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { readModelOptionsCached } from './model-option-cache.ts';
 import { executionModelIdentity } from '../media-core/execution/pools.ts';
 
 export interface TeamModelOption { model: string; label: string; category: string }
@@ -33,14 +34,18 @@ export function listTeamModelOptions(db: Database.Database): TeamModelOption[] {
   // Alignment is also an external model call, even though it has no provider picker.
   add('whisper-1', '字幕对齐', '语音识别');
   add(process.env.CREATIVE_STUDIO_VOLC_ASR_RESOURCE_ID?.trim() || 'volc.seedasr.auc', '豆包语音识别', '语音识别');
-  for (const row of db.prepare('SELECT DISTINCT providerSnapshotJson FROM execution_operations').all() as Array<{ providerSnapshotJson: string }>) {
-    let identity: string | null = null;
-    try {
-      identity = executionModelIdentity(JSON.parse(row.providerSnapshotJson));
-    } catch {
-      identity = null;
+  const historical = readModelOptionsCached(db, 'member-historical-models', () => {
+    const models = new Set<string>();
+    for (const row of db.prepare('SELECT DISTINCT providerSnapshotJson FROM execution_operations').iterate() as Iterable<{ providerSnapshotJson: string }>) {
+      try {
+        const identity = executionModelIdentity(JSON.parse(row.providerSnapshotJson));
+        if (identity) models.add(identity);
+      } catch {
+        // 旧快照可能缺少有效 JSON，其余历史模型仍可使用。
+      }
     }
-    add(identity, '曾使用的模型', '其他');
-  }
+    return [...models];
+  });
+  for (const model of historical) add(model, '曾使用的模型', '其他');
   return [...options.values()].sort((a, b) => a.category.localeCompare(b.category, 'zh-CN') || a.model.localeCompare(b.model));
 }

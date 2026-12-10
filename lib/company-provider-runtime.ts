@@ -290,25 +290,12 @@ interface CachedRuntimeEntry {
   readyStatus?: CompanyProviderRuntimeStatus;
   expiresAt: number;
   inFlight?: Promise<CompanyProviderRuntimeStatus>;
+  budgetMs?: number;
 }
 
-/**
- * 管理侧探测的独立状态：**不**与生产执行门禁共用 in-flight、截止时间或取消信号。
- * `generation` 每来一次 `?fresh=1` 就 +1；更早的探测即使晚到也不能把旧 `ready` 写回来。
- */
-interface ManageProbeState {
-  inFlight?: Promise<CompanyProviderRuntimeStatus>;
-  generation: number;
-}
-
-function manageProbeMap(): Map<string, ManageProbeState> {
-  const scope = globalThis as typeof globalThis & { [MANAGE_PROBE_KEY]?: Map<string, ManageProbeState> };
-  return (scope[MANAGE_PROBE_KEY] ??= new Map());
-}
-
-function runtimeCacheMap(): Map<string, CachedRuntimeEntry> {
-  const scope = globalThis as typeof globalThis & { [READY_CACHE_KEY]?: Map<string, CachedRuntimeEntry> };
-  return (scope[READY_CACHE_KEY] ??= new Map());
+function runtimeCacheMap(key: typeof READY_CACHE_KEY | typeof MANAGE_PROBE_KEY = READY_CACHE_KEY): Map<string, CachedRuntimeEntry> {
+  const scope = globalThis as typeof globalThis & { [k: symbol]: Map<string, CachedRuntimeEntry> | undefined };
+  return (scope[key] ??= new Map());
 }
 
 function runtimeCacheKey(root: string, env: Record<string, string | undefined>): string {
@@ -340,7 +327,7 @@ export interface InspectCompanyProviderRuntimeCachedOptions
 export function clearCompanyProviderRuntimeCache(): void {
   runtimeCacheMap().clear();
   // 管理侧的 in-flight 探测同样要清掉：否则一次挂起的探测会继续被后续读取单飞复用。
-  manageProbeMap().clear();
+  runtimeCacheMap(MANAGE_PROBE_KEY).clear();
 }
 
 /**
@@ -409,7 +396,7 @@ export interface InspectCompanyProviderRuntimeForManageOptions
  *
  * - 普通读取复用短时 `ready`，同部署、同预算的并发读取合并成一次本机探测；
  * - 总预算默认 1,500 ms，到期立刻返回降级状态，供应商列表照常可读；
- * - `fresh` 会开一次新探测并递增代数，更早的探测晚到时不会把旧 `ready` 写回来；
+ * - `fresh` 会开一次新探测并替换缓存条目，更早的探测晚到时不会把旧 `ready` 写回来；
  * - 与生产执行门禁完全分开：不共享 in-flight、截止时间或取消信号。
  */
 export async function inspectCompanyProviderRuntimeForManage(
@@ -420,64 +407,35 @@ export async function inspectCompanyProviderRuntimeForManage(
   const budgetMs = Number.isFinite(options.budgetMs) && (options.budgetMs ?? 0) > 0
     ? Math.min(options.budgetMs!, 30_000)
     : COMPANY_PROVIDER_MANAGE_BUDGET_MS;
-  const cache = runtimeCacheMap();
+  const cache = runtimeCacheMap(MANAGE_PROBE_KEY);
   const key = runtimeCacheKey(options.root, env);
-  let entry = cache.get(key);
-  if (!entry) {
-    entry = { expiresAt: 0 };
-    cache.set(key, entry);
-    pruneRuntimeCache(cache);
+  const previous = cache.get(key);
+  if (!options.fresh && previous) {
+    if (previous.readyStatus && now() < previous.expiresAt) {
+      return { ...previous.readyStatus, cosConfigured: isCosMediaConfigured() };
+    }
+    if (previous.inFlight && previous.budgetMs === budgetMs) return previous.inFlight;
   }
-  if (!options.fresh && entry.readyStatus && now() < entry.expiresAt) {
-    return { ...entry.readyStatus, cosConfigured: isCosMediaConfigured() };
-  }
-  const probes = manageProbeMap();
-  let probeState = probes.get(key);
-  if (!probeState) {
-    probeState = { generation: 0 };
-    probes.set(key, probeState);
-  }
-  const generation = options.fresh ? ++probeState.generation : probeState.generation;
-  if (!options.fresh && probeState.inFlight) {
-    return await withBudget(probeState.inFlight, budgetMs);
-  }
-  if (options.fresh) {
-    // 主动刷新：先清掉管理侧旧 ready，失败/超时后普通读取必须重新探测。
-    entry.readyStatus = undefined;
-    entry.expiresAt = 0;
-  }
-  const deadline = Date.now() + budgetMs;
-  const probe = inspectCompanyProviderRuntime({ ...options, timeoutMs: budgetMs })
-    .then((status) => {
-      if (status.status === 'ready' && generation === probeState.generation && Date.now() < deadline) {
+
+  // 替换整条记录。旧请求即使迟到也只能写回自己已经脱离缓存的条目。
+  const entry: CachedRuntimeEntry = { expiresAt: 0, budgetMs };
+  const signal = AbortSignal.timeout(Math.ceil(budgetMs));
+  const probe = inspectCompanyProviderRuntime({ ...options, timeoutMs: budgetMs, signal })
+    .then(status => {
+      if (signal.aborted) return MANAGE_DEGRADED_STATUS;
+      if (status.status === 'ready') {
         entry.readyStatus = status;
-        entry.expiresAt = Date.now() + COMPANY_PROVIDER_READY_CACHE_TTL_MS;
-      } else if (generation === probeState.generation) {
-        entry.readyStatus = undefined;
-        entry.expiresAt = 0;
+        entry.expiresAt = now() + COMPANY_PROVIDER_READY_CACHE_TTL_MS;
       }
       return status;
     })
     .catch(() => MANAGE_DEGRADED_STATUS)
     .finally(() => {
-      if (probeState.inFlight === probe) probeState.inFlight = undefined;
+      entry.inFlight = undefined;
+      pruneRuntimeCache(cache);
     });
-  probeState.inFlight = probe;
-  return await withBudget(probe, budgetMs);
-}
-
-function withBudget(
-  probe: Promise<CompanyProviderRuntimeStatus>,
-  budgetMs: number,
-): Promise<CompanyProviderRuntimeStatus> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(MANAGE_DEGRADED_STATUS), budgetMs);
-    void probe.then((status) => {
-      clearTimeout(timer);
-      resolve(status);
-    }, () => {
-      clearTimeout(timer);
-      resolve(MANAGE_DEGRADED_STATUS);
-    });
-  });
+  entry.inFlight = probe;
+  cache.set(key, entry);
+  pruneRuntimeCache(cache);
+  return probe;
 }

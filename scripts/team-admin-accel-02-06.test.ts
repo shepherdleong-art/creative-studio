@@ -8,6 +8,7 @@
 // - 公司供应商管理探测：预算内降级、正向缓存、fresh 语义。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import Database from 'better-sqlite3';
 import module from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -65,14 +66,13 @@ const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtim
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
-const { listTeamMembers } = await import('../lib/team-service/usage.ts');
+const { listTeamMembers, queryTeamUsageSummary, readTeamMemberSummary } = await import('../lib/team-service/usage.ts');
 const { readActorPolicy, updateActorPolicy } = await import('../lib/media-core/execution/pools.ts');
 const { readPoolAdminState } = await import('../lib/team-service/pools.ts');
 const { listPublicResourceCandidates } = await import('../lib/team-service/resource-candidates.ts');
 const { listTeamModelOptions } = await import('../lib/team-service/model-permissions.ts');
-const { invalidateModelOptionCache } = await import('../lib/team-service/model-option-cache.ts');
 const {
-  inspectCompanyProviderRuntimeForManage, COMPANY_PROVIDER_MANAGE_BUDGET_MS, clearCompanyProviderRuntimeCache,
+  inspectCompanyProviderRuntimeCached, inspectCompanyProviderRuntimeForManage, COMPANY_PROVIDER_MANAGE_BUDGET_MS, clearCompanyProviderRuntimeCache,
 } = await import('../lib/company-provider-runtime.ts');
 
 const db = getDb();
@@ -153,10 +153,17 @@ db.transaction(() => {
   }
 })();
 
+insertReservation.run('cost-without-attempt', 'op-0', 'orphan-permit', null, admin.userId, 'cost', 'cost:bench',
+  'held', period, 'CNY', 50, null, 'reserved', now.toISOString(), null, null, null);
+// 预留上的操作与真实尝试冲突时，模块仍从尝试取；已释放行应保留零费用模块。
+db.prepare("UPDATE execution_operations SET module = 'script' WHERE id = 'op-0'").run();
+db.prepare("UPDATE execution_reservations SET operationId = 'op-1', state = 'released' WHERE id = 'res-cost-0'").run();
+db.prepare("UPDATE execution_reservations SET state = 'settled', costState = 'unknown', actualMinor = NULL WHERE id = 'res-cost-4'").run();
 const members = listTeamMembers(db, viewer, { now }).items;
 assert.equal(members.length, 4, 'member list must cover every active member');
 for (const member of members) {
   // 逐人实时实现作为基准：只在该成员范围内重算一遍。
+  assert.deepEqual(member, readTeamMemberSummary(db, viewer, member.userId, now));
   const monthChargedRow = db.prepare(`SELECT COALESCE(SUM(CASE WHEN r.state='held' THEN COALESCE(r.reservedMinor,0)
     WHEN r.state='settled' THEN COALESCE(r.actualMinor, CASE WHEN r.costState='unknown' THEN r.reservedMinor ELSE 0 END,0)
     ELSE 0 END),0) FROM execution_reservations r
@@ -211,8 +218,15 @@ db.transaction(() => {
       '2026-12-10T00:00:00.000Z', null, null, null);
   }
 })();
+insertReservation.run('released-inflight', 'op-0', 'released-permit', 'attempt-0', admin.userId,
+  'concurrency', 'bench-pool-2:remote', 'released', null, null, null, null, null,
+  '2026-12-10T00:00:00.000Z', null, '2026-12-10T00:00:00.000Z', 'released');
 const poolState = readPoolAdminState(db, viewer);
 const firstPool = poolState.occupancy.find((pool) => pool.poolKey === 'bench-pool-0:remote')!;
+const releasedInflightPool = poolState.occupancy.find(pool => pool.poolKey === 'bench-pool-2:remote')!;
+assert.equal(releasedInflightPool.held, 0);
+assert.equal(releasedInflightPool.accepted, 0);
+assert.ok(releasedInflightPool.activeMembers.some(member => member.running > 0));
 assert.equal(firstPool.held, 3, 'held must only count active reservations');
 assert.ok(firstPool.activeMembers.length >= 2, 'active members must cover queued/in-flight members');
 assert.ok(firstPool.activeMembers.some((member) => member.held > 0), 'active members must carry held counts');
@@ -239,21 +253,48 @@ db.prepare(`INSERT INTO execution_operations (id, operationKey, actorId, scopeTy
     'r1', 'attempt-history-model', 1, 'hash', '{}', 'image.submit', ?, '[]', '{}', 'succeeded', 9001,
     '2026-12-09T00:00:00.000Z', '2026-12-09T00:00:00.000Z')`)
   .run(admin.userId, JSON.stringify({ model: 'historical-model-x' }));
-invalidateModelOptionCache();
 assert.ok(listTeamModelOptions(db).some((option) => option.model === 'historical-model-x'),
   'appended historical model must appear');
 db.prepare(`UPDATE execution_operations SET providerSnapshotJson = ? WHERE id = 'op-history-model'`)
   .run(JSON.stringify({ model: 'historical-model-y' }));
-invalidateModelOptionCache();
 const updated = listTeamModelOptions(db).map((option) => option.model);
 assert.ok(updated.includes('historical-model-y'), 'in-place update must be reflected');
 assert.equal(updated.includes('historical-model-x'), false, 'in-place update must not keep the old model');
 db.prepare("DELETE FROM execution_operations WHERE id = 'op-history-model'").run();
-invalidateModelOptionCache();
 assert.equal(listTeamModelOptions(db).some((option) => option.model === 'historical-model-y'), false,
   'deletion must be reflected too');
 assert.equal(JSON.stringify(listTeamModelOptions(db)).includes('bench-key'), false,
   'model options must not contain credentials');
+
+const liveSummary = () => queryTeamUsageSummary(db, viewer, {}, now);
+const refreshSummary = () => queryTeamUsageSummary(db, viewer, {}, now, { reuseAttemptAggregates: true });
+const readUsageOptions = () => {
+  const summary = refreshSummary();
+  assert.deepEqual(summary, liveSummary());
+  return summary.modelOptions;
+};
+assert.ok(!readUsageOptions().includes('updated-attempt-model'));
+const updateModel = db.prepare("UPDATE execution_attempts SET pricingSnapshotJson = ? WHERE id = 'attempt-1'");
+updateModel.run(JSON.stringify({ coreModelKey: 'updated-attempt-model' }));
+assert.ok(readUsageOptions().includes('updated-attempt-model'));
+assert.throws(db.transaction(() => {
+  updateModel.run(JSON.stringify({ coreModelKey: 'uncommitted-model' }));
+  assert.ok(readUsageOptions().includes('uncommitted-model'));
+  throw new Error('rollback');
+}), /rollback/);
+assert.ok(!readUsageOptions().includes('uncommitted-model'));
+assert.ok(readUsageOptions().includes('updated-attempt-model'));
+
+const writer = new Database(db.name);
+try {
+  writer.prepare("UPDATE execution_attempts SET pricingSnapshotJson = ? WHERE id = 'attempt-1'")
+    .run(JSON.stringify({ coreModelKey: 'model-from-another-connection' }));
+  const afterCommit = readUsageOptions();
+  assert.ok(afterCommit.includes('model-from-another-connection'));
+  assert.ok(!afterCommit.includes('updated-attempt-model'));
+} finally {
+  writer.close();
+}
 
 // ── 5. 公司供应商管理探测：预算内降级 / 正向缓存 / fresh 语义 ────────────────
 // 造一份「已配置且进程在跑」的本机运行态，让探测真的走到慢健康检查。
@@ -289,6 +330,10 @@ const first = await inspectCompanyProviderRuntimeForManage({
   root, fetchImpl: readyFetch as never, processCheck: () => true,
 });
 assert.equal(first.status, 'ready', 'a healthy local probe must be ready');
+const productionStatus = await inspectCompanyProviderRuntimeCached({
+  root, fetchImpl: async () => new Response('down', { status: 503 }), processCheck: () => true,
+});
+assert.equal(productionStatus.status, 'unavailable', 'production must run its own health check');
 const callsAfterFirst = healthyCalls;
 await inspectCompanyProviderRuntimeForManage({ root, fetchImpl: readyFetch as never, processCheck: () => true });
 assert.equal(healthyCalls, callsAfterFirst, 'a warm positive cache must not re-probe');

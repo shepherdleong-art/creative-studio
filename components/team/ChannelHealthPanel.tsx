@@ -32,7 +32,7 @@ function stateText(item: TeamChannelHealthView): string {
     : '可用';
 }
 
-export default function ChannelHealthPanel({ initialData }: { initialData?: ResponseBody } = {}) {
+export default function ChannelHealthPanel({ initialData, revalidate = false }: { initialData?: ResponseBody; revalidate?: boolean } = {}) {
   const [data, setData] = useState<ResponseBody | null>(initialData ?? null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -52,12 +52,12 @@ export default function ChannelHealthPanel({ initialData }: { initialData?: Resp
     // 首屏已随服务端注入通道健康时不再重复首轮拉取。
     if (seededRef.current) {
       seededRef.current = false;
-      return;
+      if (!revalidate) return;
     }
     void Promise.resolve()
       .then(refresh)
       .catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取通道健康状态'));
-  }, [refresh]);
+  }, [refresh, revalidate]);
 
   async function clearAvoidance(item: TeamChannelHealthView) {
     setBusyKey(item.healthKey);

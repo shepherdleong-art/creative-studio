@@ -117,7 +117,7 @@ export function teamUsageResponseScope(viewer: TeamViewer, { filters, teamScope 
 }
 
 export function readTeamUsageSummaryResponse(db: Database.Database, viewer: TeamViewer, scope: TeamUsageScope, now = new Date()) {
-  const summary = queryTeamUsageSummary(db, viewer, scope.filters, now);
+  const summary = queryTeamUsageSummary(db, viewer, scope.filters, now, { reuseAttemptAggregates: true });
   const fromTeam = summary.members.find(member => member.userId === scope.memberId);
   const member: TeamMemberSummary & Partial<Pick<TeamUsageMember, 'taskCount' | 'callCount' | 'rangeChargedMinor'>> =
     fromTeam ? { ...fromTeam } : readTeamMemberSummary(db, viewer, scope.memberId, now);

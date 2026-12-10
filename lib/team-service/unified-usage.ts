@@ -298,17 +298,22 @@ function taskFilter(
     )`);
     values.push(...attemptValues);
   } else if (filters.from || filters.to) {
-    clauses.push(`(
-      (${filters.from ? 't.createdAt >= ?' : '1 = 1'})
-      ${filters.to ? 'AND t.createdAt < ?' : ''}
-      OR EXISTS (
-        SELECT 1 FROM execution_operations o
-        JOIN execution_attempts a ON a.operationId = o.id
-        WHERE ${attemptExists.join(' AND ')}
-      )
+    const dateRange = (alias: string) => [
+      filters.from && `${alias}.createdAt >= ?`,
+      filters.to && `${alias}.createdAt < ?`,
+    ].filter(Boolean).join(' AND ');
+    // 已在账期内创建的父任务无需检查尝试。仅为其余父任务构建账期内的尝试集合。
+    const dates = [filters.from, filters.to].filter(Boolean);
+    clauses.push(`t.id IN (
+      SELECT mt.id FROM execution_media_tasks mt WHERE ${dateRange('mt')}
+      UNION ALL
+      SELECT mt.id FROM execution_media_tasks mt WHERE CASE WHEN ${dateRange('mt')} THEN 0 ELSE mt.id IN (
+          SELECT o.mediaTaskId FROM execution_attempts a
+          JOIN execution_operations o ON o.id = a.operationId
+          WHERE o.mediaTaskId IS NOT NULL AND ${dateRange('a')}
+        ) END
     )`);
-    if (filters.from) values.push(filters.from);
-    if (filters.to) values.push(filters.to);
+    values.push(...dates, ...dates);
     values.push(...attemptValues);
   }
   if (filters.model) {
