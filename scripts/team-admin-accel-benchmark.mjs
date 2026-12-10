@@ -6,11 +6,13 @@
 //   node scripts/team-admin-accel-benchmark.mjs --plans      # 额外输出关键查询的 EXPLAIN QUERY PLAN
 //   node scripts/team-admin-accel-benchmark.mjs --breakdown  # 额外输出摘要内部分项耗时
 //   node scripts/team-admin-accel-benchmark.mjs --json       # 只输出机器可读 JSON
+// 设置 BENCH_RESULT_PATH 可保存原始样本和查询计划。
 //
 // 红线：
 // - 只写 os.tmpdir() 下的独立数据根，**绝不**触碰仓库的 data/、storage/；
 // - 运行结束（含异常）自动删除临时目录；
 // - 不连接任何外部服务；供应商探测一律走降级路径。
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import module from 'node:module';
 import os from 'node:os';
@@ -44,22 +46,35 @@ const args = new Set(process.argv.slice(2));
 const wantPlans = args.has('--plans');
 const wantBreakdown = args.has('--breakdown');
 const jsonOnly = args.has('--json');
+const seedOnly = args.has('--seed-only');
+const wantIndexImpact = args.has('--index-impact');
 
-const MEMBERS = 35;
-const PROJECTS = 600;
-const ATTEMPTS = 50_000;
-const RELEASED_CONCURRENCY = 100_000;
+const MEMBERS = Number(process.env.BENCH_MEMBERS ?? 35);
+const PROJECTS = Number(process.env.BENCH_PROJECTS ?? 600);
+const ATTEMPTS = Number(process.env.BENCH_ATTEMPTS ?? 50_000);
+const RELEASED_CONCURRENCY = Number(process.env.BENCH_RELEASED ?? 100_000);
+const FILM_SHARE = Number(process.env.BENCH_FILM_EVERY ?? 10);
 const POOLS = 6;
 const BGM_TRACKS = 120;
-const WARMUP = 3;
-const SAMPLES = 30;
+const WARMUP = Number(process.env.BENCH_WARMUP ?? 3);
+const SAMPLES = Number(process.env.BENCH_SAMPLES ?? 30);
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-admin-accel-'));
-process.on('exit', () => {
-  try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }); } catch { /* ignore */ }
-});
+const root = seedOnly
+  ? process.env.CREATIVE_STUDIO_DATA_ROOT
+  : fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-admin-accel-'));
+if (seedOnly) {
+  if (!root || !path.basename(root).startsWith('team-page-speed-')
+    || path.dirname(fs.realpathSync(root)) !== fs.realpathSync(os.tmpdir())
+    || !process.env.TEAM_ADMIN_ACCEL_FIXTURE_PASSWORD) {
+    throw new Error('并发基准只接受隔离服务的临时目录和临时密码');
+  }
+} else {
+  process.on('exit', () => {
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }); } catch { /* ignore */ }
+  });
+}
 
-Object.assign(process.env, {
+if (!seedOnly) Object.assign(process.env, {
   CREATIVE_STUDIO_DATA_ROOT: root,
   CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
   CREATIVE_STUDIO_PORT: '3310',
@@ -69,16 +84,16 @@ Object.assign(process.env, {
   NODE_ENV: 'test',
 });
 
-const { ensureServerDeploymentMarker } = await import('../lib/team-service/config.ts');
-ensureServerDeploymentMarker({
-  mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3310,
-  deploymentId: 'deployment-admin-accel-benchmark', trustedOrigin: 'https://studio.example.test',
-});
+const { ensureServerDeploymentMarker, readRuntimeConfig } = await import('../lib/team-service/config.ts');
+const config = readRuntimeConfig();
+if (config.mode !== 'server' || config.dataRoot !== root) throw new Error('基准数据根配置无效');
+ensureServerDeploymentMarker(config);
 
 const { getDb, closeDb } = await import('../lib/db.ts');
 const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
 const { checkExecutionReadiness } = await import('../lib/media-core/execution/readiness.ts');
 const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
+const { EXECUTION_ACTIVE_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
@@ -100,6 +115,10 @@ if (!(await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(root) }
 if (!(await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available) {
   throw new Error('execution schema not ready');
 }
+if (seedOnly && (db.prepare('SELECT 1 FROM team_users LIMIT 1').get()
+  || db.prepare('SELECT 1 FROM execution_attempts LIMIT 1').get())) {
+  throw new Error('并发夹具只可写入尚无账号和执行记录的隔离库');
+}
 
 const kdf = new BoundedKdfScheduler({ maxConcurrent: 1, maxQueue: 8 });
 const passwordParams = { N: 1024, r: 8, p: 1 };
@@ -109,9 +128,10 @@ const initialized = await initializeFirstAdministrator({
 const service = createTeamAuthService({ db, kdf, passwordParams });
 setTeamAuthServiceForTests(service);
 const login = await service.login({ employeeId: '0000', password: initialized.credential });
-await service.changeOwnPassword(login.principal, initialized.credential, 'admin-accel-benchmark-password');
+const adminPassword = seedOnly ? process.env.TEAM_ADMIN_ACCEL_FIXTURE_PASSWORD : randomUUID() + 'Aa!9';
+await service.changeOwnPassword(login.principal, initialized.credential, adminPassword);
 const admin = (await service.login({
-  employeeId: '0000', password: 'admin-accel-benchmark-password',
+  employeeId: '0000', password: adminPassword,
 })).principal;
 
 // ── 夹具 ────────────────────────────────────────────────────────────────────
@@ -153,9 +173,9 @@ const insertScope = db.prepare(`INSERT INTO team_resource_scopes (resourceType, 
   parentType, parentId, rootType, rootId, createdAt, updatedAt)
   VALUES (?, ?, ?, 'private', ?, ?, ?, ?, ?, ?)`);
 const insertOperation = db.prepare(`INSERT INTO execution_operations (id, operationKey, actorId, scopeType, scopeId,
-  module, taskId, step, inputRevision, businessAttemptId, businessAttemptNo, inputHash, inputSnapshotJson,
+  module, taskId, mediaTaskId, step, inputRevision, businessAttemptId, businessAttemptNo, inputHash, inputSnapshotJson,
   continuationKey, providerSnapshotJson, requiredPoolsJson, quoteJson, status, readySeq, waitReason, createdAt, updatedAt)
-  VALUES (?, ?, ?, 'project', ?, ?, ?, 'submit', 'r1', ?, 1, 'hash', '{}', 'image.submit', ?, ?, ?, ?, ?, ?, ?, ?)`);
+  VALUES (?, ?, ?, 'project', ?, ?, ?, ?, 'submit', 'r1', ?, 1, 'hash', '{}', 'image.submit', ?, ?, ?, ?, ?, ?, ?, ?)`);
 const insertAttempt = db.prepare(`INSERT INTO execution_attempts (id, operationId, permitId, actorId, businessAttemptNo,
   submitRound, transportSeq, providerSnapshotJson, pricingSnapshotJson, submissionState, terminalState, instanceId,
   fence, leaseOwner, leaseUntil, policyVersion, accountingPeriod, currency, reservedMinor, actualMinor, costState,
@@ -203,24 +223,46 @@ db.transaction(() => {
     const namingDate = createdAt.slice(0, 10).replaceAll('-', '');
     // 10% 一键成片项目，覆盖独立制作/成片成本两条读路径。
     insertProject.run(id, `bench-project-${index}`, createdAt, namingDate,
-      index % 10 === 0 ? 'one_click_film' : 'complex_product', `SPD-${index}`);
+      index % FILM_SHARE === 0 ? 'one_click_film' : 'complex_product', `SPD-${index}`);
     insertScope.run('project', id, owner, null, null, 'project', id, createdAt, createdAt);
     projectIds.push(id);
     projectOwners.push(owner);
   }
 })();
 
+// 统一制作任务：真实库里绝大多数尝试都挂在 `execution_media_tasks` 下（`mediaTaskId` 非空），
+// 只有一键成片 / 画布这类独立制作才没有统一任务身份。夹具必须还原这个比例，否则
+// 「独立制作」分支会被放大成全表相关子查询，量出与真实负载无关的数字。
+// 一键成片项目（`index % FILM_SHARE === 0`）刻意不建统一任务，用于覆盖独立制作分支。
+const mediaTaskIds = new Map();
+db.transaction(() => {
+  for (let index = 0; index < PROJECTS; index++) {
+    if (index % FILM_SHARE === 0) continue;
+    const id = `bench-media-${index}`;
+    const createdAt = iso(monthStart + Math.floor(random() * monthSpan * 0.5));
+    db.prepare(`INSERT INTO execution_media_tasks (id, taskKey, actorId, scopeType, scopeId, module, taskId,
+      unifiedModel, ruleVersion, inputHash, inputSnapshotJson, outputContractJson, sourceType, sourceMetaJson,
+      status, createdAt, updatedAt)
+      VALUES (?, ?, ?, 'project', ?, 'image', ?, 'image2', 'v1', 'hash', '{}', '{}', 'manual', '{}',
+        'succeeded', ?, ?)`)
+      .run(id, `bench-media-key-${index}`, projectOwners[index], projectIds[index], `bench-task-${index}`,
+        createdAt, createdAt);
+    mediaTaskIds.set(index, id);
+  }
+})();
+
 // 尝试分布（与规格「性能验收口径」一致）：
-// - 60% 落在本月，其余分散在过去 12 个月；
+// - 沿用改前夹具的实际分布：80% 落在本月，其余分散在过去 12 个月；
 // - 终结态尝试 `submissionState = 'terminal'`（真实写路径如此），只有少数仍在飞。
 const ATTEMPT_BATCH = 1_000;
+process.stderr.write('[bench] seeding attempts\n');
 for (let start = 0; start < ATTEMPTS; start += ATTEMPT_BATCH) {
   db.transaction(() => {
     for (let index = start; index < Math.min(start + ATTEMPT_BATCH, ATTEMPTS); index++) {
       const projectIndex = index % projectIds.length;
       const projectId = projectIds[projectIndex];
       const actor = index % 3 === 0 ? adminId : projectOwners[projectIndex];
-      const module = MODULES[index % MODULES.length];
+      const moduleKey = MODULES[index % MODULES.length];
       const unifiedModel = MODEL_KEYS[index % MODEL_KEYS.length];
       const inMonth = index % 5 !== 0;
       const createdAtMs = inMonth
@@ -243,8 +285,10 @@ for (let start = 0; start < ATTEMPTS; start += ATTEMPT_BATCH) {
       });
       const pricingSnapshot = index % 13 === 0 ? null
         : JSON.stringify({ coreModelKey: `bench-model-${index % 9}`, currency: 'CNY' });
+      // 多数尝试挂在统一制作任务下；只有少数是独立制作（一键成片 / 画布 / 旧记录）。
+      const mediaTaskId = mediaTaskIds.get(projectIndex) ?? null;
       insertOperation.run(
-        operationId, `key-${index}`, actor, projectId, module, `task-${index}`, attemptId,
+        operationId, `key-${index}`, actor, projectId, moduleKey, `task-${index}`, mediaTaskId, attemptId,
         providerSnapshot, JSON.stringify(['bench-pool-0:remote']),
         JSON.stringify({ kind: 'priced', minor: reservedMinor }),
         operationStatus, index + 1, pending ? 'capacity_wait' : null, createdAt, createdAt,
@@ -289,7 +333,18 @@ db.transaction(() => {
 })();
 
 // ── 采样 ────────────────────────────────────────────────────────────────────
+process.stderr.write('[bench] fixture ready\n');
+if (seedOnly) {
+  closeDb();
+  process.stdout.write(JSON.stringify({
+    members: MEMBERS, projects: PROJECTS, attempts: ATTEMPTS,
+    monthAttempts: ATTEMPTS - Math.ceil(ATTEMPTS / 5), monthRange: periods.month,
+    releasedConcurrency: RELEASED_CONCURRENCY, activeConcurrency: ACTIVE_CONCURRENCY,
+  }) + '\n');
+  process.exit(0);
+}
 function sample(label, run, limitMs) {
+  process.stderr.write(`[bench] start ${label}\n`);
   for (let index = 0; index < WARMUP; index++) run();
   const samples = [];
   for (let index = 0; index < SAMPLES; index++) {
@@ -297,14 +352,16 @@ function sample(label, run, limitMs) {
     run();
     samples.push(performance.now() - startedAt);
   }
-  samples.sort((left, right) => left - right);
+  const sorted = [...samples].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
   return {
     label,
-    medianMs: Number(samples[Math.floor(samples.length / 2)].toFixed(2)),
-    p95Ms: Number(samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))].toFixed(2)),
-    maxMs: Number(samples[samples.length - 1].toFixed(2)),
+    medianMs: Number(median.toFixed(2)),
+    p95Ms: Number(sorted[Math.ceil(sorted.length * 0.95) - 1].toFixed(2)),
+    maxMs: Number(sorted.at(-1).toFixed(2)),
     limitMs,
-    pass: samples[Math.floor(samples.length / 2)] <= limitMs,
+    pass: median <= limitMs,
     samples: samples.map((value) => Number(value.toFixed(2))),
   };
 }
@@ -314,15 +371,16 @@ const modelOptionScope = `bench:${admin.userId}`;
 readModelOptionsCached(db, modelOptionScope, () => listTeamModelOptions(db));
 
 const results = [];
+// Keep the first isolated pool read independent of the larger usage scans.
+results.push(sample('readPoolAdminState', () => {
+  readPoolAdminState(db, viewer);
+}, 9));
 results.push(sample('month-team-summary', () => {
   queryTeamUsageSummary(db, viewer, monthFilters, now);
 }, 192));
 results.push(sample('production-tasks-page-1', () => {
   listTeamUsageTasks(db, viewer, monthFilters, { page: 1, pageSize: 25 });
 }, 29));
-results.push(sample('readPoolAdminState', () => {
-  readPoolAdminState(db, viewer);
-}, 9));
 results.push(sample('listTeamMembers', () => {
   listTeamMembers(db, viewer, { now });
 }, 47));
@@ -364,6 +422,30 @@ if (wantBreakdown) {
 let plans = null;
 if (wantPlans) {
   const plan = (sql, values = []) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...values).map((row) => row.detail);
+  function profileReads(run) {
+    const prepare = db.prepare;
+    const statements = [];
+    db.prepare = function (sql) {
+      const statement = prepare.call(this, sql);
+      for (const name of ['get', 'all']) {
+        const execute = statement[name];
+        statement[name] = function (...values) {
+          const started = performance.now();
+          const value = execute.apply(this, values);
+          const elapsedMs = performance.now() - started;
+          if (elapsedMs >= 2) {
+            const details = prepare.call(db, `EXPLAIN QUERY PLAN ${sql}`)
+              .all(...values).map(row => row.detail);
+            statements.push({ elapsedMs: Number(elapsedMs.toFixed(2)), details });
+          }
+          return value;
+        };
+      }
+      return statement;
+    };
+    try { run(); } finally { db.prepare = prepare; }
+    return statements;
+  }
   plans = {
     attemptsByRange: plan('SELECT COUNT(*) FROM execution_attempts a WHERE a.createdAt >= ? AND a.createdAt < ?',
       [periods.month.from, periods.month.to]),
@@ -377,6 +459,9 @@ if (wantPlans) {
     releasedConcurrencyIgnored: plan("SELECT COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'released'"),
     memberCostByPeriod: plan("SELECT actorId, SUM(reservedMinor) FROM execution_reservations WHERE kind = 'cost' AND accountingPeriod = ? AND state IN ('held','settled') GROUP BY actorId",
       [periods.month.from.slice(0, 7)]),
+    poolRead: profileReads(() => readPoolAdminState(db, viewer)),
+    usageSummary: profileReads(() => queryTeamUsageSummary(db, viewer, monthFilters, now)),
+    taskPage: profileReads(() => listTeamUsageTasks(db, viewer, monthFilters, { page: 1, pageSize: 25 })),
   };
 }
 
@@ -386,13 +471,41 @@ const versionRows = {
   sqlite: db.prepare('SELECT sqlite_version() AS version').pluck().get(),
 };
 
+function measureIndexImpact() {
+  const indexes = db.prepare(`SELECT name, SUM(pgsize) AS bytes FROM dbstat
+    WHERE name IN (${EXECUTION_ACTIVE_READ_INDEXES.map(() => '?').join(', ')})
+    GROUP BY name ORDER BY name`).all(...EXECUTION_ACTIVE_READ_INDEXES);
+  // 触达真实索引维护路径。每轮回滚，保留相同记录与状态分布。
+  const operationIds = db.prepare("SELECT id FROM execution_operations WHERE status = 'pending' LIMIT 1000").pluck().all();
+  const attemptIds = db.prepare("SELECT id FROM execution_attempts WHERE submissionState = 'not_sent' LIMIT 1000").pluck().all();
+  const transition = () => {
+    const operation = db.prepare("UPDATE execution_operations SET status = 'succeeded' WHERE id = ?");
+    const attempt = db.prepare("UPDATE execution_attempts SET submissionState = 'terminal' WHERE id = ?");
+    const started = performance.now();
+    db.exec('SAVEPOINT benchmark_transitions');
+    try {
+      for (const id of operationIds) operation.run(id);
+      for (const id of attemptIds) attempt.run(id);
+      return performance.now() - started;
+    } finally {
+      db.exec('ROLLBACK TO benchmark_transitions; RELEASE benchmark_transitions');
+    }
+  };
+  const withIndexesMs = Array.from({ length: 5 }, transition);
+  for (const name of EXECUTION_ACTIVE_READ_INDEXES) db.exec(`DROP INDEX ${name}`);
+  return {
+    indexes, operationTransitions: operationIds.length, attemptTransitions: attemptIds.length,
+    withIndexesMs, withoutIndexesMs: Array.from({ length: 5 }, transition),
+  };
+}
+
 const report = {
   generatedAt: new Date().toISOString(),
   fixture: {
     members: MEMBERS, projects: PROJECTS, attempts: ATTEMPTS,
     releasedConcurrency: RELEASED_CONCURRENCY, activeConcurrency: ACTIVE_CONCURRENCY,
     pools: POOLS, bgm: BGM_TRACKS,
-    monthRange: periods.month, monthShare: '60%', inFlightShare: '1/11 queued',
+    monthRange: periods.month, monthAttempts: ATTEMPTS - Math.ceil(ATTEMPTS / 5), inFlightShare: '1/11 queued',
   },
   environment: {
     node: process.versions.node, sqlite: versionRows.sqlite,
@@ -403,9 +516,15 @@ const report = {
   results,
   ...(breakdown ? { breakdown } : {}),
   ...(plans ? { plans } : {}),
+  ...(wantIndexImpact ? { indexImpact: measureIndexImpact() } : {}),
 };
 
 closeDb();
+if (process.env.BENCH_RESULT_PATH) {
+  const resultPath = path.resolve(process.env.BENCH_RESULT_PATH);
+  fs.mkdirSync(path.dirname(resultPath), { recursive: true });
+  fs.writeFileSync(resultPath, JSON.stringify(report, null, 2) + '\n');
+}
 if (jsonOnly) {
   process.stdout.write(JSON.stringify(report, null, 2) + '\n');
 } else {
@@ -431,7 +550,9 @@ if (jsonOnly) {
   }
   if (plans) {
     lines.push('', '## query plans');
-    for (const [name, details] of Object.entries(plans)) lines.push(`- ${name}: ${details.join(' | ')}`);
+    for (const [name, details] of Object.entries(plans)) {
+      lines.push(`- ${name}: ${typeof details[0] === 'string' ? details.join(' | ') : JSON.stringify(details)}`);
+    }
   }
   process.stdout.write(lines.join('\n') + '\n');
 }

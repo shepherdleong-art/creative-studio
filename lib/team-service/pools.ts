@@ -538,8 +538,9 @@ function readPoolOccupancy(db: Database.Database): PoolAdminState['occupancy'] {
   const pendingRows = db.prepare(`
     SELECT r.id AS id, r.poolKey AS poolKey, r.actorId AS actorId, r.operationId AS operationId,
       r.attemptId AS attemptId, a.submissionState AS submissionState, o.status AS operationStatus
-    FROM execution_operations o ${indexHint(db, 'idx_execution_operations_admission_priority')}
-    JOIN execution_reservations r ${indexHint(db, 'idx_execution_reservations_concurrency_operation')}
+    FROM execution_operations o ${indexHint(db, 'idx_execution_operations_pending_identity')
+      || indexHint(db, 'idx_execution_operations_admission_priority')}
+    CROSS JOIN execution_reservations r ${indexHint(db, 'idx_execution_reservations_concurrency_operation')}
       ON r.operationId = o.id
     LEFT JOIN execution_attempts a ON a.id = r.attemptId
     WHERE o.status IN ('pending', 'deferred') AND r.kind = 'concurrency'
@@ -549,8 +550,9 @@ function readPoolOccupancy(db: Database.Database): PoolAdminState['occupancy'] {
   const inFlightRows = db.prepare(`
     SELECT r.id AS id, r.poolKey AS poolKey, r.actorId AS actorId, r.operationId AS operationId,
       r.attemptId AS attemptId, a.submissionState AS submissionState, o.status AS operationStatus
-    FROM execution_attempts a ${indexHint(db, 'idx_execution_attempts_inflight')}
-    JOIN execution_reservations r ${indexHint(db, 'idx_execution_reservations_concurrency_attempt')}
+    FROM execution_attempts a ${indexHint(db, 'idx_execution_attempts_inflight_identity')
+      || indexHint(db, 'idx_execution_attempts_inflight')}
+    CROSS JOIN execution_reservations r ${indexHint(db, 'idx_execution_reservations_concurrency_attempt')}
       ON r.attemptId = a.id
     LEFT JOIN execution_operations o ON o.id = r.operationId
     WHERE a.submissionState IN ('not_sent', 'maybe_sent', 'accepted') AND r.kind = 'concurrency'

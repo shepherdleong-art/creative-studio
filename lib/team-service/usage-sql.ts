@@ -111,7 +111,7 @@ export function attemptCostExpressions() {
  */
 export function attemptSqlSources(
   db: Database.Database,
-  options: { parentScopedToAttemptActor: boolean },
+  options: { parentScopedToAttemptActor: boolean; standaloneFirst?: boolean },
 ): UsageAttemptSqlSources {
   const hasImageUnifiedModel = tableHasColumn(db, 'jobs', 'unifiedModel');
   const hasVideoUnifiedModel = tableHasColumn(db, 'video_jobs', 'unifiedModel');
@@ -143,10 +143,16 @@ export function attemptSqlSources(
       OR (o.module = 'alignment' AND o.step GLOB 'one-click-film-subtitles:*'))))`;
   const noUnifiedIdentity = `o.mediaTaskId IS NULL AND ${unifiedModel} IS NULL`;
   const productionOperation = `a.actorId = o.actorId AND ${standaloneSource}`;
-  return {
-    from: `FROM execution_attempts a
+  const standaloneIndex = options.standaloneFirst && indexHint(db, 'idx_execution_operations_standalone_scope');
+  const operationsAndAttempts = standaloneIndex
+    ? `FROM execution_operations o ${standaloneIndex}
+      CROSS JOIN team_users u ON u.id = o.actorId
+      CROSS JOIN execution_attempts a ${indexHint(db, 'idx_execution_attempts_operation')} ON a.operationId = o.id`
+    : `FROM execution_attempts a
       JOIN execution_operations o ON o.id = a.operationId
-      JOIN team_users u ON u.id = a.actorId
+      JOIN team_users u ON u.id = a.actorId`;
+  return {
+    from: `${operationsAndAttempts}
       ${hasImageUnifiedModel ? "LEFT JOIN jobs j ON o.module = 'image' AND j.id = o.taskId" : ''}
       ${hasVideoUnifiedModel ? "LEFT JOIN video_jobs v ON o.module = 'video' AND v.id = o.taskId" : ''}
       ${parentJoin}`,

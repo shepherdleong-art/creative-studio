@@ -11,7 +11,7 @@ import type { ImageModelSummary } from '@/lib/image-model-summary';
 import type { ProjectWorkbenchBundle } from '@/components/workbench/ProjectDetailPage';
 import TeamDashboard from './TeamDashboard';
 import { TeamViewContext, useTeamView, type TeamBadgeCounts, type TeamViewIdentity } from './TeamViewContext';
-import { workspaceBadgeCounts } from '@/lib/workspace-navigation';
+import { ADMIN_VIEW_PATHS, adminViewForPath, workspaceBadgeCounts, type AdminViewKind } from '@/lib/workspace-navigation';
 
 const ProjectsHome = dynamic(() => import('@/components/ProjectsHome'));
 const ProjectDetailPage = dynamic(() => import('@/components/workbench/ProjectDetailPage'));
@@ -20,21 +20,6 @@ const TeamUsersPanel = dynamic(() => import('./TeamUsersPanel'));
 const TeamPublicResourcesPanel = dynamic(() => import('./TeamPublicResourcesPanel'));
 const TeamUsagePanel = dynamic(() => import('./TeamUsagePanel'));
 const SettingsProvidersPanel = dynamic(() => import('@/components/settings/SettingsProvidersPanel'));
-
-/** 管理员五个板块：暖切缓存名与路由一一对应，写后失效按同一组常量。 */
-export type AdminViewKind = 'pools' | 'members' | 'resources' | 'usage' | 'providers';
-
-export const ADMIN_VIEW_PATHS: Record<AdminViewKind, string> = {
-  pools: '/team/admin/pools',
-  members: '/team/admin/users',
-  resources: '/team/admin/resources',
-  usage: '/usage',
-  providers: '/settings',
-};
-
-export function adminViewForPath(path: string): AdminViewKind | undefined {
-  return (Object.keys(ADMIN_VIEW_PATHS) as AdminViewKind[]).find((kind) => ADMIN_VIEW_PATHS[kind] === path);
-}
 
 /**
  * 每个管理页的暖切投影与首屏数据字段的映射：提交快照、拼装冷开 seed、写后失效三处共用，
@@ -97,7 +82,7 @@ interface Selection {
 
 const homeProjection = (identity: TeamViewIdentity) => identity.role === 'admin' ? 'overview' : 'dashboard';
 
-function AdminView({ view, data, warm }: { view: AdminViewKind; data: AdminViewData; warm?: boolean }) {
+function AdminView({ view, data, role, warm }: { view: AdminViewKind; data: AdminViewData; role: TeamViewIdentity['role']; warm?: boolean }) {
   switch (view) {
     case 'pools':
       return <TeamPoolsPanel
@@ -116,12 +101,14 @@ function AdminView({ view, data, warm }: { view: AdminViewKind; data: AdminViewD
       return <TeamPublicResourcesPanel role="admin" initialCandidates={data.candidates as never} revalidate={warm} />;
     case 'usage':
       return <TeamUsagePanel
+        role={role}
         initialSummary={data.summary as never}
         initialTasks={data.tasks as never}
         revalidate={warm}
       />;
     case 'providers':
       return <SettingsProvidersPanel
+        role={role}
         initialProviders={data.providers as never}
         initialCompanyStatus={data.companyStatus as never}
         revalidate={warm}
@@ -145,7 +132,7 @@ function View({ seed, identity, href, revalidate = false }: {
     case 'project':
       return <ProjectDetailPage id={seed.id} session={identity} initialBundle={seed.bundle} navigationHref={href} />;
     case 'admin':
-      return <AdminView view={seed.view} data={seed.data} warm={seed.warm} />;
+      return <AdminView view={seed.view} data={seed.data} role={identity.role} warm={seed.warm} />;
   }
 }
 

@@ -449,16 +449,19 @@ function AttemptUsageTable({ items, canViewTeam, onOpenDetail }: {
  * 指定 section 的指定页，不会下载全部列表，也不会清空图表或金额。
  */
 export default function TeamUsagePanel({
+  role,
   initialSummary,
   initialTasks,
   revalidate = false,
 }: {
+  role?: 'employee' | 'admin';
   initialSummary?: UsageSummaryResponse;
   initialTasks?: UsageListResponse;
   revalidate?: boolean;
 } = {}) {
-  const server = useSyncExternalStore(subscribe, isServer, serverSnapshot);
-  const teamRole = useTeamRole();
+  const serverEnvironment = useSyncExternalStore(subscribe, isServer, serverSnapshot);
+  const server = Boolean(role) || serverEnvironment;
+  const teamRole = useTeamRole(role);
 
   const [period, setPeriod] = useState<Period>('month');
   const initial = useMemo(() => usagePresetRange('month'), []);
@@ -533,7 +536,8 @@ export default function TeamUsagePanel({
   // ── 明细：只请求当前页签对应的 section 的当前页 ────────────────────────────
   useEffect(() => {
     if (!server) return;
-    if (seedRef.current.list) {
+    const seeded = seedRef.current.list;
+    if (seeded) {
       seedRef.current.list = false;
       if (!revalidate) return;
     }
@@ -541,7 +545,7 @@ export default function TeamUsagePanel({
     let active = true;
     void Promise.resolve().then(() => {
       if (!active) return;
-      setListLoading(true);
+      if (!seeded) setListLoading(true);
       setListError('');
     });
     const params = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember });

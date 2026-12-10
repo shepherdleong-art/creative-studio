@@ -365,7 +365,7 @@ function standaloneAttemptSelection(
   filters: TeamUsageFilters,
 ) {
   const actorId = scopedActor(viewer, filters.actorUserId);
-  const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin' });
+  const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin', standaloneFirst: true });
   const clauses = [sources.standalone];
   const values: string[] = [];
   if (actorId) { clauses.push('a.actorId = ?'); values.push(actorId); }
@@ -591,8 +591,9 @@ function buildTaskViews(
   const names = scopeNames(db, rows);
   const taskIds = rows.map((row) => row.id);
   const channels = channelRows(db, taskIds);
-  const operations = operationRows(db, taskIds);
-  const attempts = attemptRows(db, taskIds, filters);
+  const taskIdsWithChannels = [...new Set(channels.map((channel) => channel.mediaTaskId))];
+  const operations = operationRows(db, taskIdsWithChannels);
+  const attempts = attemptRows(db, taskIdsWithChannels, filters);
   const operationsByTaskChannel = new Map<string, OperationRow>();
   for (const operation of operations) {
     operationsByTaskChannel.set(

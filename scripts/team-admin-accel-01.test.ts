@@ -61,7 +61,7 @@ const { getDb, closeDb } = await import('../lib/db.ts');
 const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
 const { checkExecutionReadiness } = await import('../lib/media-core/execution/readiness.ts');
 const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
-const { EXECUTION_MIGRATIONS, EXECUTION_READ_PATH_INDEXES } = await import('../lib/media-core/execution/schema.ts');
+const { EXECUTION_MIGRATIONS, EXECUTION_READ_PATH_INDEXES, EXECUTION_ACTIVE_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
@@ -79,11 +79,11 @@ assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(r
 // ── 1. v14 迁移只追加，索引全部存在 ─────────────────────────────────────────
 const versions = EXECUTION_MIGRATIONS.map((migration) => migration.version);
 assert.deepEqual(versions, [...versions].sort((left, right) => left - right), 'migration versions must be ascending');
-assert.equal(versions.at(-1), 14, 'latest execution migration must be v14');
+assert.ok(versions.at(-1)! >= 14, 'admin read-path migrations must include v14');
 assert.equal(versions.filter((version) => version === 14).length, 1, 'v14 must exist exactly once');
 const v14 = EXECUTION_MIGRATIONS.find((migration) => migration.version === 14)!;
 assert.equal(v14.sql.includes('ALTER TABLE'), false, 'v14 must not alter existing tables');
-assert.equal(EXECUTION_READ_PATH_INDEXES.length, 9, 'v14 must deliver exactly 9 indexes');
+assert.equal(EXECUTION_READ_PATH_INDEXES.length, 11, 'v14 must deliver exactly 11 indexes');
 for (const indexName of EXECUTION_READ_PATH_INDEXES) {
   assert.ok(v14.sql.includes(indexName), 'v14 must create ' + indexName);
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName),
@@ -91,7 +91,7 @@ for (const indexName of EXECUTION_READ_PATH_INDEXES) {
 }
 for (const indexName of ['idx_execution_reservations_active_concurrency',
   'idx_execution_reservations_concurrency_operation', 'idx_execution_reservations_concurrency_attempt',
-  'idx_execution_reservations_unknown_cost']) {
+  'idx_execution_reservations_unknown_cost', ...EXECUTION_ACTIVE_READ_INDEXES]) {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?").pluck().get(indexName);
   assert.match(String(sql), /WHERE/i, indexName + ' must be a partial index');
 }
@@ -101,11 +101,12 @@ assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(r
 assert.equal(db.prepare('SELECT COUNT(*) FROM execution_schema_migrations').pluck().get(), migrationCount,
   'restart must not replay migrations');
 
-// 旧库升级路径：移除 v14 记录并删掉索引，再次升级必须重建。
-db.prepare('DELETE FROM execution_schema_migrations WHERE version = 14').run();
-for (const indexName of EXECUTION_READ_PATH_INDEXES) db.prepare(`DROP INDEX IF EXISTS ${indexName}`).run();
+// 模拟 v13 旧库，验证两个追加版本的索引都由升级闸门重建。
+const upgradeIndexes = [...EXECUTION_READ_PATH_INDEXES, ...EXECUTION_ACTIVE_READ_INDEXES];
+db.prepare('DELETE FROM execution_schema_migrations WHERE version >= 14').run();
+for (const indexName of upgradeIndexes) db.prepare(`DROP INDEX IF EXISTS ${indexName}`).run();
 assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available, true);
-for (const indexName of EXECUTION_READ_PATH_INDEXES) {
+for (const indexName of upgradeIndexes) {
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName),
     'upgrade path missing ' + indexName);
 }

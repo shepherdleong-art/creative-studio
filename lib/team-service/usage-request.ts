@@ -2,7 +2,9 @@ import { getShanghaiUsagePeriods, parseUsageBoundary } from '../usage-query.ts';
 import { usagePresetRange } from '../usage-date-range.ts';
 import type { TeamViewer } from './diagnostics.ts';
 import { parseTeamPage, type TeamPageRequest } from './pagination.ts';
-import { TeamUsageError, type TeamUsageFilters } from './usage.ts';
+import type Database from 'better-sqlite3';
+import { listTeamUsageTasks, queryTeamUsageSummary, readTeamMemberPolicy, readTeamMemberSummary,
+  TeamUsageError, type TeamMemberSummary, type TeamUsageFilters, type TeamUsageMember } from './usage.ts';
 import {
   DEFAULT_TEAM_USAGE_SECTION,
   isTeamUsageSection,
@@ -104,6 +106,41 @@ export function readTeamUsageScope(
 export interface TeamUsageQuery extends TeamUsageScope {
   section: TeamUsageSection;
   page: TeamPageRequest;
+}
+
+export function teamUsageResponseScope(viewer: TeamViewer, { filters, teamScope }: TeamUsageScope) {
+  return {
+    range: { from: filters.from, to: filters.to },
+    scope: teamScope ? 'team' as const : 'self' as const,
+    canViewTeam: viewer.role === 'admin',
+  };
+}
+
+export function readTeamUsageSummaryResponse(db: Database.Database, viewer: TeamViewer, scope: TeamUsageScope, now = new Date()) {
+  const summary = queryTeamUsageSummary(db, viewer, scope.filters, now);
+  const fromTeam = summary.members.find(member => member.userId === scope.memberId);
+  const member: TeamMemberSummary & Partial<Pick<TeamUsageMember, 'taskCount' | 'callCount' | 'rangeChargedMinor'>> =
+    fromTeam ? { ...fromTeam } : readTeamMemberSummary(db, viewer, scope.memberId, now);
+  // The team table adds counters for the selected filter range. The quota card
+  // keeps its existing per-member shape, including for historical members.
+  delete member.taskCount;
+  delete member.callCount;
+  delete member.rangeChargedMinor;
+  return {
+    section: 'summary' as const,
+    ...summary,
+    ...teamUsageResponseScope(viewer, scope),
+    policy: readTeamMemberPolicy(db, viewer, viewer.userId),
+    member,
+  };
+}
+
+export function readTeamUsageTasksResponse(db: Database.Database, viewer: TeamViewer, scope: TeamUsageScope, page: TeamPageRequest) {
+  return {
+    section: 'tasks' as const,
+    ...listTeamUsageTasks(db, viewer, scope.filters, page),
+    ...teamUsageResponseScope(viewer, scope),
+  };
 }
 
 /** `GET /api/team/usage` 的完整请求解析：section + 完整筛选 + 分页 + scope。 */

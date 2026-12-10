@@ -207,30 +207,29 @@ function projectCostCte(db: Database.Database): string {
   }
   const sources = attemptCostExpressions();
   const hasShotSets = tableHasColumn(db, 'shot_sets', 'projectId');
-  const projectId = hasShotSets ? 'COALESCE(ss.projectId, o.scopeId)' : 'o.scopeId';
-  const shotSetMatch = hasShotSets
-    ? `OR (o.scopeType = 'shot_set' AND EXISTS (
-      SELECT 1 FROM shot_sets ssx WHERE ssx.id = o.scopeId AND ssx.projectId = tp.projectId
-    ))`
+  const shotSetScopes = hasShotSets
+    ? `UNION ALL
+      SELECT 'shot_set', ss.id, tp.projectId
+      FROM target_projects tp JOIN shot_sets ss ON ss.projectId = tp.projectId`
     : '';
   // 03 号票：先由 `target_projects` 圈定当前账期 + 权限内的项目，再只用
   // `idx_execution_operations_scope` 定向聚合这些项目（及其下属分镜组）的操作成本，
   // 不再对 `execution_operations` 做全表扫描。软删除项目仍留账（`target_projects` 不过滤已删）。
-  return `project_cost AS (
-  SELECT ${projectId} AS projectId,
+  return `target_cost_scopes(scopeType, scopeId, projectId) AS (
+    SELECT 'project', projectId, projectId FROM target_projects
+    ${shotSetScopes}
+  ),
+  project_cost AS (
+  SELECT target.projectId,
     COALESCE(SUM(${sources.chargedMinor}), 0) AS chargedMinor,
     COALESCE(SUM(${sources.settledMinor}), 0) AS settledMinor,
     COALESCE(SUM(${sources.estimatedMinor}), 0) AS estimatedMinor,
     COALESCE(SUM(${sources.uncertainCount}), 0) AS uncertainCount,
     COALESCE(SUM(${sources.unpricedCount}), 0) AS unpricedCount
-  FROM target_projects tp
-  JOIN execution_operations o ON (
-    (o.scopeType = 'project' AND o.scopeId = tp.projectId)
-    ${shotSetMatch}
-  )
-  JOIN execution_attempts a ON a.operationId = o.id
-  ${hasShotSets ? "LEFT JOIN shot_sets ss ON o.scopeType = 'shot_set' AND ss.id = o.scopeId" : ''}
-  GROUP BY ${projectId}
+  FROM target_cost_scopes target
+  CROSS JOIN execution_operations o ON o.scopeType = target.scopeType AND o.scopeId = target.scopeId
+  CROSS JOIN execution_attempts a ON a.operationId = o.id
+  GROUP BY target.projectId
 )`;
 }
 

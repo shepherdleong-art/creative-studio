@@ -459,6 +459,8 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         ON execution_attempts(createdAt DESC, id DESC);
       CREATE INDEX idx_execution_attempts_actor_created
         ON execution_attempts(actorId, createdAt DESC, id DESC);
+      CREATE INDEX idx_execution_attempts_operation
+        ON execution_attempts(operationId, createdAt DESC);
       CREATE INDEX idx_execution_media_tasks_created
         ON execution_media_tasks(createdAt DESC, id DESC);
       CREATE INDEX idx_execution_operations_scope
@@ -486,12 +488,27 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         WHERE kind = 'cost' AND costState = 'unknown' AND state IN ('held', 'settled');
     `,
   },
+  {
+    version: 15,
+    sql: `
+      CREATE INDEX idx_execution_operations_pending_identity
+        ON execution_operations(status, id)
+        WHERE status IN ('pending', 'deferred');
+      CREATE INDEX idx_execution_attempts_inflight_identity
+        ON execution_attempts(submissionState, id)
+        WHERE submissionState IN ('not_sent', 'maybe_sent', 'accepted');
+      CREATE INDEX idx_execution_operations_standalone_scope
+        ON execution_operations(scopeType, scopeId)
+        WHERE mediaTaskId IS NULL;
+    `,
+  },
 ];
 
 /** v14 新增索引的权威清单：启动结构校验与迁移回归测试共用。 */
 export const EXECUTION_READ_PATH_INDEXES = [
   'idx_execution_attempts_created',
   'idx_execution_attempts_actor_created',
+  'idx_execution_attempts_operation',
   'idx_execution_media_tasks_created',
   'idx_execution_operations_scope',
   'idx_execution_reservations_period',
@@ -500,6 +517,12 @@ export const EXECUTION_READ_PATH_INDEXES = [
   'idx_execution_reservations_concurrency_operation',
   'idx_execution_reservations_concurrency_attempt',
   'idx_execution_reservations_unknown_cost',
+] as const;
+
+export const EXECUTION_ACTIVE_READ_INDEXES = [
+  'idx_execution_operations_pending_identity',
+  'idx_execution_attempts_inflight_identity',
+  'idx_execution_operations_standalone_scope',
 ] as const;
 
 export type ExecutionSchemaReadiness = VersionedSchemaReadiness;
@@ -625,6 +648,13 @@ function validateExecutionSchema(db: Database.Database): void {
     for (const indexName of EXECUTION_READ_PATH_INDEXES) {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
         throw new Error(`execution 缺少管理读路径索引 ${indexName}`);
+      }
+    }
+  }
+  if (schemaVersion >= 15) {
+    for (const indexName of EXECUTION_ACTIVE_READ_INDEXES) {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(indexName)) {
+        throw new Error(`execution 缺少活跃记录读取索引 ${indexName}`);
       }
     }
   }

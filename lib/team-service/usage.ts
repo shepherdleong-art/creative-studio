@@ -287,6 +287,7 @@ interface AttemptQuery {
   sources: UsageAttemptSqlSources;
   clauses: string[];
   values: Array<string | number>;
+  dateClauseCount: number;
 }
 
 function attemptWhere(clauses: readonly string[]): string {
@@ -303,9 +304,10 @@ function attemptQuery(
   const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin' });
   const clauses: string[] = [];
   const values: Array<string | number> = [];
-  if (actorUserId) { clauses.push('a.actorId = ?'); values.push(actorUserId); }
   if (filters.from) { clauses.push('a.createdAt >= ?'); values.push(filters.from); }
   if (filters.to) { clauses.push('a.createdAt < ?'); values.push(filters.to); }
+  const dateClauseCount = actorUserId ? 0 : clauses.length;
+  if (actorUserId) { clauses.push('a.actorId = ?'); values.push(actorUserId); }
   if (filters.module) { clauses.push('o.module = ?'); values.push(filters.module); }
   if (filters.outcome) { clauses.push('a.terminalState = ?'); values.push(filters.outcome); }
   if (filters.model) {
@@ -315,7 +317,7 @@ function attemptQuery(
     clauses.push(`(COALESCE(${sources.model}, '未定价模型') = ? OR ${sources.unifiedModel} = ?)`);
     values.push(filters.model, displayModel);
   }
-  return { sources, clauses, values };
+  return { sources, clauses, values, dateClauseCount };
 }
 
 /**
@@ -545,33 +547,21 @@ function queryModelOptions(db: Database.Database, viewer: TeamViewer): string[] 
  */
 const QUOTE_MEMO_LIMIT = 1024;
 
-interface StreamedAttemptRow {
-  attemptId: string;
-  actorUserId: string;
-  operationId: string;
-  taskId: string | null;
-  module: string;
-  costState: string;
-  actualMinor: number | null;
-  terminalState: string | null;
-  reservedMinor: number;
-  quoteJson: string | null;
-  unifiedModel: string | null;
-  model: string | null;
-  channelFlag: number;
-  legacyFlag: number;
-  unmappedFlag: number;
-  standaloneFlag: number;
-  day: string | null;
-}
+type StreamedAttemptRow = [
+  actorUserId: string, operationId: string, taskId: string | null, module: string,
+  costState: string, actualMinor: number | null, terminalState: string | null,
+  reservedMinor: number, quoteJson: string | null, unifiedModel: string | null, model: string | null,
+  classification: number, day: string | null,
+];
 
 /** 与 `attemptCostExpressions()` 逐项等价的 JS 版本；只在需要时才解析报价快照。 */
-function streamedCostStatus(row: StreamedAttemptRow, quoteKind: (json: string | null) => string | null): string {
-  if (row.costState === 'released') return 'released';
-  if (row.actualMinor !== null && row.costState === 'settled') return 'settled';
-  if (row.costState === 'unknown' && row.terminalState !== null) return 'uncertain';
-  if (quoteKind(row.quoteJson) === 'unpriced') return 'unpriced';
-  if (row.costState === 'unknown') return 'uncertain';
+function streamedCostStatus(costState: string, actualMinor: number | null, terminalState: string | null,
+  quoteJson: string | null, quoteKind: (json: string | null) => string | null): string {
+  if (costState === 'released') return 'released';
+  if (actualMinor !== null && costState === 'settled') return 'settled';
+  if (costState === 'unknown' && terminalState !== null) return 'uncertain';
+  if (quoteKind(quoteJson) === 'unpriced') return 'unpriced';
+  if (costState === 'unknown') return 'uncertain';
   return 'estimated';
 }
 
@@ -585,23 +575,32 @@ interface StreamedAggregates {
   trendRows: TrendGroupRow[];
   legacyTaskRows: Array<{ model: string | null; taskCount: number }>;
   rangeRows: RangeMemberRow[];
-  displayModels: Set<string>;
+}
+
+interface AttemptModelGroups {
+  modules: Map<string, ModelGroupRow>;
+  days: Map<string, TrendGroupRow>;
 }
 
 function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): StreamedAggregates {
-  const { sources, clauses, values } = query;
+  const { sources, clauses, values, dateClauseCount } = query;
+  // 全团队日期范围先从窄索引取 rowid，按物理顺序访问尝试表；成员筛选继续走成员时间索引。
+  const scan = dateClauseCount ? [
+    `a.rowid IN (SELECT a.rowid FROM execution_attempts a WHERE ${clauses.slice(0, dateClauseCount).join(' AND ')})`,
+    ...clauses.slice(dateClauseCount),
+  ] : clauses;
+  const from = dateClauseCount ? sources.from
+    .replace('JOIN execution_operations', 'CROSS JOIN execution_operations')
+    .replace('JOIN team_users', 'CROSS JOIN team_users') : sources.from;
   const rows = db.prepare(`
-    SELECT a.id AS attemptId, a.actorId AS actorUserId, o.id AS operationId, o.taskId, o.module,
-      a.costState, a.actualMinor, a.terminalState, a.reservedMinor, o.quoteJson,
-      ${sources.unifiedModel} AS unifiedModel, ${sources.model} AS model,
-      CASE WHEN ${sources.channels} THEN 1 ELSE 0 END AS channelFlag,
-      CASE WHEN ${sources.legacy} THEN 1 ELSE 0 END AS legacyFlag,
-      CASE WHEN ${sources.unmapped} THEN 1 ELSE 0 END AS unmappedFlag,
-      CASE WHEN ${sources.standalone} THEN 1 ELSE 0 END AS standaloneFlag,
-      date(a.createdAt, '+8 hours') AS day
-    ${sources.from}
-    ${attemptWhere(clauses)}
-  `).all(...values) as StreamedAttemptRow[];
+    SELECT a.actorId, o.id, o.taskId, o.module, a.costState, a.actualMinor, a.terminalState,
+      a.reservedMinor, o.quoteJson, ${sources.unifiedModel}, ${sources.model},
+      CASE WHEN ${sources.channels} THEN 1 WHEN ${sources.unmapped} THEN 2
+        WHEN ${sources.standalone} THEN 3 WHEN ${sources.legacy} THEN 4 ELSE 0 END,
+      date(a.createdAt, '+8 hours')
+    ${from}
+    ${attemptWhere(scan)}
+  `).raw().all(...values) as StreamedAttemptRow[];
 
   // 有界 memo：同一份报价快照只解析一次；超过上限直接丢弃缓存，绝不无限增长。
   const quotes = new Map<string, string | null>();
@@ -632,64 +631,77 @@ function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): St
   let legacyAttempts = 0;
   let unmappedAttempts = 0;
 
-  const modelGroups = new Map<string, ModelGroupRow>();
-  const trendGroups = new Map<string, TrendGroupRow>();
+  const modelsByIdentity = new Map<string | null, Map<string | null, AttemptModelGroups>>();
+  const modelRows: ModelGroupRow[] = [];
+  const trendRows: TrendGroupRow[] = [];
   const legacyTasks = new Map<string, Set<string>>();
-  const ranges = new Map<string, { taskCount: Set<string>; callCount: number; rangeChargedMinor: number }>();
-  const displayModels = new Set<string>();
-
-  for (const row of rows) {
-    const costStatus = streamedCostStatus(row, quoteKind);
+  const ranges = new Map<string, { tasks: Set<string | null>; standalone: Set<string>; callCount: number; rangeChargedMinor: number }>();
+  for (const [actorUserId, operationId, taskId, moduleKey, costState, actualMinor, terminalState,
+    reservedMinor, quoteJson, unifiedModel, model, classification, attemptDay] of rows) {
+    const costStatus = streamedCostStatus(costState, actualMinor, terminalState, quoteJson, quoteKind);
     const chargedMinor = costStatus === 'settled'
-      ? (row.actualMinor ?? 0)
-      : costStatus === 'estimated' || costStatus === 'uncertain' ? row.reservedMinor : 0;
-    if (costStatus === 'settled') settledMinor += row.actualMinor ?? 0;
-    else if (costStatus === 'estimated') estimatedMinor += row.reservedMinor;
+      ? (actualMinor ?? 0)
+      : costStatus === 'estimated' || costStatus === 'uncertain' ? reservedMinor : 0;
+    if (costStatus === 'settled') settledMinor += actualMinor ?? 0;
+    else if (costStatus === 'estimated') estimatedMinor += reservedMinor;
     else if (costStatus === 'unpriced') unpricedCount += 1;
     else if (costStatus === 'uncertain') uncertainCount += 1;
-    if (row.channelFlag) channelCalls += 1;
-    if (row.legacyFlag) legacyAttempts += 1;
-    if (row.unmappedFlag) unmappedAttempts += 1;
+    if (classification === 1) channelCalls += 1;
+    if (classification === 2) unmappedAttempts += 1;
+    if (classification === 4) legacyAttempts += 1;
 
-    const reporting = reportingModelName(row.unifiedModel, row.model ?? '未定价模型');
-    displayModels.add(reporting);
-
-    const modelKey = JSON.stringify([row.unifiedModel, row.model, row.module]);
-    const modelGroup = modelGroups.get(modelKey) ?? {
-      unifiedModel: row.unifiedModel, model: row.model, module: row.module,
-      callCount: 0, chargedMinor: 0, settledMinor: 0, estimatedMinor: 0, unpricedCount: 0, uncertainCount: 0,
-    };
-    modelGroup.callCount += 1;
-    modelGroup.chargedMinor += chargedMinor;
-    if (costStatus === 'settled') modelGroup.settledMinor += row.actualMinor ?? 0;
-    else if (costStatus === 'estimated') modelGroup.estimatedMinor += row.reservedMinor;
-    else if (costStatus === 'unpriced') modelGroup.unpricedCount += 1;
-    else if (costStatus === 'uncertain') modelGroup.uncertainCount += 1;
-    modelGroups.set(modelKey, modelGroup);
-
-    const day = row.day ?? '0000-01-01';
-    const trendKey = JSON.stringify([day, row.unifiedModel, row.model]);
-    const trendGroup = trendGroups.get(trendKey) ?? {
-      day, unifiedModel: row.unifiedModel, model: row.model, chargedMinor: 0,
-    };
-    trendGroup.chargedMinor += chargedMinor;
-    trendGroups.set(trendKey, trendGroup);
-
-    if (row.legacyFlag && row.taskId !== null) {
-      const model = row.model ?? '未定价模型';
-      const tasks = legacyTasks.get(model) ?? new Set<string>();
-      tasks.add(row.taskId);
-      legacyTasks.set(model, tasks);
+    let byModel = modelsByIdentity.get(unifiedModel);
+    if (!byModel) {
+      byModel = new Map();
+      modelsByIdentity.set(unifiedModel, byModel);
+    }
+    let groups = byModel.get(model);
+    if (!groups) {
+      groups = { modules: new Map(), days: new Map() };
+      byModel.set(model, groups);
     }
 
-    const distinctKey = row.standaloneFlag
-      ? JSON.stringify(['operation', row.operationId])
-      : JSON.stringify(['task', row.taskId]);
-    const range = ranges.get(row.actorUserId) ?? { taskCount: new Set<string>(), callCount: 0, rangeChargedMinor: 0 };
-    range.taskCount.add(distinctKey);
+    let modelGroup = groups.modules.get(moduleKey);
+    if (!modelGroup) {
+      modelGroup = {
+        unifiedModel, model, module: moduleKey,
+        callCount: 0, chargedMinor: 0, settledMinor: 0, estimatedMinor: 0, unpricedCount: 0, uncertainCount: 0,
+      };
+      groups.modules.set(moduleKey, modelGroup);
+      modelRows.push(modelGroup);
+    }
+    modelGroup.callCount += 1;
+    modelGroup.chargedMinor += chargedMinor;
+    if (costStatus === 'settled') modelGroup.settledMinor += actualMinor ?? 0;
+    else if (costStatus === 'estimated') modelGroup.estimatedMinor += reservedMinor;
+    else if (costStatus === 'unpriced') modelGroup.unpricedCount += 1;
+    else if (costStatus === 'uncertain') modelGroup.uncertainCount += 1;
+
+    const day = attemptDay ?? '0000-01-01';
+    let trendGroup = groups.days.get(day);
+    if (!trendGroup) {
+      trendGroup = { day, unifiedModel, model, chargedMinor: 0 };
+      groups.days.set(day, trendGroup);
+      trendRows.push(trendGroup);
+    }
+    trendGroup.chargedMinor += chargedMinor;
+
+    if (classification === 4 && taskId !== null) {
+      const name = model ?? '未定价模型';
+      const tasks = legacyTasks.get(name) ?? new Set<string>();
+      tasks.add(taskId);
+      legacyTasks.set(name, tasks);
+    }
+
+    let range = ranges.get(actorUserId);
+    if (!range) {
+      range = { tasks: new Set(), standalone: new Set(), callCount: 0, rangeChargedMinor: 0 };
+      ranges.set(actorUserId, range);
+    }
+    if (classification === 3) range.standalone.add(operationId);
+    else range.tasks.add(taskId);
     range.callCount += 1;
     range.rangeChargedMinor += chargedMinor;
-    ranges.set(row.actorUserId, range);
   }
 
   return {
@@ -698,13 +710,12 @@ function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): St
     legacyAttempts,
     unmappedAttempts,
     attemptCount: rows.length,
-    modelRows: [...modelGroups.values()],
-    trendRows: [...trendGroups.values()],
+    modelRows,
+    trendRows,
     legacyTaskRows: [...legacyTasks.entries()].map(([model, tasks]) => ({ model, taskCount: tasks.size })),
     rangeRows: [...ranges.entries()].map(([userId, range]) => ({
-      userId, taskCount: range.taskCount.size, callCount: range.callCount, rangeChargedMinor: range.rangeChargedMinor,
+      userId, taskCount: range.tasks.size + range.standalone.size, callCount: range.callCount, rangeChargedMinor: range.rangeChargedMinor,
     })),
-    displayModels,
   };
 }
 
@@ -1004,18 +1015,23 @@ function memberSummariesBatch(
   const policies = new Map<string, StoredActorPolicyRow>(policyRows.map((row) => [row.actorId, row]));
 
   // 当月费用 / 已结算 / 待结算预留 + 模块分布（03 号票）：
-  // 同一份「账期内该成员的费用预留」只扫一遍，按 `(actorId, module, state)` 分组一次拿全；
-  // 覆盖索引 `idx_execution_reservations_member_cost` 让这次扫描不回到行里取列。
+  // 同一份「账期内该成员的费用预留」只扫一遍，按 `(actorId, module, state)` 一次分组拿全。
+  //
+  // 两个口径必须同时成立，所以这里用 LEFT JOIN 而不是 INNER JOIN：
+  // - 金额合计覆盖**全部**账期内费用预留（含没有操作关联的孤立行，原实现不做连接）；
+  // - 模块分布只统计能定位到操作的预留（原实现经 `execution_attempts` → 操作取 module）。
+  // `module IS NULL` 的行只进金额、不进模块分项。
   const monthRows = db.prepare(`
     SELECT r.actorId AS actorId, o.module AS module, r.state AS state,
-      ${chargedCostExpression()} AS chargedMinor,
-      CASE WHEN r.state = 'settled' AND r.costState = 'settled' THEN r.actualMinor ELSE 0 END AS settledMinor
+      COALESCE(SUM(${chargedCostExpression()}), 0) AS chargedMinor,
+      COALESCE(SUM(CASE WHEN r.state = 'settled' AND r.costState = 'settled' THEN r.actualMinor ELSE 0 END), 0) AS settledMinor
     FROM execution_reservations r ${indexHint(db, 'idx_execution_reservations_member_cost')}
-    JOIN execution_operations o ON o.id = r.operationId
+    LEFT JOIN execution_attempts a ON a.id = r.attemptId
+    LEFT JOIN execution_operations o ON o.id = COALESCE(r.operationId, a.operationId)
     WHERE r.kind = 'cost' AND r.accountingPeriod = ?
     GROUP BY r.actorId, o.module, r.state
   `).all(period) as Array<{
-    actorId: string; module: string; state: string; chargedMinor: number; settledMinor: number;
+    actorId: string; module: string | null; state: string; chargedMinor: number; settledMinor: number;
   }>;
 
   const month = new Map<string, { chargedMinor: number; settledMinor: number; heldMinor: number }>();
@@ -1032,6 +1048,8 @@ function memberSummariesBatch(
     bucket.settledMinor += settledMinor;
     if (row.state === 'held') bucket.heldMinor += chargedMinor;
     month.set(row.actorId, bucket);
+    // 没有操作归属的孤立预留只进金额口径，不进模块分项（与原实现一致）。
+    if (row.module === null) continue;
     const byModule = moduleTotals.get(row.actorId) ?? new Map<string, number>();
     byModule.set(row.module, (byModule.get(row.module) ?? 0) + chargedMinor);
     moduleTotals.set(row.actorId, byModule);

@@ -5,12 +5,10 @@ import { waitForTeamReadTurn } from './read-turn.ts';
 import { readPoolAdminState, type PoolAdminState } from './pools.ts';
 import { readTeamChannelHealth } from './channel-health.ts';
 import { listTeamModelOptions, type TeamModelOption } from './model-permissions.ts';
-import { listTeamMembers, queryTeamUsageSummary, type TeamMemberSummary, type TeamUsageSummary } from './usage.ts';
+import { listTeamMembers, type TeamMemberSummary } from './usage.ts';
 import { readTeamConcurrencyPolicy } from '../media-core/execution/team-policy.ts';
 import { listPublicResourceCandidates, type PublicResourceCandidate } from './resource-candidates.ts';
-import { listTeamProductionUsageTasks } from './unified-usage.ts';
-import type { TeamProductionTaskView } from './unified-usage.ts';
-import type { TeamPagination } from './pagination.ts';
+import { readTeamUsageSummaryResponse, readTeamUsageTasksResponse } from './usage-request.ts';
 import { DEFAULT_TEAM_PAGE_SIZE } from './pagination.ts';
 import { getShanghaiUsagePeriods } from '../usage-query.ts';
 import type { TeamChannelHealthView } from './channel-health.ts';
@@ -68,8 +66,8 @@ export async function readResourcesAdminSeed(principal: AuthPrincipal): Promise<
 
 export type UsageAdminSeed = {
   range: { from: string; to: string };
-  summary?: TeamUsageSummary;
-  tasks?: { items: TeamProductionTaskView[]; pagination: TeamPagination };
+  summary?: ReturnType<typeof readTeamUsageSummaryResponse>;
+  tasks?: ReturnType<typeof readTeamUsageTasksResponse>;
 }
 
 /**
@@ -79,13 +77,12 @@ export async function readUsageAdminSeed(principal: AuthPrincipal, now = new Dat
   const viewer = { userId: principal.userId, role: principal.role };
   const range = getShanghaiUsagePeriods(now).month;
   const filters = { from: range.from, to: range.to, actorUserId: principal.userId };
+  const scope = { filters, teamScope: false, memberId: principal.userId };
   const [summary, tasks] = await Promise.all([
-    readAdminSeed((db) => queryTeamUsageSummary(db, viewer, filters, now)),
-    readAdminSeed((db) => listTeamProductionUsageTasks(db, viewer, filters, {
+    readAdminSeed((db) => readTeamUsageSummaryResponse(db, viewer, scope, now)),
+    readAdminSeed((db) => readTeamUsageTasksResponse(db, viewer, scope, {
       page: 1, pageSize: DEFAULT_TEAM_PAGE_SIZE,
     })),
   ]);
   return { range, summary, tasks };
 }
-
-

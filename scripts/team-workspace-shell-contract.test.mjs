@@ -82,7 +82,9 @@ assert.match(workspaceLayout, /requireTeamPageAccess/, '(workspace) 布局必须
 // 路由树，只有根布局能一次覆盖全部页面。
 const chrome = read('components/team/WorkspacePageChrome.tsx');
 assert.match(chrome, /WorkspacePageHeader/, '根布局标题入口必须复用同一个标题组件');
-assert.match(chrome, /resolveSession/, '标题入口必须按真实会话取角色');
+assert.match(chrome, /await readCurrentTeamPrincipal\(\)/, '标题入口必须按真实会话取角色');
+assert.match(read('lib/team-service/auth/session-request.ts'), /return resolveTeamSession\(token\)/,
+  '共享会话入口必须拿会话 Cookie 校验身份');
 assert.match(layout, /WorkspacePageChrome/, '根布局必须挂上团队版页面标题');
 assert.match(layout, /team && \(/, '标题只在团队版渲染');
 

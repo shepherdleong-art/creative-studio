@@ -179,15 +179,17 @@ export interface SettingsProvidersSeed {
 }
 
 export default function SettingsPage({
+  role,
   initialProviders,
   initialCompanyStatus,
   revalidate = false,
 }: {
+  role?: 'employee' | 'admin';
   initialProviders?: SettingsProvidersSeed;
   initialCompanyStatus?: RuntimeStatus | null;
   revalidate?: boolean;
 } = {}) {
-  const teamRole = useTeamRole();
+  const teamRole = useTeamRole(role);
   const searchParams = useSearchParams();
   const requestedSection = searchParams.get('section');
   const [active, setActive] = useState<Category>(() => sections.some((section) => section.id === requestedSection)
@@ -202,8 +204,8 @@ export default function SettingsPage({
   const [form, setForm] = useState<ProviderFormState>(emptyForm);
   const seededRef = useRef(Boolean(initialProviders));
 
-  const loadAll = async () => {
-    setLoading(true);
+  const loadAll = async (showLoading = true) => {
+    if (showLoading) setLoading(true);
     try {
       const [imageRes, scriptRes, videoRes] = await Promise.all([
         fetch('/api/providers'),
@@ -229,8 +231,8 @@ export default function SettingsPage({
       seededRef.current = false;
       if (!revalidate) return;
     }
-    void loadAll();
-  }, [revalidate]);
+    void loadAll(!initialProviders);
+  }, [initialProviders, revalidate]);
 
   const beginCreate = (category: Category) => {
     if (category === 'tts') return;
