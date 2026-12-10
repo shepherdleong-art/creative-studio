@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 import type { PackagingRecord } from '../lib/one-click-film/packaging.ts';
-import { mergePackagingDraftChanges } from '../lib/one-click-film/packaging.ts';
+import { mergePackagingDraftChanges } from '../lib/one-click-film/packaging-draft-merge.ts';
 
 const base = {
   id: 'packaging-1',
