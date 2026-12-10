@@ -85,6 +85,7 @@ process.env.CREATIVE_STUDIO_CLIENT_MODE = 'remote';
 process.env.CREATIVE_STUDIO_SERVER_ORIGIN = 'https://studio.example.test/path-that-must-be-rejected';
 const folderDialog = {};
 const remoteHostModules = {
+  './v-perf-samples': require('../dist-desktop/client/v-perf-samples.js'),
   electron: { app, dialog: folderDialog },
   './remote-transfer': { RemoteTransferController: class {} },
   './background-update': require('../dist-desktop/client/background-update.js'),
