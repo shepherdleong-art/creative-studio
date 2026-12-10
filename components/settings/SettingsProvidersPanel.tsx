@@ -229,7 +229,6 @@ export default function SettingsPage({
       seededRef.current = false;
       if (!revalidate) return;
     }
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadAll();
   }, [revalidate]);
 

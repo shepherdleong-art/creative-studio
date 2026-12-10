@@ -21,6 +21,7 @@ import {
   legacyMediaProviderPoolKey,
 } from '../media-core/execution/media-provider-pool.ts';
 import type { TeamViewer } from './diagnostics.ts';
+import { indexHint } from './usage-sql.ts';
 import { ensureCanvasCapabilitiesRegistered } from '../creative-canvas/capabilities-bootstrap.ts';
 import {
   UNIFIED_IMAGE_ANCHOR_ID,
@@ -492,6 +493,17 @@ export function listPoolRequirements(
   return requirements;
 }
 
+/** 活跃预留的并集行：三块活跃集合共用同一列形状，方便按 `id` 去重。 */
+interface ActiveReservationRow {
+  id: string;
+  poolKey: string;
+  actorId: string;
+  operationId: string | null;
+  attemptId: string | null;
+  submissionState: string | null;
+  operationStatus: string | null;
+}
+
 /**
  * 名额池当前占用与活跃成员（04 号票）。
  *
@@ -501,68 +513,94 @@ export function listPoolRequirements(
  * - 活跃成员取三小块活跃集合的并集——当前持仓的并发预留、关联等待/延迟态操作的并发预留、
  *   关联未发/可能已发/已受理态尝试的并发预留——因此「未知占额释放但尝试仍在飞」这类边界状态
  *   依然会被算成活跃成员，但已释放且已终结的历史记录一条都不碰。
+ *
+ * 三块集合都**从活跃侧驱动**（部分索引 / 在飞尝试索引 / 排队操作索引），再按索引回查预留，
+ * 而不是先扫一遍 `kind='concurrency'` 的全部历史（十万条已释放记录）。三块都不含已释放的
+ * 历史并发预留，所以并集结果与逐池全历史扫描完全一致。
  */
 function readPoolOccupancy(db: Database.Database): PoolAdminState['occupancy'] {
   const pools = db.prepare('SELECT poolKey, capacity FROM execution_pools ORDER BY poolKey')
     .all() as Array<{ poolKey: string; capacity: number }>;
   if (pools.length === 0) return [];
+
+  // 三块活跃集合：`IDX_*` 全是本文件内的常量，缺索引时退回不带提示的等价 SQL。
   const heldRows = db.prepare(`
-    SELECT r.poolKey, r.actorId, r.attemptId, a.submissionState AS submissionState
-    FROM execution_reservations r
+    SELECT r.id AS id, r.poolKey AS poolKey, r.actorId AS actorId, r.operationId AS operationId,
+      r.attemptId AS attemptId, a.submissionState AS submissionState,
+      o.status AS operationStatus
+    FROM execution_reservations r ${indexHint(db, 'idx_execution_reservations_active_concurrency')}
     LEFT JOIN execution_attempts a ON a.id = r.attemptId
+    LEFT JOIN execution_operations o ON o.id = r.operationId
     WHERE r.kind = 'concurrency' AND r.state = 'held'
-  `).all() as Array<{ poolKey: string; actorId: string; attemptId: string | null; submissionState: string | null }>;
-  const members = db.prepare(`
-    WITH active AS (
-      SELECT r.id, r.poolKey, r.actorId, r.operationId, r.attemptId
-      FROM execution_reservations r
-      WHERE r.kind = 'concurrency' AND r.state = 'held'
-      UNION
-      SELECT r.id, r.poolKey, r.actorId, r.operationId, r.attemptId
-      FROM execution_reservations r
-      JOIN execution_operations o ON o.id = r.operationId
-      WHERE r.kind = 'concurrency' AND o.status IN ('pending', 'deferred')
-      UNION
-      SELECT r.id, r.poolKey, r.actorId, r.operationId, r.attemptId
-      FROM execution_reservations r
-      JOIN execution_attempts a ON a.id = r.attemptId
-      WHERE r.kind = 'concurrency' AND a.submissionState IN ('not_sent', 'maybe_sent', 'accepted')
-    )
-    SELECT active.poolKey, active.actorId,
-      SUM(CASE WHEN o.status IN ('pending', 'deferred') THEN 1 ELSE 0 END) AS pending,
-      SUM(CASE WHEN a.submissionState IN ('not_sent', 'maybe_sent', 'accepted') THEN 1 ELSE 0 END) AS running
-    FROM active
-    LEFT JOIN execution_operations o ON o.id = active.operationId
-    LEFT JOIN execution_attempts a ON a.id = active.attemptId
-    GROUP BY active.poolKey, active.actorId
-    ORDER BY active.poolKey, active.actorId
-  `).all() as Array<{ poolKey: string; actorId: string; pending: number; running: number }>;
+  `).all() as ActiveReservationRow[];
+
+  // 排队/延迟态操作的并发预留：从操作侧驱动，避免扫预留历史。
+  const pendingRows = db.prepare(`
+    SELECT r.id AS id, r.poolKey AS poolKey, r.actorId AS actorId, r.operationId AS operationId,
+      r.attemptId AS attemptId, a.submissionState AS submissionState, o.status AS operationStatus
+    FROM execution_operations o ${indexHint(db, 'idx_execution_operations_admission_priority')}
+    JOIN execution_reservations r ${indexHint(db, 'idx_execution_reservations_concurrency_operation')}
+      ON r.operationId = o.id
+    LEFT JOIN execution_attempts a ON a.id = r.attemptId
+    WHERE o.status IN ('pending', 'deferred') AND r.kind = 'concurrency'
+  `).all() as ActiveReservationRow[];
+
+  // 在飞尝试的并发预留：从尝试侧驱动，覆盖「占额已释放但尝试仍未终结」的边界状态。
+  const inFlightRows = db.prepare(`
+    SELECT r.id AS id, r.poolKey AS poolKey, r.actorId AS actorId, r.operationId AS operationId,
+      r.attemptId AS attemptId, a.submissionState AS submissionState, o.status AS operationStatus
+    FROM execution_attempts a ${indexHint(db, 'idx_execution_attempts_inflight')}
+    JOIN execution_reservations r ${indexHint(db, 'idx_execution_reservations_concurrency_attempt')}
+      ON r.attemptId = a.id
+    LEFT JOIN execution_operations o ON o.id = r.operationId
+    WHERE a.submissionState IN ('not_sent', 'maybe_sent', 'accepted') AND r.kind = 'concurrency'
+  `).all() as ActiveReservationRow[];
+
+  const active = new Map<string, ActiveReservationRow>();
+  for (const row of [...heldRows, ...pendingRows, ...inFlightRows]) active.set(row.id, row);
 
   const heldByPool = new Map<string, number>();
   const submissionByPool = new Map<string, { accepted: Set<string>; maybeSent: Set<string>; notSent: Set<string> }>();
-  for (const row of heldRows) {
-    heldByPool.set(row.poolKey, (heldByPool.get(row.poolKey) ?? 0) + 1);
-    const bucket = submissionByPool.get(row.poolKey)
-      ?? { accepted: new Set<string>(), maybeSent: new Set<string>(), notSent: new Set<string>() };
+  const heldByActor = new Map<string, number>();
+  const pendingByActor = new Map<string, number>();
+  const runningByActor = new Map<string, number>();
+  const actorKeys = new Set<string>();
+  for (const row of active.values()) {
+    const key = `${row.poolKey}\u0000${row.actorId}`;
+    actorKeys.add(key);
     if (row.attemptId) {
+      const bucket = submissionByPool.get(row.poolKey)
+        ?? { accepted: new Set<string>(), maybeSent: new Set<string>(), notSent: new Set<string>() };
       if (row.submissionState === 'accepted') bucket.accepted.add(row.attemptId);
       else if (row.submissionState === 'maybe_sent') bucket.maybeSent.add(row.attemptId);
       else if (row.submissionState === 'not_sent') bucket.notSent.add(row.attemptId);
+      submissionByPool.set(row.poolKey, bucket);
     }
-    submissionByPool.set(row.poolKey, bucket);
+    if (row.operationStatus === 'pending' || row.operationStatus === 'deferred') {
+      pendingByActor.set(key, (pendingByActor.get(key) ?? 0) + 1);
+    }
+    if (row.submissionState === 'not_sent' || row.submissionState === 'maybe_sent'
+      || row.submissionState === 'accepted') {
+      runningByActor.set(key, (runningByActor.get(key) ?? 0) + 1);
+    }
   }
-  const activeByPool = new Map<string, Map<string, { held: number; pending: number; running: number }>>();
-  const heldByActor = new Map<string, number>();
+  // 持仓数仍按「当前仍持有的并发预留」统计，与并集里的其它两块无关。
   for (const row of heldRows) {
+    heldByPool.set(row.poolKey, (heldByPool.get(row.poolKey) ?? 0) + 1);
     const key = `${row.poolKey}\u0000${row.actorId}`;
     heldByActor.set(key, (heldByActor.get(key) ?? 0) + 1);
   }
-  for (const row of members) {
-    const held = heldByActor.get(`${row.poolKey}\u0000${row.actorId}`) ?? 0;
-    if (held <= 0 && row.pending <= 0 && row.running <= 0) continue;
-    const byActor = activeByPool.get(row.poolKey) ?? new Map();
-    byActor.set(row.actorId, { held, pending: Number(row.pending), running: Number(row.running) });
-    activeByPool.set(row.poolKey, byActor);
+
+  const activeByPool = new Map<string, Map<string, { held: number; pending: number; running: number }>>();
+  for (const key of actorKeys) {
+    const [poolKey, actorId] = key.split('\u0000');
+    const held = heldByActor.get(key) ?? 0;
+    const pending = pendingByActor.get(key) ?? 0;
+    const running = runningByActor.get(key) ?? 0;
+    if (held <= 0 && pending <= 0 && running <= 0) continue;
+    const byActor = activeByPool.get(poolKey) ?? new Map();
+    byActor.set(actorId, { held, pending, running });
+    activeByPool.set(poolKey, byActor);
   }
 
   return pools.map((pool) => {

@@ -64,6 +64,26 @@ export function tableHasColumn(db: Database.Database, table: string, column: str
   }
 }
 
+/**
+ * 索引存在性探测（与 `tableExists` 同风格）。
+ *
+ * v14 的部分索引对「只扫活跃集合」的读路径是决定性的：没有提示时 SQLite 在缺统计信息
+ * （未 `ANALYZE`）的情况下会挑错索引，把 10 万条历史已释放预留也扫进来。这里只用于
+ * 生成**可选**的 `INDEXED BY` 提示——索引不存在时退回不带提示的 SQL，绝不因为旧库而报错。
+ */
+export function hasIndex(db: Database.Database, index: string): boolean {
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(index));
+  } catch {
+    return false;
+  }
+}
+
+/** 索引存在时返回 `INDEXED BY <name>`，否则返回空串。名字只能是本文件内的常量。 */
+export function indexHint(db: Database.Database, index: string): string {
+  return hasIndex(db, index) ? `INDEXED BY ${index}` : '';
+}
+
 export function attemptCostExpressions() {
   const quoteKind = `CASE WHEN json_valid(o.quoteJson) THEN json_extract(o.quoteJson, '$.kind') ELSE 'unpriced' END`;
   const costStatus = `CASE

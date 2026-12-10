@@ -339,6 +339,8 @@ export interface InspectCompanyProviderRuntimeCachedOptions
 
 export function clearCompanyProviderRuntimeCache(): void {
   runtimeCacheMap().clear();
+  // 管理侧的 in-flight 探测同样要清掉：否则一次挂起的探测会继续被后续读取单飞复用。
+  manageProbeMap().clear();
 }
 
 /**

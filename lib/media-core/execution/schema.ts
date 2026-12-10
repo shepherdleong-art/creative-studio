@@ -465,6 +465,13 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         ON execution_operations(scopeType, scopeId);
       CREATE INDEX idx_execution_reservations_period
         ON execution_reservations(kind, accountingPeriod, state, actorId);
+      -- 成员费用批量汇总的覆盖索引。**必须是部分索引**：加 WHERE kind = 'cost' 之后
+      -- 并发预留（kind = 'concurrency'，accountingPeriod 为 NULL）的查询永远不会误用它，
+      -- 十万条历史并发预留也不会被拉进这条读路径。
+      CREATE INDEX idx_execution_reservations_member_cost
+        ON execution_reservations(accountingPeriod, actorId, state, operationId, costState,
+          reservedMinor, actualMinor)
+        WHERE kind = 'cost';
       CREATE INDEX idx_execution_reservations_active_concurrency
         ON execution_reservations(poolKey, actorId)
         WHERE kind = 'concurrency' AND state = 'held';
@@ -488,6 +495,7 @@ export const EXECUTION_READ_PATH_INDEXES = [
   'idx_execution_media_tasks_created',
   'idx_execution_operations_scope',
   'idx_execution_reservations_period',
+  'idx_execution_reservations_member_cost',
   'idx_execution_reservations_active_concurrency',
   'idx_execution_reservations_concurrency_operation',
   'idx_execution_reservations_concurrency_attempt',

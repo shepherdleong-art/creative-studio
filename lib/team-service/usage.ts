@@ -31,6 +31,7 @@ import {
 } from './usage-sections.ts';
 import {
   attemptSqlSources,
+  indexHint,
   reportingModelName,
   type UsageAttemptSqlSources,
 } from './usage-sql.ts';
@@ -996,30 +997,58 @@ function memberSummariesBatch(
   const teamPolicy = readTeamConcurrencyPolicy(db);
   const ids = rows.map((row) => row.userId);
   const placeholders = ids.map(() => '?').join(',');
+  const idSet = new Set(ids);
   const policyRows = db.prepare(`
     SELECT * FROM execution_actor_policies WHERE actorId IN (${placeholders})
   `).all(...ids) as StoredActorPolicyRow[];
   const policies = new Map<string, StoredActorPolicyRow>(policyRows.map((row) => [row.actorId, row]));
 
-  // 当月费用 / 已结算 / 待结算预留：同一份账期范围，一条扫描三路条件求和。
+  // 当月费用 / 已结算 / 待结算预留 + 模块分布（03 号票）：
+  // 同一份「账期内该成员的费用预留」只扫一遍，按 `(actorId, module, state)` 分组一次拿全；
+  // 覆盖索引 `idx_execution_reservations_member_cost` 让这次扫描不回到行里取列。
   const monthRows = db.prepare(`
-    SELECT r.actorId AS actorId,
-      COALESCE(SUM(${chargedCostExpression()}), 0) AS chargedMinor,
-      COALESCE(SUM(CASE WHEN r.state = 'settled' AND r.costState = 'settled' THEN r.actualMinor ELSE 0 END), 0) AS settledMinor,
-      COALESCE(SUM(CASE WHEN r.state = 'held' THEN r.reservedMinor ELSE 0 END), 0) AS heldMinor
-    FROM execution_reservations r
-    WHERE r.kind = 'cost' AND r.accountingPeriod = ? AND r.state IN ('held', 'settled')
-      AND r.actorId IN (${placeholders})
-    GROUP BY r.actorId
-  `).all(period, ...ids) as Array<{ actorId: string; chargedMinor: number; settledMinor: number; heldMinor: number }>;
-  const month = new Map(monthRows.map((row) => [row.actorId, row]));
+    SELECT r.actorId AS actorId, o.module AS module, r.state AS state,
+      ${chargedCostExpression()} AS chargedMinor,
+      CASE WHEN r.state = 'settled' AND r.costState = 'settled' THEN r.actualMinor ELSE 0 END AS settledMinor
+    FROM execution_reservations r ${indexHint(db, 'idx_execution_reservations_member_cost')}
+    JOIN execution_operations o ON o.id = r.operationId
+    WHERE r.kind = 'cost' AND r.accountingPeriod = ?
+    GROUP BY r.actorId, o.module, r.state
+  `).all(period) as Array<{
+    actorId: string; module: string; state: string; chargedMinor: number; settledMinor: number;
+  }>;
+
+  const month = new Map<string, { chargedMinor: number; settledMinor: number; heldMinor: number }>();
+  const modules = new Map<string, Array<{ module: string; chargedMinor: number }>>();
+  // 模块分布按模块累加、按金额降序（同额按模块名），与逐条 SQL 的 ORDER BY 一致。
+  const moduleTotals = new Map<string, Map<string, number>>();
+  for (const row of monthRows) {
+    if (!idSet.has(row.actorId)) continue;
+    const chargedMinor = Number(row.chargedMinor ?? 0);
+    const settledMinor = Number(row.settledMinor ?? 0);
+    const bucket = month.get(row.actorId) ?? { chargedMinor: 0, settledMinor: 0, heldMinor: 0 };
+    // `chargedCostExpression()` 对 held 计预留、对 settled 计实付；分组后 SUM 即原口径。
+    bucket.chargedMinor += chargedMinor;
+    bucket.settledMinor += settledMinor;
+    if (row.state === 'held') bucket.heldMinor += chargedMinor;
+    month.set(row.actorId, bucket);
+    const byModule = moduleTotals.get(row.actorId) ?? new Map<string, number>();
+    byModule.set(row.module, (byModule.get(row.module) ?? 0) + chargedMinor);
+    moduleTotals.set(row.actorId, byModule);
+  }
+  for (const [actorId, byModule] of moduleTotals) {
+    modules.set(actorId, [...byModule.entries()]
+      .map(([module, chargedMinor]) => ({ module, chargedMinor }))
+      .sort((left, right) => right.chargedMinor - left.chargedMinor || left.module.localeCompare(right.module)));
+  }
 
   // 今日已计：由尝试时间索引筛出当日尝试，再按唯一索引关联费用预留，不再扫个人全历史。
   const todayRows = db.prepare(`
     SELECT r.actorId AS actorId, COALESCE(SUM(${chargedCostExpression()}), 0) AS amount
-    FROM execution_attempts a
-    JOIN execution_reservations r ON r.attemptId = a.id
-    WHERE a.createdAt >= ? AND a.createdAt < ? AND r.kind = 'cost' AND r.actorId IN (${placeholders})
+    FROM (SELECT a.id AS id FROM execution_attempts a ${indexHint(db, 'idx_execution_attempts_created')}
+      WHERE a.createdAt >= ? AND a.createdAt < ?) t
+    JOIN execution_reservations r ON r.attemptId = t.id
+    WHERE r.kind = 'cost' AND r.actorId IN (${placeholders})
     GROUP BY r.actorId
   `).all(periods.today.from, periods.today.to, ...ids) as Array<{ actorId: string; amount: number }>;
   const today = new Map(todayRows.map((row) => [row.actorId, Number(row.amount)]));
@@ -1027,7 +1056,7 @@ function memberSummariesBatch(
   // 当前并发：个人并发池的持仓预留，走活跃并发部分索引。
   const concurrencyRows = db.prepare(`
     SELECT r.actorId AS actorId, COUNT(*) AS held
-    FROM execution_reservations r
+    FROM execution_reservations r ${indexHint(db, 'idx_execution_reservations_active_concurrency')}
     WHERE r.kind = 'concurrency' AND r.state = 'held'
       AND r.poolKey = 'actor:' || r.actorId || ':remote'
       AND r.actorId IN (${placeholders})
@@ -1040,8 +1069,8 @@ function memberSummariesBatch(
     SELECT actorId, waitReason FROM (
       SELECT o.actorId AS actorId, o.waitReason AS waitReason,
         ROW_NUMBER() OVER (PARTITION BY o.actorId ORDER BY o.updatedAt DESC) AS rank
-      FROM execution_operations o
-      WHERE o.actorId IN (${placeholders}) AND o.status IN ('pending', 'deferred') AND o.waitReason IS NOT NULL
+      FROM execution_operations o WHERE o.actorId IN (${placeholders})
+        AND o.status IN ('pending', 'deferred') AND o.waitReason IS NOT NULL
     ) WHERE rank = 1
   `).all(...ids) as Array<{ actorId: string; waitReason: string }>;
   const waiting = new Map(waitingRows.map((row) => [row.actorId, row.waitReason]));
@@ -1049,28 +1078,11 @@ function memberSummariesBatch(
   // 待核账标记：受理不明的费用预留（待核账部分索引）。
   const unknownRows = db.prepare(`
     SELECT DISTINCT r.actorId AS actorId FROM execution_reservations r
+      ${indexHint(db, 'idx_execution_reservations_unknown_cost')}
     WHERE r.kind = 'cost' AND r.costState = 'unknown' AND r.state IN ('held', 'settled')
       AND r.actorId IN (${placeholders})
   `).all(...ids) as Array<{ actorId: string }>;
   const unknown = new Set(unknownRows.map((row) => row.actorId));
-
-  // 当月模块分布：与原有实现一致，包含当月该成员全部费用预留状态。
-  const moduleRows = db.prepare(`
-    SELECT r.actorId AS actorId, o.module AS module,
-      COALESCE(SUM(${chargedCostExpression()}), 0) AS chargedMinor
-    FROM execution_reservations r
-    JOIN execution_attempts a ON a.id = r.attemptId
-    JOIN execution_operations o ON o.id = a.operationId
-    WHERE r.kind = 'cost' AND r.accountingPeriod = ? AND r.actorId IN (${placeholders})
-    GROUP BY r.actorId, o.module
-    ORDER BY chargedMinor DESC, o.module
-  `).all(period, ...ids) as Array<{ actorId: string; module: string; chargedMinor: number }>;
-  const modules = new Map<string, Array<{ module: string; chargedMinor: number }>>();
-  for (const row of moduleRows) {
-    const list = modules.get(row.actorId) ?? [];
-    list.push({ module: row.module, chargedMinor: Number(row.chargedMinor) });
-    modules.set(row.actorId, list);
-  }
 
   return rows.map((row) => {
     const stored = policies.get(row.userId);
