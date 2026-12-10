@@ -174,6 +174,7 @@ const channelHealthRoute = await import('../app/api/team/channel-health/route.ts
 const filmReworkRoute = await import('../app/api/final-edit-groups/[id]/rework/[clipId]/route.ts');
 const canvasCopiesRoute = await import('../app/api/canvas/[id]/copies/route.ts');
 const scriptGenerationRoute = await import('../app/api/projects/[id]/script-generation/route.ts');
+const scriptRevisionRoute = await import('../app/api/projects/[id]/script-studio/scripts/[scriptId]/route.ts');
 const scriptCurrentRoute = await import('../app/api/projects/[id]/script-studio/scripts/[scriptId]/current/route.ts');
 const viralEntriesRoute = await import('../app/api/script-studio/viral-templates/entries/route.ts');
 const finalVideoRoute = await import('../app/api/final-edit-jobs/[id]/video/route.ts');
@@ -453,6 +454,44 @@ try {
     { revisionId: 'script-revision-a' },
   ), { params: Promise.resolve({ id: 'project-a', scriptId: 'script-a' }) });
   assert.equal(currentRevision.status, 200, await currentRevision.text());
+
+  db.exec(`
+    INSERT INTO script_studio_source_sets (id, projectId, contentFingerprint, imageAssetIdsJson, createdAt)
+      VALUES ('script-source-a', 'project-a', 'script-source-hash', '[]', '2026-11-02');
+    INSERT INTO script_studio_libraries (id, projectId, currentRevisionId, createdAt, updatedAt)
+      VALUES ('script-library-a', 'project-a', 'script-library-revision-a', '2026-11-02', '2026-11-02');
+    INSERT INTO script_studio_library_revisions
+      (id, libraryId, revisionNumber, sourceSetId, sourceFingerprint, origin, createdAt)
+      VALUES ('script-library-revision-a', 'script-library-a', 1, 'script-source-a', 'script-source-hash', 'extraction', '2026-11-02');
+    INSERT INTO script_studio_viral_tpl_entries (id, revisionId, sourceTemplateId, refText, contentHash, createdAt)
+      VALUES ('viral-entry', 'viral-revision', 'template-a', '参考文案', 'template-hash', '2026-11-02');
+  `);
+  registerInheritedScope(db, { resourceType: 'script_library', resourceId: 'script-library-a', parent: { resourceType: 'project', resourceId: 'project-a' } });
+  registerInheritedScope(db, { resourceType: 'script_library_revision', resourceId: 'script-library-revision-a', parent: { resourceType: 'script_library', resourceId: 'script-library-a' } });
+  registerInheritedScope(db, {
+    resourceType: 'viral_template_entry', resourceId: 'viral-entry', visibility: 'public',
+    parent: { resourceType: 'viral_template_revision', resourceId: 'viral-revision' },
+  });
+  const originalContent = {
+    productionMode: 'template_rewrite', libraryRevisionId: 'script-library-revision-a', templateId: 'viral:template-a',
+    templateRewrite: { entryId: 'viral-entry', revisionId: 'viral-revision', sourceTemplateId: 'template-a' },
+    fullScript: '原口播', segments: [{ narration: '原口播' }],
+  };
+  db.prepare("UPDATE project_script_revisions SET origin = 'ai_generate', contentJson = ? WHERE id = 'script-revision-a'")
+    .run(JSON.stringify(originalContent));
+  const editedContent = { ...originalContent, fullScript: '编辑后的口播', segments: [{ narration: '编辑后的口播' }] };
+  const saveScript = (cookie: string) => scriptRevisionRoute.POST(write(
+    'https://studio.example.test/api/projects/project-a/script-studio/scripts/script-a', cookie,
+    { origin: 'manual_edit', contentJson: editedContent, targetDurationSec: 15, estimatedDurationSec: 3 },
+  ), { params: Promise.resolve({ id: 'project-a', scriptId: 'script-a' }) });
+  const savedScript = await saveScript(userA.cookie);
+  assert.equal(savedScript.status, 201, await savedScript.clone().text());
+  const { script: { currentRevision: editedRevision } } = await savedScript.json();
+  assert.equal(editedRevision.origin, 'manual_edit');
+  assert.equal(editedRevision.revisionNumber, 2);
+  assert.deepEqual(JSON.parse(editedRevision.contentJson), editedContent);
+  assert.equal(db.prepare("SELECT contentJson FROM project_script_revisions WHERE id = 'script-revision-a'").pluck().get(), JSON.stringify(originalContent));
+  assert.equal((await saveScript(userB.cookie)).status, 403);
 
   const viralEntries = await viralEntriesRoute.GET(new NextRequest(
     'https://studio.example.test/api/script-studio/viral-templates/entries?revisionId=viral-revision',

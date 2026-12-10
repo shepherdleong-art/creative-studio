@@ -220,7 +220,7 @@ function single(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function contextualResource(route: string, key: string, inferred: string): string {
+function contextualResource(route: string, key: string, inferred: string, fieldPath: string): string {
   if (route.startsWith('/api/one-click-film/') && key === 'analysisId') return 'one_click_film_analysis';
   // 混剪沿用 scriptDraftId 字段名，实际读写的是统一项目脚本库。
   if (route.includes('/final-edit') && key === 'scriptDraftId') return 'project_script';
@@ -236,6 +236,8 @@ function contextualResource(route: string, key: string, inferred: string): strin
     if (key === 'scriptId') return 'batch_script';
   }
   if (route.startsWith('/api/script-studio/viral-templates') && key === 'revisionId') return 'viral_template_revision';
+  if (route === '/api/projects/[id]/script-studio/scripts/[scriptId]'
+    && fieldPath === 'contentJson.templateRewrite' && key === 'revisionId') return 'viral_template_revision';
   if (route.startsWith('/api/projects/') && route.includes('/script-studio/') && key === 'revisionId') {
     return route.includes('/scripts/') ? 'project_script_revision' : 'script_library_revision';
   }
@@ -256,13 +258,14 @@ function addReference(
   key: string,
   resourceType: string,
   value: unknown,
+  fieldPath = '',
 ) {
   // 这些标识属于一键成片自己的表，由处理函数在当前项目内验证。
   if (route.startsWith('/api/one-click-film/') && ['jobId', 'shotId', 'entryId', 'versionId', 'templateId'].includes(key)) return;
   if (route === '/api/one-click-film/[projectId]/review' && key === 'shotIds') return;
   // 脚本领域的 templateId 是内置文案模板标识，不是视频提示词模板资源。
   if (key === 'templateId' && (route.startsWith('/api/projects/[id]/script') || route.startsWith('/api/script-studio/'))) return;
-  const resolved = contextualResource(route, key, resourceType);
+  const resolved = contextualResource(route, key, resourceType, fieldPath);
   if (typeof value === 'string' && value.trim()) {
     // 混剪时间轴与分析接口复用 videoJobId 字段承载外部素材（external-asset-<id>），
     // 授权时必须映射回 final_external_asset 而不是去 video_jobs 查找。
@@ -276,9 +279,9 @@ function addReference(
     references.push({ resourceType: resolved, resourceId: value });
   }
   if (Array.isArray(value)) {
-    for (const item of value) addReference(references, route, key, resolved, item);
+    for (const item of value) addReference(references, route, key, resolved, item, fieldPath);
   } else if (value && typeof value === 'object') {
-    for (const item of Object.values(value as Record<string, unknown>)) addReference(references, route, key, resolved, item);
+    for (const item of Object.values(value as Record<string, unknown>)) addReference(references, route, key, resolved, item, fieldPath);
   }
 }
 
@@ -306,8 +309,8 @@ function scanReferences(route: string, value: unknown, references: Array<{ resou
     if (key === 'assetId' && route === '/api/one-click-film/[projectId]/packaging' && fieldPath === 'options.coverMedia') continue;
     const direct = ID_RESOURCES[key];
     const plural = ARRAY_ID_RESOURCES[key];
-    if (direct) addReference(references, route, key, direct, item);
-    else if (plural) addReference(references, route, key, plural, item);
+    if (direct) addReference(references, route, key, direct, item, fieldPath);
+    else if (plural) addReference(references, route, key, plural, item, fieldPath);
     else if (item && typeof item === 'object') scanReferences(route, item, references, fieldPath ? `${fieldPath}.${key}` : key);
   }
 }
