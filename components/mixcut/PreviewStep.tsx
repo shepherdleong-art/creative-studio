@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { packagingDocumentConfig, usePackagingPreviewGeometry } from '@/components/packaging/usePackagingPreviewGeometry';
+import { syncPackagingPreviewText, usePackagingPreviewGeometry } from '@/components/packaging/usePackagingPreviewGeometry';
 import { Icon } from '@/components/ui/Icon';
 import { Dialog } from '@/components/ui/Dialog';
 import { FinalEditPreview } from '@/components/final-edit/FinalEditPreview';
@@ -13,9 +13,21 @@ import { timelineGaps } from '@/lib/final-edit/domain';
 import { hasLegacyAutomaticSubtitleCuesToNormalize } from '@/lib/final-edit/subtitle-cue-normalize';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES, FINAL_EDIT_MIN_CLIP_FRAMES, OUTPUT_PRESETS, type CoverEditorDraft, type FinalEditAssetView, type FinalEditGroupView, type FinalEditVariantView, type TimelineClip } from '@/lib/final-edit/types';
 import { NARRATION_GAIN_DB_DEFAULT } from '@/lib/media-core/audio-gain';
-import type { PackagingLayoutsPatch, PackagingPointLayout, PackagingVars } from '@/lib/final-edit/packaging-vars';
+import type { FinalEditPackagingConfig, PackagingLayoutsPatch, PackagingPointLayout, PackagingVars } from '@/lib/final-edit/packaging-vars';
 import type { PointCue } from '@/lib/final-edit/packaging-cues';
-import { packagingLayoutNeedsRevalidation } from '@/lib/media-core/packaging-preview-state';
+import {
+  createPackagingPreviewTiming,
+  markPackagingPreviewFirstPaint,
+  markPackagingPreviewLayoutStable,
+  mergePackagingPreviewConfig,
+  packagingLayoutNeedsRevalidation,
+  packagingPreviewConfigMatches,
+  packagingPreviewStructureKey,
+  packagingPreviewTextKey,
+  type PackagingPreviewOptimistic,
+  type PackagingPreviewTiming,
+  type PackagingPreviewTimingKind,
+} from '@/lib/media-core/packaging-preview-state';
 import { MATERIAL_DRAG_TYPE, MixcutTimeline } from './MixcutTimeline';
 import { NarrationPlaybackRateControl } from './NarrationPlaybackRateControl';
 import { NarrationGainControl } from './NarrationGainControl';
@@ -100,7 +112,69 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   const [packagingPreview, setPackagingPreview] = useState<PackagingPreviewData | null>(null);
   const [packagingPreviewError, setPackagingPreviewError] = useState('');
   const [packagingPreviewRefreshId, setPackagingPreviewRefreshId] = useState(0);
+  const [packagingOptimistic, setPackagingOptimistic] = useState<PackagingPreviewOptimistic | null>(null);
+  const [packagingSaveError, setPackagingSaveError] = useState('');
   const packagingMetadataLoadedKey = useRef('');
+  const packagingOptimisticRef = useRef<PackagingPreviewOptimistic | null>(null);
+  const packagingOptimisticTokenRef = useRef(0);
+  const packagingTimingRef = useRef<PackagingPreviewTiming | null>(null);
+  const packagingLayoutReadyRef = useRef(false);
+  const packagingLayoutReadyKeyRef = useRef('');
+
+  const publishPackagingTiming = useCallback((timing: PackagingPreviewTiming | null) => {
+    packagingTimingRef.current = timing;
+    (window as Window & { __packagingPreviewTimings?: PackagingPreviewTiming | null }).__packagingPreviewTimings = timing;
+  }, []);
+  const beginPackagingTiming = useCallback((kind: PackagingPreviewTimingKind, token: number) => {
+    const timing = createPackagingPreviewTiming(kind, token);
+    packagingLayoutReadyRef.current = false;
+    try { performance.mark('packaging-preview-input'); } catch { /* 性能标记不可用不影响编辑 */ }
+    publishPackagingTiming(timing);
+    return timing;
+  }, [publishPackagingTiming]);
+  const markPackagingLayoutStable = useCallback(() => {
+    const current = packagingTimingRef.current;
+    if (!current?.firstPaintMs) return;
+    const next = markPackagingPreviewLayoutStable(current);
+    if (!next) return;
+    try {
+      performance.measure('packaging-preview-layout-stable', { start: current!.inputAt, end: performance.now() });
+    } catch { /* 性能标记不可用不影响编辑 */ }
+    publishPackagingTiming(next);
+  }, [publishPackagingTiming]);
+  const markPackagingFirstPaint = useCallback(() => {
+    const current = packagingTimingRef.current;
+    const next = markPackagingPreviewFirstPaint(current);
+    if (!next) return;
+    try {
+      performance.measure('packaging-preview-first-paint', { start: current!.inputAt, end: performance.now() });
+    } catch { /* 性能标记不可用不影响编辑 */ }
+    publishPackagingTiming(next);
+    // 精排可能先于新模板首帧完成；首帧到达后再补记稳定耗时，保证两个指标顺序可解释。
+    if (packagingLayoutReadyRef.current) markPackagingLayoutStable();
+  }, [markPackagingLayoutStable, publishPackagingTiming]);
+  const beginPackagingOptimistic = useCallback((
+    kind: PackagingPreviewTimingKind,
+    patch: Omit<PackagingPreviewOptimistic, 'token' | 'kind' | 'inputAt'>,
+  ) => {
+    const token = ++packagingOptimisticTokenRef.current;
+    beginPackagingTiming(kind, token);
+    const optimistic: PackagingPreviewOptimistic = {
+      ...patch,
+      token,
+      kind,
+      inputAt: performance.now(),
+    };
+    packagingOptimisticRef.current = optimistic;
+    setPackagingOptimistic(optimistic);
+    setPackagingSaveError('');
+    return optimistic;
+  }, [beginPackagingTiming]);
+  const clearPackagingOptimistic = useCallback((token?: number) => {
+    if (token !== undefined && packagingOptimisticRef.current?.token !== token) return;
+    packagingOptimisticRef.current = null;
+    setPackagingOptimistic(null);
+  }, []);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const diagnosticsTriggerRef = useRef<HTMLButtonElement>(null);
   const closeDiagnostics = useCallback(() => {
@@ -392,6 +466,22 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     applyGroupRef.current = applyGroup;
   });
 
+  const applyPackagingGroup = (request: GroupCommandRequest): Promise<boolean> => {
+    const token = packagingOptimisticRef.current?.token;
+    return applyGroup(request).then((accepted) => {
+      if (accepted) {
+        setPackagingSaveError('');
+        return true;
+      }
+      if (token !== undefined && packagingOptimisticRef.current?.token !== token) return false;
+      if (token !== undefined) clearPackagingOptimistic(token);
+      packagingLayoutReadyRef.current = false;
+      publishPackagingTiming(null);
+      setPackagingSaveError('包装保存失败，已恢复上次保存的精确布局。请重试。');
+      return false;
+    });
+  };
+
   const layoutRevalidateRef = useRef({ key: '', generation: 0, pending: false });
   const selectedLayoutVariant = group.variants.find(item => item.id === previewVariantId);
   const layoutValidationKey = JSON.stringify([group.id, group.revision, previewVariantId, selectedLayoutVariant?.revision,
@@ -642,7 +732,13 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   };
   // 卖点轨增/删/改字/移动/修剪：enabled/template/varsOverrides 必须携带现值（省略即重置），pointCues 整体替换
   const applyPointCues = (next: PointCue[]) => {
-    void applyGroup((current) => ({
+    const previousText = new Map((groupRef.current.packaging.pointCues ?? []).map((cue) => [cue.id, cue.text]));
+    const nextText = new Map(next.map((cue) => [cue.id, cue.text]));
+    // 只有既有卖点改字走原地乐观预览；新增/删除/移动需要重载文档以生成对应 DOM。
+    const textChanged = previousText.size === nextText.size
+      && [...previousText].some(([id, text]) => nextText.get(id) !== text);
+    if (textChanged) beginPackagingOptimistic('points', { pointCues: next });
+    void applyPackagingGroup((current) => ({
       type: 'set_packaging_config',
       config: {
         enabled: current.packaging.enabled,
@@ -663,10 +759,11 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
     if (pointId.startsWith('cover:')) {
       const key = pointId.slice('cover:'.length);
       if (!['title', 'subtitle', 'point1', 'point2', 'point3'].includes(key)) return;
-      void applyGroupRef.current((current): GroupCommandInput => {
-        const nextOverrides = packagingVarsOverridesRecord(current.packaging.varsOverrides);
-        if (value === edit?.defaultText) delete nextOverrides[key];
-        else nextOverrides[key] = value;
+      const nextOverrides = packagingVarsOverridesRecord(previewPackagingConfigRef.current.varsOverrides);
+      if (value === edit?.defaultText) delete nextOverrides[key];
+      else nextOverrides[key] = value;
+      beginPackagingOptimistic('text', { varsOverrides: nextOverrides });
+      void applyPackagingGroup((current): GroupCommandInput => {
         return {
           type: 'set_packaging_config',
           config: {
@@ -697,12 +794,16 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
         __packagingPreviewDefaults?: PackagingVars;
       }) | null;
       return {
-        initialText: frame?.__hyperframes?.getVariables?.()?.[key] ?? packagingPreview?.vars[key] ?? '',
+        initialText: previewPackagingConfigRef.current.varsOverrides[key]
+          ?? frame?.__hyperframes?.getVariables?.()?.[key] ?? packagingPreview?.vars[key] ?? '',
         defaultText: frame?.__packagingPreviewDefaults?.[key] ?? packagingPreview?.defaults[key],
       };
     }
     const cueId = pointId.slice('cue:'.length);
-    return { initialText: group.packaging.pointCues?.find((item) => item.id === cueId)?.text ?? '' };
+    return {
+      initialText: previewPackagingConfigRef.current.pointCues?.find((item) => item.id === cueId)?.text
+        ?? group.packaging.pointCues?.find((item) => item.id === cueId)?.text ?? '',
+    };
   };
 
   const previewNarrationPlaybackRate = (playbackRate: number) => {
@@ -840,10 +941,22 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
 
   // ---- §3 包装叠加层 + §2 右栏包装卡 ----
   const packagingConfig = group.packaging;
-  const packagingEnabled = packagingConfig.enabled;
-  const packagingTemplate = packagingConfig.template;
-  const packagingStickers = packagingConfig.stickers ?? [];
-  const stickerDefaultAnimation = (packagingConfig.stickerDefaults ?? DEFAULT_PACKAGING_STICKER_DEFAULTS).animation;
+  const previewPackagingConfig = useMemo(
+    () => mergePackagingPreviewConfig(packagingConfig, packagingOptimistic),
+    [packagingConfig, packagingOptimistic],
+  );
+  const previewPackagingConfigRef = useRef(previewPackagingConfig);
+  useEffect(() => { previewPackagingConfigRef.current = previewPackagingConfig; }, [previewPackagingConfig]);
+  const packagingEnabled = previewPackagingConfig.enabled;
+  const packagingTemplate = previewPackagingConfig.template;
+  const packagingStickers = previewPackagingConfig.stickers ?? [];
+  const stickerDefaultAnimation = (previewPackagingConfig.stickerDefaults ?? DEFAULT_PACKAGING_STICKER_DEFAULTS).animation;
+  const packagingLayoutPending = Boolean(packagingOptimistic) || Boolean(packagingEnabled && selectedLayoutVariant
+    && packagingLayoutNeedsRevalidation(
+      previewPackagingConfig,
+      OUTPUT_PRESETS[selectedLayoutVariant.outputPreset],
+      selectedLayoutVariant.layoutInputHash ?? '',
+    ));
   const selectedSticker = packagingStickers.find((sticker) => sticker.id === timelineSelectedStickerId) ?? null;
   const stickerPlacement = variant ? planStickerFramesAtPlayhead(effectivePlayheadSec, variant.timeline.bodyFrames) : null;
   const stickerAddBlockedReason = !packagingEnabled
@@ -1347,18 +1460,106 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
   }, []);
 
   // 与批量共用 PR #14 的原地同步，布局保存和撤销不重建 iframe。
-  const overlayStructureKey = JSON.stringify([previewVariantId, packagingDocumentConfig(packagingConfig)]);
-  const resolution = packagingConfig.layoutResolution;
-  const overlayConfig = resolution?.status === 'resolved' && selectedLayoutVariant && packagingLayoutNeedsRevalidation(
-    packagingConfig, OUTPUT_PRESETS[selectedLayoutVariant.outputPreset], selectedLayoutVariant.layoutInputHash ?? '',
-  ) ? { ...packagingConfig, layoutResolution: { ...resolution, status: 'stale' as const } } : packagingConfig;
+  const overlayStructureKey = JSON.stringify([previewVariantId, packagingPreviewStructureKey(previewPackagingConfig)]);
+  const overlayConfig = previewPackagingConfig;
   const packagingOverlayKey = usePackagingPreviewGeometry(packagingIframeRef, overlayConfig, overlayStructureKey, busy, overlayMounted);
+  const optimisticPreviewQuery = packagingOptimistic || previewPackagingConfig.layoutResolution?.status === 'resolved'
+    ? '&optimistic=1'
+    : '';
   const packagingOverlaySrc = packagingEnabled && previewVariantId
-    ? `/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?variantId=${encodeURIComponent(previewVariantId)}&template=${encodeURIComponent(packagingTemplate)}&format=html&sync=1&edit=1`
+    ? `/api/final-edit-groups/${encodeURIComponent(group.id)}/packaging-preview?variantId=${encodeURIComponent(previewVariantId)}&template=${encodeURIComponent(packagingTemplate)}&format=html&sync=1&edit=1${optimisticPreviewQuery}`
     : '';
   const overlayReadyKey = `${packagingOverlayKey}|${packagingOverlaySrc}`;
   const [readyOverlay, setReadyOverlay] = useState<{ key: string; ready: boolean }>({ key: '', ready: false });
   const overlayReady = readyOverlay.key === overlayReadyKey && readyOverlay.ready;
+
+  const previewPackagingVars = useMemo<Partial<PackagingVars>>(() => {
+    const base = (packagingPreview?.vars ?? {}) as Partial<PackagingVars>;
+    const defaults = (packagingPreview?.defaults ?? {}) as Partial<PackagingVars>;
+    const overrides = previewPackagingConfig.varsOverrides ?? {};
+    const next: Partial<PackagingVars> = {};
+    for (const key of ['title', 'subtitle', 'point1', 'point2', 'point3'] as const) {
+      if (overrides[key] !== undefined) next[key] = overrides[key];
+      else if (defaults[key] !== undefined) next[key] = defaults[key];
+      else if (typeof base[key] === 'string') next[key] = base[key];
+    }
+    return next;
+  }, [packagingPreview, previewPackagingConfig.varsOverrides]);
+  const previewPackagingCues = useMemo<NonNullable<FinalEditPackagingConfig['pointCues']>>(() => {
+    const cues = previewPackagingConfig.pointCues ?? packagingPreview?.timeline.pointCues ?? [];
+    return cues.map((cue) => ({
+      id: cue.id ?? '',
+      text: cue.text,
+      startSec: cue.startSec,
+      endSec: cue.endSec,
+    }));
+  }, [packagingPreview?.timeline.pointCues, previewPackagingConfig.pointCues]);
+  const packagingTextSyncKey = useMemo(
+    () => `${packagingPreviewTextKey(previewPackagingConfig)}|${JSON.stringify(previewPackagingVars)}`,
+    [previewPackagingConfig, previewPackagingVars],
+  );
+
+  useEffect(() => {
+    if (!active || !packagingEnabled || !previewVariantId) return;
+    const frame = packagingIframeRef.current;
+    if (!frame) return;
+    const apply = () => {
+      if (!frame.contentDocument?.querySelector('[data-point-id]')) return;
+      syncPackagingPreviewText(frame, previewPackagingVars, previewPackagingCues);
+      markPackagingFirstPaint();
+    };
+    apply();
+    frame.addEventListener('load', apply);
+    return () => frame.removeEventListener('load', apply);
+  }, [active, markPackagingFirstPaint, overlayMounted, packagingEnabled, packagingOverlaySrc,
+    packagingTextSyncKey, previewPackagingCues, previewPackagingVars, previewVariantId]);
+
+  const packagingLayoutStableKey = JSON.stringify([
+    group.id, group.revision, previewVariantId,
+    group.packaging.layoutResolution?.inputHash, selectedLayoutVariant?.layoutInputHash,
+    packagingOptimistic?.token, previewPackagingConfig.template,
+    previewPackagingConfig.varsOverrides, previewPackagingConfig.pointCues,
+  ]);
+  useEffect(() => {
+    if (packagingLayoutReadyKeyRef.current !== packagingLayoutStableKey) {
+      packagingLayoutReadyKeyRef.current = packagingLayoutStableKey;
+      packagingLayoutReadyRef.current = false;
+    }
+    const timing = packagingTimingRef.current;
+    if (!timing) return;
+    const selected = group.variants.find((item) => item.id === previewVariantId);
+    const resolution = group.packaging.layoutResolution;
+    if (!selected || resolution?.status !== 'resolved' || resolution.inputHash !== selected.layoutInputHash) return;
+    if (!packagingPreviewConfigMatches(group.packaging, previewPackagingConfig)) return;
+    packagingLayoutReadyRef.current = true;
+    const frame = window.requestAnimationFrame(() => {
+      markPackagingLayoutStable();
+      if (packagingOptimisticRef.current?.token === timing.token) clearPackagingOptimistic(timing.token);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [clearPackagingOptimistic, group.packaging, group.variants, markPackagingLayoutStable,
+    packagingLayoutStableKey, previewPackagingConfig, previewVariantId]);
+
+  const previousPreviewVariantRef = useRef(previewVariantId);
+  useEffect(() => {
+    if (previousPreviewVariantRef.current === previewVariantId) return;
+    previousPreviewVariantRef.current = previewVariantId;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      packagingOptimisticTokenRef.current += 1;
+      packagingOptimisticRef.current = null;
+      setPackagingOptimistic(null);
+      setPackagingSaveError('');
+      packagingLayoutReadyRef.current = false;
+      publishPackagingTiming(null);
+      packagingMetadataLoadedKey.current = '';
+      setPackagingPreview(null);
+      setPackagingPreviewError('');
+      setReadyOverlay({ key: '', ready: false });
+    });
+    return () => { cancelled = true; };
+  }, [previewVariantId, publishPackagingTiming]);
 
   useEffect(() => {
     if (active) return;
@@ -1853,7 +2054,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
             onNarrationPlaybackRatePreview={previewNarrationPlaybackRate}
             onNarrationPlaybackRateCommit={(playbackRate) => void applyGroup({ type: 'set_narration_playback_rate', playbackRate })}
             bgmTrackName={selectedBgmTrack?.filename ?? null}
-            pointCues={group.packaging.pointCues ?? []}
+            pointCues={previewPackagingConfig.pointCues ?? []}
             coverSec={packagingCoverSec}
             selectedPointId={timelineSelectedPointId}
             packagingEnabled={packagingEnabled}
@@ -1894,9 +2095,12 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
         />}
         <PackagingCard
           group={group}
+          previewConfig={previewPackagingConfig}
           variantId={variant.id}
           preview={packagingPreview}
           previewError={packagingPreviewError}
+          saveError={packagingSaveError}
+          layoutPending={packagingLayoutPending}
           busy={busy}
           activeTab={packagingCardTab}
           onTabChange={setPackagingCardTab}
@@ -1921,7 +2125,10 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
               onAutoLayout={handleAutoLayout}
             />
           )}
-          onApplyGroup={applyGroup}
+          onApplyGroup={applyPackagingGroup}
+          onPreviewTemplate={(templateId) => beginPackagingOptimistic('template', {
+            template: templateId as FinalEditPackagingConfig['template'],
+          })}
           onSeek={seek}
           onPreviewVarsMerge={mergePackagingPreviewVars}
           onPreviewRefresh={refreshPackagingPreview}
