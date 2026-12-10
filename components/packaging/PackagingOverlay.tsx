@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PackagingPointLayout } from '@/lib/media-core/packaging-vars';
 import type { PackagingStickerInstance } from '@/lib/media-core/packaging-stickers';
+import type { TextCue } from '@/lib/one-click-film/packaging';
 import { installStickerBridgeCallbacks, type StickerBridgeHandlers } from './sticker-bridge-callbacks';
 
 type PreviewWindow = Window & {
@@ -23,6 +24,8 @@ export default function PackagingOverlay({
   editable = false,
   stickerEditId = '',
   stickerSnapEnabled = true,
+  pointCues,
+  assetStickers,
   onLayout,
   onText,
   onFrame,
@@ -37,6 +40,8 @@ export default function PackagingOverlay({
   editable?: boolean;
   stickerEditId?: string;
   stickerSnapEnabled?: boolean;
+  pointCues?: TextCue[];
+  assetStickers?: PackagingStickerInstance[];
   onLayout?: (id: string, layout: PackagingPointLayout | null) => void;
   onText?: (target: PackagingTextEditTarget) => void;
   onFrame?: (frame: HTMLIFrameElement | null) => void;
@@ -57,7 +62,30 @@ export default function PackagingOverlay({
     timeline.seek(Math.max(0, timeSec));
     return true;
   }, [editable, timeSec]);
+  const syncRemovedLayers = useCallback(() => {
+    const doc = frame.current?.contentDocument;
+    if (!doc) return;
+    if (pointCues) {
+      const byId = new Map(pointCues.map((cue) => [cue.id, cue]));
+      doc.querySelectorAll<HTMLElement>('[data-point-id^="cue:"]').forEach((element) => {
+        const id = element.dataset.pointId?.slice(4) ?? '';
+        const cue = byId.get(id);
+        if (!cue) {
+          element.remove();
+          return;
+        }
+        if (element.textContent !== cue.text) element.textContent = cue.text;
+      });
+    }
+    if (assetStickers) {
+      const ids = new Set(assetStickers.map((sticker) => sticker.id));
+      doc.querySelectorAll<HTMLElement>('.packaging-sticker[data-sticker-id]').forEach((element) => {
+        if (!ids.has(element.dataset.stickerId ?? '')) element.remove();
+      });
+    }
+  }, [assetStickers, pointCues]);
   useEffect(() => { seek(); }, [seek]);
+  useEffect(() => { syncRemovedLayers(); }, [src, srcDoc, syncRemovedLayers]);
   useEffect(() => {
     let tries = 0;
     const timer = window.setInterval(() => {
@@ -148,7 +176,7 @@ export default function PackagingOverlay({
   }, [src, srcDoc, stickerCallbacksEnabled]);
 
   return <>
-    <iframe ref={attachFrame} src={src} srcDoc={srcDoc} title={editable || stickerEditId ? '包装版式编辑' : '包装效果叠加层'} onLoad={() => { setError(''); seek(); }} className="absolute inset-0 h-full w-full border-0" style={{ colorScheme: 'light', pointerEvents: editable || stickerEditId ? 'auto' : 'none' }} />
+    <iframe ref={attachFrame} src={src} srcDoc={srcDoc} title={editable || stickerEditId ? '包装版式编辑' : '包装效果叠加层'} onLoad={() => { setError(''); seek(); syncRemovedLayers(); }} className="absolute inset-0 h-full w-full border-0" style={{ colorScheme: 'light', pointerEvents: editable || stickerEditId ? 'auto' : 'none' }} />
     {error && <p role="alert" className="absolute inset-x-0 bottom-0 bg-surface p-2 text-xs text-fail">{error}</p>}
   </>;
 }

@@ -146,6 +146,11 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   const monitor = useRef<HTMLDivElement>(null);
   const overlayFrame = useRef<HTMLIFrameElement | null>(null);
   const handleOverlayFrame = useCallback((frame: HTMLIFrameElement | null) => { overlayFrame.current = frame; }, []);
+  const overlayDocument = useRef<{
+    structural: string;
+    points: Map<string, string>;
+    stickers: Map<string, string>;
+  } | null>(null);
   const video = useRef<HTMLVideoElement>(null);
   const music = useRef<HTMLAudioElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
@@ -212,15 +217,35 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   };
 
   // Only HyperFrames inputs reload the iframe. Captions stay synchronized to the monitor clock.
-  const overlayInput = JSON.stringify({
-    action: 'preview', entryCode: draft.entryCode, title: draft.title, pointCues: draft.pointCues,
+  const overlayStructuralInput = JSON.stringify({
+    action: 'preview', projectId, draftId: draft.id, mediaSignature: media.signature, mediaUrl: media.url,
+    entryCode: draft.entryCode, title: draft.title,
     options: { template: draft.template, cover: draft.options.cover, decoration: draft.options.decoration,
       coverMedia: draft.options.coverMedia,
       titleFont: draft.options.titleFont, subtitleFont: draft.options.subtitleFont, pointFont: draft.options.pointFont,
       layouts: draft.options.layouts, coverText: draft.options.coverText,
-      assetStickers: draft.options.assetStickers, stickerDefaults: draft.options.stickerDefaults },
+      stickerDefaults: draft.options.stickerDefaults },
   });
+  const overlayInput = JSON.stringify({
+    ...JSON.parse(overlayStructuralInput) as Record<string, unknown>,
+    pointCues: draft.pointCues,
+    options: { ...(JSON.parse(overlayStructuralInput) as { options: Record<string, unknown> }).options,
+      assetStickers: draft.options.assetStickers },
+  });
+  const pointContentJson = JSON.stringify(draft.pointCues);
+  const stickerContentJson = JSON.stringify(draft.options.assetStickers ?? []);
   useEffect(() => {
+    const points = new Map((JSON.parse(pointContentJson) as TextCue[]).map((cue) => [cue.id, JSON.stringify(cue)]));
+    const stickers = new Map((JSON.parse(stickerContentJson) as Array<{ id: string }>)
+      .map((sticker) => [sticker.id, JSON.stringify(sticker)]));
+    const loaded = overlayDocument.current;
+    // 删除/排序只影响已有图层：保留当前 iframe 文档，由 PackagingOverlay
+    // 原地移除对应元素。新增或文字/时间变化才重新请求包装文档。
+    if (loaded && loaded.structural === overlayStructuralInput
+      && [...points].every(([id, content]) => loaded.points.get(id) === content)
+      && [...stickers].every(([id, content]) => loaded.stickers.get(id) === content)) {
+      return;
+    }
     const abort = new AbortController();
     const timer = setTimeout(async () => {
       try {
@@ -230,6 +255,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
         const payload = await response.json() as { html?: string; coverImage?: string; message?: string };
         if (!response.ok) throw new Error(payload.message || '包装图层准备失败');
         if (abort.signal.aborted) return;
+        overlayDocument.current = { structural: overlayStructuralInput, points, stickers };
         setOverlay(payload.html ?? '');
         setCoverImage(payload.coverImage ?? '');
         setPreviewError('');
@@ -238,7 +264,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
       }
     }, 160);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [projectId, media.signature, media.url, overlayInput]);
+  }, [projectId, media.signature, media.url, overlayInput, overlayStructuralInput, pointContentJson, stickerContentJson]);
 
   const updateOptions = (patch: Partial<PackagingOptions>, coalesceKey?: string) =>
     changeDraft({ ...draft, options: { ...draft.options, ...patch } }, coalesceKey);
@@ -728,6 +754,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
               <svg viewBox="-15 -15 30 30" aria-hidden="true"><path d={STICKERS[cue.kind].path} fill={STICKERS[cue.kind].fill} /></svg>
             </button>)}
           {overlay ? <PackagingOverlay srcDoc={overlay} timeSec={position}
+            pointCues={draft.pointCues} assetStickers={assetStickers}
             onFrame={handleOverlayFrame}
             editable={!framingMode && !playing && !busy && (editingCover || tab === 'packaging' || tab === 'sticker') && !draggingSticker}
             stickerEditId={!framingMode && !playing && !busy && !draggingSticker && tab === 'sticker' && selectedAssetSticker
@@ -876,7 +903,10 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
       {tab === 'subtitle' ? <>
         <label className={styles.editRow}>显示口播字幕<input type="checkbox" checked={draft.options.subtitles}
           onChange={(event) => updateOptions({ subtitles: event.target.checked })} /></label>
-        {draft.options.subtitles && !draft.subtitlesPrepared ? <p className={styles.hint}>时间轴为草稿字幕。识别实际口播后，播放时显示已对时的字幕。</p> : null}
+        <p className={styles.hint}>
+          时间轴控制字幕出现与消失的时间；画面位置请在预览中拖动字幕框，两者分别保存。
+          {draft.options.subtitles && !draft.subtitlesPrepared ? ' 当前为草稿字幕，识别实际口播后会显示已对时字幕。' : ''}
+        </p>
         {selectedText ? <label className={styles.editRow}>当前字幕
           <textarea ref={captionText} className="input-field" value={selectedText.text}
             onChange={(event) => updateSubtitleText(selectedText, event.target.value)} />

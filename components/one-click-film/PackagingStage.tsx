@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { EmptyState, GroupHeading, ToolbarButton } from '@/components/ui/Appearance';
 import { Dialog } from '@/components/ui/Dialog';
 import { Icon } from '@/components/ui/Icon';
-import type { PackagingRecord } from '@/lib/one-click-film/packaging';
+import { mergePackagingDraftChanges, type PackagingRecord } from '@/lib/one-click-film/packaging';
 import type { HdPlan } from '@/lib/one-click-film/hd';
 import {
   resolveEditorFilmStatus,
@@ -94,17 +94,7 @@ const draftValues = (record: PackagingRecord) => JSON.stringify([record.title, r
 type DraftSession = { draft: PackagingRecord; baseline: PackagingRecord };
 
 function rebaseDraft(current: PackagingRecord, previous: PackagingRecord, saved: PackagingRecord): PackagingRecord {
-  const keepEdit = <T,>(value: T, before: T, stored: T): T => JSON.stringify(value) === JSON.stringify(before) ? stored : value;
-  const optionKeys = new Set([...Object.keys(previous.options), ...Object.keys(current.options)]) as Set<keyof PackagingRecord['options']>;
-  const changes = [...optionKeys].filter(key => JSON.stringify(current.options[key]) !== JSON.stringify(previous.options[key]));
-  return {
-    ...saved,
-    title: keepEdit(current.title, previous.title, saved.title),
-    template: keepEdit(current.template, previous.template, saved.template),
-    subtitleCues: keepEdit(current.subtitleCues, previous.subtitleCues, saved.subtitleCues),
-    pointCues: keepEdit(current.pointCues, previous.pointCues, saved.pointCues),
-    options: { ...saved.options, ...Object.fromEntries(changes.map(key => [key, current.options[key]])) },
-  };
+  return mergePackagingDraftChanges(current, previous, saved);
 }
 
 function coverMatches(left: PackagingRecord, right: PackagingRecord) {
