@@ -317,7 +317,7 @@ export default function SceneStep({
   };
 
   return (
-    <div className={s.page} data-testid="workbench-scene" data-view={view} data-empty={showEmpty ? 'true' : 'false'}>
+    <div className={team ? `${s.page} ${s.teamScenePage}` : s.page} data-testid="workbench-scene" data-view={view} data-empty={showEmpty ? 'true' : 'false'}>
       <StepFrame
         left={<>
           <PaneHead action={<Tag tone={seedImages.length > 0 ? 'ok' : 'idle'}>{seedImages.length} 张</Tag>}>

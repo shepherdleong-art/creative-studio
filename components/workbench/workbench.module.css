@@ -315,6 +315,11 @@
   background: var(--color-group);
   overflow: hidden;
 }
+/* 三栏场景图由对照区分配剩余高度，缩略条、操作和返工表单保留各自所需空间。 */
+@media (min-width: 1001px) {
+  .teamScenePage .compare { flex: 1 0 auto; }
+  .teamScenePage .frameBox { flex: 1 0 220px; height: auto; }
+}
 /* 第 2 步多一条独立的版本行：只在这一步把对照区上限再让 40px，
  * 保证 1536×900 / 1280×720 / 1024×720 下底部操作栏仍完整在窗口内（第 1 步不受影响）。 */
 .storyboardPage .frameBox { height: clamp(220px, calc(100dvh - 480px), 560px); }

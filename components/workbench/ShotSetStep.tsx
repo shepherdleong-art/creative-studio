@@ -433,6 +433,38 @@ export default function ShotSetStep({
 
   const currentRead = activeSetId ? shotReads.get(activeSetId) : undefined;
   const currentDetail = currentRead?.detail;
+  const sourcePreviewKey = currentDetail?.shots
+    .map((shot) => shot.sourceImageUrl ?? '')
+    .filter((url) => url.startsWith('/api/images/'))
+    .map((url) => toPreviewThumbnailUrl(url))
+    .join('\n');
+
+  // 缩略条已经在加载结果图。对照画面出现后，给同组原图补上 480px 预取。
+  useEffect(() => {
+    if (!active || view !== 'compare' || !sourcePreviewKey) return;
+    const remainingUrls = [...new Set(sourcePreviewKey.split('\n'))];
+    const loading = new Set<HTMLImageElement>();
+    const loadNext = () => {
+      const url = remainingUrls.shift();
+      if (!url) return;
+      const image = new Image();
+      loading.add(image);
+      image.fetchPriority = 'low';
+      image.onload = image.onerror = () => {
+        loading.delete(image);
+        loadNext();
+      };
+      image.src = url;
+    };
+    const cancel = afterStepPaint(() => { loadNext(); loadNext(); });
+    return () => {
+      cancel();
+      for (const image of loading) {
+        image.onload = image.onerror = null;
+        image.removeAttribute('src');
+      }
+    };
+  }, [active, activeSetId, sourcePreviewKey, view]);
 
   // 任务完成/失败时刷新组列表与当前组，生成图会自己出现。
   const jobsFingerprint = useMemo(

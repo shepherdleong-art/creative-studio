@@ -55,40 +55,32 @@ export default function VideoGenerationPreview({ active = true, videoUrl, poster
   const applyStageSize = useCallback(() => {
     if (!active) return;
     const shell = shellRef.current;
+    const fit = fitRef.current;
     const player = playerRef.current;
     const stage = stageRef.current;
     const video = videoRef.current;
-    if (!shell || !player || !stage) return;
+    if (!shell || !fit || !player || !stage) return;
 
-    if (!video || !video.videoWidth || !video.videoHeight) {
+    if (!video) {
       player.style.width = '';
       stage.style.height = '';
       return;
     }
 
-    const naturalAspect = video.videoWidth / video.videoHeight;
-    const rect = shell.getBoundingClientRect();
-    const availableW = rect.width;
+    // 播放前按默认画框展示封面。读到视频元数据后，再按实际画幅适配。
+    const aspectRatio = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+    const availableWidth = fit.getBoundingClientRect().width;
     const controlsHeight = controlsRef.current?.getBoundingClientRect().height || CONTROLS_HEIGHT;
-    const availableH = Math.max(1, rect.height - controlsHeight - 2);
-    const containerAspect = availableW / availableH;
-
-    let w: number;
-    let h: number;
-    if (naturalAspect >= containerAspect) {
-      w = availableW;
-      h = availableW / naturalAspect;
-    } else {
-      h = availableH;
-      w = availableH * naturalAspect;
-    }
+    const availableHeight = Math.max(1, shell.getBoundingClientRect().height - controlsHeight - 2);
+    const mediaWidth = Math.min(availableWidth, availableHeight * aspectRatio);
+    const mediaHeight = mediaWidth / aspectRatio;
 
     // 竖视频在小窗口中可能比控制条更窄；给控制条保留宽度，避免换行后
     // 反复挤占视频高度，产生越算越小的 ResizeObserver 反馈。
-    player.style.width = `${Math.floor(Math.max(w, Math.min(320, availableW)))}px`;
-    stage.style.height = `${Math.floor(h)}px`;
-    video.style.width = `${Math.floor(w)}px`;
-    video.style.height = `${Math.floor(h)}px`;
+    player.style.width = `${Math.floor(Math.max(mediaWidth, Math.min(320, availableWidth)))}px`;
+    stage.style.height = `${Math.floor(mediaHeight)}px`;
+    video.style.width = `${Math.floor(mediaWidth)}px`;
+    video.style.height = `${Math.floor(mediaHeight)}px`;
     video.style.margin = '0 auto';
   }, [active]);
 

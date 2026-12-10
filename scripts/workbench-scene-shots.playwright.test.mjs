@@ -616,6 +616,31 @@ try {
   // 默认原图与结果并排
   await page.getByAltText('原图', { exact: true }).first().waitFor({ timeout: 30_000 });
   await page.getByText('结果', { exact: true }).first().waitFor({ timeout: 30_000 });
+  const lastSourceUrl = '/api/images/uploads/shot-3.png';
+  const lastSourcePreview = `${lastSourceUrl}?thumbnail=480`;
+  const lastSourceFull = `${lastSourceUrl}?thumbnail=1280`;
+  await expect.poll(() => imageRequests.includes(lastSourcePreview), {
+    message: '停在第一张时应预取同组其他分镜的原图缩略图',
+  }).toBe(true);
+  assert.ok(!imageRequests.includes(lastSourceFull), '不预取未选中原图的高清图');
+  const releaseSource = Promise.withResolvers();
+  const isLastSourceFull = (url) => url.pathname + url.search === lastSourceFull;
+  await page.route(isLastSourceFull, async (route) => {
+    await releaseSource.promise;
+    await route.fallback();
+  });
+  try {
+    await page.keyboard.press('ArrowLeft');
+    const original = page.getByAltText('原图', { exact: true });
+    await expect(original).toHaveAttribute('src', lastSourcePreview);
+    await original.evaluate((image) => image.decode());
+    releaseSource.resolve();
+    await expect(original).toHaveAttribute('src', lastSourceFull);
+    await page.keyboard.press('ArrowRight');
+  } finally {
+    releaseSource.resolve();
+    await page.unroute(isLastSourceFull);
+  }
   // ── 票 01：版本标记（3 个有效候选，服务端当前选用 V3）──
   const versionBar = page.getByTestId('shot-version');
   await versionBar.waitFor({ timeout: 30_000 });

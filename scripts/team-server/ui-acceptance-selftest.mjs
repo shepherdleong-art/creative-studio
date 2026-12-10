@@ -35,7 +35,7 @@ const STYLE = `
 
 /**
  * 每个用例都是相对视口构造的（视口最小 1024×720）：
- *   - 横向溢出用 2400px，任何一档窗口都撑得开；
+ *   - 横向溢出用 120vw，宽屏自定义矩阵也能触发；
  *   - 干净用例里的画面都放进 200px 高、视口左上方，既不横向也不纵向越界。
  */
 const CASES = [
@@ -50,7 +50,7 @@ const CASES = [
   {
     id: 'horizontal-overflow',
     expectation: 'horizontalScroll-fails',
-    html: `<div style="width: 2400px; height: 40px; background: #eee">这一块比任何一档窗口都宽</div>`,
+    html: `<div style="width: 120vw; height: 40px; background: #eee">这一块比视口宽</div>`,
   },
   {
     id: 'clipped-button',

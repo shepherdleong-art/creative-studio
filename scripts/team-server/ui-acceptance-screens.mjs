@@ -258,6 +258,11 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       if (await page.getByText('并发', { exact: false }).count() > 0) {
         throw new Error('第 1 步右栏不该再有并发设置');
       }
+      const gap = await page.getByRole('group', { name: '候选操作' }).evaluate((actions) => {
+        const center = actions.closest('section');
+        return center.getBoundingClientRect().bottom - actions.parentElement.getBoundingClientRect().bottom;
+      });
+      if (Math.abs(gap) > 1) throw new Error(`场景图对照操作栏偏离中栏底部 ${Math.round(gap)}px`);
     },
   }),
   // 第 1 步的网格视图单独量一屏：网格是另一种排版，同样不能溢出/切控件。
@@ -432,6 +437,12 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       const selected = await setSelect.locator('option:checked').textContent();
       if (!selected?.includes('验收分镜组')) throw new Error(`没有自动选中验收分镜组，当前选项：${selected}`);
       await page.getByRole('button', { name: /^分镜 1$/ }).waitFor({ timeout: 30_000 });
+      const gap = await page.locator('.video-workspace-prototype').evaluate((workspace) => {
+        const main = workspace.closest('main');
+        const contentRight = main.getBoundingClientRect().right - parseFloat(getComputedStyle(main).paddingRight);
+        return contentRight - workspace.getBoundingClientRect().right;
+      });
+      if (Math.abs(gap) > 1) throw new Error(`视频工作区右侧与内容边界相差 ${Math.round(gap)}px`);
     },
     actions: [
       async (page) => {

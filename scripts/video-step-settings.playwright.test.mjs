@@ -27,6 +27,7 @@ import sharp from 'sharp';
 import ffmpeg from 'ffmpeg-static';
 
 const imageFixture = await sharp({ create: { width: 480, height: 640, channels: 3, background: '#b7a68e' } }).png().toBuffer();
+const posterFixture = await sharp(imageFixture).resize({ height: 480 }).png().toBuffer();
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'video-step-settings-'));
 const clipPath = path.join(root, 'preview.mp4');
@@ -293,7 +294,8 @@ try {
   await page.route('**/api/images/**', (route) => {
     const url = new URL(route.request().url());
     imageRequests.push(url.pathname + url.search);
-    return route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture });
+    const body = url.searchParams.get('thumbnail') === '480' ? posterFixture : imageFixture;
+    return route.fulfill({ status: 200, contentType: 'image/png', body });
   });
 
   await page.goto(`${baseUrl}/projects/p1?tab=video&filmGroup=stale-group`);
@@ -304,6 +306,31 @@ try {
   await expect(setSelect).toHaveValue('set-1', { timeout: 30_000 });
   await expect(bulkButton).toBeVisible();
   await expect(nextMixcut).toBeVisible();
+  const player = page.locator('.video-player');
+  await expect(player).toHaveAttribute('data-video-preload', 'none');
+  await expect(page.getByRole('button', { name: '播放视频', exact: true })).toBeVisible();
+  const temporaryWideLayout = await page.addStyleTag({ content: 'body > main { max-width: none; }' });
+  await player.evaluate(async (video) => {
+    const poster = new Image();
+    poster.src = video.poster;
+    await poster.decode();
+  });
+  for (const height of [1200, 1350]) {
+    await page.setViewportSize({ width: 1920, height });
+    await expect.poll(() => player.evaluate((video) => {
+      const shell = video.closest('.video-preview-shell');
+      const fit = video.closest('.video-preview-fit').getBoundingClientRect();
+      const stage = video.closest('.video-stage').getBoundingClientRect();
+      const controls = shell.querySelector('.stage-controls').getBoundingClientRect();
+      const widthSlack = fit.width - stage.width;
+      const heightSlack = shell.getBoundingClientRect().height - controls.height - stage.height;
+      return widthSlack >= -1 && heightSlack >= -1 && Math.min(widthSlack, heightSlack) <= 3
+        && Math.abs(stage.width / stage.height - 16 / 9) < 0.02;
+    }), { message: '播放前的画框应按比例用足预览区的可用宽度或高度' }).toBe(true);
+  }
+  assert.equal(await player.evaluate((video) => video.readyState), 0, '按工作区调整封面无需先读取视频元数据');
+  await temporaryWideLayout.evaluate((style) => style.remove());
+  await page.setViewportSize({ width: 1536, height: 900 });
 
   // 只有 deferred 任务时也要继续轮询。旧组迟到的轮询结果不影响新组。
   videoJobs.push({ id: 'job-deferred-only', shotId: 'shot-2', status: 'deferred', providerId: 'minimax-h3', durationSec: 5,
@@ -320,7 +347,6 @@ try {
   const isVideoJobRead = (request) => request.method() === 'GET' && request.url().endsWith('/set-1/video-jobs');
   await page.waitForRequest(isVideoJobRead);
   await page.waitForRequest(isVideoJobRead);
-  const player = page.locator('.video-player');
   const playButton = page.locator('.stage-controls').getByRole('button', { name: '播放', exact: true });
   await player.evaluate((video) => video.pause());
   await page.getByRole('slider', { name: '视频进度' }).press('Home');
