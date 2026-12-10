@@ -43,6 +43,7 @@ import BatchStepExport from './BatchStepExport';
 import { LutVideoPlayer } from './LutVideoPlayer';
 import { ProxyPlaybackToggle } from './ProxyPlaybackToggle';
 import { useProxyPlaybackPreference } from './proxy-playback-preference';
+import { loadPreparationProgressively } from './preparation-load';
 
 interface ReadinessResponse {
   available: boolean;
@@ -217,6 +218,10 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
   const [batchInputState, setBatchInputState] = useState<'draft' | 'frozen' | null>(null);
   const [frozenScriptSnapshots, setFrozenScriptSnapshots] = useState<BatchSnapshotDetail['scriptSnapshots']>([]);
   const [loading, setLoading] = useState(true);
+  const [loadWarnings, setLoadWarnings] = useState<string[]>([]);
+  const [batchesLoading, setBatchesLoading] = useState(true);
+  const [modelPending, setModelPending] = useState({ script: true, tts: true });
+  const modelsLoading = modelPending.script || modelPending.tts;
   const [busy, setBusy] = useState<'create' | 'snapshot' | 'start' | null>(null);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState<Feedback | null>(null);
@@ -337,63 +342,105 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError('');
+    setLoadWarnings([]);
+    setBatchesLoading(true);
+    setModelPending({ script: true, tts: true });
     try {
-      const readiness = await readJson<ReadinessResponse>(await fetch('/api/batch-production/readiness', { cache: 'no-store', signal }));
-      if (signal?.aborted) return;
-      if (!readiness.available) throw new Error(readiness.message || '批量生产暂不可用');
-      const [result, batchResult, providerResult, ttsResult] = await Promise.all([
-        fetch(
+      await loadPreparationProgressively<BatchPreparationResult, BatchListResponse, VisionProviderView | TtsProviderView>({
+        signal,
+        loadReadiness: async (requestSignal) => readJson<ReadinessResponse>(await fetch(
+          '/api/batch-production/readiness',
+          { cache: 'no-store', signal: requestSignal },
+        )),
+        loadPreparation: async (requestSignal) => readJson<BatchPreparationResult>(await fetch(
           `/api/batch-production/prepare?projectId=${encodeURIComponent(projectId)}`,
-          { cache: 'no-store', signal },
-        ).then(readJson<BatchPreparationResult>),
-        // 归档显示由侧栏本地筛选，刷新时也必须保留可恢复的记录。
-        fetch(
+          { cache: 'no-store', signal: requestSignal },
+        )),
+        loadBatches: async (requestSignal) => readJson<BatchListResponse>(await fetch(
+          // 归档显示由侧栏本地筛选，刷新时也必须保留可恢复的记录。
           `/api/batch-production/batches?projectId=${encodeURIComponent(projectId)}&includeArchived=1`,
-          { cache: 'no-store', signal },
-        ).then(readJson<BatchListResponse>),
-        fetch('/api/team/models?kind=script', { cache: 'no-store', signal })
-          .then(readJson<VisionProviderView[]>).catch(() => []),
-        fetch('/api/team/models?kind=tts', { cache: 'no-store', signal })
-          .then(readJson<TtsProviderView[]>).catch(() => []),
-      ]);
-      if (signal?.aborted) return;
-      setPreparation(result);
-      setBatches(batchResult.batches);
-      setVisionProviders(providerResult);
-      setTtsProviders(ttsResult);
-      setTtsConfigured(ttsResult.some((provider) => provider.configured));
-      // 分析模型选择持久化:沿用上次显式选择;仅当该供应商已不存在或不再可用时才回落默认
-      setVisionProviderId((current) => {
-        if (providerResult.some((provider) => provider.id === current && provider.configured && provider.supportsVision)) {
-          return current;
-        }
-        let remembered = '';
-        try {
-          remembered = localStorage.getItem(visionProviderStorageKey(projectId)) ?? '';
-        } catch { /* 隐私模式忽略 */ }
-        if (providerResult.some((provider) => provider.id === remembered && provider.configured && provider.supportsVision)) {
-          return remembered;
-        }
-        return providerResult.find((provider) => provider.configured && provider.supportsVision)?.id ?? '';
+          { cache: 'no-store', signal: requestSignal },
+        )),
+        loadScriptModels: async (requestSignal) => readJson<VisionProviderView[]>(await fetch(
+          '/api/team/models?kind=script',
+          { cache: 'no-store', signal: requestSignal },
+        )),
+        loadTtsModels: async (requestSignal) => readJson<TtsProviderView[]>(await fetch(
+          '/api/team/models?kind=tts',
+          { cache: 'no-store', signal: requestSignal },
+        )),
+        onReadinessError: (loadError) => {
+          if (signal?.aborted) return;
+          setPreparation(null);
+          setBatches([]);
+          setError(loadError instanceof Error ? loadError.message : '无法读取批量准备区');
+        },
+        onPreparation: (result) => {
+          if (!signal?.aborted) setPreparation(result);
+        },
+        onPreparationError: (loadError) => {
+          if (signal?.aborted) return;
+          setPreparation(null);
+          setError(loadError instanceof Error ? loadError.message : '无法读取批量准备区');
+        },
+        onBatches: (batchResult) => {
+          if (signal?.aborted) return;
+          setBatches(batchResult.batches);
+          setBatchesLoading(false);
+          if (batchResult.batches.length === 0) {
+            setOutputPlans([]);
+            setBatchStatus('draft');
+            setBatchInputState(null);
+            setFrozenScriptSnapshots([]);
+            setInputConfirmed(false);
+            setAssetPrepareTasks([]);
+          }
+          setSelectedBatchId((current) => (
+            batchResult.batches.some(({ id }) => id === current)
+              ? current
+              : batchResult.batches.find((batch) => !batch.archivedAt)?.id ?? ''
+          ));
+        },
+        onBatchesError: () => {
+          if (signal?.aborted) return;
+          setBatchesLoading(false);
+          setLoadWarnings((current) => [...current, '批次列表读取失败；素材与模型配置仍可继续使用，可稍后重新检查。']);
+        },
+        onScriptModels: (providerResult) => {
+          if (signal?.aborted) return;
+          const providers = providerResult as VisionProviderView[];
+          setVisionProviders(providers);
+          setModelPending((current) => ({ ...current, script: false }));
+          // 分析模型选择持久化:沿用上次显式选择;仅当该供应商已不存在或不再可用时才回落默认
+          setVisionProviderId((current) => {
+            if (providers.some((provider) => provider.id === current && provider.configured && provider.supportsVision)) {
+              return current;
+            }
+            let remembered = '';
+            try {
+              remembered = localStorage.getItem(visionProviderStorageKey(projectId)) ?? '';
+            } catch { /* 隐私模式忽略 */ }
+            if (providers.some((provider) => provider.id === remembered && provider.configured && provider.supportsVision)) {
+              return remembered;
+            }
+            return providers.find((provider) => provider.configured && provider.supportsVision)?.id ?? '';
+          });
+        },
+        onTtsModels: (ttsResult) => {
+          if (signal?.aborted) return;
+          const providers = ttsResult as TtsProviderView[];
+          setTtsProviders(providers);
+          setTtsConfigured(providers.some((provider) => provider.configured));
+          setModelPending((current) => ({ ...current, tts: false }));
+        },
+        onModelsError: (kind) => {
+          if (signal?.aborted) return;
+          setModelPending((current) => ({ ...current, [kind]: false }));
+          setLoadWarnings((current) => [...current, kind === 'script'
+            ? '图片理解模型配置读取失败；素材仍可浏览，稍后可重新检查。'
+            : '配音模型配置读取失败；已就绪的素材与批次仍可继续使用。']);
+        },
       });
-      if (batchResult.batches.length === 0) {
-        setOutputPlans([]);
-        setBatchStatus('draft');
-        setBatchInputState(null);
-        setFrozenScriptSnapshots([]);
-        setInputConfirmed(false);
-        setAssetPrepareTasks([]);
-      }
-      setSelectedBatchId((current) => (
-        batchResult.batches.some(({ id }) => id === current)
-          ? current
-          : batchResult.batches.find((batch) => !batch.archivedAt)?.id ?? ''
-      ));
-    } catch (loadError) {
-      if (signal?.aborted) return;
-      setPreparation(null);
-      setBatches([]);
-      setError(loadError instanceof Error ? loadError.message : '无法读取批量准备区');
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -2217,6 +2264,7 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
             onSelect={selectBatch}
             onArchive={(batchId, archived) => void archiveBatch(batchId, archived)}
             busy={busy !== null}
+            loading={batchesLoading}
             overview={overview}
           />
         </div>
@@ -2225,18 +2273,23 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
       main={() => {
         const reviewProgressVisible = !!progressView && activeStep === 2
           && !(progressView.finished && !progressView.stages.some(stage => stage.status === 'failed'));
-        const noticesVisible = !!feedback || selectionDropped.length > 0 || !!exportResult || reviewProgressVisible;
+        const noticesVisible = !!feedback || loadWarnings.length > 0 || selectionDropped.length > 0 || !!exportResult || reviewProgressVisible;
         const NoticeRoot = activeStep === 2 ? 'details' : 'div';
         const noticeSummary = feedback?.kind === 'error' ? feedback.message
           : selectionDropped.length > 0 ? `${selectionDropped.length} 条成片已取消选择`
           : progressView?.stages.some(stage => stage.status === 'failed') ? '生产有失败任务，请展开处理'
-          : feedback?.message ?? (reviewProgressVisible ? '生产仍在进行，展开查看进度与控制' : '查看导出结果');
+          : feedback?.message ?? loadWarnings[0] ?? (reviewProgressVisible ? '生产仍在进行，展开查看进度与控制' : '查看导出结果');
         const commonMain = (content: React.ReactNode) => (
           <main className={`${stepStyles.mainCol} ${activeStep === 2 ? stepStyles.reviewMain : ''}`}>
             <NoticeRoot className={activeStep === 2 ? stepStyles.reviewNotices : stepStyles.notices}
               style={activeStep === 2 && !noticesVisible ? { display: 'none' } : undefined}>
               {activeStep === 2 && <summary className={stepStyles.reviewNoticeSummary}><span role={feedback?.kind === 'error' ? 'alert' : 'status'}>{noticeSummary}</span></summary>}
               <div className={activeStep === 2 ? stepStyles.reviewNoticeContent : stepStyles.notices}>
+            {loadWarnings.map((warning, index) => (
+              <div key={`${index}:${warning}`} className={`${stepStyles.banner} ${stepStyles.bannerWarn}`} role="status">
+                <span className="min-w-0 flex-1">{warning}</span>
+              </div>
+            ))}
             {feedback && (
               <div
                 role={feedback.kind === 'error' ? 'alert' : 'status'}
@@ -2364,6 +2417,7 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
               visionProviderId={visionProviderId}
               visionProviderOptions={visionProviderOptions}
               visionProviderMissing={visionProviderMissing}
+              modelsLoading={modelsLoading}
               onVisionProviderChange={changeVisionProvider}
               onToggleSelectAllAssets={toggleSelectAllAssets}
               onToggleAsset={(assetId) => {
@@ -2465,6 +2519,7 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
               outputPlans={outputPlans}
               batchStatus={batchStatus}
               ttsConfigured={ttsConfigured}
+              modelsLoading={modelsLoading}
               ttsProviders={ttsProviders}
               bgmParams={bgmParams}
               bgmLibrary={bgmLibrary}

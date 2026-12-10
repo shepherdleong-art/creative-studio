@@ -65,38 +65,56 @@ export function getCurrentAssetAnalysis(
   projectId: string,
   assetId: string,
 ): CurrentAssetAnalysis | null {
-  const row = db.prepare(`
-    SELECT a.currentAnalysisId AS id, aa.status, aa.analysisJson, aa.providerId, aa.model
+  return listCurrentAssetAnalyses(db, projectId, [assetId]).get(assetId) ?? null;
+}
+
+/**
+ * 一次取回一批素材的当前分析版本；准备区按项目加载 40 条素材时
+ * 不再逐条查询 batch_assets / batch_asset_analysis。
+ */
+export function listCurrentAssetAnalyses(
+  db: Database.Database,
+  projectId: string,
+  assetIds: readonly string[],
+): Map<string, CurrentAssetAnalysis> {
+  const ids = [...new Set(assetIds.filter((id) => typeof id === 'string' && id))];
+  const result = new Map<string, CurrentAssetAnalysis>();
+  if (ids.length === 0) return result;
+  const rows = db.prepare(`
+    SELECT a.id AS assetId, a.currentAnalysisId AS id, aa.status, aa.analysisJson, aa.providerId, aa.model
     FROM batch_assets a
     LEFT JOIN batch_asset_analysis aa ON aa.id = a.currentAnalysisId AND aa.assetId = a.id
-    WHERE a.id = ? AND a.projectId = ?
-  `).get(assetId, projectId) as {
+    WHERE a.projectId = ? AND a.id IN (${ids.map(() => '?').join(', ')})
+  `).all(projectId, ...ids) as Array<{
+    assetId: string;
     id: string | null;
     status: BatchAssetAnalysisStatus | null;
     analysisJson: string | null;
     providerId: string | null;
     model: string | null;
-  } | undefined;
-  if (!row?.id || !row.status) return null;
-
-  const parsed = parseJson(row.analysisJson ?? '{}');
-  const declared = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>).analysisLevel
-    : undefined;
-  // 能力级别只能由分析 Adapter 显式声明。历史行即使碰巧包含 scenes 或
-  // usableRanges 等字段，也不能靠字段形状被升级成“内容分析可用”。
-  const analysisLevel: AssetAnalysisLevel = declared === 'content' ? 'content' : 'technical';
-  return {
-    id: row.id,
-    status: row.status,
-    analysisLevel,
-    analysisJson: parsed,
-    providerId: row.providerId ?? '',
-    model: row.model ?? '',
-    ...(declared === 'content' && (parsed as Record<string, unknown>).analyzer === 'filename'
-      ? { analysisSource: 'filename' as const, filenameDescription: String((parsed as Record<string, unknown>).summary ?? '') }
-      : {}),
-  };
+  }>;
+  for (const row of rows) {
+    if (!row.id || !row.status) continue;
+    const parsed = parseJson(row.analysisJson ?? '{}');
+    const declared = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).analysisLevel
+      : undefined;
+    // 能力级别只能由分析 Adapter 显式声明。历史行即使碰巧包含 scenes 或
+    // usableRanges 等字段，也不能靠字段形状被升级成“内容分析可用”。
+    const analysisLevel: AssetAnalysisLevel = declared === 'content' ? 'content' : 'technical';
+    result.set(row.assetId, {
+      id: row.id,
+      status: row.status,
+      analysisLevel,
+      analysisJson: parsed,
+      providerId: row.providerId ?? '',
+      model: row.model ?? '',
+      ...(declared === 'content' && (parsed as Record<string, unknown>).analyzer === 'filename'
+        ? { analysisSource: 'filename' as const, filenameDescription: String((parsed as Record<string, unknown>).summary ?? '') }
+        : {}),
+    });
+  }
+  return result;
 }
 
 function assertBatchAndProject(

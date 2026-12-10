@@ -15,7 +15,7 @@ import type { InspectorTab, SelectionTarget, TimelineTool, UnifiedFilmState } fr
 import styles from './batch-unified-review.module.css';
 import { subtitleSplitEdit } from './subtitle-edit';
 import { createArrangementLoader } from './arrangement-loader';
-import { batchReviewRevision, type BatchReviewMemory } from './review-memory';
+import { batchReviewRevisions, type BatchReviewMemory } from './review-memory';
 import type { StickerAssetChoice } from '@/components/mixcut/StickerPanel';
 import type { BatchStickerPlaybackRequest } from '../BatchPackagingOverlay';
 import BatchStickerCopyDialog, { type BatchStickerCopyDialogTarget } from './BatchStickerCopyDialog';
@@ -32,6 +32,7 @@ import { insertPackagingStickerAtTop, normalizePackagingStickerTracks } from '@/
 
 const FPS = FINAL_EDIT_FPS;
 const INTRO_SEC = FINAL_EDIT_INTRO_FRAMES / FINAL_EDIT_FPS;
+type ArrangementStatus = 'loading' | 'ready' | 'error';
 
 /** 从编辑器数据视图派生后端 restore_arrangement 快照(只含可编辑字段)。 */
 function buildRestoreSnapshot(view: BatchOutputClipEditView): Record<string, unknown> {
@@ -104,10 +105,12 @@ export default function BatchUnifiedReviewWorkspace({
   phaseEBusy,
   onOutputChanged,
 }: BatchUnifiedReviewWorkspaceProps) {
-  const arrangementRevision = batchReviewRevision(workspace);
-  const memoryKey = JSON.stringify([projectId, batchId, workspace.batch.currentVersionId, arrangementRevision]);
+  const arrangementRevisions = useMemo(() => batchReviewRevisions(workspace), [workspace]);
+  const memoryKey = JSON.stringify([projectId, batchId, workspace.batch.currentVersionId]);
   const [restored] = useState(() => memory?.read(memoryKey) ?? null);
-  const initialArrangementSeedRef = useRef(restored ? { revision: arrangementRevision, planIds: Object.keys(restored.arrangements) } : undefined);
+  const initialArrangementSeedRef = useRef(restored
+    ? { revisions: restored.revisions, planIds: Object.keys(restored.arrangements) }
+    : undefined);
   const accessDeniedRef = useRef(onAccessDenied);
   useLayoutEffect(() => { accessDeniedRef.current = onAccessDenied; }, [onAccessDenied]);
   // Splitter panel sizes
@@ -179,14 +182,23 @@ export default function BatchUnifiedReviewWorkspace({
   const [sourceSession, setSourceSession] = useState<SourceMonitorSession | null>(null);
 
   // Arrangements cache: planId -> BatchOutputClipEditView
-  const [arrangementState, setArrangementState] = useState<{ revision: string; values: Record<string, BatchOutputClipEditView> }>({
-    revision: restored ? arrangementRevision : '', values: restored?.arrangements ?? {},
+  const [arrangementState, setArrangementState] = useState<{
+    revisions: Record<string, string>;
+    values: Record<string, BatchOutputClipEditView>;
+  }>({
+    revisions: restored?.revisions ?? {},
+    values: restored?.arrangements ?? {},
   });
-  // An authoritative workspace revision invalidates the active projection in
-  // this render, even if new details are delayed or fail. Inspector keeps its
-  // local unsaved drafts while the matching plan shell remains mounted.
-  const arrangements = useMemo<Record<string, BatchOutputClipEditView>>(() => arrangementState.revision === arrangementRevision
-    ? arrangementState.values : {}, [arrangementState, arrangementRevision]);
+  const [arrangementStatus, setArrangementStatus] = useState<Record<string, ArrangementStatus>>(() => (
+    Object.fromEntries(Object.keys(restored?.arrangements ?? {}).map(planId => [planId, 'ready' as const]))
+  ));
+  // 只保留当前工作区仍存在的成片。修订变化的成片先保留上一次可用画面，
+  // 新详情到达后再原子替换；被撤权/软删的成片立即从投影中移除。
+  const arrangements = useMemo<Record<string, BatchOutputClipEditView>>(() => {
+    const currentPlans = new Set(workspace.cards.filter(card => card.versionId).map(card => card.planId));
+    return Object.fromEntries(Object.entries(arrangementState.values)
+      .filter(([planId]) => currentPlans.has(planId)));
+  }, [arrangementState.values, workspace.cards]);
   // Eye visibility map: planId -> boolean (default true)
   const [eyeMap, setEyeMap] = useState<Record<string, boolean>>(restored?.eyeMap ?? {});
   const reviewPendingRef = useRef(false);
@@ -221,30 +233,45 @@ export default function BatchUnifiedReviewWorkspace({
 
   // 详情中的素材使用次数跨成片共享；实际内容变化时整体失效，进度轮询不失效。
   useLayoutEffect(() => {
-    memory?.write(!historyPending && arrangementState.revision === arrangementRevision
-      ? { key: memoryKey, arrangements, playheadSec, selectedPlanId, selection,
+    memory?.write(!historyPending
+      ? { key: memoryKey, revisions: arrangementState.revisions, arrangements, playheadSec, selectedPlanId, selection,
           eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct,
           geometry: { viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, workbenchSize, minimumTimelineHeight } }
       : null);
-  }, [memory, memoryKey, historyPending, arrangementState.revision, arrangementRevision, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct, workbenchSize, minimumTimelineHeight]);
-  const arrangementTargetsRef = useRef({ revision: '', plans: [] as string[], priority: [] as string[] });
+  }, [memory, memoryKey, historyPending, arrangementState.revisions, arrangements, playheadSec, selectedPlanId, selection, eyeMap, inspectorTab, tool, snapEnabled, leftWidth, rightWidth, upperHeightPct, workbenchSize, minimumTimelineHeight]);
+  const arrangementTargetsRef = useRef({
+    revisions: {} as Record<string, string>,
+    plans: [] as string[],
+    priority: [] as string[],
+  });
   useEffect(() => {
     const loader = createArrangementLoader<BatchOutputClipEditView>({
       initial: initialArrangementSeedRef.current,
       load: async (planId, signal) => {
-        const response = await fetch(
-          `/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(planId)}/arrangement?projectId=${encodeURIComponent(projectId)}`,
-          { cache: 'no-store', signal },
-        );
-        if (!response.ok) {
-          if ([401, 403, 404].includes(response.status) && !signal.aborted) accessDeniedRef.current?.();
-          throw new Error('读取成片安排失败');
+        setArrangementStatus(current => current[planId] === 'loading' ? current : { ...current, [planId]: 'loading' });
+        try {
+          const response = await fetch(
+            `/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(planId)}/arrangement?projectId=${encodeURIComponent(projectId)}`,
+            { cache: 'no-store', signal },
+          );
+          if (!response.ok) {
+            if ([401, 403, 404].includes(response.status) && !signal.aborted) accessDeniedRef.current?.();
+            throw new Error('读取成片安排失败');
+          }
+          return response.json() as Promise<BatchOutputClipEditView>;
+        } catch (error) {
+          if (!signal.aborted) {
+            setArrangementStatus(current => ({ ...current, [planId]: 'error' }));
+          }
+          throw error;
         }
-        return response.json() as Promise<BatchOutputClipEditView>;
       },
-      apply: (planId, data) => {
-        const revision = arrangementTargetsRef.current.revision;
-        setArrangementState(current => ({ revision, values: { ...(current.revision === revision ? current.values : {}), [planId]: data } }));
+      apply: (planId, data, revision) => {
+        setArrangementState(current => ({
+          revisions: { ...current.revisions, [planId]: revision },
+          values: { ...current.values, [planId]: data },
+        }));
+        setArrangementStatus(current => ({ ...current, [planId]: 'ready' }));
       },
     });
     arrangementLoaderRef.current = loader;
@@ -252,18 +279,18 @@ export default function BatchUnifiedReviewWorkspace({
   }, [batchId, projectId]);
   useEffect(() => {
     const targets = {
-      revision: arrangementRevision,
+      revisions: arrangementRevisions,
       plans: workspace.cards.filter(card => card.versionId).map(card => card.planId),
       priority: [workspace.cards.find(card => eyeMap[card.planId] !== false)?.planId, selectedPlanId].filter((id): id is string => Boolean(id)),
     };
     arrangementTargetsRef.current = targets;
-    if (active) arrangementLoaderRef.current?.update(targets.revision, targets.plans, targets.priority);
-  }, [active, arrangementRevision, eyeMap, selectedPlanId, workspace.cards]);
+    if (active) arrangementLoaderRef.current?.update(targets.revisions, targets.plans, targets.priority);
+  }, [active, arrangementRevisions, eyeMap, selectedPlanId, workspace.cards]);
 
   const loadAllArrangements = useCallback(async () => {
     if (!activeRef.current) return;
-    const { revision, plans, priority } = arrangementTargetsRef.current;
-    arrangementLoaderRef.current?.update(revision, plans, priority, true);
+    const { revisions, plans, priority } = arrangementTargetsRef.current;
+    arrangementLoaderRef.current?.update(revisions, plans, priority, true);
   }, []);
 
   const refreshFilmArrangement = useCallback(async (planId: string) => {
@@ -520,7 +547,13 @@ export default function BatchUnifiedReviewWorkspace({
   // Unified film states
   const films: UnifiedFilmState[] = useMemo(() => {
     return workspace.cards.map((card) => {
-      const arrangement = arrangements[card.planId] ?? null;
+      const status = arrangementStatus[card.planId] ?? 'ready';
+      const cachedArrangement = arrangements[card.planId] ?? null;
+      // 新详情到达前保留当前播放器画面；但修订未确认时停止编辑，
+      // 避免把旧修订的 expectedEditRevision 提交回服务端。
+      const arrangement = cachedArrangement && status !== 'ready'
+        ? { ...cachedArrangement, editable: false }
+        : cachedArrangement;
       const lastClipEndSec = arrangement?.clips?.at(-1)?.timelineEndUs ? arrangement.clips.at(-1)!.timelineEndUs / 1e6 : 0;
       const narrationSec = arrangement?.narration?.durationUs ? arrangement.narration.durationUs / 1e6 : 0;
       const durationSec = Math.max(lastClipEndSec, narrationSec, 5);
@@ -537,6 +570,7 @@ export default function BatchUnifiedReviewWorkspace({
         coverStatus: card.coverStatus,
         durationSec,
         arrangement,
+        arrangementStatus: status,
         visible: eyeMap[card.planId] ?? true,
         warnings: card.warnings,
         sourceWarnings: arrangement?.sourceWarnings ?? card.sourceWarnings,
@@ -549,7 +583,7 @@ export default function BatchUnifiedReviewWorkspace({
         subtitleOverride: card.subtitleOverride,
       };
     });
-  }, [workspace.cards, arrangements, eyeMap]);
+  }, [workspace.cards, arrangements, arrangementStatus, eyeMap]);
 
   const latestFilmsRef = useRef(films);
   useEffect(() => { latestFilmsRef.current = films; }, [films]);
@@ -1006,6 +1040,8 @@ export default function BatchUnifiedReviewWorkspace({
             previewAsset={sourceSession?.asset ?? previewAsset}
             sourceSession={sourceSession}
             onSourceApply={handleMediaEdit}
+            arrangementStatus={previewFilm?.arrangementStatus}
+            onRetryArrangement={previewFilm ? () => { void refreshFilmArrangement(previewFilm.planId); } : undefined}
             packagingEditable={inspectorTab === 'packaging' && !historyPending}
             coverPreviewRequest={coverPreviewRequest}
             onClearPreviewAsset={() => { setPreviewAsset(null); setSourceSession(null); }}
