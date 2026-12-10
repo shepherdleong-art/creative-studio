@@ -1,6 +1,20 @@
 import type { ProviderMeta } from '../script-providers/types.ts';
 import { ScriptStudioError } from './errors.ts';
 
+export const COMPANY_DEEPSEEK_SCRIPT_MODEL = 'DeepSeek-V4-1-Flash-OpenAi';
+export const COMPANY_DEEPSEEK_SCRIPT_LIMITS = { maxTokens: 16_384, timeoutMs: 240_000 } as const;
+
+type ScriptStudioProviderOption = Pick<ProviderMeta, 'configured' | 'executionScope' | 'name' | 'model' | 'supportsVision'>;
+
+export function preferredScriptStudioCompanyProvider<T extends ScriptStudioProviderOption>(providers: readonly T[]): T | undefined {
+  const candidates = providers.filter((provider) => (
+    provider.configured && provider.executionScope === 'company' && provider.supportsVision
+  ));
+  return candidates.find((provider) => provider.model === COMPANY_DEEPSEEK_SCRIPT_MODEL)
+    ?? candidates.find((provider) => /luna/i.test(`${provider.name} ${provider.model}`))
+    ?? candidates[0];
+}
+
 export interface ScriptStudioRuntimeProvider {
   id: string;
   model: string;
@@ -32,14 +46,7 @@ export function selectScriptStudioRuntimeProviders(
     return { vision: selected, text: selected };
   }
 
-  const candidates = providers.filter((provider) => (
-    provider.configured
-    && provider.executionScope === 'company'
-    && provider.supportsVision
-  ));
-  const companyProvider = candidates.find((provider) => (
-    `${provider.name} ${provider.model}`.toLocaleLowerCase().includes('luna')
-  )) ?? candidates[0];
+  const companyProvider = preferredScriptStudioCompanyProvider(providers);
   if (!companyProvider) {
     throw new ScriptStudioError(
       'provider_unavailable',

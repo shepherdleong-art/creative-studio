@@ -16,6 +16,7 @@ function record(value: unknown): Record<string, unknown> {
 export function createDirectVisionExtractor(
   completeJson: ScriptStudioCompleteJson,
   provider: { id: string; model: string },
+  limits = { maxTokens: 8_000, timeoutMs: 120_000 },
 ): VisionExtractor {
   return {
     async extract(input, signal) {
@@ -61,7 +62,7 @@ export function createDirectVisionExtractor(
                   },
                 }),
                 images: batch.map(({ mimeType, imageBase64 }) => ({ mimeType, imageBase64 })),
-                preserveImageBytes: true, temperature: 1, maxTokens: 8000, timeoutMs: 120_000, signal,
+                preserveImageBytes: true, temperature: 1, ...limits, signal,
                 executionStep: `batch:${index}:request:${attempt + 1}`,
               }));
               if (!Array.isArray(raw.sellingPoints) || !raw.sellingPoints.length) throw new Error('识图结果未包含卖点，请重试');

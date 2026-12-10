@@ -16,11 +16,46 @@ import {
   countTemplateEntries,
   defaultSelectedSellingPointIds,
   describeTemplateSelection,
+  extractionResultMessage,
+  initialPanelProviderId,
   scriptLiveMetrics,
   setTemplateEntryCount,
   summarizeSellingPoints,
   toggleTemplateEntry,
 } from '../lib/script-studio/panel-rules.ts';
+
+{
+  const company = { configured: true, supportsVision: true, executionScope: 'company' } as const;
+  const luna = { ...company, id: 'luna', name: 'Luna', model: 'GPT-5-6-Luna-Standard' };
+  const deepSeek = { ...company, id: 'deepseek', name: 'DeepSeek', model: 'DeepSeek-V4-1-Flash-OpenAi' };
+  const other = { ...company, id: 'vision', name: 'Vision', model: 'Vision' };
+  const gemini = { ...company, executionScope: 'external' as const, id: 'gemini', name: 'Gemini', model: 'Gemini' };
+  const available = [gemini, other, luna, deepSeek];
+  const prefs = new Map([['script-studio-provider:p1', gemini.id]]);
+  const read = (key: string) => prefs.get(key) ?? null;
+  assert.equal(initialPanelProviderId(available, 'p1', read), gemini.id, '保留旧版外部模型偏好');
+  prefs.set('script-studio-provider-v2:p1', deepSeek.id);
+  const keysRead: string[] = [];
+  assert.equal(initialPanelProviderId([gemini, other, luna], 'p1', (key) => {
+    keysRead.push(key);
+    return read(key);
+  }), luna.id, '新版选择失效后回到公司默认模型，不能恢复旧版 Gemini');
+  assert.deepEqual(keysRead, ['script-studio-provider-v2:p1']);
+  prefs.set('script-studio-provider-v2:p1', luna.id);
+  assert.equal(initialPanelProviderId(available, 'p1', read), luna.id, '保留新版手选 Luna');
+  prefs.delete('script-studio-provider-v2:p1');
+  prefs.set('script-studio-provider:p1', luna.id);
+  assert.equal(initialPanelProviderId(available, 'p1', read), deepSeek.id, '旧版 Luna 迁移到 DeepSeek');
+}
+
+{
+  const saved = { stage: 'save_library', status: 'succeeded', payload: { libraryRevisionId: 'revision-1' } } as const;
+  assert.match(extractionResultMessage([saved]), /^卖点库已保存/, '首次提取仅在保存阶段记录产出修订');
+  assert.match(extractionResultMessage([{ ...saved, stage: 'load_library' }]), /^已读取已有卖点库/);
+  for (const stages of [[], [{ ...saved, status: 'failed' }], [{ ...saved, payload: {} }], [{ ...saved, stage: 'extract' }]] as const) {
+    assert.match(extractionResultMessage(stages), /^本次未确认卖点库已保存/, '缺少成功保存或读取的回执时如实提示');
+  }
+}
 
 // ── 1. 字数 / 预计时长 / 偏长或在预算内 ───────────────────────────────
 {

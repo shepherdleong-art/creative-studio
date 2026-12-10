@@ -722,6 +722,7 @@ export function applyScriptBodyRepair(
 
 export interface CreateScriptGeneratorOptions {
   maxTokens?: number;
+  draftLimits?: { maxTokens: number; timeoutMs: number };
   /** 调用前原子占用请求预算（方案 §2.2）；生产路径必传，测试替身可不传。 */
   budget?: ScriptRequestBudget;
 }
@@ -788,6 +789,7 @@ export function createScriptGenerator(
         userPrompt: prompt.userPrompt,
         temperature: 1,
         maxTokens: options.maxTokens ?? 8000,
+        ...options.draftLimits,
         signal: input.signal,
       });
     },
@@ -961,7 +963,7 @@ export function createScriptGenerator(
           ...buildDraftRequest({ ...draftBase, ...extra }),
           temperature: 1,
           maxTokens: TEMPLATE_REWRITE_MAX_TOKENS,
-          thinking: purpose === 'generate' && provider.model === 'DeepSeek-V4-1-Flash-OpenAi' ? 'disabled' : undefined,
+          ...options.draftLimits,
           signal,
         });
         const parsed = parseDraftResponse(raw);
@@ -1249,6 +1251,7 @@ export function createScriptGenerator(
             userPrompt: prompt.userPrompt,
             temperature: 1,
             maxTokens: options.maxTokens ?? 8000,
+            ...options.draftLimits,
             signal: input.signal,
           });
         } catch (error) {
