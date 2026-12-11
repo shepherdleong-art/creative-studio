@@ -17,6 +17,8 @@ import {
   type PoolViewState,
 } from '@/lib/team-service/pool-admin-view';
 import type { PoolAdminState } from '@/lib/team-service/pools';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter } from './TeamViewContext';
 import styles from './TeamPoolsPanel.module.css';
 
 /**
@@ -71,6 +73,7 @@ export default function TeamPoolsPanel({
   initialChannelHealth?: { items: TeamChannelHealthView[]; failureThreshold: number };
   revalidate?: boolean;
 } = {}) {
+  const beginProjectionWrite = useAdminProjectionWriter();
   const [state, setState] = useState<PoolAdminState | null>(initialPools ?? null);
   const [drafts, setDrafts] = useState<Record<string, Draft>>(() => (initialPools
     ? Object.fromEntries(buildPoolAdminView(initialPools).rows.map((row) => [row.id, draftFor(row)]))
@@ -85,6 +88,7 @@ export default function TeamPoolsPanel({
   const [settingsBusy, setSettingsBusy] = useState(false);
   /** 首屏已注入名额池状态时跳过首轮重复拉取；暖切回来再静默刷新一次。 */
   const seededRef = useRef(Boolean(initialPools));
+  const previousRevalidate = useRef(revalidate);
   /** 待确认的变化预览：保存前先让管理员看到「容量从几改到几、版本从几变到几」。 */
   const [pending, setPending] = useState<{
     row: PoolViewRow;
@@ -106,18 +110,22 @@ export default function TeamPoolsPanel({
   }, []);
 
   const refresh = useCallback(async () => {
+    const writePools = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.pools);
     const response = await fetch('/api/team/pools', { credentials: 'same-origin', cache: 'no-store' });
     if (!response.ok) throw new Error(await teamError(response, '无法读取名额池状态'));
     const body = await response.json() as PoolAdminState;
     applyState(body);
-  }, [applyState]);
+    writePools(body);
+  }, [applyState, beginProjectionWrite]);
 
   useEffect(() => {
     // 首屏已注入名额池状态时跳过首轮重复拉取；从别的页面暖切回来时后台静默刷新。
+    const wasRevalidate = previousRevalidate.current;
+    previousRevalidate.current = revalidate;
     if (seededRef.current) {
       seededRef.current = false;
       if (!revalidate) return;
-    }
+    } else if (!revalidate && wasRevalidate) return;
     void Promise.resolve().then(refresh).catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取名额池状态'));
   }, [refresh, revalidate]);
 

@@ -43,6 +43,28 @@ async function withPage(browser, origin, session, action) {
   }
 }
 
+async function holdAdminPage(page, pathname) {
+  const arrived = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const handler = async route => {
+    const request = route.request();
+    if (request.headers().rsc !== '1' || new URL(request.url()).pathname !== pathname) return route.fallback();
+    const response = await route.fetch({ maxRedirects: 0 });
+    const body = await response.body();
+    arrived.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response, body }).catch(() => undefined);
+  };
+  await page.route('**/*', handler);
+  return {
+    arrived: arrived.promise,
+    async release() {
+      release.resolve();
+      await page.unroute('**/*', handler);
+    },
+  };
+}
+
 test('team warm views preserve role boundaries and click history against standalone', async t => {
   await withLocalService(async service => {
     const fixtures = await prepareFixtures(service, []);
@@ -118,6 +140,107 @@ test('team warm views preserve role boundaries and click history against standal
           await expect(overview).toHaveCount(0, { timeout });
           await expect(page.getByRole('link', { name: '工作台', exact: true })).toBeVisible({ timeout });
           await expect(page.getByTestId('count-running')).toHaveCount(0);
+        });
+      });
+
+      await t.test('admin navigation paints the target skeleton immediately, then warms and revalidates without duplicates', async () => {
+        const admin = await api.login(fixtures.admin.id, fixtures.admin.password);
+        await withPage(browser, service.origin, admin, async page => {
+          const sidebar = page.getByTestId('workspace-sidebar');
+          const skeleton = page.getByTestId('team-view-skeleton');
+          const memberRow = page.locator('[aria-label="成员列表"] tr').filter({ hasText: '切页基准管理员' });
+          await page.goto(service.origin);
+          await expect(page.getByRole('heading', { name: overviewHeading, exact: true })).toBeVisible();
+          await expect(sidebar).toHaveAttribute('data-badges-ready', 'true');
+
+          const cold = await holdAdminPage(page, '/team/admin/users');
+          try {
+            await sidebar.locator('a[href="/team/admin/users"]').click();
+            await expect(skeleton).toBeVisible({ timeout: 100 });
+            await expect(skeleton).toHaveAttribute('data-view', 'members');
+            await expect(skeleton.getByTestId('page-toolbar-title')).toHaveText('成员与账号');
+            assert.equal(await page.getByRole('heading', { name: overviewHeading, exact: true }).count(), 0);
+            assert.equal(await cold.arrived, 200);
+          } finally {
+            await cold.release();
+          }
+          await page.waitForURL(service.origin + '/team/admin/users');
+          await expect(memberRow).toBeVisible();
+          await expect(skeleton).toHaveCount(0);
+
+          await sidebar.getByRole('link', { name: '运行总览', exact: true }).click();
+          await expect(page.getByRole('heading', { name: overviewHeading, exact: true })).toBeVisible();
+          let memberReads = 0;
+          const countMemberReads = request => {
+            if (new URL(request.url()).pathname === '/api/team/members') memberReads++;
+          };
+          page.on('request', countMemberReads);
+          const warm = await holdAdminPage(page, '/team/admin/users');
+          try {
+            await sidebar.locator('a[href="/team/admin/users"]').click();
+            await expect(memberRow).toBeVisible({ timeout: 100 });
+            await expect(skeleton).toHaveCount(0);
+            assert.equal(await warm.arrived, 200);
+          } finally {
+            await warm.release();
+            page.off('request', countMemberReads);
+          }
+          await page.waitForURL(service.origin + '/team/admin/users');
+          await sleep(300);
+          assert.equal(memberReads, 0, 'a cached view confirmed by the current RSC must not repeat member reads');
+
+          await api.createEmployee(admin, {
+            employeeId: 'speed-cache-writeback', displayName: '缓存回写成员', role: 'employee',
+          });
+          const search = page.getByPlaceholder('姓名 / 工号');
+          await search.fill('缓存回写成员');
+          const fullRefresh = page.waitForResponse(response => {
+            const url = new URL(response.url());
+            return url.pathname === '/api/team/members' && !url.searchParams.has('search');
+          });
+          await search.fill('');
+          assert.equal((await fullRefresh).status(), 200);
+          const writtenMember = page.getByRole('row').filter({ hasText: '缓存回写成员' });
+          await expect(writtenMember).toBeVisible();
+          await sidebar.getByRole('link', { name: '运行总览', exact: true }).click();
+          await expect(page.getByRole('heading', { name: overviewHeading, exact: true })).toBeVisible();
+
+          const cachedWriteback = await holdAdminPage(page, '/team/admin/users');
+          try {
+            await sidebar.locator('a[href="/team/admin/users"]').click();
+            await expect(writtenMember).toBeVisible({ timeout: 100 });
+            await expect(skeleton).toHaveCount(0);
+            assert.equal(await cachedWriteback.arrived, 200);
+          } finally {
+            await cachedWriteback.release();
+          }
+          await page.waitForURL(service.origin + '/team/admin/users');
+
+          await page.addInitScript(() => {
+            window.__teamAdminSkeletonSeen = false;
+            const mark = () => {
+              if (document.querySelector('[data-testid="team-view-skeleton"]')) window.__teamAdminSkeletonSeen = true;
+            };
+            new MutationObserver(mark).observe(document, { subtree: true, childList: true });
+            mark();
+          });
+          await page.goto(service.origin + '/team/admin/users');
+          await expect(memberRow).toBeVisible();
+          assert.equal(await page.evaluate(() => window.__teamAdminSkeletonSeen), false,
+            'cold server-rendered admin first paint must never flash a client skeleton');
+
+          const usageSkeleton = await holdAdminPage(page, '/usage');
+          try {
+            await sidebar.locator('a[href="/usage"]').click();
+            await expect(skeleton).toBeVisible({ timeout: 100 });
+            await expect(skeleton).toHaveAttribute('data-view', 'usage');
+            await expect(skeleton.getByTestId('page-toolbar-title')).toHaveText('团队用量');
+            assert.equal(await usageSkeleton.arrived, 200);
+          } finally {
+            await usageSkeleton.release();
+          }
+          await page.waitForURL(service.origin + '/usage');
+          await expect(page.locator('[aria-label="我的额度"]')).toBeVisible();
         });
       });
 

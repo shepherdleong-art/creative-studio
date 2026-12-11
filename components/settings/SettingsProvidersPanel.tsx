@@ -14,6 +14,8 @@ import { describeVideoDurationOptions, normalizeVideoDraftDuration, videoDuratio
 import CompanyProviderRuntimeStatus from '@/components/company-provider/CompanyProviderRuntimeStatus';
 import type { CompanyProviderRuntimeStatus as RuntimeStatus } from '@/lib/company-provider-runtime';
 import ScriptKnowledgeSettings from '@/components/script-studio/ScriptKnowledgeSettings';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter } from '@/components/team/TeamViewContext';
 import {
   scriptProviderApiStyleOptions,
   scriptProviderProtocolFields,
@@ -189,6 +191,7 @@ export default function SettingsPage({
   initialCompanyStatus?: RuntimeStatus | null;
   revalidate?: boolean;
 } = {}) {
+  const beginProjectionWrite = useAdminProjectionWriter();
   const teamRole = useTeamRole(role);
   const searchParams = useSearchParams();
   const requestedSection = searchParams.get('section');
@@ -203,9 +206,11 @@ export default function SettingsPage({
   const [creating, setCreating] = useState<Category | null>(null);
   const [form, setForm] = useState<ProviderFormState>(emptyForm);
   const seededRef = useRef(Boolean(initialProviders));
+  const previousRevalidate = useRef(revalidate);
 
   const loadAll = async (showLoading = true) => {
     if (showLoading) setLoading(true);
+    const writeProviders = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.providers);
     try {
       const [imageRes, scriptRes, videoRes] = await Promise.all([
         fetch('/api/providers'),
@@ -220,6 +225,9 @@ export default function SettingsPage({
       if (Array.isArray(imageData)) setImageProviders(imageData);
       if (Array.isArray(scriptData)) setScriptProviders(scriptData);
       if (Array.isArray(videoData)) setVideoProviders(videoData);
+      if (Array.isArray(imageData) && Array.isArray(scriptData) && Array.isArray(videoData)) {
+        writeProviders({ imageProviders: imageData, scriptProviders: scriptData, videoProviders: videoData });
+      }
     } finally {
       setLoading(false);
     }
@@ -227,10 +235,12 @@ export default function SettingsPage({
 
   useEffect(() => {
     // 首屏已随服务端注入三类供应商时跳过首轮重复请求；从别的页面暖切回来时静默刷新一次。
+    const wasRevalidate = previousRevalidate.current;
+    previousRevalidate.current = revalidate;
     if (seededRef.current) {
       seededRef.current = false;
       if (!revalidate) return;
-    }
+    } else if (!revalidate && wasRevalidate) return;
     void loadAll(!initialProviders);
   }, [initialProviders, revalidate]);
 

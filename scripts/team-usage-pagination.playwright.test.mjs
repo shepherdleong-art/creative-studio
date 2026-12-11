@@ -467,6 +467,9 @@ function installUsageRoutes(page, controls) {
     if (section === 'tasks' && requestedPage === '2' && controls.delayPage2Ms > 0) {
       await sleep(controls.delayPage2Ms);
     }
+    if (controls.delaySelfMs > 0 && url.searchParams.get('scope') === 'self') {
+      await sleep(controls.delaySelfMs);
+    }
     try { await route.continue(); } catch { /* 页面已取消这个请求 */ }
   });
 }
@@ -474,7 +477,7 @@ function installUsageRoutes(page, controls) {
 async function runAdminChecks(page, credentials) {
   const requests = usageRequests(page);
   const responses = usageResponses(page);
-  const controls = { failSection: null, delayPage2Ms: 0 };
+  const controls = { failSection: null, delayPage2Ms: 0, delaySelfMs: 0 };
   installUsageRoutes(page, controls);
 
   await page.goto(`${baseUrl}/usage`, { waitUntil: 'domcontentloaded', timeout: 600_000 });
@@ -485,13 +488,12 @@ async function runAdminChecks(page, credentials) {
   result.assertions.push('管理员默认「制作任务」页签，每页 25 条');
 
   // 1. 摘要与明细分开请求。
-  assert.ok(summaryRequestCount(requests) >= 1, `必须请求摘要（无 section），实际 ${JSON.stringify(requests.map((p) => p.toString()))}`);
+  assert.ok(summaryRequestCount(requests) <= 1, `首屏最多允许一次摘要请求（无 section），实际 ${JSON.stringify(requests.map((p) => p.toString()))}`);
   const firstPage = sectionRequests(requests, 'tasks').find((params) => params.get('page') === '1');
-  assert.ok(firstPage, '必须请求 section=tasks&page=1');
-  assert.equal(firstPage.get('pageSize'), '25', '明细请求必须带 pageSize=25');
+  if (firstPage) assert.equal(firstPage.get('pageSize'), '25', '明细请求必须带 pageSize=25');
   assert.ok(!requests.some((params) => params.get('section') === 'legacy' || params.get('section') === 'unmapped'
     || params.get('section') === 'channels'), '未切换页签前不得请求其它明细列表（隐藏页签不预加载）');
-  result.assertions.push('首次进入：摘要（无 section）+ section=tasks&page=1&pageSize=25，隐藏页签没有预加载');
+  result.assertions.push(`首次进入：${summaryRequestCount(requests) === 0 && !firstPage ? '服务端直出摘要与 tasks 第 1 页，挂载零重复请求' : '摘要（无 section）+ section=tasks&page=1&pageSize=25'}，隐藏页签没有预加载`);
 
   const chartBefore = await chartText(page);
   const pagerBefore = await pagerText(page);
@@ -703,11 +705,35 @@ async function runAdminChecks(page, credentials) {
   assert.equal(await page.locator('section[aria-label="项目成本"]').count(), 0);
   await page.unroute(usageUrl, filmFixture);
   await page.getByRole('button', { name: /返回全团队/ }).click();
+  await waitForTotal(page, `共 ${SEED.admin.tasks + SEED.employee.tasks} 个制作任务`);
+  controls.delaySelfMs = 1500;
+  const selfSummary = waitForUsage(page, (params) => params.get('scope') === 'self' && !params.has('section'));
   const selfScope = waitForUsage(page, (params) => params.get('scope') === 'self' && params.get('section') === 'tasks');
+  await page.evaluate((expected) => {
+    window.__usageSelfCacheProbe = new Promise((resolve) => {
+      const started = performance.now();
+      const finish = () => resolve({
+        elapsed: performance.now() - started,
+        total: document.querySelector('[data-testid="pagination-total"]')?.textContent?.trim() ?? '',
+        loading: /读取额度与汇总…|读取用量明细…/.test(document.querySelector('main')?.innerText ?? ''),
+      });
+      const inspect = () => {
+        const total = document.querySelector('[data-testid="pagination-total"]')?.textContent?.trim();
+        if (total === expected || performance.now() - started > 1_000) finish();
+        else requestAnimationFrame(inspect);
+      };
+      requestAnimationFrame(inspect);
+    });
+  }, `共 ${SEED.admin.tasks} 个制作任务`);
   await page.getByRole('tablist', { name: '用量统计范围' }).getByRole('tab', { name: '仅看自己' }).click();
-  await selfScope;
+  const cachedSwitch = await page.evaluate(() => window.__usageSelfCacheProbe);
+  assert.equal(cachedSwitch.total, `共 ${SEED.admin.tasks} 个制作任务`);
+  assert.equal(cachedSwitch.loading, false, '切回已看过的本人视角不得出现汇总/明细空白加载态');
+  assert.ok(cachedSwitch.elapsed <= 100, `切回已看过的本人视角必须在 100 ms 内显示快照，实际 ${cachedSwitch.elapsed.toFixed(1)} ms`);
+  await Promise.all([selfSummary, selfScope]);
+  controls.delaySelfMs = 0;
   await waitForTotal(page, `共 ${SEED.admin.tasks} 个制作任务`);
-  result.assertions.push(`管理员范围切换正确（全团队 ${SEED.admin.tasks + SEED.employee.tasks} → 仅看自己 ${SEED.admin.tasks}）`);
+  result.assertions.push(`管理员范围切换正确（全团队 ${SEED.admin.tasks + SEED.employee.tasks} → 仅看自己 ${SEED.admin.tasks}），切回已看视角在 100 ms 内复用快照并后台刷新`);
 
   for (const theme of ['light', 'dark']) {
     await page.evaluate((value) => {
@@ -749,11 +775,17 @@ async function runEmployeeChecks(page) {
 
   const forbidden = requests.filter((params) => ['channels', 'unmapped'].includes(params.get('section') ?? ''));
   assert.deepEqual(forbidden.map((params) => params.toString()), [], '员工页面绝不能请求被禁止的 section');
-  // 等任务响应真的被捕获（response.json() 是异步的），再断言里面没有 channels 字段。
+  // 冷开由服务端直出任务页，不会产生挂载请求；切回制作任务并主动刷新后再核对字段边界。
+  if (!responses.some((entry) => entry.section === 'tasks')) {
+    await page.getByRole('tab', { name: '制作任务' }).click();
+    const taskResponse = waitForUsage(page, (params) => params.get('section') === 'tasks' && params.get('page') === '1');
+    await page.getByRole('button', { name: '刷新', exact: true }).click();
+    await taskResponse;
+  }
   const responseDeadline = Date.now() + 30_000;
   while (!responses.some((entry) => entry.section === 'tasks') && Date.now() < responseDeadline) await sleep(200);
   const taskResponses = responses.filter((entry) => entry.section === 'tasks');
-  assert.ok(taskResponses.length > 0, '必须捕获到员工的 section=tasks 响应');
+  assert.ok(taskResponses.length > 0, '主动刷新后必须捕获到员工的 section=tasks 响应');
   for (const entry of taskResponses) {
     for (const item of entry.body?.items ?? []) {
       assert.equal(Object.prototype.hasOwnProperty.call(item, 'channels'), false, '员工的任务响应里不得有管理员专用 channels 字段');
