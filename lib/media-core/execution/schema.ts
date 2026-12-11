@@ -7,6 +7,10 @@ import {
 } from '../../schema-upgrade/versioned.ts';
 import type { SchemaUpgradeDiskSpaceProbe } from '../../schema-upgrade/backup.ts';
 import type { ExecutionInstanceIdentity } from './contracts.ts';
+import {
+  TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
+  installTeamReadCacheTriggers,
+} from '../../team-service/read-cache-triggers.ts';
 
 export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
   {
@@ -519,6 +523,13 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
       CREATE INDEX idx_execution_member_wait_reason ON execution_operations(actorId, updatedAt DESC, waitReason)
         WHERE status IN ('pending', 'deferred') AND waitReason IS NOT NULL;
     `,
+  },
+  {
+    // 执行域表已就绪后补齐团队读缓存触发器；版本表与域种子保持幂等，
+    // 使单独运行执行迁移的测试/工具也不依赖 team-service 先完成迁移。
+    version: 17,
+    sql: TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
+    run: (db) => installTeamReadCacheTriggers(db),
   },
 ];
 
