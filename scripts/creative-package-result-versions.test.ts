@@ -66,27 +66,38 @@ const sceneJpg = await writeImage('scene-final-v2.jpg', 'jpeg', 95);
 const scenePng = await writeImage('scene-history-v1.png', 'png');
 insertAsset('scene-jpg', 'scene-final-v2.jpg', sceneJpg.file, 'image/jpeg', 'scene_gen');
 insertAsset('scene-png', 'scene-history-v1.png', scenePng.file, 'image/png', 'scene_gen');
+insertAsset('scene-missing', 'scene-missing.jpg', path.join(outputs, 'scene-missing.jpg'), 'image/jpeg', 'scene_gen');
 db.prepare(`INSERT INTO scene_references (id, projectId, imageAssetId, name, status, createdAt)
   VALUES ('package-scene-reference', ?, 'scene-jpg', '最终场景 JPG', 'active', ?)`).run(projectId, now);
 
 const shotJpg = await writeImage('shot-01-reworked.jpg', 'jpeg', 95);
 const shotPng = await writeImage('shot-01-original.png', 'png');
+const fallbackPng = await writeImage('shot-02-readable-history.png', 'png');
 insertAsset('shot-jpg', 'shot-01-reworked.jpg', shotJpg.file, 'image/jpeg', 'shot_gen');
 insertAsset('shot-png', 'shot-01-original.png', shotPng.file, 'image/png', 'shot_gen');
+insertAsset('shot-fallback-png', 'shot-02-readable-history.png', fallbackPng.file, 'image/png', 'shot_gen');
+insertAsset('shot-missing', 'shot-02-missing-latest.jpg', path.join(outputs, 'shot-02-missing-latest.jpg'), 'image/jpeg', 'shot_gen');
 
 db.prepare(`INSERT INTO shot_sets (id, projectId, name, status, createdAt)
   VALUES ('package-set', ?, '包测试分镜组', 'approved', ?)`).run(projectId, now);
 db.prepare(`INSERT INTO jobs
   (id, projectId, inputImageId, providerId, model, prompt, size, status, createdAt)
   VALUES ('shot-job-v1', ?, 'package-seed', 'package-provider', 'image2-medium', 'v1', '1024x1024', 'succeeded', ?),
-         ('shot-job-v2', ?, 'package-seed', 'package-provider', 'image2-medium', 'v2', '1024x1024', 'succeeded', ?)`)
-  .run(projectId, now, projectId, now);
+         ('shot-job-v2', ?, 'package-seed', 'package-provider', 'image2-medium', 'v2', '1024x1024', 'succeeded', ?),
+         ('shot-job-missing', ?, 'package-seed', 'package-provider', 'image2-medium', 'missing', '1024x1024', 'succeeded', ?)`)
+  .run(projectId, now, projectId, now, projectId, now);
 db.prepare(`INSERT INTO shots
   (id, shotSetId, indexNum, sourceImageId, latestGeneratedImageId, latestJobId, createdAt)
-  VALUES ('package-shot', 'package-set', 1, 'package-seed', 'shot-jpg', 'shot-job-v2', ?)`).run(now);
+  VALUES ('package-shot', 'package-set', 1, 'package-seed', 'shot-jpg', 'shot-job-v2', ?),
+         ('package-shot-fallback', 'package-set', 2, 'package-seed', 'shot-missing', 'shot-job-missing', ?),
+         ('package-shot-empty', 'package-set', 3, 'package-seed', 'shot-missing', 'shot-job-missing', ?)`)
+  .run(now, now, now);
 db.prepare(`INSERT INTO shot_result_candidates (id, shotId, jobId, imageAssetId, createdAt)
   VALUES ('candidate-v1', 'package-shot', 'shot-job-v1', 'shot-png', ?),
-         ('candidate-v2', 'package-shot', 'shot-job-v2', 'shot-jpg', ?)`).run(now, now);
+         ('candidate-v2', 'package-shot', 'shot-job-v2', 'shot-jpg', ?),
+         ('candidate-fallback-png', 'package-shot-fallback', 'shot-job-v1', 'shot-fallback-png', ?),
+         ('candidate-fallback-missing', 'package-shot-fallback', 'shot-job-missing', 'shot-missing', ?)`)
+  .run(now, now, now, now);
 
 try {
   const response = await creativePackage.GET(
@@ -105,6 +116,7 @@ try {
     ['scene-png', 'scene-history-v1.png', scenePng.bytes],
     ['shot-jpg', 'shot-01-reworked.jpg', shotJpg.bytes],
     ['shot-png', 'shot-01-original.png', shotPng.bytes],
+    ['shot-fallback-png', 'shot-02-readable-history.png', fallbackPng.bytes],
   ] as const) {
     const matches = bySuffix(`/${filename}`);
     assert.equal(matches.length, 1, `${id} 的真实文件名只能出现一次：${filename}`);
@@ -115,6 +127,9 @@ try {
   assert.equal(bySuffix('/scene-history-v1.png').length, 1, '场景历史 PNG 必须纳入项目包');
   assert.equal(bySuffix('/shot-01-reworked.jpg').length, 1, '分镜当前 JPG 必须纳入项目包');
   assert.equal(bySuffix('/shot-01-original.png').length, 1, '分镜历史 PNG 必须纳入项目包');
+  assert.equal(bySuffix('/shot-02-missing-latest.jpg').length, 0, '不存在的已选文件不得进入 ZIP');
+  assert.equal(bySuffix('/shot-02-readable-history.png').length, 1, '可读历史 PNG 必须进入 ZIP');
+  assert.equal(bySuffix('/scene-missing.jpg').length, 0, '不存在的场景结果不得进入 ZIP');
 
   const manifestFile = files.find((entry) => entry.name.endsWith('/manifest.json'));
   assert.ok(manifestFile, '项目包必须包含 manifest.json');
@@ -122,7 +137,8 @@ try {
     sceneResults: Array<{ imageAssetId: string; filename: string; mimeType: string; zipFilename: string }>;
     shots: Array<{
       shotId: string;
-      sourceImage: string;
+      sourceImage: string | null;
+      selectedImageAssetId: string | null;
       resultVersions: Array<{
         imageAssetId: string; filename: string; mimeType: string; zipFilename: string; selected: boolean;
       }>;
@@ -138,7 +154,9 @@ try {
   );
   const shot = manifest.shots.find((entry) => entry.shotId === 'package-shot');
   assert.ok(shot);
+  assert.ok(shot.sourceImage);
   assert.match(shot.sourceImage, /shot-01-reworked\.jpg$/, 'sourceImage 继续指向当前选用的真实文件');
+  assert.equal(shot.selectedImageAssetId, 'shot-jpg');
   assert.deepEqual(
     shot.resultVersions.map((entry) => [entry.imageAssetId, entry.filename, entry.mimeType, entry.selected]),
     [
@@ -147,7 +165,28 @@ try {
     ],
     'manifest 必须列出全部分镜版本并标出当前选用项',
   );
-  for (const entry of [...manifest.sceneResults, ...shot.resultVersions]) {
+  assert.equal(manifest.sceneResults.some((entry) => entry.imageAssetId === 'scene-missing'), false,
+    '不可读的场景结果不得在 manifest 中悬空');
+  const fallbackShot = manifest.shots.find((entry) => entry.shotId === 'package-shot-fallback');
+  assert.ok(fallbackShot);
+  assert.ok(fallbackShot.sourceImage);
+  assert.match(fallbackShot.sourceImage, /shot-02-readable-history\.png$/,
+    'sourceImage 必须指向实际进入 ZIP 的回退版本');
+  assert.equal(fallbackShot.selectedImageAssetId, 'shot-fallback-png',
+    'selectedImageAssetId 必须指向实际进入 ZIP 的回退版本');
+  assert.deepEqual(
+    fallbackShot.resultVersions.map((entry) => [entry.imageAssetId, entry.selected]),
+    [['shot-fallback-png', true]],
+    '只有回退版本可读时，它必须成为唯一 selected 版本',
+  );
+  assert.equal(fallbackShot.resultVersions.some((entry) => entry.imageAssetId === 'shot-missing'), false,
+    '不可读的 latest 不得出现在 resultVersions');
+  const emptyShot = manifest.shots.find((entry) => entry.shotId === 'package-shot-empty');
+  assert.ok(emptyShot);
+  assert.equal(emptyShot.sourceImage, null, '没有任何可用版本时 sourceImage 必须为 null');
+  assert.equal(emptyShot.selectedImageAssetId, null, '没有任何可用版本时选用指针必须为 null');
+  assert.deepEqual(emptyShot.resultVersions, [], '没有任何可用版本时不得留下悬空版本');
+  for (const entry of [...manifest.sceneResults, ...shot.resultVersions, ...fallbackShot.resultVersions]) {
     assert.ok(files.some((file) => file.name === entry.zipFilename), `manifest 文件名必须真实存在于 ZIP：${entry.zipFilename}`);
   }
 

@@ -158,6 +158,12 @@ async function __teamRouteGET(
       } catch {
         return null;
       }
+      try {
+        if (!fs.statSync(filePath).isFile()) return null;
+        fs.accessSync(filePath, fs.constants.R_OK);
+      } catch {
+        return null;
+      }
       const filename = path.basename(asset.filename || filePath);
       const entry = {
         imageAssetId: asset.imageAssetId,
@@ -174,7 +180,7 @@ async function __teamRouteGET(
     const manifestShots: Array<{
       shotId: string;
       shotIndex: number;
-      sourceImage: string;
+      sourceImage: string | null;
       selectedImageAssetId: string | null;
       resultVersions: Array<{
         imageAssetId: string;
@@ -256,10 +262,18 @@ async function __teamRouteGET(
         if (!entry) continue;
         manifestVersions.push({
           ...entry,
-          selected: version.imageAssetId === shot.latestGeneratedImageId,
+          selected: false,
         });
       }
-      const selectedVersion = manifestVersions.find((version) => version.selected) ?? manifestVersions.at(-1);
+      const selectedImageAssetId = manifestVersions.some(
+        (version) => version.imageAssetId === shot.latestGeneratedImageId,
+      )
+        ? shot.latestGeneratedImageId
+        : manifestVersions.at(-1)?.imageAssetId ?? null;
+      for (const version of manifestVersions) {
+        version.selected = version.imageAssetId === selectedImageAssetId;
+      }
+      const selectedVersion = manifestVersions.find((version) => version.selected);
 
       const shotVideos = videos.filter((v) => v.shotId === shot.shotId);
       const manifestVideos: Array<{
@@ -289,8 +303,8 @@ async function __teamRouteGET(
       manifestShots.push({
         shotId: shot.shotId,
         shotIndex: shot.indexNum,
-        sourceImage: selectedVersion?.zipFilename ?? '',
-        selectedImageAssetId: shot.latestGeneratedImageId,
+        sourceImage: selectedVersion?.zipFilename ?? null,
+        selectedImageAssetId,
         resultVersions: manifestVersions,
         videos: manifestVideos,
       });

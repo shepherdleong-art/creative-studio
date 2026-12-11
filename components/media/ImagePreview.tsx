@@ -11,6 +11,18 @@ type ZoomStatus = 'idle' | 'loading' | 'loaded' | 'failed';
 type ZoomFailure = { src: string; kind: 'permission' | 'unavailable' | 'transient' | 'decode' };
 type LoadedZoom = { src: string; objectUrl: string };
 
+function isLoginHtmlResponse(response: Response, body: string): boolean {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('text/html')) return false;
+  try {
+    const pathname = new URL(response.url, window.location.href).pathname;
+    if (/(?:^|\/)team\/login(?:\/|$)/i.test(pathname)) return true;
+  } catch {
+    // Fall through to the visible login copy check.
+  }
+  return /(?:登录|登陆|sign\s*in|log\s*in)/i.test(body);
+}
+
 /**
  * Comparison surface with an optional cached placeholder. The high-resolution
  * display copy is decoded off-DOM before swapping; the zoom dialog always uses
@@ -48,10 +60,10 @@ export default function ImagePreview({
     ? src
     : !previewSrc || previewSrc === src || loadedHighResolutionSrc === src ? src : previewSrc;
   const zoomPlaceholderSrc = fixedPreview ? src : (previewSrc || src);
-  const previewStatus = failedPreviewSrc === displaySrc
-    ? 'error'
-    : loadedPreviewSrc === displaySrc || (displaySrc === src && loadedHighResolutionSrc === src)
-      ? 'loaded'
+  const previewStatus = loadedPreviewSrc === displaySrc || (displaySrc === src && loadedHighResolutionSrc === src)
+    ? 'loaded'
+    : failedPreviewSrc === displaySrc
+      ? 'error'
       : 'loading';
   const zoomStatus: ZoomStatus = !open
     ? 'idle'
@@ -120,15 +132,32 @@ export default function ImagePreview({
           signal: controller.signal,
         });
         if (!response.ok) {
-          void response.body?.cancel().catch(() => undefined);
-          fail([401, 403, 404].includes(response.status)
-            ? 'permission'
-            : response.status >= 500 ? 'transient' : 'unavailable');
+          if ([401, 403].includes(response.status)) {
+            void response.body?.cancel().catch(() => undefined);
+            fail('permission');
+            return;
+          }
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/html')) {
+            const body = await response.text();
+            fail(isLoginHtmlResponse(response, body) ? 'permission' : 'unavailable');
+          } else {
+            void response.body?.cancel().catch(() => undefined);
+            fail(response.status >= 500 || response.status === 408 || response.status === 429
+              ? 'transient'
+              : 'unavailable');
+          }
           return;
         }
         if (!(response.headers.get('content-type') || '').toLowerCase().startsWith('image/')) {
-          void response.body?.cancel().catch(() => undefined);
-          fail('permission');
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/html')) {
+            const body = await response.text();
+            fail(isLoginHtmlResponse(response, body) ? 'permission' : 'unavailable');
+          } else {
+            void response.body?.cancel().catch(() => undefined);
+            fail('unavailable');
+          }
           return;
         }
         const blob = await response.blob();
@@ -176,11 +205,12 @@ export default function ImagePreview({
     loadedObjectUrl.current = null;
   }, []);
 
-  const settlePreview = () => {
-    setLoadedPreviewSrc(displaySrc);
-    if (!fixedPreview && displaySrc === previewSrc) setSettledPreviewSrc(displaySrc);
+  const settlePreview = (settledSrc: string) => {
+    setLoadedPreviewSrc(settledSrc);
+    setFailedPreviewSrc((failedSrc) => fixedPreview && failedSrc === settledSrc ? null : failedSrc);
+    if (!fixedPreview && settledSrc === previewSrc) setSettledPreviewSrc(settledSrc);
   };
-  const failPreview = () => setFailedPreviewSrc(displaySrc);
+  const failPreview = (failedSrc: string) => setFailedPreviewSrc(failedSrc);
   const openZoom = () => {
     if (fixedPreview) {
       setLoadedZoom(null);
@@ -200,9 +230,9 @@ export default function ImagePreview({
   const zoomFailureMessage = failedZoom?.kind === 'permission'
     ? '无权读取原图，请重新登录或联系管理员。'
     : failedZoom?.kind === 'unavailable'
-      ? '原图无法读取，请关闭后重试。'
+      ? '原图无法读取，可重试或关闭。'
     : failedZoom?.kind === 'decode'
-      ? '原图无法解码，请关闭后重试。'
+      ? '原图无法解码，可重试或关闭。'
       : '原图加载失败，可重试或关闭。';
 
   return <>
@@ -222,8 +252,8 @@ export default function ImagePreview({
         alt={alt}
         draggable={false}
         data-load-state={fixedPreview ? previewStatus : undefined}
-        onLoad={settlePreview}
-        onError={fixedPreview ? failPreview : settlePreview}
+        onLoad={() => settlePreview(displaySrc)}
+        onError={fixedPreview ? () => failPreview(displaySrc) : () => settlePreview(displaySrc)}
         data-preview-tier={fixedPreview || displaySrc !== src ? 'preview' : 'full'}
       />
       <span className={styles.hint}><Icon name="search" size={14} />点击放大</span>
@@ -249,7 +279,7 @@ export default function ImagePreview({
           {fixedPreview && zoomStatus === 'failed' ? (
             <span className={`${styles.zoomState} ${styles.zoomError}`} role="alert">
               <span>{zoomFailureMessage}</span>
-              {failedZoom?.kind === 'transient' ? (
+              {failedZoom?.kind !== 'permission' ? (
                 <button type="button" className="cap" onClick={retryZoom}>重试</button>
               ) : null}
             </span>

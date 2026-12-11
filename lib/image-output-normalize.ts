@@ -43,6 +43,41 @@ const DELIVERY_JPEG_OPTIONS = {
   chromaSubsampling: '4:4:4',
 } as const;
 
+const STANDARD_LUMA_QUANTIZATION = [
+  16, 11, 10, 16, 24, 40, 51, 61,
+  12, 12, 14, 19, 26, 58, 60, 55,
+  14, 13, 16, 24, 40, 57, 69, 56,
+  14, 17, 22, 29, 51, 87, 80, 62,
+  18, 22, 37, 56, 68, 109, 103, 77,
+  24, 35, 55, 64, 81, 104, 113, 92,
+  49, 64, 78, 87, 103, 121, 120, 101,
+  72, 92, 95, 98, 112, 100, 103, 99,
+] as const;
+const STANDARD_CHROMA_QUANTIZATION = [
+  17, 18, 24, 47, 99, 99, 99, 99,
+  18, 21, 26, 66, 99, 99, 99, 99,
+  24, 26, 56, 99, 99, 99, 99, 99,
+  47, 66, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+  99, 99, 99, 99, 99, 99, 99, 99,
+] as const;
+const JPEG_ZIGZAG = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+] as const;
+
+function scaleJpegQuantizationTable(standardTable: readonly number[], quality: number): number[] {
+  const scale = quality < 50 ? Math.floor(5000 / quality) : 200 - quality * 2;
+  return standardTable.map((value) => Math.min(255, Math.max(1, Math.floor((value * scale + 50) / 100))));
+}
+
+const LIBJPEG_LUMA_Q95 = scaleJpegQuantizationTable(STANDARD_LUMA_QUANTIZATION, 95);
+const LIBJPEG_CHROMA_Q95 = scaleJpegQuantizationTable(STANDARD_CHROMA_QUANTIZATION, 95);
+
 type DeliveryEncoding = 'source' | 'jpeg' | 'png';
 
 async function deliveryEncoding(
@@ -90,30 +125,59 @@ function canReuseWithoutGeometry(
   return sourceFormat === 'jpeg'
     && options?.preserveProviderJpeg === true
     && metadata.chromaSubsampling === '4:4:4'
-    && firstJpegQuantizationValue(imageBuffer) <= 2;
+    && hasLibjpegQ95QuantizationTables(imageBuffer);
 }
 
-function firstJpegQuantizationValue(bytes: Buffer): number {
-  let offset = 2;
-  while (offset + 4 <= bytes.length) {
-    if (bytes[offset] !== 0xff) {
-      offset += 1;
-      continue;
-    }
-    const marker = bytes[offset + 1];
-    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      offset += 2;
-      continue;
-    }
-    if (marker === 0xda) break;
-    const segmentLength = bytes.readUInt16BE(offset + 2);
-    if (marker === 0xdb) {
-      const precision = bytes[offset + 4] >> 4;
-      return precision ? bytes.readUInt16BE(offset + 5) : bytes[offset + 5];
-    }
-    offset += 2 + segmentLength;
+function hasLibjpegQ95QuantizationTables(bytes: Buffer): boolean {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8
+    || bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
+    return false;
   }
-  return Number.POSITIVE_INFINITY;
+  const tables = new Map<number, number[]>();
+  let offset = 2;
+  let sawStartOfScan = false;
+  while (offset + 1 < bytes.length - 2) {
+    if (bytes[offset] !== 0xff) {
+      return false;
+    }
+    while (offset < bytes.length - 2 && bytes[offset] === 0xff) offset += 1;
+    const marker = bytes[offset];
+    offset += 1;
+    if (marker === 0xd9) break;
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (marker === 0xda) {
+      sawStartOfScan = true;
+      break;
+    }
+    if (offset + 2 > bytes.length) return false;
+    const segmentLength = bytes.readUInt16BE(offset);
+    if (segmentLength < 2 || offset + segmentLength > bytes.length) return false;
+    if (marker === 0xdb) {
+      const segmentEnd = offset + segmentLength;
+      let tableOffset = offset + 2;
+      while (tableOffset < segmentEnd) {
+        const precision = bytes[tableOffset] >> 4;
+        const tableId = bytes[tableOffset] & 0x0f;
+        if (precision !== 0 || tableOffset + 65 > segmentEnd) return false;
+        const naturalOrder = new Array<number>(64);
+        for (let index = 0; index < 64; index += 1) {
+          naturalOrder[JPEG_ZIGZAG[index]] = bytes[tableOffset + 1 + index];
+        }
+        tables.set(tableId, naturalOrder);
+        tableOffset += 65;
+      }
+    }
+    offset += segmentLength;
+  }
+  if (!sawStartOfScan) return false;
+  const luma = tables.get(0);
+  const chroma = tables.get(1);
+  return luma !== undefined
+    && chroma !== undefined
+    && luma.every((value, index) => value === LIBJPEG_LUMA_Q95[index])
+    && chroma.every((value, index) => value === LIBJPEG_CHROMA_Q95[index]);
 }
 
 function transitionReason(sourceFormat: string, format: 'jpeg' | 'png'): string {
