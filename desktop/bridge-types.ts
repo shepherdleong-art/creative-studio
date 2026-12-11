@@ -45,7 +45,7 @@ export interface ClientTransferStatus {
   displayName?: string;
 }
 
-export interface ClientDiagnosticInput {
+export type ClientDiagnosticInput = { stage: 'client_ui'; phase: 'vperf'; code: string } | {
   clientEventId?: string;
   stage: 'client_ui';
   phase: 'error' | 'unhandledrejection';

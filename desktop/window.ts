@@ -226,6 +226,7 @@ export interface RemoteClientIpc {
   getClientStatus(): Promise<ClientStatus>;
   installClientUpdate(expectedSha256?: string): Promise<{ started: boolean; message?: string; upToDate?: boolean }>;
   updateInstallFailed(): void;
+  watchPerformancePilot?(listener: (enabled: boolean) => void): () => void;
   reportUiError(input: ClientDiagnosticInput): void;
   pauseForUpdate(): Promise<void>;
   resumeAfterUpdate(): Promise<void>;
@@ -659,6 +660,20 @@ export function createWindow(host: DesktopWindowHost): BrowserWindow {
   installIpcHandlers(window, host);
 
   if (host.mode === 'remote') {
+    if (process.env.CREATIVE_STUDIO_CLIENT_RELEASE_ID === 'studio-prod-v-perf-20261210-r1') {
+      let enabled = false;
+      let revision = 0;
+      const sync = () => {
+        const version = ++revision;
+        void import('./client/v-perf-observer').then(({ observePilot }) => {
+          if (window.isDestroyed() || version !== revision || new URL(window.webContents.getURL()).origin !== origin) return;
+          return window.webContents.executeJavaScript('(' + observePilot.toString() + ')(' + enabled + ')');
+        }).catch(() => {});
+      };
+      const unsubscribe = host.remote.watchPerformancePilot?.(active => { enabled = active; sync(); });
+      window.webContents.on('did-finish-load', sync);
+      window.once('closed', () => unsubscribe?.());
+    }
     window.webContents.on('did-finish-load', () => {
       void import('./client/ui-diagnostics').then(({ CLIENT_UI_DIAGNOSTICS_SCRIPT }) =>
         window.webContents.executeJavaScript(CLIENT_UI_DIAGNOSTICS_SCRIPT, true),

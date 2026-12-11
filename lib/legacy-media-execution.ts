@@ -535,6 +535,24 @@ export async function captureLegacyMediaFailure(input: {
   });
 }
 
+/** 供应商明确拒绝提交时，把安全错误码关联到原 attempt，供管理员按样片追查。 */
+export async function captureLegacyMediaSubmitFailure(input: {
+  attemptId: string;
+  errorCode: string;
+}): Promise<void> {
+  if (!isServerMediaExecution()) return;
+  try {
+    await injection().facade.captureError({
+      attemptId: input.attemptId,
+      outcome: 'failed',
+      stage: 'remote_submit',
+      errorCode: input.errorCode,
+    });
+  } catch {
+    // 诊断镜像失败不得改变已经确定的业务失败状态。
+  }
+}
+
 export async function recoverLegacyMediaDownload(input: {
   module: 'image' | 'video';
   taskId: string;

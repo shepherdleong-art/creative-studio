@@ -250,7 +250,12 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
     const entry = entries.get(row.entryCode);
     const subtitlesPrepared = !!current && row.audioSignature === filmAudioSignature(current);
     const savedSubtitles = parseCues(row.subtitleCuesJson);
-    const subtitleCues = options.subtitleCuesEdited ? savedSubtitles : splitSubtitleCues(savedSubtitles);
+    // 已对时的识别结果本身就是最终短句；再次打开时不能按草稿长度/标点
+    // 重新分句，否则同一音轨的起止点会被整体推移。只有尚未对时的旧草稿
+    // 才做兼容分句。
+    const subtitleCues = options.subtitleCuesEdited || subtitlesPrepared
+      ? savedSubtitles
+      : splitSubtitleCues(savedSubtitles);
     let pointCues = parseCues(row.pointCuesJson, 60);
     let title = row.title;
     if (row.status !== 'ready' && entry && options.titleMode === 'auto'
@@ -541,3 +546,4 @@ export function filmTimeForBodyTime(bodySec: number, cover: boolean): { sec: num
   const sec = bodySec + offsetSec;
   return { sec: Number(sec.toFixed(3)), frame: Math.round(sec * 24) };
 }
+
