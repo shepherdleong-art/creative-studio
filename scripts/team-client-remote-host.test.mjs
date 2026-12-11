@@ -86,7 +86,6 @@ process.env.CREATIVE_STUDIO_CLIENT_MODE = 'remote';
 process.env.CREATIVE_STUDIO_SERVER_ORIGIN = 'https://studio.example.test/path-that-must-be-rejected';
 const folderDialog = {};
 const remoteHostModules = {
-  './v-perf-samples': require('../dist-desktop/client/v-perf-samples.js'),
   electron: { app, dialog: folderDialog },
   './remote-transfer': { RemoteTransferController: class {} },
   './background-update': require('../dist-desktop/client/background-update.js'),
@@ -221,6 +220,7 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
     itemsByAccount.set('poll-user', [{ manifest: manifestA, deliveryState: 'pending' }]);
     await advance(30000);
     assert.equal(deliveryReads, 9, '新文件最迟在一个退避上限内被发现');
+    await pollHost.transfers.waitForIdle();
     assert.equal(fileDownloads, 1);
     assert.equal(receipts, 1);
     assert.equal(pollHost.transfers.listTransfers().filter((item) => item.kind === 'download').length, 1);

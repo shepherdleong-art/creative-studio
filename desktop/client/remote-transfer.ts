@@ -183,7 +183,7 @@ function checkDownloadTarget(root: string, target: string): void {
  * 绝不覆盖已有文件。与服务器侧的 `publishVerifiedTeamDownload` 同一语义，
  * 但这里在客户端主进程内跑（桌面端的下载目录可能已有同名旧文件）。
  */
-function publishWithoutOverwrite(partPath: string, desiredPath: string): string {
+async function publishWithoutOverwrite(partPath: string, desiredPath: string): Promise<string> {
   const directory = path.dirname(desiredPath);
   const displayName = path.basename(desiredPath);
   for (let index = 0; index < 10_000; index += 1) {
@@ -195,8 +195,8 @@ function publishWithoutOverwrite(partPath: string, desiredPath: string): string 
           return path.join(directory, `${stem} (${index})${extension}`);
         })();
     try {
-      fs.linkSync(partPath, candidate);
-      fs.unlinkSync(partPath);
+      await fs.promises.link(partPath, candidate);
+      await fs.promises.unlink(partPath);
       return candidate;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -204,8 +204,8 @@ function publishWithoutOverwrite(partPath: string, desiredPath: string): string 
       if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP') {
         // 跨卷或文件系统不支持硬链接时回落到排他复制（同样不覆盖）。
         try {
-          fs.copyFileSync(partPath, candidate, fs.constants.COPYFILE_EXCL);
-          fs.unlinkSync(partPath);
+          await fs.promises.copyFile(partPath, candidate, fs.constants.COPYFILE_EXCL);
+          await fs.promises.unlink(partPath);
           return candidate;
         } catch (copyError) {
           if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') continue;
@@ -791,7 +791,7 @@ export class RemoteTransferController {
       if (record.customRoot) checkDownloadTarget(record.customRoot, record.localPath!);
       fs.mkdirSync(path.dirname(record.localPath!), { recursive: true });
       record.diagnosticPhase = 'publication';
-      record.localPath = publishWithoutOverwrite(partPath, record.localPath!);
+      record.localPath = await publishWithoutOverwrite(partPath, record.localPath!);
       await receipt();
       record.state = 'ready';
     };

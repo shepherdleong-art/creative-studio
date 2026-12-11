@@ -11,7 +11,6 @@ import type {
 } from '../bridge-types';
 import type { RemoteDesktopWindowHost } from '../window';
 import { RemoteTransferController, type TeamFileDownloadManifest } from './remote-transfer';
-import { PILOT_RELEASE } from './v-perf-samples';
 import { BackgroundClientUpdate } from './background-update';
 import { ClientDiagnosticReporter } from './client-diagnostic-reporter';
 import { sanitizeClientDiagnostic, type ClientDiagnosticInput as DiagnosticInput } from './client-diagnostics';
@@ -109,7 +108,7 @@ export class RemoteClientController {
 
   constructor(private readonly options: RemoteHostOptions, private readonly session: Session) {
     this.installUpdateHandler = options.installUpdate;
-    if (process.env.CREATIVE_STUDIO_CLIENT_RELEASE_ID !== PILOT_RELEASE && options.installRoot && options.installUpdate && options.origin.startsWith('https://')) {
+    if (options.installRoot && options.installUpdate && options.origin.startsWith('https://')) {
       this.background = new BackgroundClientUpdate({ installRoot: options.installRoot, origin: options.origin,
         fetch: (url, init) => this.session.fetch(url, init) }, notice => options.updateNotice?.(notice));
     }
@@ -293,15 +292,7 @@ export class RemoteClientController {
     await this.syncUpdateGate();
   }
 
-  watchPerformancePilot(listener: (enabled: boolean) => void) {
-    return this.diagnostics.watchPilot(listener);
-  }
-
   reportUiError(input: ClientDiagnosticInput): void {
-    if (input?.phase === 'vperf') {
-      if (typeof input.code === 'string' && input.code.length <= 80) this.diagnostics.acceptPilot(input.code);
-      return;
-    }
     this.diagnostics.report(sanitizeClientDiagnostic({ ...input, stage: 'client_ui' }) as DiagnosticInput);
   }
 
