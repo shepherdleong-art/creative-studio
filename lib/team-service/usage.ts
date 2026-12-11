@@ -39,7 +39,7 @@ import { queryTeamFilmCost, type TeamFilmCostMemberSummary, type TeamFilmCostPro
 import { PRIMARY_FILM_CATEGORIES, filmWorkflowLabel, formatShanghaiTimestamp, hasExportedFilm, unitCostValue } from '../team-film-cost.ts';
 import type { TeamUsageCostExportView } from './usage-request.ts';
 import { TeamUsageError } from './usage-error.ts';
-import { createTeamReadCache, readModelOptionsCached } from './model-option-cache.ts';
+import { readAttemptAggregatesCached, readUsageModelOptionsCached } from './model-option-cache.ts';
 
 // `TeamUsageError` 的定义已下沉到 `usage-error.ts` 以打断与 `film-cost.ts` 的循环依赖。
 // 这里 re-export，保证既有 `from './usage.ts'` 的导入与 `instanceof` 全部不变。
@@ -511,7 +511,7 @@ function buildModelUsage(
  */
 function queryModelOptions(db: Database.Database, viewer: TeamViewer, ownReadTransaction = false): string[] {
   const actorUserId = scopedActor(viewer);
-  return readModelOptionsCached(db, `usage:${viewer.role}:${actorUserId ?? 'all'}`, () => {
+  return readUsageModelOptionsCached(db, `usage:${viewer.role}:${actorUserId ?? 'all'}`, () => {
     const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin' });
     const attemptRows = db.prepare(`
       SELECT DISTINCT ${sources.unifiedModel} AS unifiedModel, ${sources.model} AS model
@@ -825,7 +825,17 @@ export function queryTeamUsageAnalytics(
  * 排行、趋势、尝试总数、非统一模型任务数与按成员统计全部从这一遍里出；制作任务按模型
  * 只统计一次，总制作任务数直接由其各模型计数求和，不再额外调一次总计数。
  */
-const lastAttemptAggregates = createTeamReadCache(1);
+function attemptAggregateCacheScope(viewer: TeamViewer, filters: TeamUsageFilters): string {
+  return JSON.stringify({
+    view: viewer.role === 'admin' ? 'team' : 'self',
+    viewerUserId: viewer.userId,
+    actorUserId: filters.actorUserId ?? null,
+    period: [filters.from ?? null, filters.to ?? null],
+    module: filters.module ?? null,
+    model: filters.model ?? null,
+    outcome: filters.outcome ?? null,
+  });
+}
 
 export function queryTeamUsageSummary(
   db: Database.Database,
@@ -841,9 +851,15 @@ export function queryTeamUsageSummary(
   const ownReadTransaction = !db.inTransaction;
   const run = db.transaction((): TeamUsageSummary => {
     const load = () => streamAttemptAggregates(db, query);
-    // 连续刷新只复用同一身份、筛选和数据库版本的尝试统计。成员策略、额度与成片仍按当前账期读取。
+    // 连续刷新只复用同一视角、账期和筛选的尝试统计；业务域版本变化会即刻失效。
+    // 成员策略、额度与成片仍按当前账期实时读取。
     const aggregates = options.reuseAttemptAggregates
-      ? lastAttemptAggregates(db, JSON.stringify([viewer.role, viewer.userId, filters]), load, ownReadTransaction)
+      ? readAttemptAggregatesCached(
+        db,
+        attemptAggregateCacheScope(viewer, filters),
+        load,
+        ownReadTransaction,
+      )
       : load();
     const productionRows = countProductionUsageTasksByModel(db, viewer, filters);
     const generationTasks = productionRows.reduce((sum, row) => sum + Number(row.taskCount), 0);
