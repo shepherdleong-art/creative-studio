@@ -59,6 +59,19 @@ try {
 
   const { runWithAccessContext, createLocalAccessContext } = await import('../lib/media-core/access-context.ts');
   const { imageThumbnailResponse, stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
+  const { fileResponse } = await import('../lib/media-core/file-response.ts');
+  const mimeTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
+  // 模拟已登记的受管文件。内容指纹在计时前计算，原图和缩略图各自按 URL 条件请求。
+  const fixtures = samples.map(({ file, filename }, index) => {
+    const sha256 = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const grant = { fileId: `file-${index}`, seriesId: `series-${index}`, version: 1, sha256 };
+    return {
+      file, grant,
+      url: `https://studio.example.test/api/images/inputs/${encodeURIComponent(filename)}`,
+      mimeType: mimeTypes[path.extname(filename).toLowerCase()],
+    };
+  });
+  const etags = new Map();
   const sharpPrototype = Object.getPrototypeOf(sharp());
   const originalToBuffer = sharpPrototype.toBuffer;
   let renders = 0;
@@ -67,45 +80,67 @@ try {
     return originalToBuffer.call(this);
   };
 
-  const read = async (sample) => {
-    const fingerprint = createHash('sha256').update(fs.readFileSync(sample.file)).digest('hex');
-    const context = {
-      ...createLocalAccessContext(),
-      kind: 'team',
-      authorizeFileRead: () => ({ fileId: `perf-${fingerprint}`, seriesId: `perf-${fingerprint}`, version: 1, sha256: fingerprint }),
-    };
-    const response = await runWithAccessContext(context, () => imageThumbnailResponse(
-      new Request(`https://studio.example.test/api/images/inputs/${encodeURIComponent(sample.filename)}?thumbnail=480`),
-      sample.file,
-      480,
-      storageRoot,
-    ));
+  async function measure(items, original, warm) {
+    const initialRenders = renders;
+    let bytes = 0;
+    let notModified = 0;
+    let elapsedMs = 0;
+    let authorizations = 0;
+    for (const sample of items) {
+      const url = original ? sample.url : `${sample.url}?thumbnail=480`;
+      const previous = etags.get(url);
+      assert.equal(Boolean(previous), warm);
+      const request = new Request(url, { headers: previous ? { 'If-None-Match': previous } : {} });
+      const context = {
+        ...createLocalAccessContext(),
+        kind: 'team',
+        authorizeFileRead(file) {
+          assert.equal(file, sample.file);
+          authorizations += 1;
+          return sample.grant;
+        },
+      };
+      const start = performance.now();
+      const response = await runWithAccessContext(context, () => original
+        ? fileResponse(request, sample.file, sample.mimeType)
+        : imageThumbnailResponse(request, sample.file, 480, storageRoot));
+      const body = Buffer.from(await response.arrayBuffer());
+      elapsedMs += performance.now() - start;
+      assert.equal(response.status, warm ? 304 : 200);
+      const etag = response.headers.get('etag');
+      assert.ok(etag);
+      if (warm) {
+        assert.equal(etag, previous);
+        assert.equal(body.length, 0);
+        notModified += 1;
+      } else {
+        etags.set(url, etag);
+        assert.ok(body.length > 0);
+        if (original) assert.equal(createHash('sha256').update(body).digest('hex'), sample.grant.sha256);
+      }
+      bytes += body.length;
+    }
+    assert.equal(authorizations, items.length, '每次访问（包括 304）都要先鉴权');
     return {
-      status: response.status,
-      bytes: (await response.arrayBuffer()).byteLength,
+      requests: items.length, bytes, serverEncodes: renders - initialRenders,
+      notModified, elapsedMs: Number(elapsedMs.toFixed(2)),
     };
-  };
+  }
 
   try {
-    const coldStart = renders;
-    const cold = [];
-    for (const sample of samples) cold.push(await read(sample));
-    const coldRenders = renders - coldStart;
-    const warmStart = renders;
-    const warm = [];
-    for (const sample of samples) warm.push(await read(sample));
-    const warmRenders = renders - warmStart;
-
-    assert.ok(cold.every((item) => item.status === 200));
-    assert.ok(warm.every((item) => item.status === 200));
-    assert.equal(coldRenders, 6, '冷缓存必须每张编码一次 480px WebP');
-    assert.equal(warmRenders, 0, '暖缓存不得再次服务端编码');
-    const total = (items) => items.reduce((sum, item) => sum + item.bytes, 0);
+    const cold = await measure(fixtures, false, false);
+    const coldZoom = await measure([fixtures[0]], true, false);
+    const warm = await measure(fixtures, false, true);
+    const warmZoom = await measure([fixtures[0]], true, true);
+    const uniqueImages = new Set(fixtures.map((item) => item.grant.sha256)).size;
+    assert.equal(cold.serverEncodes, uniqueImages, '冷缓存每种内容只编码一次 480px WebP');
+    assert.equal(warm.serverEncodes, 0, '暖缓存不得再次服务端编码');
+    assert.equal(coldZoom.serverEncodes + warmZoom.serverEncodes, 0, '放大直接读取已保存的原图');
     console.log(JSON.stringify({
       fixtureKind: selfTest ? 'synthetic-selftest' : 'real-six-image-run',
       samples: samples.length,
-      cold: { requests: cold.length, bytes: total(cold), serverEncodes: coldRenders },
-      warm: { requests: warm.length, bytes: total(warm), serverEncodes: warmRenders },
+      cold, warm,
+      zoom: { cold: coldZoom, warm: warmZoom },
       browserNetworkAssertion: 'covered by scripts/workbench-light-preview.playwright.test.mjs (0 requests at thumbnail=1280)',
     }, null, 2));
   } finally {

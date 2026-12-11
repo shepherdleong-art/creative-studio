@@ -10,6 +10,10 @@ import type { GeneratedZipTextEntry, ZipImageEntry } from '@/lib/zip-download';
 import path from 'path';
 import fs from 'fs';
 import { dataRoot } from '@/lib/data-root';
+import { authorizeManagedFileRead, requireAccessContext } from '@/lib/media-core/access-context';
+import { readLegacyResultUsages } from '@/lib/output-filenames';
+import { visibleResource } from '@/lib/project-progress-query';
+import { resolveStorageRelativePath } from '@/lib/storage-url';
 import { resolveProjectExportDirName } from '@/lib/project-export-dir';
 import { getCurrentExportDirName, getCurrentExportIdentity, listExportIdentities } from '@/lib/project-export-identity';
 import { assertNoStorageSymlink } from '@/lib/final-edit/storage-path';
@@ -26,22 +30,23 @@ async function __teamRouteGET(
   try {
     const { id: projectId } = await params;
     const db = getDb();
+    const access = requireAccessContext();
+    const team = access.kind === 'team';
 
     const project = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(projectId) as Record<string, unknown> | undefined;
     if (!project) return NextResponse.json({ error: 'Project not found' }, { status: 404 });
 
-    // Gather shot identities and their source images. Result versions are read
-    // separately so the package never collapses history to latestGeneratedImageId.
+    // 团队回收站保留业务行，只有可见的组和分镜才能带出图片、视频和清单。
     const shots = db.prepare(`
-      SELECT s.indexNum, s.id as shotId, s.latestGeneratedImageId,
-        src.filename as sourceFilename
+      SELECT s.indexNum, s.id as shotId, s.latestGeneratedImageId
       FROM shots s
       JOIN shot_sets ss ON ss.id = s.shotSetId
-      LEFT JOIN image_assets src ON src.id = s.sourceImageId
       WHERE ss.projectId = ?
+        ${visibleResource(team, 'shot_set', 'ss.id')}
+        ${visibleResource(team, 'shot', 's.id')}
       ORDER BY ss.createdAt, s.indexNum
     `).all(projectId) as Array<{
-      indexNum: number; shotId: string; sourceFilename: string | null; latestGeneratedImageId: string | null;
+      indexNum: number; shotId: string; latestGeneratedImageId: string | null;
     }>;
 
     type PackageImageAsset = {
@@ -54,12 +59,15 @@ async function __teamRouteGET(
       createdAt: string;
     };
     const sceneResults = db.prepare(`
-      SELECT ia.id AS imageAssetId, ia.filename, ia.path, ia.mimeType,
+      SELECT ia.id AS imageAssetId, ia.usage, ia.filename, ia.path, ia.mimeType,
         ia.width, ia.height, ia.createdAt
       FROM image_assets ia
-      WHERE ia.projectId = ? AND ia.role = 'output' AND ia.usage = 'scene_gen'
+      WHERE ia.projectId = ? AND ia.role = 'output'
+        AND (ia.usage = 'scene_gen' OR COALESCE(ia.usage, '') = '')
       ORDER BY ia.createdAt, ia.rowid
-    `).all(projectId) as PackageImageAsset[];
+    `).all(projectId) as Array<PackageImageAsset & { usage: string | null }>;
+    const legacyUsages = sceneResults.some((asset) => !asset.usage)
+      ? readLegacyResultUsages(db, projectId) : null;
 
     const shotCandidateResults = db.prepare(`
       SELECT s.id AS shotId, c.imageAssetId, ia.filename, ia.path, ia.mimeType,
@@ -67,7 +75,7 @@ async function __teamRouteGET(
       FROM shot_sets ss
       JOIN shots s ON s.shotSetId = ss.id
       JOIN shot_result_candidates c ON c.shotId = s.id
-      JOIN image_assets ia ON ia.id = c.imageAssetId
+      JOIN image_assets ia ON ia.id = c.imageAssetId AND ia.projectId = ss.projectId
       WHERE ss.projectId = ?
       ORDER BY ss.createdAt, s.indexNum, c.createdAt, c.rowid
     `).all(projectId) as Array<PackageImageAsset & { shotId: string }>;
@@ -79,7 +87,7 @@ async function __teamRouteGET(
         ia.width, ia.height, ia.createdAt
       FROM shot_sets ss
       JOIN shots s ON s.shotSetId = ss.id
-      JOIN image_assets ia ON ia.id = s.latestGeneratedImageId
+      JOIN image_assets ia ON ia.id = s.latestGeneratedImageId AND ia.projectId = ss.projectId
       WHERE ss.projectId = ?
       ORDER BY ss.createdAt, s.indexNum
     `).all(projectId) as Array<PackageImageAsset & { shotId: string }>;
@@ -151,14 +159,14 @@ async function __teamRouteGET(
       if (existing) return existing;
       let filePath: string;
       try {
-        const candidatePath = path.isAbsolute(asset.path)
-          ? asset.path
-          : path.join(dataRoot(), 'storage', asset.path);
-        filePath = assertStorageImagePath(candidatePath);
-      } catch {
-        return null;
-      }
-      try {
+        // 同一个文件仍可能被任务引用，图片本身和文件都必须可读。
+        access.assertAccess('image', asset.imageAssetId, 'read');
+        const relative = path.isAbsolute(asset.path)
+          ? resolveStorageRelativePath(asset.path, storageRoot)
+          : asset.path;
+        if (!relative) return null;
+        filePath = assertStorageImagePath(assertNoStorageSymlink(storageRoot, relative));
+        authorizeManagedFileRead(filePath);
         if (!fs.statSync(filePath).isFile()) return null;
         fs.accessSync(filePath, fs.constants.R_OK);
       } catch {
@@ -211,6 +219,7 @@ async function __teamRouteGET(
       zipFilename: string;
     }> = [];
     for (const sceneResult of sceneResults) {
+      if (!sceneResult.usage && legacyUsages?.get(sceneResult.imageAssetId) !== 'scene_gen') continue;
       const entry = addResultImage(sceneResult, 'images/scenes');
       if (entry) manifestSceneResults.push(entry);
     }

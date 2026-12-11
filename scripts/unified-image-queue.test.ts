@@ -335,7 +335,7 @@ try {
   const tencentImageId = insertMemberAndProject(db, 'project-tencent', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY);
   const verifiedJpeg = await sharp({
     create: { width: 1024, height: 1024, channels: 3, background: '#d5c5b4' },
-  }).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+  }).withMetadata().jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
   setFixtureImage(verifiedJpeg, 'image/jpeg');
   insertUnifiedJob(db, { id: 'job-tencent', projectId: 'project-tencent', inputImageId: tencentImageId, tier: '1k', ratio: '1:1' });
   await queue.runQueue({ projectId: 'project-tencent', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
@@ -360,6 +360,21 @@ try {
     158,
     'tencent-only work is priced by the real tencent channel',
   );
+
+  // 同名模型的其他供应商即便返回相同的量化表，也必须走本地交付编码。
+  const otherProviderId = 'other-image-adapter';
+  db.prepare(`INSERT INTO providers (id, name, baseUrl, apiKey, model, type)
+    SELECT ?, 'other', baseUrl, apiKey, model, type FROM providers WHERE id = ?`)
+    .run(otherProviderId, UNIFIED_IMAGE_CHANNELS[1].providerId);
+  const otherInput = insertMemberAndProject(db, 'project-other', otherProviderId, 'image2-medium');
+  insertLegacyJob(db, {
+    id: 'job-other', projectId: 'project-other', inputImageId: otherInput,
+    providerId: otherProviderId, model: 'image2-medium', size: '1024x1024',
+  });
+  await queue.runQueue({ projectId: 'project-other', concurrency: 2, maxAttempts: 1, timeoutMs: 30_000 });
+  const otherOutput = publishedImage('job-other');
+  assert.equal(otherOutput.mimeType, 'image/jpeg');
+  assert.equal(fs.readFileSync(otherOutput.path).equals(verifiedJpeg), false);
 
   const shotDeliveryImageId = insertMemberAndProject(
     db, 'project-shot-delivery', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY, 'shot_source',
@@ -388,6 +403,21 @@ try {
   assert.match(jpegInputPost?.images?.[0] ?? '', /^data:image\/jpeg;base64,/,
     'a delivered JPG must be reusable as a model input without a preview copy');
   assert.equal(publishedImage('job-jpg-input').mimeType, 'image/jpeg');
+  assert.equal(publishedImage('job-jpg-input').usage, 'shot_gen');
+
+  let currentSceneId = qiniuOutput.outputImageId;
+  for (const id of ['scene-redo-1', 'scene-redo-2', 'scene-redo-after-legacy']) {
+    if (id === 'scene-redo-after-legacy') {
+      db.prepare("UPDATE image_assets SET usage = '' WHERE id = ?").run(currentSceneId);
+    }
+    insertUnifiedJob(db, { id, projectId: 'project-qiniu', inputImageId: currentSceneId, tier: '2k', ratio: '3:4' });
+    db.prepare("UPDATE jobs SET creationSource = 'project_regenerate' WHERE id = ?").run(id);
+    await queue.runQueue({ projectId: 'project-qiniu', concurrency: 2, maxAttempts: 1, timeoutMs: 30_000 });
+    const result = publishedImage(id);
+    assert.equal(result.usage, 'scene_gen', id);
+    assert.equal(result.mimeType, 'image/jpeg', id);
+    currentSceneId = result.outputImageId;
+  }
 
   const transparentPng = await sharp({
     create: { width: 1440, height: 1440, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },

@@ -160,7 +160,7 @@ db.prepare(`INSERT INTO jobs
   VALUES ('jpeg-output-job', ?, 'jpeg-source-image', '[]', 'image-provider', 'test', '', 'succeeded', 'jpeg-output-image')`)
   .run(projectId);
 registerInheritedScope(db, { resourceType: 'job', resourceId: 'jpeg-output-job', parent: projectRef });
-registerReadyTeamFile(db, {
+const jpegOutputFile = registerReadyTeamFile(db, {
   storageRoot, absolutePath: jpegOutputPath, mimeType: 'image/jpeg', ownerUserId: userA.principal.userId,
   references: [
     { resourceType: 'image', resourceId: 'jpeg-output-image', role: 'output' },
@@ -290,6 +290,7 @@ const expectedRevalidate = new Set([
   '/api/batch-production/assets/[assetId]/preview GET',
   '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
+  '/api/one-click-film/[projectId]/packaging GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
   '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
@@ -325,9 +326,11 @@ const batchThumbnailRoute = await import('../app/api/batch-production/assets/[as
 const templatesRoute = await import('../app/api/packaging/templates/[...path]/route.ts');
 const stickersRoute = await import('../app/api/packaging/stickers/[...path]/route.ts');
 const projectsRoute = await import('../app/api/projects/route.ts');
+const projectDetailRoute = await import('../app/api/projects/[id]/route.ts');
 const { buildGenericZipStream } = await import('../lib/zip-download.ts');
 const { withTeamRoute } = await import('../lib/team-service/route-wrapper.ts');
-const { softDeleteResource } = await import('../lib/team-service/lifecycle/index.ts');
+const { softDeleteResource, restoreResource } = await import('../lib/team-service/lifecycle/index.ts');
+const creativePackage = await import('../app/api/projects/[id]/creative-package/route.ts');
 
 const endpoint = `https://studio.example.test`;
 function get(apiPath: string, cookie?: string, headers: Record<string, string> = {}): Request {
@@ -406,12 +409,9 @@ try {
   const jpegOriginal = await jpegOriginalRead(userA.cookie);
   assert.equal(jpegOriginal.status, 200);
   assert.equal(jpegOriginal.headers.get('Content-Type'), 'image/jpeg');
-  const jpegOriginalEtag = assertPrivateRevalidate(jpegOriginal, 'jpeg original');
+  const jpegOriginalEtag = await assertConditionalRoute('jpeg original', jpegOriginalRead);
   assert.deepEqual(Buffer.from(await jpegOriginal.arrayBuffer()), jpegImageBytes,
     'the original download must read the stored JPG bytes directly');
-  const jpegCached = await jpegOriginalRead(userA.cookie, { 'If-None-Match': jpegOriginalEtag });
-  assert.equal(jpegCached.status, 304);
-  assertPrivateRevalidate(jpegCached, 'jpeg original 304');
 
   const jpegThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
     get('/api/images/inputs/source.jpg?thumbnail=480', cookie, headers),
@@ -425,9 +425,8 @@ try {
   assert.equal(jpegThumbnailMetadata.format, 'webp');
   assert.equal(jpegThumbnailMetadata.width, 480);
   assert.equal(jpegThumbnailMetadata.height, 360);
-  const jpegThumbnailEtag = assertPrivateRevalidate(jpegThumbnail, 'jpeg 480 thumbnail');
+  const jpegThumbnailEtag = await assertConditionalRoute('jpeg 480 thumbnail', jpegThumbnailRead);
   assert.notEqual(jpegThumbnailEtag, jpegOriginalEtag);
-  assert.equal((await jpegThumbnailRead(userA.cookie, { 'If-None-Match': jpegThumbnailEtag })).status, 304);
   assert.ok(fs.existsSync(path.join(
     storageRoot, '.preview-thumbnails', '480',
     `${createHash('sha256').update(jpegImageBytes).digest('hex')}.webp`,
@@ -448,6 +447,70 @@ try {
   assert.ok(jpegEntry, 'project ZIP must preserve the delivered JPG filename and extension');
   assert.deepEqual(await jpegEntry.async('nodebuffer'), jpegImageBytes,
     'project ZIP must package the same managed JPG bytes');
+
+  async function readPackage() {
+    const response = await creativePackage.GET(get(`/api/projects/${projectId}/creative-package`, userA.cookie), {
+      params: Promise.resolve({ id: projectId }),
+    });
+    assert.equal(response.status, 200, response.ok ? '' : await response.text());
+    const archive = await JSZip.loadAsync(await response.arrayBuffer(), { checkCRC32: true });
+    const manifest = JSON.parse(await archive.file(/\/manifest\.json$/)[0].async('text'));
+    const files = Object.keys(archive.files).filter((name) => name.endsWith('.jpg'));
+    return { manifest, files };
+  }
+  const imageRef = { resourceType: 'image', resourceId: 'jpeg-output-image' };
+  db.prepare("UPDATE image_assets SET usage = 'scene_gen' WHERE id = ?").run(imageRef.resourceId);
+  assert.equal((await readPackage()).manifest.sceneResults[0].imageAssetId, imageRef.resourceId);
+  softDeleteResource(db, userA.principal, imageRef);
+  const deletedScene = await readPackage();
+  assert.deepEqual(deletedScene.manifest.sceneResults, []);
+  assert.deepEqual(deletedScene.files, [], '任务仍持有文件时也要排除回收站中的图片');
+  restoreResource(db, userA.principal, imageRef);
+
+  const setRef = { resourceType: 'shot_set', resourceId: shotSetId };
+  db.prepare("UPDATE image_assets SET usage = 'shot_gen' WHERE id = ?").run(imageRef.resourceId);
+  const latestPath = path.join(storageRoot, 'outputs', 'jpg-delivery-02.jpg');
+  fs.copyFileSync(jpegImagePath, latestPath);
+  db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, mimeType, usage)
+    VALUES ('latest-image', ?, 'output', 'jpg-delivery-02.jpg', ?, 'image/jpeg', '')`).run(projectId, latestPath);
+  registerInheritedScope(db, { resourceType: 'image', resourceId: 'latest-image', parent: projectRef });
+  db.prepare(`INSERT INTO jobs
+    (id, projectId, inputImageId, providerId, model, prompt, status, outputImageId, creationSource)
+    VALUES ('redo-job', ?, 'jpeg-output-image', 'image-provider', 'test', '', 'succeeded', 'latest-image', 'project_regenerate')`)
+    .run(projectId);
+  registerInheritedScope(db, { resourceType: 'job', resourceId: 'redo-job', parent: projectRef });
+  registerReadyTeamFile(db, {
+    storageRoot, absolutePath: latestPath, mimeType: 'image/jpeg', ownerUserId: userA.principal.userId,
+    references: [{ resourceType: 'image', resourceId: 'latest-image', role: 'output' }],
+  });
+  db.prepare(`INSERT INTO shots (id, shotSetId, indexNum, sourceImageId, latestGeneratedImageId)
+    VALUES ('package-shot', ?, 1, 'jpeg-source-image', 'latest-image')`).run(shotSetId);
+  registerInheritedScope(db, { resourceType: 'shot', resourceId: 'package-shot', parent: setRef });
+  db.exec(`INSERT INTO shot_result_candidates (id, shotId, jobId, imageAssetId)
+    VALUES ('old-candidate', 'package-shot', 'jpeg-output-job', 'jpeg-output-image')`);
+  const projectResponse = await projectDetailRoute.GET(get(`/api/projects/${projectId}`, userA.cookie), {
+    params: Promise.resolve({ id: projectId }),
+  });
+  assert.equal(projectResponse.status, 200);
+  const detail = await projectResponse.json();
+  assert.equal(detail.images.find((image: { id: string }) => image.id === 'latest-image').usage, 'shot_gen');
+  assert.equal(db.prepare("SELECT usage FROM image_assets WHERE id = 'latest-image'").pluck().get(), '',
+    '读取项目时只补全旧重做结果的显示用途');
+  const fullPackage = await readPackage();
+  assert.equal(fullPackage.files.length, 2);
+  assert.deepEqual(fullPackage.manifest.sceneResults, [], '缺少用途标记的分镜重做结果应归入分镜');
+  softDeleteResource(db, userA.principal, setRef);
+  const deletedSet = await readPackage();
+  assert.deepEqual(deletedSet.manifest.shots, []);
+  assert.deepEqual(deletedSet.files, []);
+  restoreResource(db, userA.principal, setRef);
+  db.prepare('UPDATE team_file_references SET releasedAt = ? WHERE fileId = ?').run(new Date().toISOString(), jpegOutputFile.id);
+  const remaining = await readPackage();
+  assert.equal(remaining.files.length, 1);
+  assert.match(remaining.files[0], /jpg-delivery-02\.jpg$/);
+  assert.equal(remaining.manifest.shots[0].selectedImageAssetId, 'latest-image');
+  assert.equal(remaining.manifest.shots[0].resultVersions.length, 1);
+  assert.equal(remaining.manifest.shots[0].resultVersions[0].imageAssetId, 'latest-image');
 
   const coverFrameRead = (cookie?: string, headers: Record<string, string> = {}) => coverFrameRoute.GET(
     get(`/api/final-edit-groups/${groupId}/cover-frame?sourceKey=module4%3Avideo-a&timeUs=0&preset=3x4`, cookie, headers),

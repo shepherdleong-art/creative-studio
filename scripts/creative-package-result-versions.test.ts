@@ -65,7 +65,18 @@ insertAsset('package-seed', 'path-package-seed.png', seed.file, 'image/png', 'sc
 const sceneJpg = await writeImage('scene-final-v2.jpg', 'jpeg', 95);
 const scenePng = await writeImage('scene-history-v1.png', 'png');
 insertAsset('scene-jpg', 'scene-final-v2.jpg', sceneJpg.file, 'image/jpeg', 'scene_gen');
-insertAsset('scene-png', 'scene-history-v1.png', scenePng.file, 'image/png', 'scene_gen');
+const previousPngPath = path.join(root, 'previous-installation', 'storage', 'outputs', 'scene-history-v1.png');
+insertAsset('scene-png', 'scene-history-v1.png', previousPngPath, 'image/png', 'scene_gen');
+const redo = await writeImage('scene-redo-v3.jpg', 'jpeg', 95);
+insertAsset('scene-redo', 'scene-redo-v3.jpg', redo.file, 'image/jpeg', '');
+const legacy = await writeImage('scene-redo-v4.png', 'png');
+insertAsset('scene-legacy', 'scene-redo-v4.png', path.join('outputs', 'scene-redo-v4.png'), 'image/png', '');
+insertAsset('unrelated', 'unrelated.png', legacy.file, 'image/png', '');
+db.prepare(`INSERT INTO jobs
+  (id, projectId, inputImageId, providerId, model, prompt, status, outputImageId, creationSource)
+  VALUES ('redo-1', ?, 'scene-jpg', 'package-provider', 'image2-medium', 'redo', 'succeeded', 'scene-redo', 'project_regenerate'),
+         ('redo-2', ?, 'scene-redo', 'package-provider', 'image2-medium', 'redo', 'succeeded', 'scene-legacy', NULL)`)
+  .run(projectId, projectId);
 insertAsset('scene-missing', 'scene-missing.jpg', path.join(outputs, 'scene-missing.jpg'), 'image/jpeg', 'scene_gen');
 db.prepare(`INSERT INTO scene_references (id, projectId, imageAssetId, name, status, createdAt)
   VALUES ('package-scene-reference', ?, 'scene-jpg', '最终场景 JPG', 'active', ?)`).run(projectId, now);
@@ -114,6 +125,8 @@ try {
   for (const [id, filename, bytes] of [
     ['scene-jpg', 'scene-final-v2.jpg', sceneJpg.bytes],
     ['scene-png', 'scene-history-v1.png', scenePng.bytes],
+    ['scene-redo', 'scene-redo-v3.jpg', redo.bytes],
+    ['scene-legacy', 'scene-redo-v4.png', legacy.bytes],
     ['shot-jpg', 'shot-01-reworked.jpg', shotJpg.bytes],
     ['shot-png', 'shot-01-original.png', shotPng.bytes],
     ['shot-fallback-png', 'shot-02-readable-history.png', fallbackPng.bytes],
@@ -149,6 +162,8 @@ try {
     [
       ['scene-jpg', 'scene-final-v2.jpg', 'image/jpeg'],
       ['scene-png', 'scene-history-v1.png', 'image/png'],
+      ['scene-redo', 'scene-redo-v3.jpg', 'image/jpeg'],
+      ['scene-legacy', 'scene-redo-v4.png', 'image/png'],
     ],
     'manifest 必须按创建顺序记录场景结果真实身份',
   );

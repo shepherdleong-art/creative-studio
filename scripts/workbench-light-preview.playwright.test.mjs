@@ -328,6 +328,10 @@ try {
   let seedThumbBlocked = true;
   let seedOriginalBlocked = true;
   let sceneV2ThumbGated = true;
+  let failSceneV1Thumb = false;
+  let delayRestoredOriginal = false;
+  let releaseRestoredOriginal;
+  const restoredOriginalGate = new Promise((resolve) => { releaseRestoredOriginal = resolve; });
   let sceneV2ThumbRelease;
   const sceneV2ThumbGate = new Promise((resolve) => { sceneV2ThumbRelease = resolve; });
   const sceneV1OriginalFailures = [
@@ -335,6 +339,7 @@ try {
     { status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>团队登录</title><p>请登录后继续</p>' },
     { status: 404, contentType: 'text/plain', body: 'fixture original 404' },
     { status: 429, contentType: 'text/plain', body: 'fixture original 429' },
+    { status: 503, contentType: 'text/html', body: '<title>服务暂不可用</title><a href="/team/login">返回登录</a>' },
   ];
   let sceneV2OriginalBlocked = true;
 
@@ -359,6 +364,13 @@ try {
         ? '480'
         : url.searchParams.get('thumbnail') === '1280' ? '1280' : 'original';
       imageRequests.push({ pathname, tier, cookie: headers.cookie ?? '' });
+      if (tier === '480' && pathname === IMAGE_PATHS.sceneV1 && failSceneV1Thumb) {
+        return route.fulfill({ status: 503, contentType: 'text/plain', body: 'fixture thumbnail 503' });
+      }
+      if (tier === 'original' && pathname === IMAGE_PATHS.shot1Source && delayRestoredOriginal) {
+        delayRestoredOriginal = false;
+        await restoredOriginalGate;
+      }
       if (tier === '480' && pathname === IMAGE_PATHS.sceneSeed && seedThumbBlocked) {
         seedThumbBlocked = false;
         await seedThumbGate;
@@ -468,16 +480,26 @@ try {
   sceneV2ThumbRelease();
   await expect(resultTrigger).toHaveAttribute('data-preview-status', 'error');
   await expect(resultTrigger.getByRole('alert')).toContainText('预览加载失败');
+  // A 成功、B 失败、A 再次请求失败，不能沿用首次 A 的成功状态。
+  // Chromium 仍会复用同页已解码的 A。清空本次独立浏览器的缓存，保证第二次命中 503。
+  const devtools = await context.newCDPSession(page);
+  await devtools.send('Network.clearBrowserCache');
+  await devtools.detach();
+  failSceneV1Thumb = true;
   await page.keyboard.press('ArrowLeft');
   await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
-  await expect(resultTrigger).toHaveAttribute('data-preview-status', 'loaded');
-  assert.equal(await resultTrigger.getByRole('alert').count(), 0);
+  await expect(resultTrigger).toHaveAttribute('data-preview-status', 'error');
+  assert.equal(await resultTrigger.locator('img').evaluate((image) => image.naturalWidth), 0);
+  await expect(resultTrigger.getByRole('alert')).toContainText('预览加载失败');
+  failSceneV1Thumb = false;
   await page.keyboard.press('ArrowRight');
   await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV2));
   await expect(resultTrigger).toHaveAttribute('data-preview-status', 'loaded');
   assert.equal(await resultTrigger.getByRole('alert').count(), 0, '缩略图成功恢复后失败遮罩必须消失');
   await page.keyboard.press('ArrowLeft');
   await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
+  await expect(resultTrigger).toHaveAttribute('data-preview-status', 'loaded');
+  assert.equal(await resultTrigger.getByRole('alert').count(), 0);
 
   // 放大先显示已加载的 480；原图请求由打开弹窗触发。
   let seedOriginalRequests = 0;
@@ -516,7 +538,7 @@ try {
   await expect(permissionModalImage).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
   await permissionDialog.getByRole('alert').filter({ hasText: '无权读取原图' }).waitFor({ timeout: 15_000 });
   assert.equal(await permissionDialog.getByRole('button', { name: '重试', exact: true }).count(), 0,
-    '401/403/404 不得显示网络重试');
+    '401/403 不得显示网络重试');
   await page.keyboard.press('Escape');
   await permissionDialog.waitFor({ state: 'detached' });
 
@@ -539,6 +561,9 @@ try {
   await failedDialog.getByRole('alert').filter({ hasText: '原图无法读取' }).waitFor({ timeout: 15_000 });
   const retryOriginal = failedDialog.getByRole('button', { name: '重试', exact: true });
   await retryOriginal.waitFor();
+  await retryOriginal.click();
+  await expect.poll(() => sceneV1OriginalFailures.length).toBe(1);
+  await failedDialog.getByRole('alert').filter({ hasText: '原图加载失败' }).waitFor();
   await retryOriginal.click();
   await expect.poll(() => sceneV1OriginalFailures.length).toBe(0);
   await failedDialog.getByRole('alert').filter({ hasText: '原图加载失败' }).waitFor({ timeout: 15_000 });
@@ -566,9 +591,10 @@ try {
   const currentDialog = page.getByRole('dialog', { name: '候选结果', exact: true });
   await currentDialog.waitFor();
   await expect(currentDialog.locator('img')).toHaveAttribute('src', /^blob:/);
+  const currentOriginal = await currentDialog.locator('img').getAttribute('src');
   sceneV2OriginalRelease();
   await page.waitForTimeout(300);
-  await expect(currentDialog.locator('img')).toHaveAttribute('src', /^blob:/);
+  await expect(currentDialog.locator('img')).toHaveAttribute('src', currentOriginal);
   await page.keyboard.press('Escape');
   await currentDialog.waitFor({ state: 'detached' });
 
@@ -591,6 +617,21 @@ try {
   const pngDialog = page.getByRole('dialog', { name: '原图', exact: true });
   await pngDialog.waitFor();
   await expect(pngDialog.locator('img')).toHaveAttribute('src', /^blob:/);
+  await pngDialog.locator('img').evaluate((image) => image.decode());
+  // 保持弹窗打开，浏览器后退隐藏分镜步骤，前进时要重新读取原图。
+  const previousBlob = await pngDialog.locator('img').getAttribute('src');
+  await page.goBack();
+  await seedTrigger.waitFor();
+  await pngDialog.waitFor({ state: 'hidden' });
+  delayRestoredOriginal = true;
+  await page.goForward();
+  await pngDialog.waitFor();
+  await expect.poll(() => delayRestoredOriginal).toBe(false);
+  await expect(pngDialog.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.shot1Source));
+  await expect(pngDialog.locator('img')).toHaveAttribute('data-zoom-state', 'preview');
+  releaseRestoredOriginal();
+  await expect(pngDialog.locator('img')).toHaveAttribute('src', /^blob:/);
+  assert.notEqual(await pngDialog.locator('img').getAttribute('src'), previousBlob);
   await pngDialog.locator('img').evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
   await pngDialog.waitFor({ state: 'detached' });

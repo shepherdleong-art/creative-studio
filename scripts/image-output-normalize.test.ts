@@ -281,4 +281,15 @@ const transparentResizedStats = await sharp(transparentResized.imageBuffer).stat
 assert.equal(transparentResizedStats.channels[3].min, 0);
 assert.equal(transparentResizedStats.channels[3].max, 255);
 
+for (const alpha of [0.5, 1]) {
+  const rgba16 = await sharp({
+    create: { width: 32, height: 24, channels: 4, background: { r: 28, g: 32, b: 60, alpha } },
+  }).toColourspace('rgb16').png().toBuffer();
+  const stats = await sharp(rgba16).stats();
+  assert.ok(stats.channels[3].min > 255, '16 位半透明像素的 alpha 也可能大于 255');
+  const delivered = await normalizeGeneratedImageToSize(rgba16, '32x24', { deliveryFormat: 'jpeg' });
+  assert.equal(delivered.format, alpha === 1 ? 'jpeg' : 'png');
+  if (alpha < 1) assert.deepEqual(delivered.imageBuffer, rgba16);
+}
+
 console.log('image-output-normalize tests passed');

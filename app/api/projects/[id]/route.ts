@@ -20,7 +20,8 @@ import { syncShotPromptFromScene } from '@/lib/furniture-prompt';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { getQueueStatus } from '@/lib/queue';
-import { readWorkbenchProgress } from '@/lib/project-progress-query';
+import { readWorkbenchProgress, visibleResource } from '@/lib/project-progress-query';
+import { readLegacyResultUsages } from '@/lib/output-filenames';
 import { readProjectSceneReferences } from '@/lib/scene-references-query';
 import { getActiveSceneReferences } from '@/lib/result-gallery-jobs';
 
@@ -46,14 +47,17 @@ async function __teamRouteGET(
 
     // Get images with computed imageUrl
     const team = requireAccessContext().kind === 'team';
-    const imageLifecycle = team ? `AND EXISTS (
-      SELECT 1 FROM team_resource_scopes scope
-      WHERE scope.resourceType = 'image' AND scope.resourceId = image_assets.id
-        AND scope.deletedAt IS NULL
-    )` : '';
+    const imageLifecycle = visibleResource(team, 'image', 'image_assets.id');
     const images = (db.prepare(
       `SELECT * FROM image_assets WHERE projectId = ? ${imageLifecycle} ORDER BY role, createdAt`
     ).all(id) as Array<Record<string, unknown>>).map(projectImageForClient);
+    if (team && images.some((image) => image.role === 'output' && !image.usage)) {
+      const legacyUsages = readLegacyResultUsages(db, id);
+      for (const image of images) {
+        const usage = legacyUsages.get(String(image.id));
+        if (usage) image.usage = usage;
+      }
+    }
 
     // Get jobs with input filenames。排序交给共享纯函数（lib/project-job-order.ts）：
     // 最新创建批次在前、批内按提交顺序、历史行按旧时间列回退；creationSequence

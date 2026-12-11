@@ -87,9 +87,8 @@ async function deliveryEncoding(
 ): Promise<DeliveryEncoding> {
   if (options?.deliveryFormat !== 'jpeg') return 'source';
   if (!metadata.hasAlpha) return 'jpeg';
-  const stats = await sharp(imageBuffer).stats();
-  const alpha = stats.channels.at(-1);
-  return alpha && alpha.min < 255 ? 'png' : 'jpeg';
+  const { isOpaque } = await sharp(imageBuffer).stats();
+  return isOpaque ? 'jpeg' : 'png';
 }
 
 async function encodeImage(

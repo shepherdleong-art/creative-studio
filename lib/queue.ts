@@ -26,7 +26,7 @@ import { companyImageCapsForModel, companyImageDeliverySize } from './company-ga
 import { isPlaceholderValue } from './video-auth.ts';
 import { getEffectiveProjectFinalStatus } from './project-status.ts';
 import { writeLog } from './logger.ts';
-import { sanitizeFilenameBase, ensureUniqueFilename, getUsagePrefix } from './output-filenames.ts';
+import { sanitizeFilenameBase, ensureUniqueFilename, getUsagePrefix, readLegacyResultUsages } from './output-filenames.ts';
 import { buildImageJobUsageSnapshot, persistImageJobUsageSnapshot, recordImageJobUsage } from './usage-async-jobs.ts';
 import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
@@ -81,7 +81,7 @@ import {
   releaseUnifiedChannelRecoveryProbe,
   unifiedChannelFailureReasonFromEvidence,
 } from './media-core/unified-media/health.ts';
-import { UNIFIED_IMAGE_MODEL_KEY } from './media-core/unified-media/catalog.ts';
+import { UNIFIED_IMAGE_CHANNELS, UNIFIED_IMAGE_MODEL_KEY } from './media-core/unified-media/catalog.ts';
 import { applyUnifiedImageJobCancel } from './media-core/unified-media/cancel-intent.ts';
 
 export interface QueueOptions {
@@ -1336,7 +1336,11 @@ async function runAuthorizedJob(
     }
 
     // Output filename: use a meaningful prefix based on the input image's usage role
-    const { filePrefix, outputUsage } = getUsagePrefix(inputImage.usage || '');
+    const access = requireAccessContext();
+    const inputUsage = inputImage.usage || (access.kind === 'team'
+      ? readLegacyResultUsages(db, job.projectId).get(job.inputImageId)
+      : undefined);
+    const { filePrefix, outputUsage } = getUsagePrefix(inputUsage ?? '', access.kind === 'team');
 
     const inputBase = sanitizeFilenameBase(inputImage.filename || inputImage.path);
     const revSuffix = (job.revision && job.revision > 0) ? `-r${job.revision}` : '';
@@ -1346,17 +1350,14 @@ async function runAuthorizedJob(
     // 1024x1366）；排除格 donor 图裁回名义格比例（2160x3840 → 2160x2880）。
     // 其余模型维持规整到 job.size。
     const jobCompanyCaps = companyImageCapsForModel(job.model);
-    const access = requireAccessContext();
-    const teamSceneOrShotResult = [outputUsage, inputImage.usage || '']
-      .some((usage) => usage === 'scene_gen' || usage === 'scene_seed'
-        || usage === 'shot_gen' || usage === 'shot_source');
-    const deliveryFormat = access.kind === 'team'
-      && teamSceneOrShotResult
+    const deliveryFormat = access.kind === 'team' && (outputUsage === 'scene_gen' || outputUsage === 'shot_gen')
       ? 'jpeg' as const
       : 'preserve' as const;
     const preserveProviderJpeg = deliveryFormat === 'jpeg'
       && providerType === 'gateway-task-image'
-      && jobCompanyCaps?.verifiedJpegReuse === true;
+      && jobCompanyCaps?.verifiedJpegReuse === true
+      && UNIFIED_IMAGE_CHANNELS.some((channel) =>
+        channel.providerId === provider.id && channel.model === provider.model && channel.model === job.model);
     const normalizedImage = jobCompanyCaps?.nativeDelivery
       ? await normalizeGeneratedImageToNativeRatio(
         result.imageBuffer,
