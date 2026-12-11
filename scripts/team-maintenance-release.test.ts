@@ -12,6 +12,14 @@ const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'team-maintenance-rele
 const backupRoot = path.join(fixtureRoot, 'backups');
 const deploymentRoot = path.join(fixtureRoot, 'deployment');
 const serviceRoot = path.join(deploymentRoot, 'service');
+type SpawnSyncLike = typeof import('node:child_process').spawnSync;
+type FetchLike = typeof fetch;
+const spawnResult = (status: number, stdout = '', stderr = '') => (
+  { status, stdout, stderr } as Awaited<ReturnType<SpawnSyncLike>>
+);
+const jsonFetch = (value: unknown) => (
+  { ok: true, status: 200, json: async () => value } as unknown as Awaited<ReturnType<FetchLike>>
+);
 fs.mkdirSync(path.join(deploymentRoot, 'releases', 'old'), { recursive: true });
 fs.mkdirSync(path.join(deploymentRoot, 'releases', 'new'), { recursive: true });
 fs.writeFileSync(path.join(deploymentRoot, 'releases', 'old', 'release.txt'), 'old-immutable');
@@ -261,14 +269,14 @@ try {
       previousContent: 'previous Caddyfile',
       caddyExecutable: 'C:\\controlled\\caddy.exe',
       serviceId: 'CreativeStudioCaddy',
-      spawn: (executable: string, args: string[]) => {
+      spawn: ((executable: string, args: string[]) => {
         calls.push(`${executable} ${args.join(' ')}`);
-        return { status: 0, stdout: '', stderr: '' };
-      },
-      fetchImpl: async () => {
+        return spawnResult(0);
+      }) as unknown as SpawnSyncLike,
+      fetchImpl: (async () => {
         fetches += 1;
-        return { ok: true, status: 200, json: async () => loadedConfig() };
-      },
+        return jsonFetch(loadedConfig());
+      }) as unknown as FetchLike,
       restartService: async () => { throw new Error('restart must not be called'); },
     });
     assert.equal(result.changed, true);
@@ -287,14 +295,14 @@ try {
       previousContent: caddyContent,
       caddyExecutable: 'C:\\controlled\\caddy.exe',
       serviceId: 'CreativeStudioCaddy',
-      spawn: () => {
+      spawn: (() => {
         reloads += 1;
-        return { status: 0, stdout: '', stderr: '' };
-      },
-      fetchImpl: async () => {
+        return spawnResult(0);
+      }) as unknown as SpawnSyncLike,
+      fetchImpl: (async () => {
         fetches += 1;
-        return { ok: true, status: 200, json: async () => loadedConfig() };
-      },
+        return jsonFetch(loadedConfig());
+      }) as unknown as FetchLike,
       restartService: async () => undefined,
     });
     assert.equal(result.changed, false);
@@ -312,11 +320,11 @@ try {
       stateFile,
       caddyExecutable: 'C:\\controlled\\caddy.exe',
       serviceId: 'CreativeStudioCaddy',
-      spawn: () => {
+      spawn: (() => {
         reloads += 1;
-        return { status: 0, stdout: '', stderr: '' };
-      },
-      fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig() }),
+        return spawnResult(0);
+      }) as unknown as SpawnSyncLike,
+      fetchImpl: (async () => jsonFetch(loadedConfig())) as unknown as FetchLike,
       restartService: async () => undefined,
     });
     assert.equal(result.reloaded, true, '上次核验未落盘时重试必须重新重载并核验');
@@ -331,8 +339,8 @@ try {
       previousContent: 'previous Caddyfile',
       caddyExecutable: 'C:\\controlled\\caddy.exe',
       serviceId: 'CreativeStudioCaddy',
-      spawn: () => ({ status: 1, stdout: '', stderr: 'admin endpoint unavailable' }),
-      fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig() }),
+      spawn: (() => spawnResult(1, '', 'admin endpoint unavailable')) as unknown as SpawnSyncLike,
+      fetchImpl: (async () => jsonFetch(loadedConfig())) as unknown as FetchLike,
       restartService: async () => { restarts += 1; },
     });
     assert.equal(result.reloaded, false);
@@ -348,8 +356,8 @@ try {
         previousContent: 'previous Caddyfile',
         caddyExecutable: 'C:\\controlled\\caddy.exe',
         serviceId: 'CreativeStudioCaddy',
-        spawn: () => ({ status: 1, stdout: '', stderr: 'reload failed' }),
-        fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig() }),
+        spawn: (() => spawnResult(1, '', 'reload failed')) as unknown as SpawnSyncLike,
+        fetchImpl: (async () => jsonFetch(loadedConfig())) as unknown as FetchLike,
         restartService: async () => { throw new Error('restart failed'); },
       }),
       /reload.*重启失败|reload.*restart/i,
@@ -364,8 +372,8 @@ try {
         previousContent: 'previous Caddyfile',
         caddyExecutable: 'C:\\controlled\\caddy.exe',
         serviceId: 'CreativeStudioCaddy',
-        spawn: () => ({ status: 0, stdout: '', stderr: '' }),
-        fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig(120_000_000_000) }),
+        spawn: (() => spawnResult(0)) as unknown as SpawnSyncLike,
+        fetchImpl: (async () => jsonFetch(loadedConfig(120_000_000_000))) as unknown as FetchLike,
         restartService: async () => undefined,
         verificationTimeoutMs: 0,
         verificationPollMs: 0,

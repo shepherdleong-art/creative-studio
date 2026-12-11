@@ -148,7 +148,7 @@ export async function restartCaddyService(serviceId) {
 export async function synchronizeCaddyConfiguration({
   caddyfile,
   previousContent,
-  stateFile,
+  stateFile = '',
   caddyExecutable,
   serviceId,
   adminAddress = DEFAULT_CADDY_ADMIN_ADDRESS,
