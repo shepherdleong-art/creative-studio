@@ -5,6 +5,13 @@ import { Icon } from '@/components/ui/Icon';
 import type { BatchOutputPoolAssetView } from '@/lib/batch-production/output-arrangement';
 import type { MaterialDragItem } from './types';
 import styles from './batch-unified-review.module.css';
+import {
+  ControlledUploadHint,
+  ControlledUploadProgress,
+  useControlledUploads,
+} from '@/components/team/ControlledUploads';
+import type { RemoteUploadTarget } from '@/desktop/bridge-types';
+import { VIDEO_FILE_ACCEPT } from '@/lib/video-file-types';
 
 export interface BatchReviewPoolDockProps {
   projectId: string;
@@ -145,6 +152,17 @@ export default function BatchReviewPoolDock({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadTarget = useMemo<RemoteUploadTarget>(() => ({
+    resourceType: 'project',
+    resourceId: projectId,
+    targetKind: 'batch_asset',
+    role: tab,
+  }), [projectId, tab]);
+  const videoUploads = useControlledUploads({
+    target: uploadTarget,
+    onCompleted: onAssetImported,
+  });
+  const remoteImport = videoUploads.mode !== 'local';
 
   const openingCount = useMemo(() => poolAssets.filter((a) => a.role === 'opening').length, [poolAssets]);
   const bodyCount = useMemo(() => poolAssets.filter((a) => (a.role ?? 'body') === 'body').length, [poolAssets]);
@@ -163,22 +181,26 @@ export default function BatchReviewPoolDock({
     setUploading(true);
     setUploadError(null);
     try {
-      const formData = new FormData();
-      formData.append('projectId', projectId);
-      formData.append('batchId', batchId);
-      formData.append('role', tab);
-      for (let i = 0; i < files.length; i++) {
-        formData.append('files', files[i]);
-      }
-      const response = await fetch('/api/batch-production/assets/import', {
-        method: 'POST',
-        body: formData,
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(data.message || `上传失败 (${response.status})`);
+      const failures: string[] = [];
+      for (const file of Array.from(files)) {
+        try {
+          const formData = new FormData();
+          formData.append('projectId', projectId);
+          formData.append('batchId', batchId);
+          formData.append('role', tab);
+          formData.append('files', file);
+          const response = await fetch(`/api/batch-production/assets/import?projectId=${encodeURIComponent(projectId)}`, {
+            method: 'POST',
+            body: formData,
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.message || `上传失败 (${response.status})`);
+        } catch (error) {
+          failures.push(`${file.name}：${error instanceof Error ? error.message : '上传失败'}`);
+        }
       }
       onAssetImported?.();
+      if (failures.length) throw new Error(failures.join('；'));
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : '上传失败');
     } finally {
@@ -188,7 +210,19 @@ export default function BatchReviewPoolDock({
   };
 
   return (
-    <section className={`${styles.dock} h-full`} aria-label="素材池">
+    <section
+      className={`${styles.dock} h-full`}
+      aria-label="素材池"
+      onDragOver={(event) => {
+        if (remoteImport && videoUploads.canImport) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        if (!remoteImport || !videoUploads.canImport) return;
+        event.preventDefault();
+        const files = Array.from(event.dataTransfer.files);
+        if (files.length) void videoUploads.drop(files).catch(() => undefined);
+      }}
+    >
       {/* v14:素材池标题 + 添加素材 */}
       <div className={styles.dockHead}>
         <h3 className="text-xs font-semibold text-ink">素材池 · 本项目</h3>
@@ -196,21 +230,29 @@ export default function BatchReviewPoolDock({
           <input
             ref={fileInputRef}
             type="file"
-            accept="video/*,image/*"
+            accept={VIDEO_FILE_ACCEPT}
             multiple
             className="hidden"
             onChange={handleUpload}
+            disabled={remoteImport || !videoUploads.canImport}
           />
           <button
             type="button"
             className="btn-primary flex h-7 items-center gap-1 px-2.5 text-[11px]"
-            disabled={uploading}
-            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading || videoUploads.busy || !videoUploads.canImport && remoteImport}
+            onClick={() => {
+              if (remoteImport) void videoUploads.choose().catch(() => undefined);
+              else fileInputRef.current?.click();
+            }}
           >
             <Icon name="plus" size={12} />
-            <span>{uploading ? '导入中…' : '添加素材'}</span>
+            <span>{uploading || videoUploads.busy ? '导入中…' : '添加素材'}</span>
           </button>
         </div>
+      </div>
+      <div className="px-3 pt-2">
+        <ControlledUploadHint controller={videoUploads} />
+        <ControlledUploadProgress controller={videoUploads} className="mt-1.5" />
       </div>
 
       {/* v14:开场/正文页签,数量动态变化(M-01)。外观对齐原型 .seg.sm：轨道底 + 白块选中。 */}

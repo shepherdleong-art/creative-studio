@@ -40,6 +40,9 @@ async function __teamRoutePOST(request: Request) {
         partSize: entry.partSize,
         // 服务器统一管理的图片预处理参数：客户端值在这里被替换掉。
         imageOptions: applyServerImageDefaults(entry.imageOptions, imageDefaults),
+        publishOptions: entry.publishOptions ?? (
+          entry.role === undefined ? undefined : { role: entry.role }
+        ),
       } as CreateTeamUploadInput;
       await teamTransferSpace(input.storageRoot).probe(input.expectedSize);
       uploads.push(createTeamUpload(getDb(), requireAccessContext().actor, input));

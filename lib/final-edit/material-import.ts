@@ -8,6 +8,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { runFfmpeg, type VideoMediaProbe } from '../ffmpeg.ts';
 import {
   isDetectedVideoContainerCompatible,
+  isSupportedVideoExtension,
   SUPPORTED_VIDEO_MIME_BY_EXTENSION,
 } from '../video-file-format.ts';
 import { resolveStoragePath } from './storage-path.ts';
@@ -161,7 +162,7 @@ function validateUpload(upload: ExternalAssetUpload): {
     throw new MaterialImportError('unsupported_media_kind', 'V1 只支持视频素材，不支持静态图片');
   }
   const mimeType = isGif ? 'video/mp4' : SUPPORTED_VIDEO_MIME_BY_EXTENSION[extension];
-  if (!mimeType) throw new MaterialImportError('unsupported_video_format', '仅支持 MP4、MOV、AVI、WebM、GIF 视频');
+  if (!mimeType && !isGif) throw new MaterialImportError('unsupported_video_format', '仅支持 MP4、MOV、AVI、WebM、GIF 视频');
   const suppliedMime = upload.mimeType.trim().toLowerCase();
   if (isGif) {
     if (suppliedMime && suppliedMime !== 'application/octet-stream' && suppliedMime !== 'image/gif') {
@@ -239,7 +240,7 @@ function ensureSafeRelativeDirectory(storageRoot: string, relativeDirectory: str
 }
 
 export function resolveImportedExternalAssetVideoPath(storageRoot: string, scope: ShotSetMaterialScope, relativePath: string, createDirectory = false): string {
-  if (!SUPPORTED_VIDEO_MIME_BY_EXTENSION[path.extname(relativePath).toLowerCase()]) {
+  if (!isSupportedVideoExtension(path.extname(relativePath), true)) {
     throw new MaterialImportError('unsafe_path', '外部素材路径扩展名不在视频白名单内');
   }
   const expectedDirectory = ensureSafeRelativeDirectory(storageRoot, materialsRelativeDirectory(scope), createDirectory);

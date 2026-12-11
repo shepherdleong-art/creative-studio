@@ -11,6 +11,7 @@ import ts from 'typescript';
 
 const require = createRequire(import.meta.url);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+let preloadVideoPath;
 function load(file, modules, globals = {}) {
   const source = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -88,6 +89,7 @@ const folderDialog = {};
 const remoteHostModules = {
   electron: { app, dialog: folderDialog },
   './remote-transfer': { RemoteTransferController: class {} },
+  '../upload-targets': require('../dist-desktop/upload-targets.js'),
   './background-update': require('../dist-desktop/client/background-update.js'),
   './client-diagnostic-reporter': { ClientDiagnosticReporter: class { setIdentity() {} report() {} } },
   './ui-diagnostics': { installClientUiDiagnostics: () => () => {} }, './client-diagnostics': {},
@@ -95,6 +97,12 @@ const remoteHostModules = {
 const remoteHostModule = load('desktop/client/remote-host.ts', remoteHostModules, {
   process: { ...process, env: { ...process.env, CREATIVE_STUDIO_CLIENT_MODE: 'local' } },
 });
+const uploadTargets = require('../dist-desktop/upload-targets.js');
+const videoTypes = await import('../lib/video-file-types.ts');
+assert.deepEqual(Array.from(uploadTargets.VIDEO_UPLOAD_EXTENSIONS), Array.from(videoTypes.VIDEO_FILE_EXTENSIONS),
+  '批量视频选择框必须与后端扩展名白名单一致');
+assert.deepEqual(Array.from(uploadTargets.MIXCUT_UPLOAD_EXTENSIONS), Array.from(videoTypes.MIXCUT_VIDEO_FILE_EXTENSIONS),
+  '混剪视频选择框必须与后端扩展名白名单一致');
 const { readRemoteClientConfig, configureRemotePermissions, RemoteClientController } = remoteHostModule;
 let requestPermission, checkPermission;
 const folderHost = new RemoteClientController({ origin: 'https://studio.example.test', stateRoot: 'fake-electron' }, remoteSession);
@@ -347,6 +355,10 @@ delete updateCaps.update;
 policyHost.background.notice = { phase: 'ready', sha256: 'a'.repeat(64), releaseId: 'next', total: 2, received: 2 };
 await policyHost.getClientStatus();
 assert.equal(policyHost.background.notice.phase, 'idle', '撤回入口应收起提示');
+  const policyStatus = await policyHost.getClientStatus();
+  assert.deepEqual(Array.from(policyStatus.uploadTargetKinds),
+    ['project_image', 'batch_asset', 'canvas_asset', 'detail_page_source', 'mixcut_asset']);
+  assert.equal(policyStatus.supportsDropUpload, true);
 let chooserUser = 'user-a';
 const pickedFolders = [];
 folderHost.capabilities = { compatible: true, maintenance: false };
@@ -370,6 +382,53 @@ assert.deepEqual(pickedFolders, []);
 const selection = await folderHost.createDownloads(fakeWindow, [], { chooseFolder: true });
 assert.equal(selection.targetFolderName, 'chosen');
 assert.deepEqual(pickedFolders, [path.resolve('chosen')]);
+  const uploadRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'team-client-upload-paths-'));
+  const videos = [
+    path.join(uploadRoot, 'one.mp4'),
+    path.join(uploadRoot, 'two.mov'),
+  ];
+  for (const file of videos) fs.writeFileSync(file, 'video');
+  preloadVideoPath = videos[0];
+  const image = path.join(uploadRoot, 'image.jpg');
+  fs.writeFileSync(image, 'image');
+  const uploadDirectory = path.join(uploadRoot, 'folder.mp4');
+  fs.mkdirSync(uploadDirectory);
+  const pickedUploads = [];
+  folderHost.transfers = {
+    async createUploads(paths, target) {
+      pickedUploads.push({ paths, target });
+      return ['upload-transfer'];
+    },
+  };
+  const batchTarget = {
+    resourceType: 'project', resourceId: 'project-a', targetKind: 'batch_asset', role: 'opening',
+  };
+  folderDialog.showOpenDialog = async (parent, options) => {
+    assert.equal(parent, fakeWindow);
+    assert.equal(options.title, '选择要导入批量生产的视频');
+    assert.deepEqual(options.filters, [{ name: '视频', extensions: ['mp4', 'mov', 'avi', 'webm'] }]);
+    return { canceled: false, filePaths: videos };
+  };
+  const chosenUploads = await folderHost.chooseUploadFiles(fakeWindow, batchTarget);
+  assert.deepEqual(Array.from(chosenUploads.transferIds), ['upload-transfer']);
+  assert.deepEqual(Array.from(pickedUploads.at(-1).paths), videos.map((file) => path.resolve(file)));
+  assert.deepEqual({ ...pickedUploads.at(-1).target }, batchTarget);
+  const droppedUploads = await folderHost.uploadDroppedFiles(fakeWindow, [videos[0], videos[1]], batchTarget);
+  assert.deepEqual(Array.from(droppedUploads.transferIds), ['upload-transfer']);
+  await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, [image], batchTarget), /不支持/);
+  await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, [uploadDirectory], batchTarget), /普通文件/);
+  await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, Array(101).fill(videos[0]), batchTarget), /数量/);
+  try {
+    const link = path.join(uploadRoot, 'linked.mp4');
+    fs.symlinkSync(videos[0], link);
+    await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, [link], batchTarget), /符号链接|普通文件/);
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'ENOSYS'].includes(error?.code)) throw error;
+  }
+  await assert.rejects(() => folderHost.chooseUploadFiles(fakeWindow, {
+    resourceType: 'project', resourceId: 'project-a', targetKind: 'project_image', role: 'opening',
+  }), /批量素材/);
+  fs.rmSync(uploadRoot, { recursive: true, force: true });
 configureRemotePermissions({
   setPermissionRequestHandler: handler => { requestPermission = handler; },
   setPermissionCheckHandler: handler => { checkPermission = handler; },
@@ -507,4 +566,30 @@ assert.doesNotMatch(remoteSource, /webSecurity:\s*false|contextIsolation:\s*fals
 const mainSource = fs.readFileSync('desktop/main.ts', 'utf8');
 assert.match(mainSource, /client\/remote-host/);
 assert.match(mainSource, /\['remote', 'local-team'\]/, 'local-team 必须在单实例锁前使用独立 userData');
+let exposedBridge;
+const preloadInvokes = [];
+const preloadElectron = {
+  contextBridge: { exposeInMainWorld: (name, value) => { exposedBridge = value; } },
+  ipcRenderer: {
+    on() {},
+    invoke: async (channel, ...args) => {
+      preloadInvokes.push({ channel, args });
+      return { transferIds: ['preload-transfer'] };
+    },
+  },
+  webUtils: {
+    getPathForFile: (file) => file?.path ?? '',
+  },
+};
+load('desktop/preload.ts', { electron: preloadElectron }, { window: new EventTarget(), CustomEvent });
+assert.ok(exposedBridge);
+const dropTarget = { resourceType: 'project', resourceId: 'project-a', targetKind: 'batch_asset' };
+await assert.rejects(() => exposedBridge.uploadDroppedFiles([{ name: 'forged.mp4' }], dropTarget), /本机/);
+assert.equal(preloadInvokes.length, 0, '有文件取不到本机路径时必须整批拒绝且不得发 IPC');
+const preloadResult = await exposedBridge.uploadDroppedFiles([{ path: preloadVideoPath }], dropTarget);
+assert.deepEqual(Array.from(preloadResult.transferIds), ['preload-transfer']);
+assert.equal(preloadInvokes.length, 1);
+assert.equal(preloadInvokes[0].channel, 'desktop:client-upload-dropped-files');
+assert.deepEqual(Array.from(preloadInvokes[0].args[0]), [preloadVideoPath]);
+assert.deepEqual({ ...preloadInvokes[0].args[1] }, dropTarget);
 console.log('team client remote host tests passed');

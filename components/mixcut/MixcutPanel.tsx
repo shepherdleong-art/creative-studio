@@ -26,6 +26,8 @@ import {
   toggleMaterialSelection,
   type MaterialSelectionByShotSet,
 } from '@/lib/final-edit/material-selection';
+import { useControlledUploads } from '@/components/team/ControlledUploads';
+import type { RemoteUploadTarget } from '@/desktop/bridge-types';
 import type {
   FinalEditExternalAssetView,
   FinalEditGroupListItem,
@@ -639,6 +641,18 @@ export default function MixcutPanel({
 
   const activeShotSetId = context?.currentShotSetId ?? null;
   const activeShotSet = context?.shotSets.find((shotSet) => shotSet.id === activeShotSetId) ?? null;
+  const mixcutUploadTarget = useMemo<RemoteUploadTarget | undefined>(() => activeShotSetId ? {
+    resourceType: 'shot_set',
+    resourceId: activeShotSetId,
+    targetKind: 'mixcut_asset',
+  } : undefined, [activeShotSetId]);
+  const mixcutUploads = useControlledUploads({
+    target: mixcutUploadTarget,
+    enabled: active,
+    onCompleted: () => {
+      if (activeShotSetId) void refreshExternalAssets(activeShotSetId);
+    },
+  });
   const selectedIds = materialSelectionForShotSet(selectionByShotSet, activeShotSetId);
   const externalAssets = activeShotSetId ? externalByShotSet[activeShotSetId] ?? [] : [];
   // 左辅栏「当前步骤概览」与「最近会话」（PRD §6 信息架构）
@@ -814,11 +828,20 @@ export default function MixcutPanel({
     setUploadingShotSetIds((current) => current.includes(targetShotSetId) ? current : [...current, targetShotSetId]);
     let importMessage = '';
     try {
-      const formData = new FormData();
-      for (const file of files) formData.append('files', file);
-      const result = await readJson<{ assets: FinalEditExternalAssetView[]; errors: Array<{ filename: string; message: string }> }>(
-        await fetch(`/api/projects/${projectId}/final-edit/shot-sets/${encodeURIComponent(targetShotSetId)}/external-assets`, { method: 'POST', body: formData }),
-      );
+      const result = { assets: [] as FinalEditExternalAssetView[], errors: [] as Array<{ filename: string; message: string }> };
+      for (const file of files) {
+        const formData = new FormData();
+        formData.append('files', file);
+        try {
+          const one = await readJson<{ assets: FinalEditExternalAssetView[]; errors: Array<{ filename: string; message: string }> }>(
+            await fetch(`/api/projects/${projectId}/final-edit/shot-sets/${encodeURIComponent(targetShotSetId)}/external-assets`, { method: 'POST', body: formData }),
+          );
+          result.assets.push(...one.assets);
+          result.errors.push(...one.errors);
+        } catch (error) {
+          result.errors.push({ filename: file.name, message: error instanceof Error ? error.message : '导入失败' });
+        }
+      }
       importMessage = result.errors.length > 0
         ? `已向「${targetShotSetName}」导入 ${result.assets.length} 个视频；${result.errors.map((item) => `${item.filename}：${item.message}`).join('；')}`
         : `已向「${targetShotSetName}」导入 ${result.assets.length} 个视频`;
@@ -1304,8 +1327,9 @@ export default function MixcutPanel({
                     }}
                     onRefresh={() => void refreshWorkspace()}
                     onImportFiles={activeShotSetId ? importFiles : undefined}
+                    videoUpload={mixcutUploads}
                     onContinue={() => chooseStep(1)}
-                    importDisabledReason={activeShotSetId ? undefined : '请先选择一个分镜组'}
+                    importDisabledReason={activeShotSetId ? mixcutUploads.disabledReason : '请先选择一个分镜组'}
                     loading={loading || Boolean(activeShotSetId && uploadingShotSetIds.includes(activeShotSetId))}
                     quietLoading={loading && context === initialPreview}
                   />

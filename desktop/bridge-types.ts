@@ -4,7 +4,14 @@ export interface RemoteUploadTarget {
   resourceType: string;
   resourceId: string;
   targetKind?: string;
+  role?: 'opening' | 'body';
 }
+
+export type RemoteUploadTargetKind =
+  | 'project_image' | 'batch_asset' | 'canvas_asset' | 'detail_page_source' | 'mixcut_asset';
+export type RemoteUploadPhase =
+  | 'hashing' | 'uploading' | 'completing'
+  | 'verifying' | 'downloading' | 'publishing' | 'receipt';
 
 /** 轻客户端「一键下载全部」交给受管下载的清单项（11 号票）。 */
 export interface ClientDownloadManifest {
@@ -39,6 +46,11 @@ export interface ClientTransferStatus {
   state: 'queued' | 'running' | 'paused' | 'ready' | 'failed' | 'cancelled';
   pauseReason?: 'identity' | 'manual' | 'update';
   failureCode?: string;
+  failureMessage?: string;
+  phase?: RemoteUploadPhase;
+  processedBytes?: number;
+  totalBytes?: number;
+  target?: RemoteUploadTarget;
   uploadId?: string;
   downloadId?: string;
   fileId?: string;
@@ -64,6 +76,8 @@ export interface ClientStatus {
   updateAvailable: boolean;
   updaterVersion?: number;
   supportsDownloadFolder?: boolean;
+  uploadTargetKinds?: RemoteUploadTargetKind[];
+  supportsDropUpload?: boolean;
   transfers: ClientTransferStatus[];
 }
 
@@ -85,6 +99,7 @@ export interface DesktopBridge {
   revealItem(relativePath: string): Promise<{ revealed: boolean; message?: string }>;
   setThemePreference(preference: ThemePreference): Promise<void>;
   chooseUploadFiles(target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
+  uploadDroppedFiles(files: File[], target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
   /** 一键下载全部：把服务器清单交给受管下载，可选由主进程弹框选保存文件夹。 */
   createDownloads(manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): Promise<void>;
