@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createHash } from 'node:crypto';
 import { getDb } from '@/lib/db';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { requireAccessContext } from '@/lib/media-core/access-context';
@@ -21,8 +20,7 @@ import { filmQueuePolicyNotice } from '@/lib/one-click-film/queue-notice';
 import { assertOneClickFilmApiReady, jsonError, readJsonBody } from '@/lib/one-click-film/http';
 import { OneClickFilmError } from '@/lib/one-click-film/errors';
 import { retryFilmAutoCover, scheduleFilmAutoCover } from '@/lib/one-click-film/cover-auto';
-import { previewFilmCardCover, previewFilmCover, previewFilmCoverFramingSource, previewProjectCoverThumbnail } from '@/lib/one-click-film/cover-render';
-import { actorScopedContentEtag, ifNoneMatchMatches } from '@/lib/media-core/conditional-cache';
+import { previewFilmCover, previewFilmCoverFramingSource, previewProjectCoverThumbnail } from '@/lib/one-click-film/cover-render';
 import { validateFilmCoverSelection } from '@/lib/one-click-film/cover-source';
 import { listFilmCoverCandidates } from '@/lib/one-click-film/cover-assets';
 import { filmCoverGenerationConfig, queueFilmCoverGeneration } from '@/lib/one-click-film/cover-generation';
@@ -60,19 +58,7 @@ async function __teamRouteGET(
       const saved = run && readFilmBody(db, run, coverCode);
       if (!run || !saved) throw new OneClickFilmError('not_found', '还没有生成原片', 404);
       const body = await playableFilmBody(saved);
-      if (request.nextUrl.searchParams.get('thumbnail') === '1') {
-        const rawOptions = db.prepare('SELECT optionsJson FROM one_click_film_packaging WHERE runId=? AND entryId=?')
-          .pluck().get(run.id, body.entryId) as string | undefined;
-        const options = rawOptions ? parsePackagingOptions(rawOptions) : undefined;
-        const cover = await previewFilmCardCover(db, run, body, options?.cover ? options.coverMedia : undefined);
-        const etag = actorScopedContentEtag(access.kind === 'team' ? access.actor.userId : null,
-          'one-click-film-card-cover', createHash('sha256').update(cover).digest('hex'), [projectId, coverCode]);
-        const headers = { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-cache', ETag: etag };
-        if (ifNoneMatchMatches(request.headers.get('if-none-match') ?? '', etag)) {
-          return new NextResponse(null, { status: 304, headers });
-        }
-        return new NextResponse(new Uint8Array(cover), { headers });
-      }
+      // 卡片缩略图走 card-covers 路由；本接口其余读取保持 no-store。
       const record = listPackaging(db, run).find(item => item.entryCode === coverCode);
       const cover = await previewFilmCover(db, run, body, record?.options.cover ? record.options.coverMedia : undefined);
       return new NextResponse(new Uint8Array(cover), { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } });
