@@ -103,10 +103,23 @@ test('apply 分支只认领精确服务路径，app 先于独立代理停机，�
     + fs.readFileSync(path.join(scriptRoot, 'common.ps1'), 'utf8').replace(/^\uFEFF/, '')
     + fs.readFileSync(path.join(scriptRoot, 'generate-config.mjs'), 'utf8');
   const stop = fs.readFileSync(path.join(scriptRoot, 'stop.ps1'), 'utf8').replace(/^\uFEFF/, '');
-  for (const required of ['Win32_Service', 'PathName', 'OrdinalIgnoreCase', 'New-NetFirewallRule', 'control-credential.json', 'Get-FileHash', 'serviceLogDirectory', '/api/team/health/ready', 'install-state.json']) {
+  for (const required of [
+    'Win32_Service', 'PathName', 'OrdinalIgnoreCase', 'New-NetFirewallRule',
+    'control-credential.json', 'Get-FileHash', 'serviceLogDirectory',
+    '/api/team/health/ready', 'install-state.json', 'caddy-sync.mjs',
+    '--previous-content-base64', '--state-file', 'Caddy 配置重载或核验失败',
+  ]) {
     assert.ok(install.includes(required), `install 缺 ${required}`);
   }
   assert.match(install, /if \(-not \$Apply\)[\s\S]*exit 0[\s\S]*Set-TeamFirewall -Resolved/);
+  assert.ok(
+    install.indexOf("$previousCaddyBase64") < install.indexOf("--output ([string]$resolved.serviceRoot)"),
+    '安装必须先保存旧 Caddyfile 内容再生成配置',
+  );
+  assert.ok(
+    install.indexOf("foreach ($role in @('litellm', 'app', 'maintenance', 'caddy'))") < install.indexOf("'ensure'"),
+    'Caddy 服务启动后才能重载并核验运行态配置',
+  );
   assert.doesNotMatch(install, /Stop-Service|taskkill|stop-stack|stop-litellm/);
   assert.match(stop, /service-control\.mjs/);
   assert.ok(stop.indexOf('service-control.mjs') < stop.indexOf("foreach ($role in @('litellm', 'maintenance', 'caddy'))"),

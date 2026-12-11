@@ -84,6 +84,7 @@ test('生成三个 SCM 服务、固定回环入口、环境文件、日志轮换
   const proxy = fs.readFileSync(path.join(output, 'Caddyfile'), 'utf8');
   assert.match(proxy, /https:\/\/studio\.example\.test/);
   assert.match(proxy, /127\.0\.0\.1:3300/);
+  assert.match(proxy, /reverse_proxy 127\.0\.0\.1:3300 \{\r?\n\t\t\tflush_interval -1\r?\n\t\t\ttransport http \{\r?\n\t\t\t\tkeepalive 30s\r?\n\t\t\t\tkeepalive_idle_conns_per_host 64\r?\n\t\t\t\}\r?\n\t\t\}/);
   assert.match(proxy, /tls C:\\controlled\\certs\\studio\.crt C:\\controlled\\certs\\studio\.key/);
   for (const route of ['/api/team/operations/*', '/api/shutdown', '/api/desktop/*', '/client-updates/*']) {
     assert.ok(proxy.includes(route), `Caddy 必须覆盖 ${route}`);
@@ -104,6 +105,7 @@ test('生成三个 SCM 服务、固定回环入口、环境文件、日志轮换
     `CREATIVE_STUDIO_DEPLOYMENT_ID=${config.deploymentId}`,
     'CREATIVE_STUDIO_TRUSTED_ORIGIN=https://studio.example.test',
     'CREATIVE_STUDIO_CONTROL_CREDENTIAL_FILE=',
+    'KEEP_ALIVE_TIMEOUT=65000',
   ]) assert.ok(env.includes(expected), expected);
   assert.doesNotMatch(env, /TOKEN=|PASSWORD=|SECRET=|API_KEY=/i);
   const network = readJson(path.join(output, 'network-plan.json'));

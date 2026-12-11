@@ -28,6 +28,7 @@ export interface OperationRecord {
   businessAttemptId: string;
   businessAttemptNo: number;
   inputHash: string;
+  inputSnapshotSha256: string | null;
   inputSnapshot: unknown;
   continuationKey: string;
   providerSnapshot: unknown;
@@ -104,6 +105,7 @@ export interface EnqueueInput {
   mediaTaskId?: string | null;
   channelKey?: string | null;
   persistCheckpoint?: (db: Database.Database) => void;
+  retryFailed?: boolean;
 }
 
 export interface EnqueueResult {

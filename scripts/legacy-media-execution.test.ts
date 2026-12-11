@@ -176,6 +176,10 @@ const fake = http.createServer((req, res) => {
     res.end(JSON.stringify({ error: { message: `invalid prompt ${'shared-secret'}` } }));
     return;
   }
+  if (req.method === 'GET' && req.url === '/hd-success.mp4') {
+    res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(Buffer.from('fake-hd-video'));
+    return;
+  }
   req.resume();
   res.writeHead(404).end();
 });
@@ -493,6 +497,97 @@ try {
   assert.equal((db.prepare("SELECT attempt FROM video_jobs WHERE id = 'job-rate-limited-video'").pluck().get() as number), 1);
   console.log('legacy media submission-evidence video test passed');
 
+  // ── 团队高清已知 400：可执行原因 + 管理员可关联样片/尝试 + 只提交一次 ──
+  for (const scenario of [
+    {
+      id: 'known-400',
+      error: () => providerHttpError(400, `invalid_draft_task: draft task not found ${'shared-secret'}`),
+      expectedStatus: 'failed',
+      expectedCode: 'provider_draft_task_rejected',
+      expectedMessage: /原样片通道凭据不可用/,
+    },
+    {
+      id: 'unknown-400',
+      error: () => providerHttpError(400, `unknown bad request ${'shared-secret'}`),
+      expectedStatus: 'failed',
+      expectedCode: 'provider_http_400',
+      expectedMessage: /视频模型拒绝了本次生成请求/,
+    },
+    {
+      id: 'network',
+      error: () => new TypeError(`fetch failed ${baseUrl}/hd-network?token=${'shared-secret'}`),
+      expectedStatus: 'needs_check',
+      expectedCode: null,
+      expectedMessage: /结果确认中|不会自动重复提交/,
+    },
+  ] as const) {
+    const providerId = `hd-${scenario.id}-provider`;
+    const projectId = `project-hd-${scenario.id}`;
+    const memberId = `member-hd-${scenario.id}`;
+    const jobId = `job-hd-${scenario.id}`;
+    provider(providerId, 'openai-compatible', `${baseUrl}/hd-${scenario.id}`);
+    videoProvider(providerId, 'openai-video', `${baseUrl}/hd-${scenario.id}`);
+    configureLegacyMediaProviderPool({ baseUrl: `${baseUrl}/hd-${scenario.id}`, apiKey: 'shared-secret' });
+    member(memberId);
+    project(projectId, memberId, providerId);
+    videoJob(jobId, projectId, memberId, providerId);
+    let submits = 0;
+    videoProviders.registerTestVideoAdapter('openai-video', {
+      submit: async () => {
+        submits += 1;
+        throw scenario.error();
+      },
+      poll: async () => ({ status: 'failed', errorMessage: 'must not poll', rawResponse: null }),
+      minimumPollingTimeoutMs: () => 0,
+    });
+    await videoQueue.runVideoQueue({ projectId, jobId, concurrency: 1, timeoutMs: 60_000 });
+    const row = db.prepare(`SELECT status, providerStatus, attempt, errorMessage
+      FROM video_jobs WHERE id = ?`).get(jobId) as {
+      status: string; providerStatus: string | null; attempt: number; errorMessage: string | null;
+    };
+    assert.equal(row.status, scenario.expectedStatus, scenario.id);
+    assert.equal(row.attempt, 1, `${scenario.id}：一次点击只提交一次`);
+    assert.equal(submits, 1, `${scenario.id}：模拟供应商实际提交次数`);
+    assert.match(row.errorMessage ?? '', scenario.expectedMessage, scenario.id);
+    assert.equal((row.errorMessage ?? '').includes('shared-secret'), false, `${scenario.id}：界面不得泄露凭据`);
+    if (scenario.expectedCode) {
+      const diagnostic = db.prepare(`SELECT taskId, operationId, attemptId, stage, code
+        FROM team_error_records WHERE taskId = ? ORDER BY createdAt DESC LIMIT 1`).get(jobId) as {
+        taskId: string; operationId: string | null; attemptId: string | null; stage: string; code: string;
+      } | undefined;
+      assert.ok(diagnostic, `${scenario.id}：管理员必须能按样片任务追查`);
+      assert.equal(diagnostic.taskId, jobId);
+      assert.ok(diagnostic.operationId, `${scenario.id}：诊断必须关联执行操作`);
+      assert.ok(diagnostic.attemptId, `${scenario.id}：诊断必须关联执行尝试`);
+      assert.equal(diagnostic.stage, 'remote_submit');
+      assert.equal(diagnostic.code, scenario.expectedCode);
+      assert.equal(JSON.stringify(diagnostic).includes('shared-secret'), false);
+    }
+  }
+
+  // 成功路径仍只提交一次并正常落盘。
+  provider('hd-success-provider', 'openai-compatible', `${baseUrl}/hd-success`);
+  videoProvider('hd-success-provider', 'openai-video', `${baseUrl}/hd-success`);
+  configureLegacyMediaProviderPool({ baseUrl: `${baseUrl}/hd-success`, apiKey: 'shared-secret' });
+  member('member-hd-success');
+  project('project-hd-success', 'member-hd-success', 'hd-success-provider');
+  videoJob('job-hd-success', 'project-hd-success', 'member-hd-success', 'hd-success-provider');
+  let successSubmits = 0;
+  videoProviders.registerTestVideoAdapter('openai-video', {
+    submit: async () => {
+      successSubmits += 1;
+      return { providerTaskId: 'remote-hd-success', rawResponse: null };
+    },
+    poll: async () => ({ status: 'succeeded', videoUrl: `${baseUrl}/hd-success.mp4`, rawResponse: null }),
+    minimumPollingTimeoutMs: () => 0,
+  });
+  await videoQueue.runVideoQueue({
+    projectId: 'project-hd-success', jobId: 'job-hd-success', concurrency: 1, timeoutMs: 60_000,
+  });
+  assert.equal((db.prepare("SELECT status FROM video_jobs WHERE id = 'job-hd-success'").pluck().get() as string), 'succeeded');
+  assert.equal(successSubmits, 1, '成功路径一次点击只提交一次');
+  console.log('team HD failure reasons and submit-count test passed');
+
   provider('legacy-unknown-image', 'openai-compatible', `${baseUrl}/legacy-unknown`);
   member('member-legacy-unknown');
   project('project-legacy-unknown', 'member-legacy-unknown', 'legacy-unknown-image');
@@ -571,7 +666,8 @@ try {
   await queue.runQueue({ projectId: 'project-sync-url', concurrency: 1, maxAttempts: 2, timeoutMs: 60_000 });
   assert.equal((db.prepare("SELECT providerStatus FROM jobs WHERE id = 'job-sync-url'").pluck().get() as string), 'download_failed');
   assert.equal(syncImageDownloads, 1);
-  db.prepare(`UPDATE jobs SET status = 'running', providerStatus = NULL, remoteImageUrl = NULL
+  db.prepare(`UPDATE jobs SET status = 'running', providerStatus = NULL, remoteImageUrl = NULL,
+    downloadRecoveryAttempts = 0, downloadRecoveryNextAt = NULL
     WHERE id = 'job-sync-url'`).run();
   await queue.runQueue({ projectId: 'project-sync-url', concurrency: 1, maxAttempts: 2, timeoutMs: 60_000 });
   assert.equal(imageRequests.filter((url) => url === '/sync-url/v1/images/edits').length, 1,

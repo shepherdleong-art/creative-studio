@@ -67,6 +67,7 @@ async function __teamRoutePOST(
       UPDATE jobs SET status = 'pending', attempt = 0, errorMessage = NULL,
         providerTaskId = NULL, providerStatus = NULL, providerRawResponse = NULL, submittedAt = NULL,
         remoteImageUrl = NULL, startedAt = NULL, finishedAt = NULL, latencyMs = NULL, estimatedCost = NULL,
+        downloadRecoveryAttempts = 0, downloadRecoveryNextAt = NULL,
         executionRevision = COALESCE(executionRevision, 0) + 1,
         unifiedTaskId = CASE WHEN unifiedModel IS NULL THEN unifiedTaskId ELSE NULL END,
         unifiedGenerationId = CASE WHEN unifiedModel IS NULL THEN unifiedGenerationId ELSE NULL END,

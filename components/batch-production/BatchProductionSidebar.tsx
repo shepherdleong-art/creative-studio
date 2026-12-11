@@ -19,6 +19,7 @@ export interface BatchSidebarProps {
   onSelect: (batchId: string) => void;
   onArchive: (batchId: string, archived: boolean) => void;
   busy?: boolean;
+  loading?: boolean;
   overview: Array<{ label: string; value: string | number; accent?: boolean }>;
 }
 
@@ -49,6 +50,7 @@ export default function BatchProductionSidebar({
   onSelect,
   onArchive,
   busy = false,
+  loading = false,
   overview,
 }: BatchSidebarProps) {
   const [query, setQuery] = useState('');
@@ -88,7 +90,10 @@ export default function BatchProductionSidebar({
           className={styles.search}
         />
         <div className={styles.list}>
-          {visibleBatches.length === 0 && (
+          {loading && (
+            <p className={styles.hint} role="status">正在读取批次列表…</p>
+          )}
+          {!loading && visibleBatches.length === 0 && (
             <p className={styles.hint}>
               {!showArchived && !query.trim() && batches.some((batch) => batch.archivedAt)
                 ? '批次已归档，勾选下方「显示已归档」即可查看和恢复。'

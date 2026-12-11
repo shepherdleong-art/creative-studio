@@ -57,6 +57,8 @@ globalThis.fetch = function fetchWithFreshLoopbackConnection(input, init) {
 const runtimeStateKey = Symbol.for('creative-studio.team-runtime-state');
 const originalListen = http.Server.prototype.listen;
 http.Server.prototype.listen = function patchedListen(...args) {
+  const minimumHeadersTimeout = this.keepAliveTimeout + 1000;
+  if (this.headersTimeout < minimumHeadersTimeout) this.headersTimeout = minimumHeadersTimeout;
   const requestListeners = this.listeners('request');
   this.removeAllListeners('request');
   for (const listener of requestListeners) {

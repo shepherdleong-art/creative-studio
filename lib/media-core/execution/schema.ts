@@ -520,6 +520,19 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         WHERE status IN ('pending', 'deferred') AND waitReason IS NOT NULL;
     `,
   },
+  {
+    version: 17,
+    // Structure only. Historical snapshots are migrated in maintenance ticket 11.
+    sql: `
+      CREATE TABLE execution_operation_payloads (
+        contentSha256 TEXT PRIMARY KEY,
+        payloadText TEXT NOT NULL,
+        byteLength INTEGER NOT NULL CHECK(byteLength >= 0),
+        createdAt TEXT NOT NULL
+      );
+      ALTER TABLE execution_operations ADD COLUMN inputSnapshotSha256 TEXT;
+    `,
+  },
 ];
 
 /** v14 新增索引的权威清单：启动结构校验与迁移回归测试共用。 */
@@ -690,7 +703,20 @@ function validateExecutionSchema(db: Database.Database): void {
       }
     }
   }
-
+  if (schemaVersion >= 17) {
+    if (!db.prepare(`SELECT 1 FROM sqlite_master
+      WHERE type = 'table' AND name = 'execution_operation_payloads'`).get()) {
+      throw new Error('execution payload structure is missing');
+    }
+    const operationColumns = db.prepare('PRAGMA table_info(execution_operations)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const snapshotHash = operationColumns.find(column => column.name === 'inputSnapshotSha256');
+    if (!snapshotHash || snapshotHash.notnull !== 0) {
+      throw new Error('execution snapshot hash column is missing or not nullable');
+    }
+  }
 }
 
 export function ensureExecutionSchemaReady(options: {

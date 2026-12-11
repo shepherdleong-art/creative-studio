@@ -62,7 +62,13 @@ function subtitleCues(words: AlignmentWordTiming[], duration: number): TextCue[]
   return cues;
 }
 
-async function timedSubtitles(db: Database.Database, run: OneClickFilmRun, body: FilmBody, workDir: string) {
+async function timedSubtitles(
+  db: Database.Database,
+  run: OneClickFilmRun,
+  body: FilmBody,
+  workDir: string,
+  retryFailed: boolean,
+) {
   if (body.snapshot.soundMode === 'none') return { cues: [], words: [] };
   const whole = body.edits.find((edit) => edit.whole);
   const source = body.snapshot.narrationPath ? filmStoragePath(body.snapshot.narrationPath)
@@ -91,7 +97,7 @@ async function timedSubtitles(db: Database.Database, run: OneClickFilmRun, body:
   const result = await adapter.transcribe({
     audioPath: speech, durationUs: Math.round(duration * 1e6),
     execution: { taskId: body.jobId, step: 'one-click-film-subtitles', inputRevision: audioInput,
-      scope: { resourceType: 'project', resourceId: run.projectId } },
+      scope: { resourceType: 'project', resourceId: run.projectId }, retryFailed },
   });
   const words = result.words.filter(word => Number.isFinite(word.startUs) && Number.isFinite(word.endUs) && word.endUs > word.startUs && word.text.trim())
     .sort((a, b) => a.startUs - b.startUs || a.endUs - b.endUs);
@@ -131,7 +137,7 @@ async function recognizeRevisionSubtitles(db: Database.Database, run: OneClickFi
   const work = await fs.mkdtemp(path.join(directory, 'subtitle-'));
   try {
     const playable = await playableFilmBody(body);
-    const { cues, words } = await timedSubtitles(db, run, playable, work);
+    const { cues, words } = await timedSubtitles(db, run, playable, work, !whenOpening);
     db.transaction(() => {
       if (readFilmBody(db, run, code)?.signature !== body.signature) throw new OneClickFilmError('conflict', '成片已更新，请重新识别字幕', 409);
       const latest = whenOpening ? listPackaging(db, run).find(item => item.entryCode === code) : record;
@@ -286,7 +292,7 @@ async function renderPackagingRevision(
     const totalFrames = body.frames + introFrames;
     const totalSec = totalFrames / FINAL_EDIT_FPS;
     const subtitle = useSubtitles
-      ? refreshSubtitles ? (await timedSubtitles(db, run, body, work)).cues : record.subtitleCues : [];
+      ? refreshSubtitles ? (await timedSubtitles(db, run, body, work, true)).cues : record.subtitleCues : [];
     const bgm = record.options.bgm ? (await listFilmBgm(db)).find((track) => !record.options.bgmId || track.id === record.options.bgmId) : undefined;
     if (record.options.bgm && !bgm) throw new Error('曲库还没有可用的配乐，请选用已有配乐或关闭 BGM。');
     const overlay = packagingOverlayConfig(record);

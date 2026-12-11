@@ -45,6 +45,7 @@ interface ThumbnailState {
   writing?: Set<string>;
   queued: Map<string, ThumbnailSource>;
   warming: Map<string, Promise<void>>;
+  generationSlots?: { active: number; waiters: Array<() => void> };
   stopping: boolean;
   previewLifecycle?: PreviewJobLifecycle;
 }
@@ -57,6 +58,54 @@ const state: ThumbnailState = globals[stateKey] ??= {
 };
 const writing = state.writing ??= new Set<string>();
 const previewLifecycle = state.previewLifecycle ??= createPreviewJobLifecycle();
+export const PREVIEW_THUMBNAIL_GENERATION_CONCURRENCY = 2;
+const generationSlots = state.generationSlots ??= { active: 0, waiters: [] };
+
+function abortError(signal?: AbortSignal): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new DOMException('预览生成等待已取消', 'AbortError');
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+async function withPreviewThumbnailGenerationSlot<T>(
+  signal: AbortSignal | undefined,
+  work: () => Promise<T>,
+): Promise<T> {
+  throwIfAborted(signal);
+  if (generationSlots.active >= PREVIEW_THUMBNAIL_GENERATION_CONCURRENCY) {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const ready = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', abort);
+        generationSlots.active += 1;
+        resolve();
+      };
+      const abort = () => {
+        if (settled) return;
+        settled = true;
+        const index = generationSlots.waiters.indexOf(ready);
+        if (index >= 0) generationSlots.waiters.splice(index, 1);
+        reject(abortError(signal));
+      };
+      generationSlots.waiters.push(ready);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  } else {
+    generationSlots.active += 1;
+  }
+  try {
+    throwIfAborted(signal);
+    return await work();
+  } finally {
+    generationSlots.active = Math.max(0, generationSlots.active - 1);
+    generationSlots.waiters.shift()?.();
+  }
+}
 
 export function trackPreviewThumbnailStaging(file: string): () => void {
   writing.add(file);
@@ -281,33 +330,35 @@ async function teamThumbnail(source: ThumbnailSource, size: ThumbnailSize, signa
             const cached = await readPreviewThumbnailCache(file);
             jobSignal.throwIfAborted();
             if (cached) return cached;
-            const original = verifiedBytes ?? await handle.readFile();
-            if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
-            const result = await renderPreview(original, size, jobSignal);
-            await writePreviewThumbnailCache({
-              file,
-              bytes: result,
-              storageRoot: source.storageRoot,
-              mayPublish: () => !entry?.invalidated,
-              beforePublish: () => {
-                jobSignal.throwIfAborted();
-                assertOriginal(source, originalIdentity);
-              },
-              afterPublish: () => {
-                try {
+            return await withPreviewThumbnailGenerationSlot(jobSignal, async () => {
+              const original = verifiedBytes ?? await handle.readFile();
+              if (!verifiedBytes && sha256(original) !== source.fingerprint) throw missing();
+              const result = await renderPreview(original, size, jobSignal);
+              await writePreviewThumbnailCache({
+                file,
+                bytes: result,
+                storageRoot: source.storageRoot,
+                mayPublish: () => !entry?.invalidated,
+                beforePublish: () => {
+                  jobSignal.throwIfAborted();
                   assertOriginal(source, originalIdentity);
-                } catch (error) {
-                  fs.rmSync(file, { force: true });
-                  fs.rmSync(file + '.sha256', { force: true });
-                  throw error;
-                }
-              },
-            }).catch(() => {
-              jobSignal.throwIfAborted();
-              // Cache write failures are recoverable, provided the authorized source still exists.
-              assertOriginal(source, originalIdentity);
+                },
+                afterPublish: () => {
+                  try {
+                    assertOriginal(source, originalIdentity);
+                  } catch (error) {
+                    fs.rmSync(file, { force: true });
+                    fs.rmSync(file + '.sha256', { force: true });
+                    throw error;
+                  }
+                },
+              }).catch(() => {
+                jobSignal.throwIfAborted();
+                // Cache write failures are recoverable, provided the authorized source still exists.
+                assertOriginal(source, originalIdentity);
+              });
+              return result;
             });
-            return result;
           } finally {
             await handle.close();
           }
@@ -338,7 +389,8 @@ async function localThumbnail(file: string, size: ThumbnailSize): Promise<Buffer
     const key = JSON.stringify([file, size, statIdentity(stat)]);
     let preview = localPreviews.get(key);
     if (!preview) {
-      preview = handle.readFile().then(bytes => renderPreview(bytes, size));
+      preview = withPreviewThumbnailGenerationSlot(undefined, () =>
+        handle.readFile().then(bytes => renderPreview(bytes, size)));
       if (localPreviews.size >= 256) localPreviews.delete(localPreviews.keys().next().value!);
       localPreviews.set(key, preview);
     }

@@ -303,6 +303,7 @@ function generate(config) {
     CREATIVE_STUDIO_MODULE_SCRIPT_STUDIO: config.modules.scriptStudio ? '1' : '0',
     CREATIVE_STUDIO_SCRIPT_STUDIO_ENABLE_SCHEDULER: config.modules.scriptStudioScheduler ? '1' : '0',
     CREATIVE_STUDIO_CANVAS_ENABLE: config.modules.canvas ? '1' : '0',
+    KEEP_ALIVE_TIMEOUT: '65000',
     ...(config.clientUpdateManifestUrl
       ? { CREATIVE_STUDIO_CLIENT_UPDATE_MANIFEST_URL: config.clientUpdateManifestUrl }
       : {}),
@@ -343,7 +344,7 @@ function generate(config) {
     });
   }
   const clientUpdatesRoot = path.join(config.deploymentRoot, 'client-updates');
-  const caddyConfig = `# Generated for ${config.deploymentId}; operations remain loopback-only.\n{\n\tadmin 127.0.0.1:2019\n\tauto_https disable_redirects\n}\n${config.origin} {\n\ttls ${caddyToken(config.certificate.certPath)} ${caddyToken(config.certificate.keyPath)}\n\trequest_body {\n\t\tmax_size ${config.maxRequestBytes}\n\t}\n\thandle /api/team/operations/* {\n\t\trespond 404\n\t}\n\thandle /api/shutdown {\n\t\trespond 404\n\t}\n\thandle /api/desktop/* {\n\t\trespond 404\n\t}\n\thandle /client-updates {\n\t\trespond 404\n\t}\n\thandle_path /client-updates/* {\n\t\troot * ${caddyToken(clientUpdatesRoot)}\n\t\tfile_server {\n\t\t\thide .*\n\t\t}\n\t\theader Cache-Control "no-store"\n\t}\n\thandle {\n\t\treverse_proxy 127.0.0.1:${config.appPort} {\n\t\t\tflush_interval -1\n\t\t}\n\t}\n}\n`;
+  const caddyConfig = `# Generated for ${config.deploymentId}; operations remain loopback-only.\n{\n\tadmin 127.0.0.1:2019\n\tauto_https disable_redirects\n}\n${config.origin} {\n\ttls ${caddyToken(config.certificate.certPath)} ${caddyToken(config.certificate.keyPath)}\n\trequest_body {\n\t\tmax_size ${config.maxRequestBytes}\n\t}\n\thandle /api/team/operations/* {\n\t\trespond 404\n\t}\n\thandle /api/shutdown {\n\t\trespond 404\n\t}\n\thandle /api/desktop/* {\n\t\trespond 404\n\t}\n\thandle /client-updates {\n\t\trespond 404\n\t}\n\thandle_path /client-updates/* {\n\t\troot * ${caddyToken(clientUpdatesRoot)}\n\t\tfile_server {\n\t\t\thide .*\n\t\t}\n\t\theader Cache-Control "no-store"\n\t}\n\thandle {\n\t\treverse_proxy 127.0.0.1:${config.appPort} {\n\t\t\tflush_interval -1\n\t\t\ttransport http {\n\t\t\t\tkeepalive 30s\n\t\t\t\tkeepalive_idle_conns_per_host 64\n\t\t\t}\n\t\t}\n\t}\n}\n`;
   const resolved = {
     schemaVersion: 1,
     dryRun: true,

@@ -13,6 +13,12 @@ import {
 import { mapOperation } from './records.ts';
 import { admitOperation } from './admission.ts';
 import { attachReceipt, markSubmitting, settleAttempt, transmitAttempt } from './attempts.ts';
+import {
+  extractExecutionPayloads,
+  normalizeJsonSnapshot,
+  snapshotSha256,
+  writeExecutionPayloads,
+} from './payloads.ts';
 import { reconcileAttempt, recoverExecution } from './reconciliation.ts';
 
 function json(value: unknown): string {
@@ -64,6 +70,8 @@ export function enqueueOperation(
   validateInput(input);
   const verification = options.journal.verify();
   if (!verification.valid) throw new ExecutionError('execution_journal_unavailable', '执行 journal 不可信，拒绝登记新付费操作。');
+  const normalizedInputSnapshot = normalizeJsonSnapshot(input.inputSnapshot);
+  const incomingSnapshotSha256 = snapshotSha256(normalizedInputSnapshot);
   const now = options.now?.() ?? new Date();
   const run = options.db.transaction((): EnqueueResult => {
     const existing = options.db.prepare(`
@@ -71,17 +79,51 @@ export function enqueueOperation(
     `).get(input.actor.userId, input.operationKey) as Parameters<typeof mapOperation>[0] | undefined;
     if (existing) {
       const operation = mapOperation(existing);
-      if (operation.inputHash !== input.inputHash) {
+      if (existing.inputSnapshotSha256) {
+        if (existing.inputSnapshotSha256 !== incomingSnapshotSha256) {
+          throw new ExecutionError('idempotency_conflict', '同一执行键的输入已经变化。');
+        }
+      } else if (operation.inputHash !== input.inputHash
+        || json(operation.inputSnapshot) !== json(normalizedInputSnapshot)) {
         throw new ExecutionError('idempotency_conflict', '同一执行键的输入已经变化。');
       }
-      if (json(operation.inputSnapshot) !== json(input.inputSnapshot)
-        || operation.businessAttemptId !== input.businessAttempt.id
+      if (operation.businessAttemptId !== input.businessAttempt.id
         || operation.businessAttemptNo !== input.businessAttempt.number
         || operation.scopeType !== input.scope.resourceType
         || operation.scopeId !== input.scope.resourceId
         || (operation.mediaTaskId ?? null) !== (input.mediaTaskId?.trim() || null)
         || (operation.channelKey ?? null) !== (input.channelKey?.trim() || null)) {
         throw new ExecutionError('idempotency_conflict', '同一执行键的操作身份或输入已经变化。');
+      }
+      if (input.retryFailed && operation.status === 'failed') {
+        if (options.maintenance()) throw new ExecutionError('maintenance', '维护状态只阻止新阶段。');
+        if (!options.actorAllowed(input.actor.userId)) {
+          throw new ExecutionError('actor_disabled', '发起人已停用，只保留既有结果回收。');
+        }
+        if (!options.scopeAllowed(input.actor.userId, input.scope)) {
+          throw new ExecutionError('scope_forbidden', '发起人无权在该 scope 开始新阶段。');
+        }
+        const changed = options.db.prepare(`
+          UPDATE execution_operations
+          SET status = 'pending', waitReason = NULL, waitDetail = NULL,
+              currentPermitId = NULL, currentAttemptId = NULL, updatedAt = ?
+          WHERE id = ? AND status = 'failed'
+        `).run(now.toISOString(), operation.id);
+        if (changed.changes !== 1) {
+          const current = mapOperation(options.db.prepare('SELECT * FROM execution_operations WHERE id = ?')
+            .get(operation.id) as Parameters<typeof mapOperation>[0]);
+          return {
+            kind: ['succeeded', 'failed'].includes(current.status) ? 'completed' : 'deferred',
+            operation: current,
+            replayed: true,
+          };
+        }
+        return {
+          kind: 'deferred',
+          operation: mapOperation(options.db.prepare('SELECT * FROM execution_operations WHERE id = ?')
+            .get(operation.id) as Parameters<typeof mapOperation>[0]),
+          replayed: false,
+        };
       }
       return {
         kind: ['succeeded', 'failed'].includes(operation.status) ? 'completed' : 'deferred',
@@ -101,19 +143,22 @@ export function enqueueOperation(
     if (!state) throw new ExecutionError('execution_not_ready', '执行准入状态未就绪。');
     const id = (options.newId ?? randomUUID)();
     const at = now.toISOString();
+    const extracted = extractExecutionPayloads(normalizedInputSnapshot);
     input.persistCheckpoint?.(options.db);
+    writeExecutionPayloads(options.db, extracted.payloads, at);
     options.db.prepare(`
       INSERT INTO execution_operations (
         id, operationKey, actorId, scopeType, scopeId, module, taskId, step, inputRevision,
-        businessAttemptId, businessAttemptNo, inputHash, inputSnapshotJson, continuationKey,
+        businessAttemptId, businessAttemptNo, inputHash, inputSnapshotJson, inputSnapshotSha256, continuationKey,
         providerSnapshotJson, configVersion, clientVersion, serverReleaseId,
         credentialVersionRef, requiredPoolsJson, quoteJson, mediaTaskId, channelKey,
         status, readySeq, createdAt, updatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
     `).run(
       id, input.operationKey, input.actor.userId, input.scope.resourceType, input.scope.resourceId,
       input.module, input.taskId, input.step, input.inputRevision,
-      input.businessAttempt.id, input.businessAttempt.number, input.inputHash, json(input.inputSnapshot),
+      input.businessAttempt.id, input.businessAttempt.number, input.inputHash, json(extracted.snapshot),
+      incomingSnapshotSha256,
       input.continuationKey, json(input.providerSnapshot), input.configVersion ?? null,
       input.clientVersion ?? null, options.serverReleaseId ?? null,
       input.credentialVersionRef ?? null, json([...input.requiredPools]), json(input.quote),

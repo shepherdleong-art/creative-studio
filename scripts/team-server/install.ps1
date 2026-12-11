@@ -134,10 +134,15 @@ try {
     }
     $node = Get-TeamBootstrapNode -ConfigPath $ConfigPath
     $generator = Join-Path $PSScriptRoot 'generate-config.mjs'
+    $caddyfile = Join-Path ([string]$resolved.serviceRoot) 'Caddyfile'
+    $previousCaddyBase64 = $null
+    if (Test-Path -LiteralPath $caddyfile -PathType Leaf) {
+        $previousCaddyBase64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($caddyfile))
+    }
     & $node $generator --config ([System.IO.Path]::GetFullPath($ConfigPath)) --output ([string]$resolved.serviceRoot) | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'SCM/Caddy 配置生成失败' }
 
-    foreach ($name in @('service-control.mjs', 'generate-config.mjs', 'configure-pools.mjs', 'publish-client-update.mjs', 'distribution-lock.json', 'common.ps1', 'generate-config.ps1', 'install.ps1', 'status.ps1', 'stop.ps1', 'preflight.ps1', 'backup.ps1', 'restore.ps1', 'release.ps1', 'schedule-backup.ps1')) {
+    foreach ($name in @('service-control.mjs', 'generate-config.mjs', 'caddy-sync.mjs', 'configure-pools.mjs', 'publish-client-update.mjs', 'distribution-lock.json', 'common.ps1', 'generate-config.ps1', 'install.ps1', 'status.ps1', 'stop.ps1', 'preflight.ps1', 'backup.ps1', 'restore.ps1', 'release.ps1', 'schedule-backup.ps1')) {
         Copy-TeamFile -Source (Join-Path $PSScriptRoot $name) -Destination (Join-Path ([string]$resolved.serviceRoot) $name)
     }
     Copy-TeamFile -Source (Join-Path $PSScriptRoot '..\runtime\process-tree.mjs') -Destination (Join-Path ([string]$resolved.deploymentRoot) 'runtime\process-tree.mjs')
@@ -207,6 +212,25 @@ try {
     if (-not $ready) {
         throw '应用未在有界等待内 ready；查看 status.ps1 与 storage\logs 定位，数据根保持可恢复'
     }
+    $phase = 'caddy-config'
+    $caddyService = @($resolved.services | Where-Object { $_.role -eq 'caddy' } | Select-Object -First 1)
+    if ($caddyService.Count -eq 0) { throw '部署配置缺少 Caddy 服务' }
+    $caddySync = Join-Path ([string]$resolved.serviceRoot) 'caddy-sync.mjs'
+    $caddySyncArguments = @(
+        $caddySync, 'ensure',
+        '--caddyfile', $caddyfile,
+        '--state-file', (Join-Path ([string]$resolved.serviceRoot) 'Caddyfile.applied.sha256'),
+        '--caddy-exe', [string]$resolved.caddyExecutable,
+        '--service-id', [string]$caddyService[0].id
+    )
+    if ($null -ne $previousCaddyBase64) {
+        $caddySyncArguments += @('--previous-content-base64', $previousCaddyBase64)
+    } else {
+        $caddySyncArguments += '--previous-absent'
+    }
+    & $node @caddySyncArguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Caddy 配置重载或核验失败；安装未完成' }
+    $phase = 'ready'
     $state = [ordered]@{
         schemaVersion = 1
         status = 'ready'
