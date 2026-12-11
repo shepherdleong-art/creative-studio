@@ -90,8 +90,8 @@ try {
   }
 
   createSourceTables(db, { execution: true });
-  const executionMigration = EXECUTION_MIGRATIONS.find((migration) => migration.version === 17);
-  assert.ok(executionMigration, 'execution migration 17 must exist');
+  const executionMigration = EXECUTION_MIGRATIONS.find((migration) => migration.version === 18);
+  assert.ok(executionMigration, 'execution migration 18 must exist');
   applyMigration(db, executionMigration);
 
   for (const definition of definitions) {

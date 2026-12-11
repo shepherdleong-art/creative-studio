@@ -36,6 +36,7 @@ import { requireAccessContext } from '../media-core/access-context.ts';
 import { getExecutionModuleRuntime } from '../media-core/execution/module-runtime.ts';
 import { executeExecutionContinuation, registerExecutionContinuation } from '../media-core/execution/module-adapters.ts';
 import { transportFailureHint } from '../media-core/execution/transport-failure.ts';
+import { restoreStoredSnapshot } from '../media-core/execution/payloads.ts';
 import type { ExecutionGrant, OperationRecord } from '../media-core/execution/context.ts';
 import type { LlmExecutionTransport } from './transport-execution.ts';
 import { readLlmExecutionCheckpoint, writeLlmExecutionCheckpoint } from './execution-checkpoints.ts';
@@ -396,13 +397,14 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   const findOperation = getDb().prepare<[string, string], {
     id: string;
     inputSnapshotJson: string;
+    inputSnapshotSha256: string | null;
     inputHash: string;
     resultJson: string | null;
     status: OperationRecord['status'];
     terminalState: string | null;
     errorCode: string | null;
   }>(`
-    SELECT o.id, o.inputSnapshotJson, o.inputHash, o.resultJson, o.status, a.terminalState, a.errorCode
+    SELECT o.id, o.inputSnapshotJson, o.inputSnapshotSha256, o.inputHash, o.resultJson, o.status, a.terminalState, a.errorCode
     FROM execution_operations o LEFT JOIN execution_attempts a ON a.id = o.currentAttemptId
     WHERE o.actorId = ? AND o.operationKey = ?
   `);
@@ -415,7 +417,11 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
     executionContext: request.executionContext && { ...request.executionContext, preserveRequestLimits: undefined },
   });
   while (existing) {
-    const persisted = JSON.parse(existing.inputSnapshotJson) as LlmOperationSnapshot;
+    const persisted = restoreStoredSnapshot(
+      getDb(),
+      JSON.parse(existing.inputSnapshotJson) as unknown,
+      existing.inputSnapshotSha256,
+    ) as LlmOperationSnapshot;
     // Replaying the same Script Studio step after an upgrade keeps its original request limits.
     const resumed = {
       ...input,
