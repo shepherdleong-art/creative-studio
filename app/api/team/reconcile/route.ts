@@ -28,6 +28,8 @@ function resumeSettlementAfterReconcile(mediaTaskId: string): void {
     const status = db.prepare('SELECT status FROM jobs WHERE id = ?').pluck().get(task.taskId) as string | undefined;
     if (!status || getQueueStatus(task.scopeId) !== 'idle') return;
     if (!['pending', 'retrying', 'deferred', 'needs_check', 'canceled'].includes(status)) return;
+    db.prepare(`UPDATE jobs SET downloadRecoveryAttempts = 0, downloadRecoveryNextAt = NULL
+      WHERE id = ?`).run(task.taskId);
     const project = db.prepare('SELECT concurrency, maxAttempts, timeoutMs FROM projects WHERE id = ?')
       .get(task.scopeId) as { concurrency: number; maxAttempts: number; timeoutMs: number } | undefined;
     if (!project) return;

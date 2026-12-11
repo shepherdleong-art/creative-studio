@@ -48,6 +48,46 @@ try {
   assert.equal(fs.existsSync(path.join(directory, active!)), false, '过期活动文件同样可清理');
   assert.equal(fs.readFileSync(path.join(journalDirectory, 'receipt.jsonl'), 'utf8'), 'do-not-delete', '普通日志清理绝不能触碰 execution journal');
 
+  const throttledDirectory = path.join(root, 'storage', 'throttled-logs');
+  const originalReaddirSync = fs.readdirSync;
+  let directoryScans = 0;
+  fs.readdirSync = ((...args: Parameters<typeof fs.readdirSync>) => {
+    directoryScans += 1;
+    return originalReaddirSync(...args);
+  }) as typeof fs.readdirSync;
+  try {
+    const sameInstant = new Date('2026-11-02T04:00:00.000Z');
+    for (let index = 0; index < 200; index += 1) {
+      appendBoundedWorkbenchLog(throttledDirectory, `burst-${index}`, {
+        retentionDays: 30,
+        maxFileBytes: 64 * 1024,
+        maxTotalBytes: 1024 * 1024,
+        maxFiles: 8,
+      }, sameInstant);
+    }
+    const scansAfterBurst = directoryScans;
+    appendBoundedWorkbenchLog(throttledDirectory, 'thirty-seconds-later', {
+      retentionDays: 30,
+      maxFileBytes: 64 * 1024,
+      maxTotalBytes: 1024 * 1024,
+      maxFiles: 8,
+    }, new Date(sameInstant.getTime() + 30_000));
+    assert.equal(directoryScans, scansAfterBurst, '不足 60 秒不得再次扫描目录');
+    appendBoundedWorkbenchLog(throttledDirectory, 'sixty-one-seconds-later', {
+      retentionDays: 30,
+      maxFileBytes: 64 * 1024,
+      maxTotalBytes: 1024 * 1024,
+      maxFiles: 8,
+    }, new Date(sameInstant.getTime() + 61_000));
+    assert.equal(directoryScans, scansAfterBurst + 1, '距上次清理满 60 秒后应重新扫描目录');
+  } finally {
+    fs.readdirSync = originalReaddirSync;
+  }
+  assert.ok(
+    directoryScans <= 2,
+    `同一分钟内连续写日志不得每行扫描目录，实际扫描 ${directoryScans} 次`,
+  );
+
   console.log('PASS: configurable bounded active-file rotation and isolated log retention');
 } finally {
   process.env = previousEnv;

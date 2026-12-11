@@ -238,4 +238,6 @@ export const CORE_DB_MIGRATIONS = [
   `ALTER TABLE video_jobs ADD COLUMN filmDraftSourceJobId TEXT`,
   `ALTER TABLE video_jobs ADD COLUMN filmCredentialRef TEXT`,
   `ALTER TABLE video_jobs ADD COLUMN filmAccountProviderId TEXT`,
+  `ALTER TABLE jobs ADD COLUMN downloadRecoveryAttempts INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE jobs ADD COLUMN downloadRecoveryNextAt TEXT`,
 ];
