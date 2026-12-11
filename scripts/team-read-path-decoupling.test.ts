@@ -301,7 +301,8 @@ async function verifyTeamReadPaths() {
           params: Promise.resolve({ path: ['sample.mp4'] }),
         }).then(async (response) => {
           assert.equal(response.status, 206);
-          assert.equal(response.headers.get('Cache-Control'), 'private, no-store');
+          // ADR 0002 第三期：受管预览视频流的分段响应走 private, no-cache + 逐次鉴权。
+          assert.equal(response.headers.get('Cache-Control'), 'private, no-cache');
           const reader = response.body!.getReader();
           const first = await reader.read();
           const ms = performance.now() - started;
