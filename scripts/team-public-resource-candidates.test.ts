@@ -70,6 +70,11 @@ await service.changeOwnPassword(employeeLogin.principal, created.credential, 'em
 const employeeSession = await service.login({ employeeId: '0001', password: 'employee-resource-password' });
 const adminCookie = sessionCookie(adminSession.token).split(';', 1)[0];
 const employeeCookie = sessionCookie(employeeSession.token).split(';', 1)[0];
+const { toDataRootStorageRelativePath } = await import('../lib/media-core/storage-path.ts');
+assert.equal(toDataRootStorageRelativePath('bgm/track.mp3'), 'storage/bgm/track.mp3');
+assert.equal(toDataRootStorageRelativePath('bgm\\track.mp3'), 'storage/bgm/track.mp3');
+assert.throws(() => toDataRootStorageRelativePath('../secret.mp3'), /不安全/);
+assert.throws(() => toDataRootStorageRelativePath(path.resolve('absolute.mp3')), /不安全/);
 const { ensureScriptStudioSchemaReady } = await import('../lib/script-studio/schema.ts');
 assert.notEqual((await ensureScriptStudioSchemaReady({ db, backupRoot: path.join(root, 'script-backups') })).state, 'compatibility_only');
 const publicRoute = await import('../app/api/team/public-resources/route.ts');

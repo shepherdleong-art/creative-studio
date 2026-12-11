@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 const settingsComponent = fs.readFileSync(new URL('../components/script-studio/ScriptKnowledgeSettings.tsx', import.meta.url), 'utf8');
-const settingsPage = fs.readFileSync(new URL('../app/settings/page.tsx', import.meta.url), 'utf8');
+const settingsPage = fs.readFileSync(new URL('../app/(workspace)/settings/page.tsx', import.meta.url), 'utf8');
+const settingsPanel = fs.readFileSync(new URL('../components/settings/SettingsProvidersPanel.tsx', import.meta.url), 'utf8');
 const strategyImport = fs.readFileSync(new URL('../app/api/script-studio/catalogs/strategy/import/route.ts', import.meta.url), 'utf8');
 const templateImport = fs.readFileSync(new URL('../app/api/script-studio/catalogs/template/import/route.ts', import.meta.url), 'utf8');
 const httpModule = fs.readFileSync(new URL('../lib/script-studio/http.ts', import.meta.url), 'utf8');
@@ -16,9 +17,10 @@ const titleEmbeddingModule = fs.readFileSync(new URL('../lib/script-studio/title
 const generatorModule = fs.readFileSync(new URL('../lib/script-studio/generator.ts', import.meta.url), 'utf8');
 
 // 设置页：挂载独立组件，不继续膨胀设置页主体。
-assert.match(settingsPage, /ScriptKnowledgeSettings/, '设置页必须挂载「脚本知识与模板」组件');
-assert.match(settingsPage, /脚本知识与模板/, '设置页必须出现「脚本知识与模板」区块标题');
-assert.match(settingsPage, /id: 'script-knowledge'/, '新增设置分类 id 必须为 script-knowledge');
+assert.match(settingsPage, /SettingsProvidersPanel/, '设置页必须挂载统一设置面板');
+assert.match(settingsPanel, /ScriptKnowledgeSettings/, '设置面板必须挂载「脚本知识与模板」组件');
+assert.match(settingsPanel, /脚本知识与模板/, '设置面板必须出现「脚本知识与模板」区块标题');
+assert.match(settingsPanel, /id: 'script-knowledge'/, '新增设置分类 id 必须为 script-knowledge');
 
 // 组件契约：读取目录列表、分别导入两类、激活历史版本。
 assert.match(settingsComponent, /fetch\('\/api\/script-studio\/catalogs'/, '组件必须读取目录列表');
@@ -56,6 +58,8 @@ assert.doesNotMatch(catalogsModule, /fuzzy|Levenshtein|includes\(modelKey\)/, '�
 // 参考图服务：受控路径 + symlink 守卫。
 assert.match(assetRoute, /script_studio_template_assets/, '参考图服务必须读取模板资产表');
 assert.match(assetRoute, /assertNoStorageSymlink/, '参考图读取必须经受控路径与 symlink 守卫');
+assert.match(assetRoute, /imageThumbnailResponse/, '参考图服务必须用统一缩略图响应生成 480 预览');
+assert.match(assetRoute, /thumbnailSize\(new URL\(request\.url\)/, '参考图服务必须先解析 thumbnail 查询参数');
 assert.match(assetRoute, /status: 404/, '参考图不存在必须返回 404');
 
 // Phase 5/6：脚本卡片展示知识匹配状态、推荐说明与参考图（按需展开，不嵌入正文）。
@@ -68,6 +72,8 @@ assert.match(panel, /文案钩子/, '推荐说明必须展示文案钩子');
 assert.match(panel, /画面钩子/, '推荐说明必须展示画面钩子');
 assert.match(panel, /查看参考图/, '参考图必须按需展开');
 assert.match(panel, /template-assets\//, '参考图必须走受管资产服务');
+assert.match(panel, /toPreviewThumbnailUrl\(`\/api\/script-studio\/template-assets\/\$\{assetId\}`, 480\)/,
+  '脚本工作台参考图必须请求 480 预览');
 assert.doesNotMatch(panel, /bg-fail.*未匹配产品策略|未匹配产品策略.*bg-fail/, '未匹配提示不得使用失败色');
 
 // 任务创建冻结知识上下文：型号匹配、指纹、模板推荐进入快照。

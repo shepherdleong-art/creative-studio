@@ -291,15 +291,15 @@ export async function deleteTeamBackupAndReleasePin(options: DeleteTeamBackupOpt
   return { backupId: options.backupId, type, pinId: intent.pinId, pinReleased };
 }
 
-function dependencyGuardSql() {
+function dependencyGuardSql(idExpression: string) {
   const guards = [
     `EXISTS (SELECT 1 FROM team_file_references r
-      WHERE r.resourceType = 'backup_pin' AND r.resourceId = p.id)`,
+      WHERE r.resourceType = 'backup_pin' AND r.resourceId = ${idExpression})`,
     `EXISTS (SELECT 1 FROM team_resource_scopes child
-      WHERE child.parentType = 'backup_pin' AND child.parentId = p.id)`,
+      WHERE child.parentType = 'backup_pin' AND child.parentId = ${idExpression})`,
     `EXISTS (SELECT 1 FROM team_resource_scopes rooted
-      WHERE rooted.rootType = 'backup_pin' AND rooted.rootId = p.id
-        AND NOT (rooted.resourceType = 'backup_pin' AND rooted.resourceId = p.id))`,
+      WHERE rooted.rootType = 'backup_pin' AND rooted.rootId = ${idExpression}
+        AND NOT (rooted.resourceType = 'backup_pin' AND rooted.resourceId = ${idExpression}))`,
   ];
   return guards;
 }
@@ -315,7 +315,7 @@ export function pruneReleasedBackupPinHistory(
   const current = options.now?.() ?? new Date();
   const cutoff = new Date(current.getTime() - retentionDays * DAY_MS).toISOString();
   const applied = options.apply === true;
-  const guards = dependencyGuardSql();
+  const guards = dependencyGuardSql('p.id');
   if (tableExists(db, 'team_task_principals')) {
     guards.push(`EXISTS (SELECT 1 FROM team_task_principals task
       WHERE task.scopeType = 'backup_pin' AND task.scopeId = p.id)`);
@@ -325,6 +325,14 @@ export function pruneReleasedBackupPinHistory(
       WHERE upload.targetResourceType = 'backup_pin' AND upload.targetResourceId = p.id)`);
   }
   const dependencyGuard = guards.join('\nOR ');
+  const scopeDependencyGuard = [
+    ...dependencyGuardSql('team_resource_scopes.resourceId'),
+    ...(tableExists(db, 'team_task_principals') ? [`EXISTS (SELECT 1 FROM team_task_principals task
+      WHERE task.scopeType = 'backup_pin' AND task.scopeId = team_resource_scopes.resourceId)`] : []),
+    ...(tableExists(db, 'team_uploads') ? [`EXISTS (SELECT 1 FROM team_uploads upload
+      WHERE upload.targetResourceType = 'backup_pin'
+        AND upload.targetResourceId = team_resource_scopes.resourceId)`] : []),
+  ].join('\nOR ');
   const eligibleReferences = Number(db.prepare(`
     SELECT COUNT(*) FROM team_file_references reference
     JOIN team_backup_pins pin ON pin.id = reference.resourceId
@@ -383,29 +391,31 @@ export function pruneReleasedBackupPinHistory(
     ORDER BY p.releasedAt, p.rowid
     LIMIT ?
   `);
+  const eligiblePin = db.prepare(`
+    SELECT 1 FROM team_backup_pins p
+    WHERE p.id = ? AND p.releasedAt IS NOT NULL AND p.releasedAt <= ?
+      AND NOT (${dependencyGuard})
+  `);
   const deletePin = db.prepare(`
-    DELETE FROM team_backup_pins WHERE id = ? AND releasedAt IS NOT NULL AND releasedAt <= ?
-      AND NOT EXISTS (
-        SELECT 1 FROM team_file_references reference
-        WHERE reference.resourceType = 'backup_pin' AND reference.resourceId = team_backup_pins.id
-      )
+    DELETE FROM team_backup_pins AS p
+    WHERE p.id = ? AND p.releasedAt IS NOT NULL AND p.releasedAt <= ?
+      AND NOT (${dependencyGuard})
   `);
   const deleteScope = db.prepare(`
     DELETE FROM team_resource_scopes
     WHERE resourceType = 'backup_pin' AND resourceId = ?
-      AND NOT EXISTS (
-        SELECT 1 FROM team_backup_pins p
-        WHERE p.id = team_resource_scopes.resourceId
-          AND (${dependencyGuard})
-      )
+      AND NOT (${scopeDependencyGuard})
   `);
   for (let batch = 0; batch < maxBatches; batch += 1) {
-    const candidates = pins.all(cutoff, entityBatchSize) as Array<{ id: string }>;
-    if (candidates.length === 0) break;
     const changed = db.transaction(() => {
+      const candidates = pins.all(cutoff, entityBatchSize) as Array<{ id: string }>;
       let pinsDeleted = 0;
       let scopesDeleted = 0;
       for (const candidate of candidates) {
+        // Recheck every dependency inside BEGIN IMMEDIATE before removing a
+        // released pin or scope. Writes from another connection cannot slip
+        // between the check and either delete.
+        if (!eligiblePin.get(candidate.id, cutoff)) continue;
         const pinChanges = deletePin.run(candidate.id, cutoff).changes;
         if (pinChanges !== 1) continue;
         pinsDeleted += pinChanges;
@@ -413,10 +423,10 @@ export function pruneReleasedBackupPinHistory(
       }
       return { pinsDeleted, scopesDeleted };
     }).immediate();
+    if (changed.pinsDeleted === 0 && changed.scopesDeleted === 0) break;
     result.entityBatches += 1;
     result.deletedPins += changed.pinsDeleted;
     result.deletedScopes += changed.scopesDeleted;
-    if (changed.pinsDeleted === 0) break;
   }
   return result;
 }

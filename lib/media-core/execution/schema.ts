@@ -7,10 +7,7 @@ import {
 } from '../../schema-upgrade/versioned.ts';
 import type { SchemaUpgradeDiskSpaceProbe } from '../../schema-upgrade/backup.ts';
 import type { ExecutionInstanceIdentity } from './contracts.ts';
-import {
-  TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
-  installTeamReadCacheTriggers,
-} from '../../team-service/read-cache-triggers.ts';
+import { EXECUTION_READ_CACHE_SCHEMA_SQL } from '../../schema-upgrade/read-cache-published-schema.ts';
 
 export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
   {
@@ -541,8 +538,7 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
     // 执行域表已就绪后补齐团队读缓存触发器；版本表与域种子保持幂等，
     // 使单独运行执行迁移的测试/工具也不依赖 team-service 先完成迁移。
     version: 18,
-    sql: TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
-    run: (db) => installTeamReadCacheTriggers(db),
+    sql: EXECUTION_READ_CACHE_SCHEMA_SQL,
   },
 ];
 

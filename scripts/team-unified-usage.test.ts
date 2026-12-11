@@ -25,7 +25,7 @@ const {
 } = await import('../lib/team-service/unified-usage.ts');
 const { listTeamTasks } = await import('../lib/team-service/tasks.ts');
 const { checkTeamReadCacheHealth } = await import('../lib/team-service/model-option-cache.ts');
-const { installTeamReadCacheTriggers } = await import('../lib/team-service/read-cache-triggers.ts');
+const { installPublishedTeamReadCacheTriggers } = await import('../lib/schema-upgrade/read-cache-published-schema.ts');
 
 fs.mkdirSync(path.join(root, 'data'), { recursive: true });
 const db = new Database(path.join(root, 'data', 'workbench.db'));
@@ -67,7 +67,7 @@ db.exec(`
   );
   CREATE TABLE image_assets (id TEXT PRIMARY KEY, filename TEXT, usage TEXT);
 `);
-installTeamReadCacheTriggers(db);
+installPublishedTeamReadCacheTriggers(db);
 db.prepare("INSERT INTO projects (id, name) VALUES ('project-a', '统一模型测试项目')").run();
 db.prepare("INSERT INTO image_assets VALUES ('image-a', '场景.png', 'scene_seed')").run();
 

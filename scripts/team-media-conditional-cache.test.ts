@@ -65,6 +65,7 @@ const { materializePreviewVideoFrame } = await import('../lib/final-edit/video-f
 const { checkBatchProductionReadiness } = await import('../lib/batch-production/readiness.ts');
 const { createAsset } = await import('../lib/batch-production/assets.ts');
 const { computeFileSha256 } = await import('../lib/batch-production/media-catalog.ts');
+const { ensureScriptStudioSchemaReady } = await import('../lib/script-studio/schema.ts');
 
 ensureServerDeploymentMarker({
   mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3300,
@@ -109,6 +110,11 @@ db.prepare("INSERT INTO projects (id, name, providerId, model, prompt) VALUES (?
 registerRootScope(db, { ...projectRef, ownerUserId: userA.principal.userId });
 db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES (?, ?, 'test')").run(shotSetId, projectId);
 registerInheritedScope(db, { resourceType: 'shot_set', resourceId: shotSetId, parent: projectRef });
+const scriptStudioReadiness = await ensureScriptStudioSchemaReady({
+  db,
+  backupRoot: path.join(root, 'backups', 'script-studio'),
+});
+assert.ok(['ready', 'current'].includes(scriptStudioReadiness.state), JSON.stringify(scriptStudioReadiness));
 
 const storageRoot = path.join(root, 'storage');
 const inputDirectory = path.join(storageRoot, 'inputs');
@@ -124,6 +130,53 @@ registerInheritedScope(db, { resourceType: 'image', resourceId: 'source-image', 
 const imageFile = registerReadyTeamFile(db, {
   storageRoot, absolutePath: imagePath, mimeType: 'image/png', ownerUserId: userA.principal.userId,
   references: [{ ...projectRef, role: 'input' }],
+});
+const templateAssetId = 'template-asset-a';
+const templateCatalogId = 'script-catalog-a';
+const templateRevisionId = 'script-revision-a';
+const templateVisualHookId = 'visual-hook-a';
+const templateRelativePath = path.join('script-studio', 'template-assets', 'reference-a.png');
+const templateAssetPath = path.join(storageRoot, templateRelativePath);
+fs.mkdirSync(path.dirname(templateAssetPath), { recursive: true });
+await sharp({ create: { width: 1000, height: 2000, channels: 3, background: '#6d5c9a' } })
+  .png().toFile(templateAssetPath);
+const templateAssetBytes = fs.readFileSync(templateAssetPath);
+const templateAssetSha = createHash('sha256').update(templateAssetBytes).digest('hex');
+const scriptAt = new Date('2026-12-01T00:00:00.000Z').toISOString();
+db.prepare(`INSERT INTO script_studio_catalogs (id, kind, currentRevisionId, createdAt, updatedAt)
+  VALUES (?, 'template', ?, ?, ?)`).run(templateCatalogId, templateRevisionId, scriptAt, scriptAt);
+db.prepare(`INSERT INTO script_studio_catalog_revisions (
+  id, catalogId, revisionNumber, sourceFilename, sourceSha256, importReportJson, createdAt
+) VALUES (?, ?, 1, 'template.xlsx', ?, '{}', ?)`).run(
+  templateRevisionId, templateCatalogId, 'a'.repeat(64), scriptAt,
+);
+db.prepare(`INSERT INTO script_studio_visual_hook_templates (
+  id, revisionId, stableKey, playGroup, playName, visualFormula, implementationAdvice,
+  applicableProductsJson, hookTagsJson, referenceLinksJson, notes, sourceRow, status
+) VALUES (?, ?, 'visual-a', '', 'visual', '', '', '[]', '[]', '[]', '', 1, 'active')`).run(
+  templateVisualHookId, templateRevisionId,
+);
+db.prepare(`INSERT INTO script_studio_template_assets (
+  id, revisionId, visualHookId, relativePath, contentSha256, sourceAnchor, width, height, createdAt
+) VALUES (?, ?, ?, ?, ?, 'visual-a', 1000, 2000, ?)`).run(
+  templateAssetId, templateRevisionId, templateVisualHookId,
+  templateRelativePath.split(path.sep).join('/'), templateAssetSha, scriptAt,
+);
+registerRootScope(db, {
+  resourceType: 'script_catalog', resourceId: templateCatalogId, ownerUserId: userA.principal.userId,
+});
+registerInheritedScope(db, {
+  resourceType: 'script_catalog_revision', resourceId: templateRevisionId,
+  parent: { resourceType: 'script_catalog', resourceId: templateCatalogId },
+});
+registerInheritedScope(db, {
+  resourceType: 'script_template_asset', resourceId: templateAssetId,
+  parent: { resourceType: 'script_catalog_revision', resourceId: templateRevisionId },
+});
+registerReadyTeamFile(db, {
+  storageRoot, absolutePath: templateAssetPath, mimeType: 'image/png',
+  ownerUserId: userA.principal.userId,
+  references: [{ resourceType: 'script_template_asset', resourceId: templateAssetId, role: 'input' }],
 });
 
 const revokedPath = path.join(inputDirectory, 'revoked.png');
@@ -248,6 +301,7 @@ const expectedRevalidate = new Set([
   '/api/batch-production/assets/[assetId]/preview GET',
   '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
+  '/api/script-studio/template-assets/[assetId] GET',
   '/api/one-click-film/[projectId]/packaging GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
@@ -275,6 +329,7 @@ for (const policy of TEAM_ROUTE_POLICIES) {
 }
 
 const imagesRoute = await import('../app/api/images/[...path]/route.ts');
+const scriptTemplateAssetRoute = await import('../app/api/script-studio/template-assets/[assetId]/route.ts');
 const coverFrameRoute = await import('../app/api/final-edit-groups/[id]/cover-frame/route.ts');
 const coverCandidateRoute = await import('../app/api/final-edit-groups/[id]/cover-candidates/[coverKey]/route.ts');
 const groupThumbnailRoute = await import('../app/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail/route.ts');
@@ -377,6 +432,50 @@ try {
   );
   const largeThumbnailEtag = await assertConditionalRoute('image 1280 thumbnail', largeThumbnailRead);
   assert.notEqual(largeThumbnailEtag, thumbnailEtag, '480 and 1280 previews must not share an ETag');
+
+  const scriptTemplateAssetRead = (cookie?: string, headers: Record<string, string> = {}) =>
+    scriptTemplateAssetRoute.GET(
+      get(`/api/script-studio/template-assets/${templateAssetId}?thumbnail=480`, cookie, headers),
+      { params: Promise.resolve({ assetId: templateAssetId }) },
+    );
+  const templateThumbnailCache = path.join(
+    storageRoot, '.preview-thumbnails', 'v2', '480', templateAssetSha + '.webp',
+  );
+  for (const suffix of ['', '.sha256', '.access']) {
+    fs.rmSync(templateThumbnailCache + suffix, { force: true });
+  }
+  const templateAnonymous = await scriptTemplateAssetRead(undefined, { 'If-None-Match': '*' });
+  assert.equal(templateAnonymous.status, 401, 'anonymous template thumbnail reads must require a session');
+  assert.equal(fs.existsSync(templateThumbnailCache), false,
+    'anonymous requests must fail before thumbnail cache generation');
+  const templateCrossUser = await scriptTemplateAssetRead(userB.cookie, { 'If-None-Match': '*' });
+  assert.equal(templateCrossUser.status, 404, 'cross-employee template assets must be hidden');
+  assert.equal(fs.existsSync(templateThumbnailCache), false,
+    'unauthorized requests must fail before thumbnail cache generation');
+  const scriptTemplateFirst = await scriptTemplateAssetRead(userA.cookie);
+  assert.equal(scriptTemplateFirst.status, 200);
+  assert.equal(scriptTemplateFirst.headers.get('Content-Type'), 'image/webp');
+  const scriptTemplateEtag = assertPrivateRevalidate(scriptTemplateFirst, 'script template thumbnail');
+  const templateMetadata = await sharp(Buffer.from(await scriptTemplateFirst.arrayBuffer())).metadata();
+  assert.deepEqual({ width: templateMetadata.width, height: templateMetadata.height }, { width: 480, height: 960 });
+  assert.equal(fs.existsSync(templateThumbnailCache), true, '480 request must generate the v2 thumbnail');
+  const scriptTemplate304 = await scriptTemplateAssetRead(userA.cookie, { 'If-None-Match': scriptTemplateEtag });
+  assert.equal(scriptTemplate304.status, 304);
+  assertPrivateRevalidate(scriptTemplate304, 'script template thumbnail 304');
+  const templateCrossUserEtag = await scriptTemplateAssetRead(userB.cookie, { 'If-None-Match': scriptTemplateEtag });
+  assert.equal(templateCrossUserEtag.status, 404, 'cross-employee ETags must not produce 304');
+  assert.equal(templateCrossUserEtag.headers.get('Cache-Control'), 'no-store');
+  for (const suffix of ['', '.sha256', '.access']) {
+    fs.rmSync(templateThumbnailCache + suffix, { force: true });
+  }
+  db.prepare(`UPDATE team_resource_scopes SET deletedAt = ?, updatedAt = ?
+    WHERE resourceType = 'script_template_asset' AND resourceId = ?`)
+    .run(scriptAt, scriptAt, templateAssetId);
+  const templateRevoked = await scriptTemplateAssetRead(userA.cookie, { 'If-None-Match': scriptTemplateEtag });
+  assert.equal(templateRevoked.status, 404, 'revoked assets must not return a stale 304');
+  assert.equal(templateRevoked.headers.get('Cache-Control'), 'no-store');
+  assert.equal(fs.existsSync(templateThumbnailCache), false,
+    'revoked assets must fail before reading or regenerating the thumbnail cache');
 
   const coverFrameRead = (cookie?: string, headers: Record<string, string> = {}) => coverFrameRoute.GET(
     get(`/api/final-edit-groups/${groupId}/cover-frame?sourceKey=module4%3Avideo-a&timeUs=0&preset=3x4`, cookie, headers),

@@ -31,5 +31,15 @@ assert.match(uploadUi, /请在桌面客户端中导入视频/);
 assert.match(uploadUi, /一键更新/);
 assert.match(uploadUi, /uploadDroppedFiles/);
 assert.match(uploadUi, /processedBytes/);
+assert.match(uploadUi, /data-testid="controlled-upload-summary"/,
+  '受控上传必须显示整批文件汇总');
+assert.match(uploadUi, /已完成 \$\{completedFiles\}\/\$\{totalFiles\} 个文件/,
+  '整批汇总必须显示已完成/总文件数');
+assert.match(uploadUi, /processedBytes[\s\S]*totalBytes|totalBytes[\s\S]*processedBytes/,
+  '整批汇总必须同时统计已处理字节与总字节');
+assert.match(uploadUi, /tnum mb-1 font-medium text-ink/,
+  '整批数字与百分比必须使用等宽数字');
+assert.match(uploadUi, /`tnum \$\{transfer\.state === 'failed'/,
+  '逐文件进度/错误数字必须使用等宽数字');
 
 console.log('controlled video upload UI contract passed');

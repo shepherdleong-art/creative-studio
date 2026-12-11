@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import type Database from 'better-sqlite3';
 import { hasBgmCategory } from '../media-core/bgm-catalog.ts';
 import { dataRoot } from '../data-root.ts';
-import { resolveStoragePath } from '../media-core/storage-path.ts';
+import { resolveStoragePath, toDataRootStorageRelativePath } from '../media-core/storage-path.ts';
 import type { AuthPrincipal } from './auth/types.ts';
 import { findTeamVersionedRoot, type TeamVersionedResourceKind } from '../script-studio/team-publications.ts';
 
@@ -138,7 +138,7 @@ export async function listPublicResourceCandidates(
       }];
     }
     if (typeof row.bgmPath !== 'string' || row.bgmStatus !== 'ready'
-      || !(await managedFileAvailable(`storage/${row.bgmPath}`))) return [];
+      || !(await managedFileAvailable(toDataRootStorageRelativePath(row.bgmPath)))) return [];
     return [{
       ...base, typeLabel: 'BGM', name: row.bgmPath.split(/[\\/]/).at(-1) || row.bgmPath,
       preview: '可在公共 BGM 音乐库试听', sourceInfo: '公共 BGM 音乐库',

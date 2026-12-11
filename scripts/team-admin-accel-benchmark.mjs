@@ -228,20 +228,16 @@ db.transaction(() => {
   }
   db.exec(`CREATE TABLE IF NOT EXISTS creative_canvas_tasks (
     id TEXT PRIMARY KEY,
-    providerSnapshot TEXT NOT NULL,
-    providerIdentity TEXT
+    providerSnapshot TEXT NOT NULL
   )`);
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_cct_provider_identity
-    ON creative_canvas_tasks(providerIdentity) WHERE providerIdentity IS NOT NULL`);
   const insertCanvasTask = db.prepare(
-    'INSERT INTO creative_canvas_tasks (id, providerSnapshot, providerIdentity) VALUES (?, ?, ?)',
+    'INSERT INTO creative_canvas_tasks (id, providerSnapshot) VALUES (?, ?)',
   );
   for (let index = 0; index < 19; index += 1) {
-    const providerIdentity = `bench-canvas-provider-${index}`;
     insertCanvasTask.run(`bench-canvas-${index}`, JSON.stringify({
       providerIdentity: `bench-canvas-provider-${index}`,
       padding: 'x'.repeat(64 * 1024),
-    }), providerIdentity);
+    }));
   }
   for (let index = 0; index < PROJECTS; index++) {
     const id = `bench-project-${String(index).padStart(4, '0')}`;
@@ -547,7 +543,8 @@ if (wantPlans) {
       [projectIds[0]]),
     activeConcurrency: plan("SELECT poolKey, COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'held' GROUP BY poolKey"),
     releasedConcurrencyIgnored: plan("SELECT COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'released'"),
-    canvasProviderIdentities: plan('SELECT DISTINCT providerIdentity FROM creative_canvas_tasks WHERE providerIdentity IS NOT NULL'),
+    canvasProviderIdentities: plan(`SELECT DISTINCT json_extract(providerSnapshot, '$.providerIdentity') AS providerIdentity
+      FROM creative_canvas_tasks WHERE json_valid(providerSnapshot)`),
     memberCostByPeriod: plan("SELECT actorId, SUM(reservedMinor) FROM execution_reservations WHERE kind = 'cost' AND accountingPeriod = ? AND state IN ('held','settled') GROUP BY actorId",
       [currentPeriod]),
     poolRead: profileReads(() => readPoolAdminState(db, viewer)),

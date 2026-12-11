@@ -5,6 +5,7 @@ import { ExecutionError } from './media-core/execution/context.ts';
 import { configuredProviderPool } from './media-core/execution/configured-provider-pool.ts';
 import { readExecutionPool } from './media-core/execution/pools.ts';
 import { resolveQueueWorkerCount, type QueuePoolDemand } from './team-service/production-defaults.ts';
+import { IMAGE_DOWNLOAD_RECOVERY_MAX_ATTEMPTS } from './image-download-recovery.ts';
 import {
   normalizeUnifiedImageTier,
   unifiedImageCompatibleChannels,
@@ -39,7 +40,7 @@ function poolDemands(input: MediaQueueWorkers): QueuePoolDemand[] {
         providerStatus = 'download_failed'
         AND (providerTaskId IS NOT NULL OR remoteImageUrl IS NOT NULL)
         AND status NOT IN ('pending', 'retrying', 'running', 'deferred')
-        AND COALESCE(downloadRecoveryAttempts, 0) < 3
+        AND COALESCE(downloadRecoveryAttempts, 0) < ${IMAGE_DOWNLOAD_RECOVERY_MAX_ATTEMPTS}
         AND (
           downloadRecoveryNextAt IS NULL
           OR julianday(downloadRecoveryNextAt) <= julianday('now')

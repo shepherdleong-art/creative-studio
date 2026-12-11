@@ -199,6 +199,73 @@ try {
     fixture.close();
   }
 
+  const race = createFixture('race');
+  try {
+    const taskFile = race.addFile('race-task.bin');
+    const referenceFile = race.addFile('race-reference.bin');
+    const uploadFile = race.addFile('race-upload.bin');
+    const releasedAt = new Date(now.getTime() - 30 * DAY);
+    const taskPin = createPin(race, taskFile.fileId, 'release-race-task', releasedAt);
+    const referencePin = createPin(race, referenceFile.fileId, 'release-race-reference', releasedAt);
+    const uploadPin = createPin(race, uploadFile.fileId, 'release-race-upload', releasedAt);
+    const originalPrepare = race.db.prepare.bind(race.db);
+    let injected = false;
+    race.db.prepare = ((sql: string) => {
+      const statement = originalPrepare(sql);
+      if (!sql.includes('SELECT p.id FROM team_backup_pins p')) return statement;
+      const originalAll = statement.all.bind(statement);
+      statement.all = ((...args: unknown[]) => {
+        const rows = originalAll(...args);
+        if (!injected && rows.length >= 3) {
+          injected = true;
+          const at = new Date(now.getTime() - DAY).toISOString();
+          race.db.prepare(`INSERT INTO team_task_principals (
+            module, taskId, actorUserId, scopeType, scopeId, creationSnapshot, createdAt, roleAtAcceptance
+          ) VALUES ('backup-pin-race', 'race-task', 'admin', 'backup_pin', ?, '{}', ?, 'admin')`)
+            .run(taskPin.id, at);
+          race.db.prepare(`INSERT INTO team_file_references (
+            fileId, resourceType, resourceId, role, pinKind, createdAt, releasedAt
+          ) VALUES (?, 'backup_pin', ?, 'backup', 'backup', ?, NULL)`)
+            .run(referenceFile.fileId, referencePin.id, at);
+          race.db.prepare(`INSERT INTO team_uploads (
+            id, userId, deviceId, targetResourceType, targetResourceId, usage, relativeName,
+            mimeType, expectedSize, expectedSha256, sourceFingerprint, partSize, idempotencyKey,
+            state, fileId, createdAt, updatedAt
+          ) VALUES ('race-upload', 'admin', NULL, 'backup_pin', ?, 'backup', 'race.bin',
+            'application/octet-stream', 1, ?, 'fixture', 1, 'race-upload-key',
+            'receiving', ?, ?, ?)`).run(
+            uploadPin.id, 'a'.repeat(64), uploadFile.fileId, at, at,
+          );
+        }
+        return rows;
+      }) as typeof statement.all;
+      return statement;
+    }) as typeof race.db.prepare;
+    try {
+      const result = pruneReleasedBackupPinHistory(race.db, {
+        apply: true, retentionDays: 7, referenceBatchSize: 100, entityBatchSize: 100,
+        maxBatches: 10, now: () => now,
+      });
+      assert.equal(injected, true, 'the test must interleave dependencies after candidate selection');
+      assert.equal(result.deletedPins, 0, 'dependencies inserted after selection must block every pin delete');
+      assert.equal(result.deletedScopes, 0, 'dependencies inserted after selection must block every scope delete');
+      for (const pin of [taskPin, referencePin, uploadPin]) {
+        assert.ok(race.db.prepare('SELECT 1 FROM team_backup_pins WHERE id = ?').get(pin.id),
+          `released pin ${pin.id} must remain while a dependency exists`);
+        assert.ok(race.db.prepare(`SELECT 1 FROM team_resource_scopes
+          WHERE resourceType = 'backup_pin' AND resourceId = ?`).get(pin.id),
+        `scope ${pin.id} must remain while a dependency exists`);
+      }
+      assert.equal(race.db.prepare(`SELECT COUNT(*) FROM team_file_references
+        WHERE resourceType = 'backup_pin' AND resourceId = ? AND releasedAt IS NULL`).pluck().get(referencePin.id),
+      1, 'the concurrently inserted active reference must be preserved');
+    } finally {
+      race.db.prepare = originalPrepare;
+    }
+  } finally {
+    race.close();
+  }
+
   const deletion = createFixture('deletion');
   try {
     deletion.addFile('manual-delete.bin');

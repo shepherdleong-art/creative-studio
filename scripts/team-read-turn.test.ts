@@ -88,6 +88,11 @@ try {
     'preview thumbnail reads must use the lightweight read tier',
   );
   assert.equal(
+    teamRoutePolicy('/api/canvas/assets/[assetId]', 'GET').readPriority,
+    'lightweight',
+    'canvas asset thumbnail responses must use the lightweight read tier',
+  );
+  assert.equal(
     teamRoutePolicy('/api/team/usage', 'GET').readPriority,
     'heavy',
     'aggregate reports must remain in the heavy read tier',

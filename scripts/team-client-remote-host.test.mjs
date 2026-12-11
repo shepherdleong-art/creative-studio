@@ -417,6 +417,16 @@ assert.deepEqual(pickedFolders, [path.resolve('chosen')]);
   assert.deepEqual(Array.from(droppedUploads.transferIds), ['upload-transfer']);
   await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, [image], batchTarget), /不支持/);
   await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, [uploadDirectory], batchTarget), /普通文件/);
+  const missingUpload = path.join(uploadRoot, 'private-folder', 'missing.mp4');
+  await assert.rejects(
+    () => folderHost.uploadDroppedFiles(fakeWindow, [missingUpload], batchTarget),
+    (error) => {
+      assert.equal(error.message, '无法读取所选文件，请重新选择');
+      assert.equal(error.message.includes(uploadRoot), false, 'lstat errors must not expose the selected absolute path');
+      assert.equal(error.message.includes('missing.mp4'), false, 'lstat errors must not expose the selected filename');
+      return true;
+    },
+  );
   await assert.rejects(() => folderHost.uploadDroppedFiles(fakeWindow, Array(101).fill(videos[0]), batchTarget), /数量/);
   try {
     const link = path.join(uploadRoot, 'linked.mp4');

@@ -363,7 +363,14 @@ export class RemoteClientController {
       throw new Error('上传文件数量无效');
     }
     const resolved = filePaths.map((filePath) => assertUploadFilePath(filePath, target));
-    const stats = await Promise.all(resolved.map((filePath) => fs.promises.lstat(filePath)));
+    let stats: Awaited<ReturnType<typeof fs.promises.lstat>>[];
+    try {
+      stats = await Promise.all(resolved.map((filePath) => fs.promises.lstat(filePath)));
+    } catch {
+      // Node's lstat error contains the absolute filesystem path. Never let it
+      // cross IPC or reach the rendered client diagnostics.
+      throw new Error('无法读取所选文件，请重新选择');
+    }
     if (stats.some((stat) => stat.isSymbolicLink() || !stat.isFile())) {
       throw new Error('只能上传本机普通文件，不能上传目录或符号链接');
     }
