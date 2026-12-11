@@ -59,6 +59,7 @@ const {
 } = await import('../lib/team-service/resource-scopes.ts');
 const { runWithAccessContext, registerManagedFile } = await import('../lib/media-core/access-context.ts');
 const { initFinalEditSchema } = await import('../lib/final-edit/schema.ts');
+const { getFinalEditWorkspace } = await import('../lib/final-edit/runtime.ts');
 const { runFfmpeg } = await import('../lib/ffmpeg.ts');
 
 ensureServerDeploymentMarker({
@@ -212,8 +213,25 @@ function writeRequest(url: string, cookie: string, init: RequestInit): Request {
   return new Request(url, { ...init, headers });
 }
 
+async function importExternalAsset(shotSetId: string, bytes: Buffer, filename: string, principal: typeof empALogin.principal) {
+  const temporaryDirectory = fs.mkdtempSync(path.join(root, 'external-direct-'));
+  const temporaryPath = path.join(temporaryDirectory, filename);
+  fs.writeFileSync(temporaryPath, bytes);
+  try {
+    return await runWithAccessContext(createTeamAccessContext({ db, principal }), () => (
+      getFinalEditWorkspace().importShotSetExternalAssets({
+        projectId: 'project-a',
+        shotSetId,
+        files: [{ filename, mimeType: 'video/mp4', temporaryPath, size: bytes.length }],
+      })
+    ));
+  } finally {
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+  }
+}
+
 try {
-  // 1. First-time upload in Team mode must succeed without failing on thumbnail pre-authorization.
+  // 1. Team mode disables the whole-package multipart POST before parsing the body.
   const formA = new FormData();
   formA.append('files', new File([new Uint8Array(externalABytes)], '落版视频.mp4', { type: 'video/mp4' }));
   const importResA = await externalAssetsRoute.POST(
@@ -223,18 +241,28 @@ try {
     }),
     { params: Promise.resolve({ id: 'project-a', shotSetId: 'set-a' }) },
   );
-  assert.equal(importResA.status, 201, await importResA.clone().text());
-  const importedA = await importResA.json() as {
-    assets: Array<{ id: string; assetKey: string; status: string; thumbnailUrl: string | null }>;
-    errors: Array<{ filename: string; message: string }>;
-  };
-  assert.deepEqual(importedA.errors, [], '团队版首次导入外部视频不应产生错误');
+  assert.equal(importResA.status, 404, await importResA.clone().text());
+  assert.deepEqual(await importResA.json(), {
+    error: 'not_found',
+    message: '入口不存在，请使用受控传输。',
+    transferEndpoint: '/api/team/uploads',
+  });
+  const importedA = await importExternalAsset('set-a', externalABytes, '落版视频.mp4', empALogin.principal);
+  assert.deepEqual(importedA.errors, []);
   assert.equal(importedA.assets.length, 1);
-  assert.equal(importedA.assets[0].status, 'ready', '首次导入应直接进入 ready 状态');
-  assert.ok(importedA.assets[0].thumbnailUrl, '首次导入应生成缩略图');
+  assert.equal(importedA.assets[0].status, 'ready');
+  assert.ok(importedA.assets[0].thumbnailUrl);
 
   const assetIdA = importedA.assets[0].id;
   const externalShaA = crypto.createHash('sha256').update(externalABytes).digest('hex');
+  const listRes = await externalAssetsRoute.GET(
+    new Request('https://studio.example.test/api/projects/project-a/final-edit/shot-sets/set-a/external-assets', {
+      headers: { Cookie: empACookie },
+    }),
+    { params: Promise.resolve({ id: 'project-a', shotSetId: 'set-a' }) },
+  );
+  assert.equal(listRes.status, 200, '停用整包 POST 不得影响 GET');
+  assert.deepEqual(((await listRes.json()) as { assets: Array<{ id: string }> }).assets.map((asset) => asset.id), [assetIdA]);
 
   // Verify thumbnail endpoint works under Team mode authorization.
   const thumbRes = await externalThumbRoute.GET(
@@ -291,17 +319,9 @@ try {
   assert.equal(replacedBody.view.timeline.clips.find((clip) => clip.id === 'clip-1')?.videoJobId, `external-asset-${assetIdA}`);
 
   // 4. Cross-shot-set isolation: external asset imported into set-b cannot be inserted into variant-a (set-a).
-  const formB = new FormData();
-  formB.append('files', new File([new Uint8Array(externalBBytes)], '其他组落版.mp4', { type: 'video/mp4' }));
-  const importResB = await externalAssetsRoute.POST(
-    writeRequest('https://studio.example.test/api/projects/project-a/final-edit/shot-sets/set-b/external-assets', empACookie, {
-      method: 'POST',
-      body: formB,
-    }),
-    { params: Promise.resolve({ id: 'project-a', shotSetId: 'set-b' }) },
-  );
-  assert.equal(importResB.status, 201, await importResB.clone().text());
-  const assetIdB = ((await importResB.json()) as { assets: Array<{ id: string }> }).assets[0].id;
+  const importedB = await importExternalAsset('set-b', externalBBytes, '其他组落版.mp4', empALogin.principal);
+  assert.deepEqual(importedB.errors, []);
+  const assetIdB = importedB.assets[0].id;
   const externalShaB = crypto.createHash('sha256').update(externalBBytes).digest('hex');
 
   const crossSetRes = await variantRoute.PATCH(

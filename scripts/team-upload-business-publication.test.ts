@@ -56,7 +56,7 @@ const { initializeFirstAdministrator } = await import('../lib/team-service/auth/
 const { createTeamAuthService, BoundedKdfScheduler } = await import('../lib/team-service/auth/service.ts');
 const { setTeamAuthServiceForTests } = await import('../lib/team-service/auth/runtime.ts');
 const { sessionCookie } = await import('../lib/team-service/auth/request.ts');
-const { registerRootScope, assertScopeConsistency } = await import('../lib/team-service/resource-scopes.ts');
+const { registerRootScope, registerInheritedScope, assertScopeConsistency } = await import('../lib/team-service/resource-scopes.ts');
 
 ensureServerDeploymentMarker({
   mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3300,
@@ -79,14 +79,30 @@ await service.changeOwnPassword(login.principal, createdUser.credential, 'employ
 const authenticated = await service.login({ employeeId: '0001', password: 'employee-upload-business-password' });
 const principal = authenticated.principal;
 const user = { principal, cookie: sessionCookie(authenticated.token).split(';', 1)[0] };
+const userBCreated = await service.createUser(admin, { employeeId: '0002', displayName: '乙', role: 'employee' });
+const userBFirst = await service.login({ employeeId: '0002', password: userBCreated.credential });
+await service.changeOwnPassword(userBFirst.principal, userBCreated.credential, 'employee-b-upload-business-password');
+const userBAuthenticated = await service.login({ employeeId: '0002', password: 'employee-b-upload-business-password' });
+const userB = {
+  principal: userBAuthenticated.principal,
+  cookie: sessionCookie(userBAuthenticated.token).split(';', 1)[0],
+};
 
 db.prepare("INSERT INTO providers (id, name, baseUrl, apiKey, model) VALUES ('provider-test', '测试', '', 'test-key', 'gpt-image-2')").run();
 db.prepare("INSERT INTO projects (id, name, providerId, model, prompt) VALUES ('project-a', '项目甲', 'provider-test', 'gpt-image-2', '')").run();
 registerRootScope(db, { resourceType: 'project', resourceId: 'project-a', ownerUserId: principal.userId });
+db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES ('shot-set-a', 'project-a', '分镜组甲')").run();
+registerInheritedScope(db, { resourceType: 'shot_set', resourceId: 'shot-set-a', parent: { resourceType: 'project', resourceId: 'project-a' } });
+db.prepare("INSERT INTO projects (id, name, providerId, model, prompt) VALUES ('project-b', '项目乙', 'provider-test', 'gpt-image-2', '')").run();
+registerRootScope(db, { resourceType: 'project', resourceId: 'project-b', ownerUserId: userB.principal.userId });
+db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES ('shot-set-b', 'project-b', '分镜组乙')").run();
+registerInheritedScope(db, { resourceType: 'shot_set', resourceId: 'shot-set-b', parent: { resourceType: 'project', resourceId: 'project-b' } });
 
 const { ensureBatchSchemaReady } = await import('../lib/batch-production/schema.ts');
 const { ensureCreativeCanvasSchemaReady } = await import('../lib/creative-canvas/schema.ts');
 const { ensureScriptStudioSchemaReady } = await import('../lib/script-studio/schema.ts');
+const { initFinalEditSchema } = await import('../lib/final-edit/schema.ts');
+initFinalEditSchema(db);
 assert.notEqual((await ensureBatchSchemaReady({ db, backupRoot: path.join(root, 'batch-backups') })).state, 'compatibility_only');
 assert.notEqual((await ensureCreativeCanvasSchemaReady({ db, backupRoot: path.join(root, 'canvas-backups') })).state, 'compatibility_only');
 assert.notEqual((await ensureScriptStudioSchemaReady({ db, backupRoot: path.join(root, 'script-backups') })).state, 'compatibility_only');
@@ -102,12 +118,15 @@ const creativePackage = await import('../app/api/projects/[id]/creative-package/
 const { runFfmpeg } = await import('../lib/ffmpeg.ts');
 const { stopPreviewThumbnailWarmup } = await import('../lib/media-core/image-thumbnail.ts');
 
-function request(url: string, init: RequestInit = {}): Request {
+function requestAs(actor: { cookie: string }, url: string, init: RequestInit = {}): Request {
   const headers = new Headers(init.headers);
-  headers.set('Cookie', `${user.cookie}; __Host-team_csrf=csrf-test`);
+  headers.set('Cookie', `${actor.cookie}; __Host-team_csrf=csrf-test`);
   headers.set('Origin', 'https://studio.example.test');
   headers.set('x-csrf-token', 'csrf-test');
   return new Request(url, { ...init, headers });
+}
+function request(url: string, init: RequestInit = {}): Request {
+  return requestAs(user, url, init);
 }
 const json = (value: unknown) => ({ body: JSON.stringify(value), headers: { 'content-type': 'application/json' } }) satisfies RequestInit;
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -164,16 +183,20 @@ async function publish(input: {
   mimeType: string;
   bytes: Buffer;
   idempotencyKey: string;
+  actor?: { cookie: string };
+  role?: 'opening' | 'body';
   imageOptions?: { role: "input" | "reference"; usage: string; preprocessEnabled: boolean; targetMaxSide: number; jpegQuality: number };
   beforeComplete?: () => void;
+  expectedCreateStatus?: number;
   expectedCompleteStatus?: number;
 }) {
   const partSize = 512 * 1024;
   assert.ok(input.bytes.length > partSize, `${input.targetKind} 必须使用真实多分片内容`);
-  const createdResponse = await uploadsRoute.POST(request('https://studio.example.test/api/team/uploads', {
+  const createdResponse = await uploadsRoute.POST(requestAs(input.actor ?? user, 'https://studio.example.test/api/team/uploads', {
     method: 'POST', ...json({
       targetKind: input.targetKind,
       imageOptions: input.imageOptions,
+      role: input.role,
       targetScope: input.targetScope,
       usage: input.usage,
       relativeName: input.relativeName,
@@ -185,8 +208,9 @@ async function publish(input: {
       partSize,
     }),
   }));
-  assert.equal(createdResponse.status, 200, await createdResponse.clone().text());
+  assert.equal(createdResponse.status, input.expectedCreateStatus ?? 200, await createdResponse.clone().text());
   const created = await createdResponse.json();
+  if (createdResponse.status !== 200) return { ...created, uploadId: created.uploadId };
   assert.ok(created.missingParts.length >= 2);
   for (const partNumber of created.missingParts as number[]) {
     const start = (partNumber - 1) * partSize;
@@ -311,7 +335,8 @@ try {
   assert.ok(video.length > 1024 * 1024, '批量视频必须使用真实大于 1 MiB 的多分片内容');
   const batch = await publish({
     targetKind: 'batch_asset', targetScope: { resourceType: 'project', resourceId: 'project-a' },
-    usage: 'batch_asset', relativeName: '批量/视频.mp4', mimeType: 'video/mp4', bytes: video, idempotencyKey: 'batch-asset-v1',
+    usage: 'batch_asset', relativeName: '批量/视频.mp4', mimeType: 'video/mp4', bytes: video,
+    idempotencyKey: 'batch-asset-v1', role: 'opening',
   });
   assert.equal(batch.resultResourceType, 'batch_asset');
   const batchAsset = db.prepare('SELECT * FROM batch_assets WHERE id = ? AND projectId = ?').get(batch.resultResourceId, 'project-a') as {
@@ -320,6 +345,7 @@ try {
   assert.ok(batchAsset, 'complete 必须创建项目批量素材实体');
   assert.equal(batchAsset.contentFingerprint, `sha256:${sha256(video)}`);
   assert.equal(JSON.parse(batchAsset.mediaJson).width, 640);
+  assert.equal(JSON.parse(batchAsset.mediaJson).role, 'opening');
   const batchSource = db.prepare(`SELECT * FROM batch_asset_sources WHERE assetId = ? AND sourceKind = 'managed'`).get(batchAsset.id) as {
     locationJson: string; health: string;
   };
@@ -330,6 +356,39 @@ try {
   assertManagedPublication(batch.file.fileId, 'batch_asset', batchAsset.id);
   assert.equal(assertScopeConsistency(db, 'batch_asset', batchAsset.id).rootId, 'project-a');
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM batch_assets WHERE id = ?").pluck().get(batchAsset.id)), 1);
+  const roleConflict = await publish({
+    targetKind: 'batch_asset', targetScope: { resourceType: 'project', resourceId: 'project-a' },
+    usage: 'batch_asset', relativeName: '批量/视频.mp4', mimeType: 'video/mp4', bytes: video,
+    idempotencyKey: 'batch-asset-v1', role: 'body', expectedCreateStatus: 409,
+  });
+  assert.equal(roleConflict.error, 'idempotency_conflict', '角色不同必须视为不同上传');
+
+  const mixcut = await publish({
+    targetKind: 'mixcut_asset', targetScope: { resourceType: 'shot_set', resourceId: 'shot-set-a' },
+    usage: 'mixcut_asset', relativeName: '混剪/分镜素材.mp4', mimeType: 'video/mp4', bytes: video,
+    idempotencyKey: 'mixcut-asset-v1',
+  });
+  assert.equal(mixcut.resultResourceType, 'final_external_asset');
+  const external = db.prepare('SELECT * FROM final_edit_external_assets WHERE id = ?').get(mixcut.resultResourceId) as {
+    id: string; projectId: string; shotSetId: string; status: string;
+  };
+  assert.equal(external.projectId, 'project-a', '项目必须由服务端从分镜组反查');
+  assert.equal(external.shotSetId, 'shot-set-a');
+  assert.equal(external.status, 'ready');
+  assertManagedPublication(mixcut.file.fileId, 'final_external_asset', external.id);
+  assert.equal(assertScopeConsistency(db, 'final_external_asset', external.id).rootId, 'project-a');
+  const crossProject = await publish({
+    targetKind: 'mixcut_asset', targetScope: { resourceType: 'shot_set', resourceId: 'shot-set-b' },
+    usage: 'mixcut_asset', relativeName: '混剪/越权.mp4', mimeType: 'video/mp4', bytes: video,
+    idempotencyKey: 'mixcut-cross-project', expectedCreateStatus: 403,
+  });
+  assert.match(crossProject.error, /access|denied|forbidden|not_found/i);
+  const crossEmployee = await publish({
+    targetKind: 'mixcut_asset', targetScope: { resourceType: 'shot_set', resourceId: 'shot-set-a' },
+    usage: 'mixcut_asset', relativeName: '混剪/跨员工.mp4', mimeType: 'video/mp4', bytes: video,
+    idempotencyKey: 'mixcut-cross-employee', actor: userB, expectedCreateStatus: 403,
+  });
+  assert.match(crossEmployee.error, /access|denied|forbidden|not_found/i);
 
   const canvas = await publish({
     targetKind: 'canvas_asset', targetScope: { resourceType: 'canvas', resourceId: 'canvas-a' },
@@ -423,7 +482,7 @@ try {
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM image_assets WHERE projectId = 'project-a'").pluck().get(), beforeAtomicImages + 1);
   assertManagedPublication(retried.file.fileId, 'image', retried.resultResourceId);
 
-  console.log('PASS: controlled upload publishes four business kinds, warms raw and recovered uploads before GET, excludes preview from ZIP');
+  console.log('PASS: controlled upload publishes five business kinds, persists batch roles, scopes mixcut assets, warms raw and recovered uploads before GET, excludes preview from ZIP');
 } finally {
   await stopPreviewThumbnailWarmup();
   setTeamAuthServiceForTests(null);

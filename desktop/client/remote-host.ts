@@ -15,6 +15,12 @@ import { BackgroundClientUpdate } from './background-update';
 import { ClientDiagnosticReporter } from './client-diagnostic-reporter';
 import { sanitizeClientDiagnostic, type ClientDiagnosticInput as DiagnosticInput } from './client-diagnostics';
 import type { ClientDiagnosticInput } from '../bridge-types';
+import {
+  assertUploadFilePath,
+  normalizeUploadTarget,
+  REMOTE_UPLOAD_TARGET_KINDS,
+  uploadDialogOptions,
+} from '../upload-targets';
 
 export type RemoteClientConfig = { mode: 'local' } | { mode: 'remote'; origin: string };
 
@@ -322,16 +328,46 @@ export class RemoteClientController {
       updateAvailable: Boolean(this.capabilities!.update?.manifestUrl),
       updaterVersion: 2,
       supportsDownloadFolder: true,
+      uploadTargetKinds: [...REMOTE_UPLOAD_TARGET_KINDS],
+      supportsDropUpload: true,
       transfers: this.transfers?.listTransfers() ?? [],
     };
   }
 
   async chooseUploadFiles(window: BrowserWindow, target: RemoteUploadTarget): Promise<{ transferIds: string[] }> {
+    const normalized = normalizeUploadTarget(target);
     const selection = await dialog.showOpenDialog(window, {
-      title: '选择要上传到统一生产服务的本机文件', properties: ['openFile', 'multiSelections'],
+      ...uploadDialogOptions(normalized.target),
     });
     if (selection.canceled || selection.filePaths.length === 0) return { transferIds: [] };
-    return { transferIds: await this.requireTransfers().createUploads(selection.filePaths, target) };
+    return { transferIds: await this.requireTransfers().createUploads(
+      await this.validateUploadFilePaths(selection.filePaths, normalized.target),
+      normalized.target,
+    ) };
+  }
+
+  async uploadDroppedFiles(
+    _window: BrowserWindow,
+    filePaths: string[],
+    target: RemoteUploadTarget,
+  ): Promise<{ transferIds: string[] }> {
+    const normalized = normalizeUploadTarget(target);
+    return { transferIds: await this.requireTransfers().createUploads(
+      await this.validateUploadFilePaths(filePaths, normalized.target),
+      normalized.target,
+    ) };
+  }
+
+  private async validateUploadFilePaths(filePaths: string[], target: RemoteUploadTarget): Promise<string[]> {
+    if (!Array.isArray(filePaths) || filePaths.length < 1 || filePaths.length > 100) {
+      throw new Error('上传文件数量无效');
+    }
+    const resolved = filePaths.map((filePath) => assertUploadFilePath(filePath, target));
+    const stats = await Promise.all(resolved.map((filePath) => fs.promises.lstat(filePath)));
+    if (stats.some((stat) => stat.isSymbolicLink() || !stat.isFile())) {
+      throw new Error('只能上传本机普通文件，不能上传目录或符号链接');
+    }
+    return resolved;
   }
 
   private requireTransfers(): RemoteTransferController {

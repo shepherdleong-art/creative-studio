@@ -17,7 +17,7 @@ const excludedDirectories = new Set([
 const expectedBridgeMethods = [
   'platform', 'chooseMediaFiles', 'chooseFolder', 'getAppVersion', 'relocateLinkedSource', 'openFolder',
   'revealItem', 'setThemePreference',
-  'chooseUploadFiles', 'createDownloads', 'pauseTransfer', 'resumeTransfer', 'cancelTransfer', 'revealDownload',
+  'chooseUploadFiles', 'uploadDroppedFiles', 'createDownloads', 'pauseTransfer', 'resumeTransfer', 'cancelTransfer', 'revealDownload',
   'getClientStatus', 'installClientUpdate', 'reportClientError', 'onQuitRequested',
 ];
 const expectedChannels = [
@@ -32,6 +32,7 @@ const expectedChannels = [
   'desktop:set-theme-preference',
   'desktop:quit-requested',
   'desktop:client-choose-upload-files',
+  'desktop:client-upload-dropped-files',
   'desktop:client-create-downloads',
   'desktop:client-pause-transfer',
   'desktop:client-resume-transfer',
@@ -202,7 +203,7 @@ assert.match(preload, /ipcRenderer\.on\(\s*QUIT_REQUESTED_CHANNEL\s*, \(\) =>/);
 assert.match(preload, /ipcRenderer\.on\(\s*LINKED_IMPORT_PROGRESS_CHANNEL\s*,/);
 assert.match(preload, /creative-studio:linked-import-progress/);
 assert.doesNotMatch(preload, /\bipcRenderer\.invoke\(\s*channel\b/);
-assert.equal((preload.match(/ipcRenderer\.invoke\(/g) ?? []).length, 18);
+assert.equal((preload.match(/ipcRenderer\.invoke\(/g) ?? []).length, 19);
 assert.equal(
   [...preload.matchAll(/ipcRenderer\.invoke\(\s*([A-Z][A-Z0-9_]*_CHANNEL)\s*\)/g)].length,
   6,
@@ -229,11 +230,11 @@ const allHandlers = production.flatMap((file) => {
   const source = fs.readFileSync(file.absolutePath, 'utf8');
   return [...source.matchAll(/ipcMain\.handle\(/g)].map(() => file);
 });
-assert.equal(allHandlers.length, 17, '桌面 IPC 只能注册白名单中的命令');
+assert.equal(allHandlers.length, 18, '桌面 IPC 只能注册白名单中的命令');
 assert.ok(allHandlers.every((file) => file.relativePath === path.join('desktop', 'ipc.ts')));
 assert.equal(
   (ipc.match(/ipcMain\.handle\(\s*[^,]+,\s*protectedHandler\(/g) ?? []).length,
-  17,
+  18,
   '每个 ipcMain.handle 必须直接通过 protectedHandler',
 );
 assert.match(ipc, /const\s+senderFrame\s*=\s*event\.senderFrame/);

@@ -20,11 +20,19 @@ import { createOrFindSourceSet } from '../../script-studio/source-sets.ts';
 import { registerInheritedScope } from '../resource-scopes.ts';
 import { TransferError } from './errors.ts';
 
-export const TEAM_UPLOAD_TARGET_KINDS = ['project_image', 'batch_asset', 'canvas_asset', 'detail_page_source'] as const;
+export const TEAM_UPLOAD_TARGET_KINDS = [
+  'project_image',
+  'batch_asset',
+  'canvas_asset',
+  'detail_page_source',
+  'mixcut_asset',
+] as const;
 export type TeamUploadTargetKind = typeof TEAM_UPLOAD_TARGET_KINDS[number];
+export type TeamUploadPublishOptions = { role?: 'opening' | 'body' };
 
 export interface BusinessUploadTarget {
   imageOptionsJson?: string | null;
+  publishOptionsJson?: string | null;
   fileId: string;
   targetKind: string | null;
   targetResourceType: string;
@@ -46,6 +54,11 @@ export interface PreparedBusinessPublication {
     height: number | null;
     durationSec: number | null;
   };
+  mixcut?: {
+    projectId: string;
+    shotSetId: string;
+    assetId: string;
+  };
 }
 
 export interface BusinessPublicationResult {
@@ -65,7 +78,9 @@ export function normalizeTeamUploadTargetKind(value: unknown): TeamUploadTargetK
 }
 
 export function expectedTeamUploadScope(kind: TeamUploadTargetKind): string {
-  return kind === 'canvas_asset' ? 'canvas' : 'project';
+  if (kind === 'canvas_asset') return 'canvas';
+  if (kind === 'mixcut_asset') return 'shot_set';
+  return 'project';
 }
 
 export function expectedTeamUploadUsage(kind: TeamUploadTargetKind): string {
@@ -74,10 +89,39 @@ export function expectedTeamUploadUsage(kind: TeamUploadTargetKind): string {
     case 'batch_asset': return 'batch_asset';
     case 'canvas_asset': return 'canvas_asset';
     case 'detail_page_source': return 'detail_page';
+    case 'mixcut_asset': return 'mixcut_asset';
   }
 }
 
+export function normalizeTeamUploadPublishOptions(
+  value: unknown,
+  kind: TeamUploadTargetKind | null,
+): TeamUploadPublishOptions | null {
+  if (value === undefined || value === null) return null;
+  if (kind !== 'batch_asset') {
+    throw new TransferError('invalid_input', '只有批量素材可以设置开场或正片角色。');
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TransferError('invalid_input', '上传发布选项无效。');
+  }
+  const role = (value as { role?: unknown }).role;
+  if (role === undefined) return {};
+  if (role !== 'opening' && role !== 'body') {
+    throw new TransferError('invalid_input', '批量素材角色必须是开场或正片。');
+  }
+  return { role };
+}
+
+export function teamUploadPublishOptionsJson(
+  value: unknown,
+  kind: TeamUploadTargetKind | null,
+): string | null {
+  const normalized = normalizeTeamUploadPublishOptions(value, kind);
+  return normalized === null ? null : JSON.stringify(normalized);
+}
+
 export async function prepareBusinessPublication(
+  db: Database.Database,
   upload: BusinessUploadTarget,
   absolutePath: string,
 ): Promise<PreparedBusinessPublication | null> {
@@ -140,6 +184,38 @@ export async function prepareBusinessPublication(
       canvas: { mediaKind, mimeType, width: null, height: null, durationSec },
     };
   }
+  if (kind === 'mixcut_asset') {
+    const { getFinalEditWorkspace } = await import('../../final-edit/runtime.ts');
+    const shotSet = db.prepare('SELECT projectId FROM shot_sets WHERE id = ?').get(upload.targetResourceId) as
+      | { projectId: string }
+      | undefined;
+    if (!shotSet) throw new TransferError('upload_not_found', '上传目标分镜组不存在。');
+    const imported = await getFinalEditWorkspace().importShotSetExternalAssets({
+      projectId: shotSet.projectId,
+      shotSetId: upload.targetResourceId,
+      files: [{
+        filename: path.basename(upload.relativeName),
+        mimeType: upload.mimeType,
+        temporaryPath: absolutePath,
+        size: fs.statSync(absolutePath).size,
+      }],
+    });
+    const asset = imported.assets[0];
+    if (!asset) {
+      const failure = imported.errors[0];
+      throw new TransferError(
+        failure?.error === 'unsupported_video_format' || failure?.error === 'unsupported_video_mime'
+          ? 'invalid_input'
+          : 'media_type_mismatch',
+        failure?.message ?? '分镜组素材导入失败。',
+      );
+    }
+    return {
+      kind,
+      absolutePath,
+      mixcut: { projectId: shotSet.projectId, shotSetId: upload.targetResourceId, assetId: asset.id },
+    };
+  }
   throw new TransferError('invalid_input', '该上传业务目标尚未实现发布适配。');
 }
 
@@ -194,6 +270,9 @@ export function publishBusinessEntity(
     const displayName = path.basename(upload.relativeName);
     const location = { kind: 'managed' as const, relativePath: path.relative(dataRoot(), prepared.absolutePath) };
     const createdAt = new Date().toISOString();
+    const publishOptions = upload.publishOptionsJson
+      ? normalizeTeamUploadPublishOptions(JSON.parse(upload.publishOptionsJson), 'batch_asset')
+      : null;
     const assetId = createAsset(db, {
       projectId,
       sourceKind: 'managed',
@@ -207,6 +286,7 @@ export function publishBusinessEntity(
         width: prepared.video.width,
         height: prepared.video.height,
         format: prepared.video.format ?? '',
+        ...(publishOptions?.role ? { role: publishOptions.role } : {}),
       },
       now: () => new Date(createdAt),
     });
@@ -275,6 +355,20 @@ export function publishBusinessEntity(
     return {
       resourceType: 'canvas_asset', resourceId: id,
       references: [{ resourceType: 'canvas_asset', resourceId: id, role: 'input' }],
+    };
+  }
+  if (prepared.kind === 'mixcut_asset') {
+    if (!prepared.mixcut) throw new TransferError('publish_conflict', '缺少分镜组素材发布元数据。');
+    const { assetId } = prepared.mixcut;
+    if (!db.prepare(`SELECT 1 FROM final_edit_external_assets
+      WHERE id = ? AND projectId = ? AND shotSetId = ? AND status = 'ready'`)
+      .get(assetId, prepared.mixcut.projectId, prepared.mixcut.shotSetId)) {
+      throw new TransferError('publish_conflict', '分镜组素材登记不完整。');
+    }
+    return {
+      resourceType: 'final_external_asset',
+      resourceId: assetId,
+      references: [{ resourceType: 'final_external_asset', resourceId: assetId, role: 'input' }],
     };
   }
   throw new TransferError('invalid_input', '该上传业务目标尚未实现发布适配。');

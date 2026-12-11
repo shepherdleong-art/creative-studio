@@ -492,6 +492,10 @@ export const TEAM_SERVICE_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = 
     version: 18,
     sql: `ALTER TABLE team_files ADD COLUMN verifiedIdentityJson TEXT;`,
   },
+  {
+    version: 19,
+    sql: `ALTER TABLE team_uploads ADD COLUMN publishOptionsJson TEXT;`,
+  },
 ];
 
 export type TeamServiceSchemaReadiness = VersionedSchemaReadiness;
@@ -513,8 +517,14 @@ function validateTeamServiceSchema(db: Database.Database): void {
   const verifiedIdentity = db.prepare(`
     SELECT type FROM pragma_table_info('team_files') WHERE name = 'verifiedIdentityJson'
   `).get() as { type: string } | undefined;
+  const publishOptions = db.prepare(`
+    SELECT type FROM pragma_table_info('team_uploads') WHERE name = 'publishOptionsJson'
+  `).get() as { type: string } | undefined;
   if (verifiedIdentity?.type.toUpperCase() !== 'TEXT') {
     throw new Error('team-service 衍生文件身份结构检查未通过');
+  }
+  if (publishOptions?.type.toUpperCase() !== 'TEXT') {
+    throw new Error('team-service 上传发布选项结构检查未通过');
   }
   if (employeeId?.type.toUpperCase() !== 'TEXT' || employeeId.notnull !== 1
     || tokenHash?.type.toUpperCase() !== 'TEXT' || tokenHash.notnull !== 1) {

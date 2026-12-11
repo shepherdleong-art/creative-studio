@@ -50,6 +50,7 @@ let fileDownloads = 0;
 let receiptAttempts = 0;
 let failNextReceipt = true;
 let releaseFirstPart = deferred();
+let firstPartStarted = deferred();
 let delayedListing;
 const session = {
   cookies: {
@@ -87,6 +88,7 @@ const session = {
     }
     if (pathname === '/api/team/uploads/upload-user-a/parts/1' && firstPart) {
       firstPart = false;
+      firstPartStarted.resolve();
       return releaseFirstPart.promise;
     }
     if (pathname.includes('/parts/')) return Response.json({ replayed: false });
@@ -138,7 +140,7 @@ try {
     resourceType: 'project', resourceId: 'project-a', targetKind: 'project_image',
   });
   assert.match(transferId, /^[a-f0-9-]{36}$/);
-  await new Promise((resolve) => setImmediate(resolve));
+  await firstPartStarted.promise;
 
   account = 'user-b';
   await controller.synchronizeIdentity();
@@ -226,6 +228,126 @@ try {
   delayedListing.resolve();
   assert.deepEqual(await oldAccountListing, [], '换账号后才返回的旧清单不得创建新账号的下载');
   assert.deepEqual(controller.listTransfers(), [], '登出后换账号不得恢复前账号传输或下载');
+
+  const uploadStateRoot = path.join(root, 'upload-scheduler-state');
+  const uploadDir = path.join(root, 'upload-scheduler-files');
+  fs.mkdirSync(uploadDir, { recursive: true });
+  const uploadFiles = Array.from({ length: 5 }, (_, index) => {
+    const filePath = path.join(uploadDir, `${index === 0 ? 'changed' : `large-${index}`}.mp4`);
+    fs.writeFileSync(filePath, crypto.randomBytes(4 * 1024 * 1024));
+    return filePath;
+  });
+  let activeParts = 0;
+  let maxActiveParts = 0;
+  let uploadCounter = 0;
+  const releaseParts = deferred();
+  const uploadNames = new Map();
+  const uploadSession = {
+    cookies: { async get() { return []; } },
+    async clearCache() {},
+    async clearStorageData() {},
+    async fetch(url, options = {}) {
+      const pathname = new URL(url).pathname;
+      if (pathname === '/api/team/auth/session') {
+        return Response.json({ authenticated: true, user: { id: 'upload-user' } });
+      }
+      if (pathname === '/api/team/auth/csrf') return Response.json({ csrfToken: 'upload-csrf' });
+      if (pathname === '/api/team/devices') return Response.json({ id: 'upload-device' });
+      if (pathname === '/api/team/uploads') {
+        const body = JSON.parse(options.body);
+        assert.equal(body.targetKind, 'batch_asset');
+        assert.equal(body.usage, 'batch_asset');
+        assert.equal(body.role, 'opening');
+        const uploadId = `scheduled-${++uploadCounter}`;
+        uploadNames.set(uploadId, body.relativeName);
+        return Response.json({ uploadId, partSize: 1024 * 1024, missingParts: [1] });
+      }
+      if (pathname.includes('/parts/')) {
+        activeParts += 1;
+        maxActiveParts = Math.max(maxActiveParts, activeParts);
+        await releaseParts.promise;
+        activeParts -= 1;
+        return Response.json({ replayed: false });
+      }
+      if (pathname.endsWith('/complete')) {
+        const uploadId = pathname.split('/').at(-2);
+        if (uploadNames.get(uploadId) === 'changed.mp4') {
+          return Response.json({ error: 'source_changed', message: 'changed' }, { status: 409 });
+        }
+        return Response.json({ state: 'ready' });
+      }
+      throw new Error(`unexpected scheduler request ${pathname}`);
+    },
+  };
+  const scheduler = new RemoteTransferController({
+    origin: 'https://studio.example.test', deploymentId: 'deployment-scheduler',
+    stateRoot: uploadStateRoot, session: uploadSession, platform: 'windows', reveal: () => {},
+  });
+  await scheduler.synchronizeIdentity();
+  let maxTimerGap = 0;
+  let lastTimerTick = performance.now();
+  const timer = setInterval(() => {
+    const now = performance.now();
+    maxTimerGap = Math.max(maxTimerGap, now - lastTimerTick);
+    lastTimerTick = now;
+  }, 10);
+  const schedulerIds = await scheduler.createUploads(uploadFiles, {
+    resourceType: 'project', resourceId: 'project-scheduler',
+    targetKind: 'batch_asset', role: 'opening',
+  });
+  clearInterval(timer);
+  assert.equal(schedulerIds.length, uploadFiles.length);
+  assert.ok(maxTimerGap < 100, '选择文件后不得同步阻塞主进程');
+  const immediateRecords = scheduler.listTransfers();
+  assert.ok(immediateRecords.some((record) => !persistedTransfer(uploadStateRoot, record.id).expectedSha256),
+    'createUploads 必须在全部哈希完成前返回');
+  assert.ok(immediateRecords.every((record) => record.target
+    && record.target.resourceType === 'project'
+    && record.target.resourceId === 'project-scheduler'
+    && record.target.targetKind === 'batch_asset'
+    && record.target.role === 'opening'));
+  assert.equal(JSON.stringify(immediateRecords).includes(root), false, '传输状态不得暴露本机路径');
+  const beforeInvalid = scheduler.listTransfers().length;
+  await assert.rejects(() => scheduler.createUploads([uploadFiles[0]], {
+    resourceType: 'project', resourceId: 'project-scheduler', targetKind: 'unknown_target',
+  }), /目标类型/);
+  await assert.rejects(() => scheduler.createUploads([uploadFiles[0]], {
+    resourceType: 'project', resourceId: 'project-scheduler', targetKind: 'project_image', role: 'opening',
+  }), /批量素材/);
+  assert.equal(scheduler.listTransfers().length, beforeInvalid, '非法目标不得创建传输记录');
+  const deadline = Date.now() + 10_000;
+  while (maxActiveParts < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(maxActiveParts, 2, '上传并发上限应为 2');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(maxActiveParts <= 2, '上传并发不得超过上限');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  maxTimerGap = 0;
+  lastTimerTick = performance.now();
+  const uploadTimer = setInterval(() => {
+    const now = performance.now();
+    maxTimerGap = Math.max(maxTimerGap, now - lastTimerTick);
+    lastTimerTick = now;
+  }, 10);
+  releaseParts.resolve();
+  await scheduler.waitForIdle();
+  clearInterval(uploadTimer);
+  assert.ok(maxTimerGap < 100, '上传期间主进程定时器应保持响应');
+  const finished = scheduler.listTransfers().map((record) => persistedTransfer(uploadStateRoot, record.id));
+  assert.equal(finished.filter((record) => record.state === 'ready').length, 4);
+  const sourceChanged = finished.find((record) => record.relativeName === 'changed.mp4');
+  assert.equal(sourceChanged.state, 'failed');
+  assert.equal(sourceChanged.failureCode, 'source_changed');
+  assert.match(sourceChanged.failureMessage, /源文件已变化/);
+  for (const record of scheduler.listTransfers()) {
+    assert.equal(Object.hasOwn(record, 'localPath'), false);
+    assert.equal(Object.hasOwn(record, 'sourcePath'), false);
+  }
+  const transferSource = fs.readFileSync(path.join(import.meta.dirname, '..', 'desktop', 'client', 'remote-transfer.ts'), 'utf8');
+  assert.doesNotMatch(transferSource, /fs\.readSync\b/, '主进程不得同步读取被传输文件');
+  assert.doesNotMatch(transferSource, /fs\.copyFileSync\b/, '跨盘存盘必须保持异步复制');
+  assert.match(transferSource, /withHashingTurn/, '同一时间只能有一个文件在校验');
   console.log('team client remote transfer tests passed');
 } finally {
   releaseFirstPart.resolve(new Response(new Uint8Array([97, 98, 99, 100])));

@@ -19,6 +19,8 @@ import type { BatchTaskStatus, BatchTasksView } from '@/lib/batch-production/tas
 import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace';
 import { batchAllocationProgress, batchExportElapsedSec, batchSemanticProgress, splitBatchRenderTasks } from '@/lib/batch-production/progress-summary';
 import type { DesktopBridge } from '@/desktop/bridge-types';
+import { useControlledUploads } from '@/components/team/ControlledUploads';
+import type { RemoteUploadTarget } from '@/desktop/bridge-types';
 import {
   type AssetPrepareTaskView,
   type PrepareAssetCardView,
@@ -467,6 +469,17 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
       });
     }
   }, [projectId]);
+
+  const batchUploadTarget = useMemo<RemoteUploadTarget>(() => ({
+    resourceType: 'project',
+    resourceId: projectId,
+    targetKind: 'batch_asset',
+  }), [projectId]);
+  const batchUploads = useControlledUploads({
+    target: batchUploadTarget,
+    enabled: active,
+    onCompleted: () => { void reloadPreparation(); },
+  });
 
   const loadBatchDetail = useCallback(async (batchId: string, signal?: AbortSignal) => {
     const batch = batches.find(({ id }) => id === batchId);
@@ -1661,15 +1674,24 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
     setManagedImporting(true);
     setFeedback(null);
     try {
-      const form = new FormData();
-      for (const file of files) form.append('files', file, file.name);
-      const result = await readJson<{
-        assetIds: string[];
-        errors: Array<{ filename: string; message: string }>;
-      }>(await fetch(`/api/batch-production/assets/import?projectId=${encodeURIComponent(projectId)}`, {
-        method: 'POST',
-        body: form,
-      }));
+      const result = { assetIds: [] as string[], errors: [] as Array<{ filename: string; message: string }> };
+      for (const file of files) {
+        const form = new FormData();
+        form.append('files', file, file.name);
+        try {
+          const one = await readJson<{
+            assetIds: string[];
+            errors: Array<{ filename: string; message: string }>;
+          }>(await fetch(`/api/batch-production/assets/import?projectId=${encodeURIComponent(projectId)}`, {
+            method: 'POST',
+            body: form,
+          }));
+          result.assetIds.push(...one.assetIds);
+          result.errors.push(...one.errors);
+        } catch (error) {
+          result.errors.push({ filename: file.name, message: error instanceof Error ? error.message : '导入失败' });
+        }
+      }
       await reloadPreparation();
       const imported = result.assetIds.length;
       const failed = result.errors.length;
@@ -2456,6 +2478,7 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
               onLutAction={(lutId, action) => void lutAction(lutId, action)}
               onImportLutFile={(file) => void importLutFile(file)}
               onImportFiles={(files) => void importManagedFiles(files)}
+              videoUpload={batchUploads}
               onResync={() => void load()}
               onPreviewAsset={openAssetPreview}
               onPreviewFrozenAsset={openPreparedAssetPreview}

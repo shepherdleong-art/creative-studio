@@ -16,6 +16,12 @@ import {
 } from './BatchInputSelectionCards';
 import { Tag } from '@/components/ui/Appearance';
 import { Icon } from '@/components/ui/Icon';
+import {
+  ControlledUploadHint,
+  ControlledUploadProgress,
+  type ControlledUploadsController,
+} from '@/components/team/ControlledUploads';
+import { VIDEO_FILE_ACCEPT } from '@/lib/video-file-types';
 import styles from './batch-steps.module.css';
 
 export interface AssetSelectionState {
@@ -69,6 +75,7 @@ export interface BatchStepMaterialsProps {
   onLutAction: (lutId: string, action: 'archive' | 'restore' | 'delete') => void;
   onImportLutFile: (file: File) => void;
   onImportFiles: (files: File[]) => void;
+  videoUpload?: ControlledUploadsController;
   onResync: () => void;
   onPreviewAsset: (asset: PrepareAssetCardView) => void;
   /** 锁定后素材卡点击播放(走批次版本预览接口) */
@@ -87,6 +94,8 @@ export interface BatchStepMaterialsProps {
   lutImporting: boolean;
   managedImporting: boolean;
   phaseEBusy: string | null;
+  loading?: boolean;
+  quietLoading?: boolean;
 }
 
 interface PreviewInfoLike {
@@ -245,6 +254,7 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
     visionProviderOptions,
     visionProviderMissing,
     modelsLoading = false,
+    loading = false,
     frozen,
     hasConfirmedVersion,
     workspace,
@@ -255,7 +265,13 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
     lutImporting,
     managedImporting,
     phaseEBusy,
+    videoUpload,
   } = props;
+  const remoteImport = Boolean(videoUpload && videoUpload.mode !== 'local');
+  const importBusy = remoteImport ? Boolean(videoUpload?.busy) : managedImporting;
+  const importEnabled = remoteImport
+    ? Boolean(videoUpload?.canImport) && !loading
+    : Boolean(props.onImportFiles) && !loading;
 
   const contentAnalysisCandidates = (prep.assets ?? []).filter(({ status, analysisLevel }) => status === 'online' && analysisLevel !== 'content');
   const filenameCandidates = contentAnalysisCandidates.filter((asset) => asset.sources.some((source) => source.sourceKind !== 'module4'));
@@ -321,7 +337,19 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
         </div>
       )}
 
-      <section className={styles.group} aria-label="素材区">
+      <section
+        className={styles.group}
+        aria-label="素材区"
+        onDragOver={(event) => {
+          if (remoteImport && videoUpload?.canImport) event.preventDefault();
+        }}
+        onDrop={(event) => {
+          if (!remoteImport || !videoUpload?.canImport) return;
+          event.preventDefault();
+          const files = Array.from(event.dataTransfer.files);
+          if (files.length) void videoUpload.drop(files).catch(() => undefined);
+        }}
+      >
         <div className={styles.head}>
           <div>
             <h3>素材区</h3>
@@ -404,22 +432,26 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
               <input
                 ref={mediaFileInputRef}
                 type="file"
-                accept=".mp4,.mov,.avi,.webm"
+                accept={VIDEO_FILE_ACCEPT}
                 multiple
                 aria-label="选择自定义视频素材"
                 className="hidden"
                 onChange={(event) => {
                   const files = Array.from(event.target.files ?? []);
                   event.currentTarget.value = '';
-                  if (files.length > 0) props.onImportFiles(files);
+                  if (files.length > 0 && !remoteImport) props.onImportFiles(files);
                 }}
+                disabled={remoteImport || !importEnabled}
               />
               <button
                 type="button"
                 className="btn-primary"
-                disabled={managedImporting || linkedImportBusy !== null}
-                onClick={() => mediaFileInputRef.current?.click()}
-              >{managedImporting ? '导入中…' : '自定义导入素材'}</button>
+                disabled={importBusy || linkedImportBusy !== null || !importEnabled}
+                onClick={() => {
+                  if (remoteImport) void videoUpload?.choose().catch(() => undefined);
+                  else mediaFileInputRef.current?.click();
+                }}
+              >{importBusy ? '导入中…' : '自定义导入素材'}</button>
               <button
                 type="button"
                 className="btn-secondary"
@@ -448,6 +480,12 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
                 </>
               )}
           </div>
+        )}
+        {!frozen && remoteImport && (
+          <>
+            <ControlledUploadHint controller={videoUpload!} className="mt-2" />
+            <ControlledUploadProgress controller={videoUpload!} className="mt-2" />
+          </>
         )}
         {linkedImportFeedback && (
           <p className="rounded-xl bg-surface-subtle px-3 py-2 text-xs text-ink-secondary" role="status" aria-live="polite">
