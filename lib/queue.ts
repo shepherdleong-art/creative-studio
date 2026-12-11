@@ -1346,11 +1346,23 @@ async function runAuthorizedJob(
     // 1024x1366）；排除格 donor 图裁回名义格比例（2160x3840 → 2160x2880）。
     // 其余模型维持规整到 job.size。
     const jobCompanyCaps = companyImageCapsForModel(job.model);
+    const access = requireAccessContext();
+    const teamSceneOrShotResult = [outputUsage, inputImage.usage || '']
+      .some((usage) => usage === 'scene_gen' || usage === 'scene_seed'
+        || usage === 'shot_gen' || usage === 'shot_source');
+    const deliveryFormat = access.kind === 'team'
+      && teamSceneOrShotResult
+      ? 'jpeg' as const
+      : 'preserve' as const;
     const normalizedImage = jobCompanyCaps?.nativeDelivery
-      ? await normalizeGeneratedImageToNativeRatio(result.imageBuffer, companyImageDeliverySize(job.size, jobCompanyCaps))
-      : await normalizeGeneratedImageToSize(result.imageBuffer, job.size);
+      ? await normalizeGeneratedImageToNativeRatio(
+        result.imageBuffer,
+        companyImageDeliverySize(job.size, jobCompanyCaps),
+        { deliveryFormat },
+      )
+      : await normalizeGeneratedImageToSize(result.imageBuffer, job.size, { deliveryFormat });
     if (normalizedImage.changed) {
-      logWarn(`输出尺寸与任务尺寸不一致，已自动规整: ${normalizedImage.reason}`);
+      logWarn(`输出已按交付规格规整: ${normalizedImage.reason}`);
     }
     // 原生交付原样保留网关字节，落盘扩展名与落库 MIME 必须按产物真实格式
     //（qiniuyun 请求 png、image2 仍为 jpeg），不能一律写 .png。
@@ -1362,7 +1374,6 @@ async function runAuthorizedJob(
 
     // Save output image asset (tag with usage so tabs can filter)
     const outputImageId = uuidv4();
-    const access = requireAccessContext();
     const publishOutput = db.transaction(() => {
       db.prepare(
         `INSERT INTO image_assets (id, projectId, role, filename, path, mimeType, usage, width, height, createdAt)
