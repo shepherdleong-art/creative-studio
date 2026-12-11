@@ -29,6 +29,10 @@ const v18 = ONE_CLICK_FILM_MIGRATIONS.find(migration => migration.version === 18
 assert.ok(v18, '一键成片迁移流必须包含 v18');
 assert.match(v18.sql, /one_click_film_entries ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''/);
 assert.match(v18.sql, /one_click_film_script_revisions ADD COLUMN subtitle TEXT NOT NULL DEFAULT ''/);
+const v22 = ONE_CLICK_FILM_MIGRATIONS.find(migration => migration.version === 22);
+assert.ok(v22, '一键成片迁移流必须包含 v22');
+assert.match(v22.sql, /one_click_film_packaging ADD COLUMN soundMode TEXT NOT NULL DEFAULT 'native'/);
+assert.match(v22.sql, /UPDATE one_click_film_packaging\s+SET soundMode/);
 
 // ── 契约边界 ──
 assert.equal(parseEntryCount(1), 1);
@@ -89,7 +93,7 @@ assert.deepEqual(resolveFilmCoverTitleParts(
 ), { title: '主标题', subtitle: '人工副标题' },
 '确实改过副标题的旧稿仍按人工稿保留');
 const { normalizeFilmScriptTitleFields } = await import('../lib/one-click-film/script-generation.ts');
-const { listPackaging } = await import('../lib/one-click-film/packaging.ts');
+const { listPackaging, updatePackagingDraft } = await import('../lib/one-click-film/packaging.ts');
 assert.deepEqual(
   normalizeFilmScriptTitleFields('下班后的放松角落\n每天十分钟就够', '', '卧室里的松弛感'),
   { title: '下班后的放松角落', subtitle: '每天十分钟就够' },
@@ -225,6 +229,7 @@ const backupRoot = path.join(dataRoot, 'data', 'backups', 'schema-upgrades');
 const initialSchema = await ensureOneClickFilmSchemaReady({ db, backupRoot });
 assert.equal(initialSchema.state, 'ready');
 assert.ok(initialSchema.appliedVersions.includes(18), '新建数据库必须应用 v18');
+assert.ok(initialSchema.appliedVersions.includes(22), '新建数据库必须应用 v22');
 for (const table of ['one_click_film_entries', 'one_click_film_script_revisions']) {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
     cid: number; name: string; type: string; notnull: number; dflt_value: string; pk: number;
@@ -235,6 +240,14 @@ for (const table of ['one_click_film_entries', 'one_click_film_script_revisions'
   assert.equal(subtitle.notnull, 1);
   assert.equal(subtitle.dflt_value, "''");
 }
+const packagingSoundMode = db.prepare(`PRAGMA table_info(one_click_film_packaging)`).all() as Array<{
+  name: string; type: string; notnull: number; dflt_value: string;
+}>;
+const soundMode = packagingSoundMode.find(column => column.name === 'soundMode');
+assert.ok(soundMode, '新建数据库的包装记录必须带配音方式');
+assert.equal(soundMode.type, 'TEXT');
+assert.equal(soundMode.notnull, 1);
+assert.equal(soundMode.dflt_value, "'native'");
 
 const legacyDb = new Database(path.join(dataRoot, 'legacy-upgrade.db'));
 legacyDb.pragma('foreign_keys = ON');
@@ -264,10 +277,10 @@ legacyDb.exec(`
       ('legacy-failed', 'legacy-run', 'legacy-proj', 3, 'c', 'failed', datetime('now'), datetime('now'));
   UPDATE one_click_film_runs SET currentAnalysisId = 'legacy-failed' WHERE id = 'legacy-run';
   INSERT INTO one_click_film_entries
-    (id, runId, projectId, ordinal, code, structure, analysisId, createdAt, updatedAt)
+    (id, runId, projectId, ordinal, code, structure, soundMode, analysisId, createdAt, updatedAt)
     VALUES
-      ('legacy-f01', 'legacy-run', 'legacy-proj', 1, 'F01', 'scene', 'legacy-analysis', datetime('now'), datetime('now')),
-      ('legacy-f02', 'legacy-run', 'legacy-proj', 2, 'F02', 'problem', 'legacy-analysis', datetime('now'), datetime('now'));
+      ('legacy-f01', 'legacy-run', 'legacy-proj', 1, 'F01', 'scene', 'native', 'legacy-analysis', datetime('now'), datetime('now')),
+      ('legacy-f02', 'legacy-run', 'legacy-proj', 2, 'F02', 'problem', 'none', 'legacy-analysis', datetime('now'), datetime('now'));
   INSERT INTO one_click_film_packaging
     (id, runId, entryId, entryCode, status, optionsJson, relativePath, createdAt, updatedAt)
     VALUES
@@ -297,6 +310,11 @@ assert.ok(listEntries(legacyDb, repairedRun.id).every(entry => entry.analysisId 
 const migratedPackaging = legacyDb.prepare('SELECT status,revision FROM one_click_film_packaging WHERE entryCode=?');
 assert.deepEqual(migratedPackaging.get('F01'), { status: 'pending', revision: 2 });
 assert.deepEqual(migratedPackaging.get('F02'), { status: 'ready', revision: 1 });
+assert.deepEqual(
+  legacyDb.prepare('SELECT entryCode,soundMode FROM one_click_film_packaging ORDER BY entryCode').all(),
+  [{ entryCode: 'F01', soundMode: 'native' }, { entryCode: 'F02', soundMode: 'none' }],
+  '旧包装记录升级时按条目配音方式回填',
+);
 const migratedCover = legacyDb.prepare('SELECT status, remoteId, nextAttemptAt FROM one_click_film_cover_assets WHERE id=?');
 assert.deepEqual(migratedCover.get('rejected'), { status: 'failed', remoteId: null, nextAttemptAt: null });
 const timedOut = migratedCover.get('timed-out') as { status: string; remoteId: string; nextAttemptAt: string };
@@ -394,6 +412,7 @@ db.exec(`CREATE TABLE video_jobs (
 updateEntryDraft(db, { run, code: 'F01', title: '一坐就放松，卧室里的私人角落', subtitle: '' });
 packagingInsert.run('pack-cover-map', run.id, applied.entries[0].id, 'F01', '{"titleMode":"auto"}', '一坐就放松，卧室里的私人角落');
 let mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
+assert.equal(mappedPackaging.soundMode, 'native');
 assert.equal(mappedPackaging.title, '一坐就放松，卧室里的私人角落');
 assert.equal(mappedPackaging.options.coverText?.subtitle, '', '脚本中明确清空的副标题必须保留');
 // A pre-upgrade single-field draft still splits on punctuation.
@@ -427,6 +446,15 @@ db.prepare('UPDATE one_click_film_packaging SET title=?, optionsJson=? WHERE id=
 mappedPackaging = listPackaging(db, run).find(record => record.entryCode === 'F01')!;
 assert.equal(mappedPackaging.title, '新脚本主标题');
 assert.equal(mappedPackaging.options.coverText?.subtitle, '新脚本副标题');
+db.prepare('UPDATE one_click_film_entries SET soundMode=? WHERE id=?').run('none', applied.entries[1].id);
+packagingInsert.run('pack-no-voice', run.id, applied.entries[1].id, 'F02', '{}', '不配音成片');
+assert.equal(listPackaging(db, run).find(record => record.entryCode === 'F02')?.soundMode, 'none',
+  '包装记录必须向编辑器暴露当前配音方式');
+const updatedNoVoice = updatePackagingDraft(db, {
+  run, entryCode: 'F02', options: { subtitles: true },
+}).find(record => record.entryCode === 'F02')!;
+assert.equal(updatedNoVoice.soundMode, 'none');
+assert.equal(db.prepare(`SELECT soundMode FROM one_click_film_packaging WHERE entryCode='F02'`).pluck().get(), 'none');
 
 const second = await ensureOneClickFilmSchemaReady({ db, backupRoot });
 assert.equal(second.state, 'current', '重复执行迁移必须幂等');

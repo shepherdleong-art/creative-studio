@@ -1109,6 +1109,25 @@ try {
   assert.equal((await readPackaging()).find((item) => item.entryCode === 'F01').title, scriptTitle);
   assert.ok((await readPackaging()).every((item) => item.status === 'pending' && !item.videoUrl));
 
+  const subtitleStateDb = new Database(path.join(root, 'data', 'workbench.db'));
+  try {
+    subtitleStateDb.prepare(`UPDATE one_click_film_packaging SET audioSignature=NULL, subtitleCuesJson=?
+      WHERE runId=(SELECT id FROM one_click_film_runs WHERE projectId=?) AND entryCode='F02'`).run(
+      JSON.stringify([
+        { id: 'draft-a', text: '第一句草稿字幕', startSec: 0, endSec: 2 },
+        { id: 'draft-b', text: '第二句草稿字幕', startSec: 2, endSec: 4 },
+      ]),
+      projectId,
+    );
+  } finally {
+    subtitleStateDb.close();
+  }
+  await page.route('**/api/one-click-film/*/packaging', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const body = route.request().postDataJSON();
+    if (body.action !== 'open' || body.prepareSubtitles !== true) return route.continue();
+    await route.continue({ postData: JSON.stringify({ ...body, prepareSubtitles: false }) });
+  });
   await openPackaging('F02');
   await expect(page.getByRole('region', { name: '审片时间轴', exact: true })).toBeVisible();
   const coverPanel = page.getByRole('region', { name: '封面底图' });
@@ -1136,8 +1155,10 @@ try {
   await expect(coverLayer).toHaveAttribute('src', firstCover);
   await framePicker.getByRole('button', { name: '镜头 03', exact: true }).click();
   const exitFrame = Number(await frameSlider.inputValue());
-  await page.getByRole('button', { name: '返回成片卡片' }).click();
-  await expect(page.getByText('成片卡片', { exact: true })).toBeVisible();
+  const returnToCards = page.getByRole('button', { name: '返回成片卡片' });
+  await expect(returnToCards).toBeEnabled();
+  await returnToCards.click();
+  await expect(page.getByText('成片卡片', { exact: true })).toBeVisible({ timeout: 30_000 });
   const exitCover = (await packagingState('F02')).options.coverMedia;
   assert.equal(exitCover.kind, 'video_frame');
   assert.equal(exitCover.frame, exitFrame);
@@ -1158,22 +1179,55 @@ try {
   await expect(page.getByLabel('4% 预览安全区')).toBeVisible();
   await page.getByRole('button', { name: '全屏', exact: true }).click();
   await page.getByRole('button', { name: '退出全屏', exact: true }).click();
+  const caption = page.getByRole('button', { name: '移动画面字幕' });
+  const subtitleSvg = page.locator('[class*="captionArt"] svg');
+  const draftCaptionHint = page.getByText('草稿字幕：时间按稿件估算，导出前需完成口播对时', { exact: true });
+  const draftF02 = await packagingState('F02');
+  assert.equal(draftF02.soundMode, 'native');
+  assert.equal(draftF02.subtitlesPrepared, false);
+  assert.ok(draftF02.subtitleCues.length >= 2, '草稿字幕至少要有两句才能验证播放切换');
+  const [firstDraftCue, secondDraftCue] = draftF02.subtitleCues;
+  const draftCoverFrames = draftF02.options.cover ? 20 : 0;
+  await page.getByRole('tab', { name: '花字包装', exact: true }).click();
+  await playhead.fill(String(draftCoverFrames + Math.round(firstDraftCue.startSec * 24)));
+  await expect(caption).toBeVisible();
+  await expect(subtitleSvg.locator('text').last()).toHaveText(firstDraftCue.text);
+  await expect(draftCaptionHint).toBeVisible();
+  const hintBox = await draftCaptionHint.boundingBox();
+  const canvasBox = await page.locator('[class*="draftCanvas"]').first().boundingBox();
+  assert.ok(hintBox && canvasBox && hintBox.y >= canvasBox.y + canvasBox.height - 1,
+    '草稿字幕提示必须位于画面之外的预览页脚');
   await page.getByRole('button', { name: '播放', exact: true }).click();
-  await expect.poll(() => page.getByLabel('F02 编辑预览').evaluate((video) => video.currentTime)).toBeGreaterThan(0.1);
+  await expect(caption).toBeVisible();
+  await expect(draftCaptionHint).toBeVisible();
+  await expect.poll(() => page.getByLabel('F02 编辑预览').evaluate((video) => video.currentTime))
+    .toBeGreaterThan(firstDraftCue.startSec + 0.05);
+  await page.getByRole('button', { name: '暂停', exact: true }).click();
+  await expect(caption).toBeVisible();
+  await expect(draftCaptionHint).toBeVisible();
+  await playhead.fill(String(draftCoverFrames + Math.round(firstDraftCue.endSec * 24) - 1));
+  await expect(subtitleSvg.locator('text').last()).toHaveText(firstDraftCue.text);
+  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await expect.poll(() => subtitleSvg.locator('text').last().textContent(), { timeout: 5_000 }).toBe(secondDraftCue.text);
+  await expect(caption).toBeVisible();
+  await expect(draftCaptionHint).toBeVisible();
   await page.getByRole('button', { name: '暂停', exact: true }).click();
   await page.getByRole('button', { name: '镜头 02', exact: true }).click();
   await expect(page.getByText('6.00–9.00 秒', { exact: true })).toBeVisible();
   await page.getByRole('tab', { name: '字幕', exact: true }).click();
-  await page.getByRole('button', { name: '重新识别口播' }).click();
+  await page.getByRole('button', { name: /识别口播字幕|重新识别口播/ }).click();
   await expect(page.getByText('口播字幕已识别。')).toBeVisible();
   const captionTrack = page.getByRole('group', { name: '字幕', exact: true });
   await captionTrack.getByRole('button').first().click();
+  const preparedDraft = await packagingState('F02');
+  await playhead.fill(String((preparedDraft.options.cover ? 20 : 0)
+    + Math.round(preparedDraft.subtitleCues[0].startSec * 24)));
+  await expect(caption).toBeVisible();
   const text = page.getByLabel('当前字幕');
   await expect(text).toHaveValue('这是原片旁白');
   await expect(page.getByLabel('字幕样式字体')).toBeVisible();
   await page.getByRole('spinbutton', { name: '字号数值', exact: true }).fill('62');
   await text.fill('这是校对后的旁白。');
-  const caption = page.getByRole('button', { name: '移动画面字幕' });
   const dragBy = async (locator, dx, dy) => {
     await locator.scrollIntoViewIfNeeded();
     const bounds = await locator.boundingBox();
@@ -1186,10 +1240,16 @@ try {
     await page.mouse.up();
   };
   await dragBy(caption, 0, -8);
-  const subtitleSvg = page.locator('[class*="captionArt"] svg');
   await expect(subtitleSvg.locator('text').last()).toHaveText('这是校对后的旁白。');
   assert.equal(await subtitleSvg.locator('tspan').count(), 0);
   await page.getByRole('tab', { name: '镜头', exact: true }).click();
+  await expect(caption).toBeVisible();
+  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await expect(caption).toBeVisible();
+  await expect.poll(() => page.getByLabel('F02 编辑预览').evaluate((video) => video.currentTime)).toBeGreaterThan(0.1);
+  await page.getByRole('button', { name: '暂停', exact: true }).click();
+  await expect(caption).toBeVisible();
+  await expect(draftCaptionHint).toHaveCount(0);
   await playhead.fill('200');
   await expect(playhead).toHaveValue('200');
   await page.getByRole('tab', { name: '花字包装', exact: true }).click();
@@ -1506,6 +1566,12 @@ try {
   assert.ok(missingSource.html.includes('window.__palette=' + JSON.stringify(bodyPalette)));
   await page.getByRole('tab', { name: '字幕', exact: true }).click();
   await page.getByLabel('显示口播字幕').uncheck();
+  await playhead.fill('0');
+  await expect(caption).toHaveCount(0);
+  await expect(draftCaptionHint).toHaveCount(0);
+  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await expect(caption).toHaveCount(0);
+  await page.getByRole('button', { name: '暂停', exact: true }).click();
   await page.getByRole('button', { name: '选入导出' }).click();
   await confirmExport();
   await expect.poll(async () => (await getExports()).length, { timeout: 180_000 }).toBe(4);
@@ -1582,6 +1648,36 @@ try {
   assert.equal(digest(await responseBytes(oldF02.url)), oldF02.checksum);
   stage = 'TTS 和不配音的音轨尾段';
   await assertOtherSoundModes(media);
+  stage = '不配音模式的残留字幕';
+  const noVoiceDb = new Database(path.join(root, 'data', 'workbench.db'));
+  try {
+    const runId = noVoiceDb.prepare('SELECT id FROM one_click_film_runs WHERE projectId=?').pluck().get(projectId);
+    assert.ok(runId);
+    noVoiceDb.prepare(`UPDATE one_click_film_entries SET soundMode='none' WHERE runId=? AND code='F02'`).run(runId);
+    noVoiceDb.prepare(`UPDATE one_click_film_video_jobs
+      SET scriptSnapshotJson=json_set(scriptSnapshotJson,'$.soundMode','none')
+      WHERE runId=? AND entryCode='F02'`).run(runId);
+    noVoiceDb.prepare(`UPDATE one_click_film_packaging
+      SET soundMode='none', optionsJson=json_set(optionsJson,'$.subtitles',json('true'))
+      WHERE runId=? AND entryCode='F02'`).run(runId);
+  } finally {
+    noVoiceDb.close();
+  }
+  const noVoiceDraft = await packagingState('F02');
+  assert.equal(noVoiceDraft.soundMode, 'none');
+  assert.ok(noVoiceDraft.subtitleCues.length > 0, '不配音模式仍需保留旧稿字幕用于编辑');
+  await page.goto(`/one-click-film/${projectId}?stage=review`);
+  await openPackaging('F02');
+  await page.getByRole('tab', { name: '字幕', exact: true }).click();
+  await expect(page.getByText('不配音成片不导出口播字幕。', { exact: true })).toBeVisible();
+  await expect(draftCaptionHint).toHaveCount(0);
+  const noVoiceCoverFrames = noVoiceDraft.options.cover ? 20 : 0;
+  await playhead.fill(String(noVoiceCoverFrames + Math.round(noVoiceDraft.subtitleCues[0].startSec * 24)));
+  await expect(caption).toBeVisible();
+  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await expect(caption).toHaveCount(0);
+  await page.getByRole('button', { name: '暂停', exact: true }).click();
+  await expect(caption).toBeVisible();
   assert.deepEqual(localErrors, []);
   if (output) {
     fs.mkdirSync(output, { recursive: true });

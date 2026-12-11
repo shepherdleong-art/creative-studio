@@ -91,7 +91,18 @@ function FilmCover({ coverUrl, label, disabled, onOpen }: {
 }
 
 const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
-const draftValues = (record: PackagingRecord) => JSON.stringify([record.title, record.template, record.options, record.subtitleCues, record.pointCues]);
+function canonicalDraftValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalDraftValue);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => [key, canonicalDraftValue(item)]));
+  }
+  return value;
+}
+
+const draftValues = (record: PackagingRecord) => JSON.stringify(canonicalDraftValue(
+  [record.title, record.template, record.options, record.subtitleCues, record.pointCues],
+));
 type DraftSession = { draft: PackagingRecord; baseline: PackagingRecord };
 
 function rebaseDraft(current: PackagingRecord, previous: PackagingRecord, saved: PackagingRecord): PackagingRecord {

@@ -328,8 +328,18 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   }, [playing, offset, duration, media.url]);
 
   const bodyTime = Math.round((position - offset) * 1e6) / 1e6;
-  const caption = draft.options.subtitles && (draft.subtitlesPrepared || (!playing && tab === 'subtitle'))
+  const hasSubtitleCues = draft.subtitleCues.length > 0;
+  const narrationSubtitlesEnabled = draft.options.subtitles && draft.soundMode !== 'none';
+  const editingResidualSubtitles = draft.soundMode === 'none' && !playing && tab === 'subtitle';
+  const caption = hasSubtitleCues && (narrationSubtitlesEnabled || editingResidualSubtitles)
     ? activeAt(draft.subtitleCues, bodyTime) : undefined;
+  const subtitleHint = !hasSubtitleCues || (!narrationSubtitlesEnabled && draft.soundMode !== 'none')
+    ? ''
+    : draft.soundMode === 'none'
+      ? '不配音成片不导出口播字幕。'
+      : !draft.subtitlesPrepared
+        ? '草稿字幕：时间按稿件估算，导出前需完成口播对时'
+        : '';
   const stickers = draft.options.stickers ?? [];
   const assetStickers = draft.options.assetStickers ?? [];
   const bodyFrames = Math.round(media.durationSec * FINAL_EDIT_FPS);
@@ -401,7 +411,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     id: `${prefix}:${cue.id}`, text: cue.text, start: cue.startSec + offset, end: Math.min(duration, cue.endSec + offset), editable: !busy,
   });
   const rows: PackagingTrack[] = [
-    { kind: 'subtitle', label: '字幕', start: offset, clips: draft.options.subtitles ? draft.subtitleCues.map((cue) => cueClip(cue, 'subtitle')) : [] },
+    { kind: 'subtitle', label: '字幕', start: offset, clips: hasSubtitleCues && (draft.options.subtitles || draft.soundMode === 'none')
+      ? draft.subtitleCues.map((cue) => cueClip(cue, 'subtitle')) : [] },
     { kind: 'packaging', label: '花字包装', start: offset, clips: [
       ...(offset ? [{ id: 'cover', text: '封面', start: 0, end: offset, image: coverImage || undefined }] : []),
       ...(draft.options.decoration ? draft.pointCues.map((cue) => cueClip(cue, 'point')) : []),
@@ -627,7 +638,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
 
   const subtitleStyleSignature = JSON.stringify(subtitleStyle);
   useEffect(() => {
-    const cues: TextCue[] = draft.options.subtitles ? draft.subtitleCues : [];
+    const cues: TextCue[] = draft.options.subtitles || draft.soundMode === 'none' ? draft.subtitleCues : [];
     if (!cues.length) {
       const timer = setTimeout(() => setOverflow([]), 0);
       return () => clearTimeout(timer);
@@ -650,7 +661,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     return () => abort.abort();
     // subtitleStyleSignature deliberately captures nested style changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.options.subtitles, draft.subtitleCues, media.sharedFonts, offset, subtitleStyleSignature]);
+  }, [draft.options.subtitles, draft.soundMode, draft.subtitleCues, media.sharedFonts, offset, subtitleStyleSignature]);
 
   const requestRecognize = () => {
     if (draft.options.subtitleCuesEdited) setRecognizeConfirm(true);
@@ -835,6 +846,9 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             <button type="button" className="cap" disabled={!coverMedia.framing} onClick={() => updateFraming()}>重置构图</button>
           </> : null}
         </div> : null}
+        {subtitleHint ? <p className={styles.draftSubtitleHint} role="status" data-testid="one-click-film-subtitle-hint">
+          {subtitleHint}
+        </p> : null}
         </div>
       </div>
       {musicId ? <audio ref={music} src={`/api/final-edit-bgm/${encodeURIComponent(musicId)}/file`} preload="auto" loop /> : null}
@@ -905,7 +919,6 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
           onChange={(event) => updateOptions({ subtitles: event.target.checked })} /></label>
         <p className={styles.hint}>
           时间轴控制字幕出现与消失的时间；画面位置请在预览中拖动字幕框，两者分别保存。
-          {draft.options.subtitles && !draft.subtitlesPrepared ? ' 当前为草稿字幕，识别实际口播后会显示已对时字幕。' : ''}
         </p>
         {selectedText ? <label className={styles.editRow}>当前字幕
           <textarea ref={captionText} className="input-field" value={selectedText.text}

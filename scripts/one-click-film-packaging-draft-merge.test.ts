@@ -19,6 +19,7 @@ const base = {
   coverRelativePath: null,
   canExport: true,
   subtitlesPrepared: true,
+  soundMode: 'native',
   options: {
     template: 'overlay-minimal',
     cover: true,
