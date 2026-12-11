@@ -18,9 +18,14 @@ const { registerExecutionInstance } = await import('../lib/media-core/execution/
 const { updateActorPolicy, upsertExecutionPool } = await import('../lib/media-core/execution/pools.ts');
 const {
   listTeamUsageAttempts, queryTeamUsage, queryTeamUsageAnalytics, queryTeamUsageCounts,
+  queryTeamUsageSummary,
 } = await import('../lib/team-service/usage.ts');
-const { listTeamUnifiedUsageTasks } = await import('../lib/team-service/unified-usage.ts');
+const {
+  countProductionUsageTasksByModel, listTeamUnifiedUsageTasks, listTeamProductionUsageTasks,
+} = await import('../lib/team-service/unified-usage.ts');
 const { listTeamTasks } = await import('../lib/team-service/tasks.ts');
+const { checkTeamReadCacheHealth } = await import('../lib/team-service/model-option-cache.ts');
+const { installTeamReadCacheTriggers } = await import('../lib/team-service/read-cache-triggers.ts');
 
 fs.mkdirSync(path.join(root, 'data'), { recursive: true });
 const db = new Database(path.join(root, 'data', 'workbench.db'));
@@ -37,7 +42,11 @@ assert.equal((await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths
 assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available, true);
 assert.equal(initUsageSchema(db).available, true);
 db.exec(`
-  CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+  CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    createdAt TEXT NOT NULL DEFAULT '2026-11-02T02:00:00.000Z'
+  );
   CREATE TABLE jobs (
     id TEXT PRIMARY KEY,
     projectId TEXT,
@@ -58,7 +67,8 @@ db.exec(`
   );
   CREATE TABLE image_assets (id TEXT PRIMARY KEY, filename TEXT, usage TEXT);
 `);
-db.prepare("INSERT INTO projects VALUES ('project-a', '统一模型测试项目')").run();
+installTeamReadCacheTriggers(db);
+db.prepare("INSERT INTO projects (id, name) VALUES ('project-a', '统一模型测试项目')").run();
 db.prepare("INSERT INTO image_assets VALUES ('image-a', '场景.png', 'scene_seed')").run();
 
 const now = '2026-11-02T02:00:00.000Z';
@@ -226,6 +236,25 @@ async function attempt(input: {
   return admitted.grant;
 }
 
+function capturePreparedSql(run: () => void): string[] {
+  const captured: string[] = [];
+  const original = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    captured.push(sql);
+    return original(sql);
+  }) as typeof db.prepare;
+  try {
+    run();
+  } finally {
+    db.prepare = original;
+  }
+  return captured;
+}
+
+const isProductionSelection = (sql: string) => sql.includes('FROM execution_media_tasks t')
+  && sql.includes('UNION ALL')
+  && sql.includes('execution_attempts a');
+
 try {
   addMediaTask({
     id: 'media-fallback', jobId: 'job-fallback', actorId: 'alice', status: 'succeeded',
@@ -320,6 +349,30 @@ try {
   const adminView = { userId: 'admin', role: 'admin' as const };
   const aliceView = { userId: 'alice', role: 'employee' as const };
   const bobView = { userId: 'bob', role: 'employee' as const };
+
+  const firstTaskPageSql = capturePreparedSql(
+    () => listTeamProductionUsageTasks(db, adminView, range, { page: 1, pageSize: 25 }),
+  )
+    .filter(isProductionSelection);
+  assert.equal(firstTaskPageSql.length, 1,
+    `一次制作任务页只能执行一遍筛选结果，实际 ${firstTaskPageSql.length} 遍`);
+  const taskPagePlan = db.prepare(`EXPLAIN QUERY PLAN ${firstTaskPageSql[0]}`)
+    .all(...Array.from({ length: (firstTaskPageSql[0].match(/\?/g) ?? []).length }, () => 'probe'))
+    .map((row) => String((row as { detail: string }).detail));
+  assert.ok(taskPagePlan.some((detail) => detail.includes('idx_execution_media_tasks_created')),
+    `制作任务创建时间条件必须命中时间索引，实际计划：${taskPagePlan.join(' | ')}`);
+  assert.ok(!taskPagePlan.some((detail) => /^SCAN mt\b/.test(detail)),
+    `制作任务查询不得因 CASE WHEN 退化为无日期限制的索引扫描，实际计划：${taskPagePlan.join(' | ')}`);
+  assert.equal(countProductionUsageTasksByModel(db, adminView, range).reduce((sum, row) => sum + row.taskCount, 0),
+    listTeamProductionUsageTasks(db, adminView, range, { page: 1, pageSize: 25 }).pagination.total);
+
+  checkTeamReadCacheHealth(db, () => {});
+  const viewSwitchSelections = capturePreparedSql(() => {
+    queryTeamUsageSummary(db, aliceView, range, new Date(now));
+    listTeamProductionUsageTasks(db, aliceView, range, { page: 1, pageSize: 25 });
+  }).filter(isProductionSelection);
+  assert.equal(viewSwitchSelections.length, 1,
+    `一次视角切换只应计算一遍制作任务筛选，实际 ${viewSwitchSelections.length} 遍`);
 
   const aliceTasks = listTaskItems(aliceView, range);
   assert.equal(aliceTasks.length, 3, 'two channel attempts remain one work task');

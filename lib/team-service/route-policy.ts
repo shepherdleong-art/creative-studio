@@ -443,6 +443,7 @@ const ADMIN = new Set([
   '/api/script-studio/viral-templates/entries/[entryId] PATCH',
 ]);
 const SERVER_DISABLED = new Set([
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets POST',
   '/api/packaging/system-fonts/select POST',
   '/api/packaging/user-font GET', '/api/packaging/user-font POST', '/api/packaging/user-font DELETE',
   '/api/providers/tts/[id]/preview POST',

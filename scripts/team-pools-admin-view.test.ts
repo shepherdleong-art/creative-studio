@@ -258,10 +258,49 @@ db.exec(`
 try {
   const readiness = await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) });
   assert.equal(readiness.available, true, readiness.message);
+  db.exec(`
+    CREATE TABLE creative_canvas_tasks (
+      id TEXT PRIMARY KEY,
+      providerSnapshot TEXT NOT NULL,
+      providerIdentity TEXT
+    );
+    CREATE INDEX idx_cct_provider_identity
+      ON creative_canvas_tasks(providerIdentity)
+      WHERE providerIdentity IS NOT NULL;
+  `);
+  const insertCanvasTask = db.prepare('INSERT INTO creative_canvas_tasks (id, providerSnapshot, providerIdentity) VALUES (?, ?, ?)');
+  for (let index = 0; index < 19; index += 1) {
+    insertCanvasTask.run(
+      `canvas-task-${index}`,
+      JSON.stringify({ providerIdentity: `canvas-provider-${index}`, padding: 'x'.repeat(64 * 1024) }),
+      `canvas-provider-${index}`,
+    );
+  }
 
   const initialSettings = readPoolAdminState(db, admin).unifiedImageCongestion;
   assert.equal(initialSettings.imageCongestionThresholdSec, 30, 'Image 2 default congestion threshold is 30 seconds');
   assert.equal(initialSettings.version, 1);
+  const preparedSql: string[] = [];
+  const originalPrepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    preparedSql.push(sql);
+    return originalPrepare(sql);
+  }) as typeof db.prepare;
+  let canvasPoolState;
+  try {
+    canvasPoolState = readPoolAdminState(db, admin);
+  } finally {
+    db.prepare = originalPrepare;
+  }
+  assert.ok(canvasPoolState.requirements.some((item) => item.key === 'canvas:canvas-provider-0'));
+  const canvasIdentitySql = preparedSql.find((sql) => sql.includes('FROM creative_canvas_tasks'));
+  assert.ok(canvasIdentitySql, '名额池读取必须查询画布历史模型标识');
+  const canvasPlan = db.prepare(`EXPLAIN QUERY PLAN ${canvasIdentitySql}`).all()
+    .map((row) => String((row as { detail: string }).detail));
+  assert.ok(canvasPlan.some((detail) => detail.includes('idx_cct_provider_identity')),
+    `画布模型标识必须走提取列索引，实际计划：${canvasPlan.join(' | ')}`);
+  assert.ok(!canvasPlan.some((detail) => /^SCAN creative_canvas_tasks\b/.test(detail)),
+    `画布模型标识不得全表扫描，实际计划：${canvasPlan.join(' | ')}`);
   assert.throws(
     () => updateUnifiedImageCongestion(db, { userId: 'employee-1', role: 'employee' }, {
       imageCongestionThresholdSec: 10,

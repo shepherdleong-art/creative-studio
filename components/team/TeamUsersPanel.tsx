@@ -17,6 +17,8 @@ import {
 import type { TeamModelOption } from '@/lib/team-service/model-permissions';
 import { CONCURRENCY_SOURCE_LABELS, WAITING_REASON_LABELS } from '@/lib/team-task-labels';
 import type { WorkspaceRole } from '@/lib/workspace-navigation';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter } from './TeamViewContext';
 
 type Member = {
   userId: string;
@@ -75,6 +77,7 @@ export default function TeamUsersPanel({
   initialConcurrencyPolicy?: TeamConcurrencyPolicy;
   revalidate?: boolean;
 }) {
+  const beginProjectionWrite = useAdminProjectionWriter();
   const [users, setUsers] = useState<Member[]>(initialMembers?.items ?? []);
   const [employeeId, setEmployeeId] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -109,11 +112,16 @@ export default function TeamUsersPanel({
   const refreshSequence = useRef(0);
   /** 首屏已注入成员列表与团队默认时跳过首轮重复拉取；暖切回来再静默刷新。 */
   const seededRef = useRef(Boolean(initialMembers && (initialModelOptions ?? initialMembers.modelOptions) && initialConcurrencyPolicy));
+  const previousRevalidate = useRef(revalidate);
   const teamModeSelect = useRef<HTMLSelectElement>(null);
   const policyForm = useRef<HTMLFormElement>(null);
 
   const refresh = useCallback(async () => {
     const sequence = ++refreshSequence.current;
+    const cacheFullList = !search.trim() && !attentionOnly;
+    const writeMembers = cacheFullList ? beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.members) : undefined;
+    const writeModels = cacheFullList ? beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.modelOptions) : undefined;
+    const writePolicy = cacheFullList ? beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.concurrencyPolicy) : undefined;
     const params = new URLSearchParams();
     if (search.trim()) params.set('search', search.trim());
     if (attentionOnly) params.set('attentionOnly', '1');
@@ -129,18 +137,26 @@ export default function TeamUsersPanel({
     setUsers(body.items);
     setModelOptions(body.modelOptions);
     setTeamPolicy(policy);
+    writeMembers?.({ items: body.items });
+    writeModels?.(body.modelOptions);
+    writePolicy?.(policy);
     if (draftVersion.current === null) {
       setTeamMode(policy.mode);
       setTeamDefault(String(policy.manualDefaultConcurrency));
     }
-  }, [attentionOnly, search]);
+  }, [attentionOnly, beginProjectionWrite, search]);
+  const previousRefresh = useRef(refresh);
 
   useEffect(() => {
     // 首屏已注入成员列表与团队默认时跳过首轮重复拉取；从别的页面暖切回来时后台静默刷新。
+    const wasRevalidate = previousRevalidate.current;
+    const refreshChanged = previousRefresh.current !== refresh;
+    previousRevalidate.current = revalidate;
+    previousRefresh.current = refresh;
     if (seededRef.current) {
       seededRef.current = false;
-      if (!revalidate) return;
-    }
+      if (!revalidate && !refreshChanged) return;
+    } else if (!revalidate && wasRevalidate && !refreshChanged) return;
     void Promise.resolve().then(refresh).catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取成员列表'));
   }, [refresh, revalidate]);
 

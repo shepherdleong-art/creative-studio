@@ -100,7 +100,7 @@ try {
   assert.deepEqual(await bounded(shutdown), { stopped: true, pendingTasks: 0 });
   for (const reader of readers) await assert.rejects(reader, { name: 'AbortError' });
   assert.ok(live.every(controller => !controller.signal.aborted));
-  for (const directory of ['480', 'video-frames']) {
+  for (const directory of [path.join('v2', '480'), 'video-frames']) {
     assert.deepEqual(fs.readdirSync(path.join(storageRoot, '.preview-thumbnails', directory)), [], 'shutdown cleans unpublished staging and sidecars');
   }
   // Only the drain window is closed to readers. A later foreground operation can regenerate.

@@ -1,4 +1,5 @@
 export * from './backup.ts';
+export * from './backup-pin-retention.ts';
 export * from './hold.ts';
 export * from './release.ts';
 export * from './restore.ts';

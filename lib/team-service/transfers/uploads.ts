@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import type Database from 'better-sqlite3';
 import { registerManagedFile, runWithAccessContext, type AccessActor } from '../../media-core/access-context.ts';
 import { assertNoStorageSymlink, resolveStoragePath } from '../../media-core/storage-path.ts';
+import { scheduleAssetThumbnailWarmup } from '../../batch-production/thumbnail-warmup.ts';
 import { createTeamAccessContext, requireResourceAccess } from '../resource-scopes.ts';
 import { teamFileEtag, type TeamFileRecord } from '../files/index.ts';
 import { schedulePublishedTeamImagePreview } from '../files/registry.ts';
@@ -19,6 +20,7 @@ import {
   expectedTeamUploadScope,
   expectedTeamUploadUsage,
   normalizeTeamUploadTargetKind,
+  teamUploadPublishOptionsJson,
   prepareBusinessPublication,
   publishBusinessEntity,
   type PreparedBusinessPublication,
@@ -32,7 +34,7 @@ const MAX_PART_COUNT = 10_000;
 const MAX_UPLOAD_SIZE = 1024 * 1024 * 1024 * 1024;
 const USAGES = new Set([
   'input', 'output', 'export', 'delivery', 'image', 'video', 'audio', 'canvas_asset',
-  'batch_asset', 'detail_page', 'document', 'font', 'lut', 'archive',
+  'batch_asset', 'detail_page', 'mixcut_asset', 'document', 'font', 'lut', 'archive',
 ]);
 
 export type TeamUploadState = 'receiving' | 'validating' | 'staged' | 'ready' | 'cancelled' | 'failed';
@@ -40,6 +42,7 @@ export type ByteBody = AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
 
 interface TeamUploadRow {
   imageOptionsJson: string | null;
+  publishOptionsJson: string | null;
   id: string;
   userId: string;
   deviceId: string | null;
@@ -95,6 +98,7 @@ export interface TeamFileManifest {
 
 export interface CreateTeamUploadInput {
   imageOptions?: TeamImageOptions;
+  publishOptions?: { role?: 'opening' | 'body' };
   storageRoot: string;
   target?: { resourceType: string; resourceId: string };
   targetKind?: string;
@@ -272,6 +276,7 @@ function sameUploadInput(
   targetKind: TeamUploadTargetKind | null,
   relativeName: string,
   partSize: number,
+  publishOptionsJson: string | null,
 ): boolean {
   return upload.targetResourceType === target.resourceType
     && upload.targetResourceId === target.resourceId
@@ -283,6 +288,7 @@ function sameUploadInput(
     && upload.expectedSha256 === input.expectedSha256
     && upload.sourceFingerprint === input.sourceFingerprint
     && (upload.imageOptionsJson ?? null) === (input.imageOptions == null ? null : JSON.stringify(normalizeTeamImageOptions(input.imageOptions)))
+    && (upload.publishOptionsJson ?? null) === publishOptionsJson
     && upload.partSize === partSize;
 }
 
@@ -299,6 +305,7 @@ export function createTeamUpload(
   }
   const targetKind = normalizeTeamUploadTargetKind(input.targetKind);
   const imageOptions = normalizeTeamImageOptions(input.imageOptions);
+  const publishOptionsJson = teamUploadPublishOptionsJson(input.publishOptions, targetKind);
   if (imageOptions && targetKind !== 'project_image') throw new TransferError('invalid_input', '只有项目图片可设置图片选项。');
   if (targetKind === 'project_image' && input.expectedSize > 50 * 1024 * 1024) {
     throw new TransferError('invalid_input', '单张图片不能超过 50 MB。');
@@ -329,7 +336,7 @@ export function createTeamUpload(
   const existing = db.prepare('SELECT * FROM team_uploads WHERE userId = ? AND idempotencyKey = ?')
     .get(actor.userId, input.idempotencyKey) as TeamUploadRow | undefined;
   if (existing) {
-    if (!sameUploadInput(existing, input, target, targetKind, relativeName, partSize)) {
+    if (!sameUploadInput(existing, input, target, targetKind, relativeName, partSize, publishOptionsJson)) {
       throw new TransferError('idempotency_conflict', '幂等键已用于不同的上传内容或目标。');
     }
     return uploadView(db, existing, input.storageRoot);
@@ -342,13 +349,14 @@ export function createTeamUpload(
       INSERT INTO team_uploads (
         id, userId, deviceId, targetKind, targetResourceType, targetResourceId, usage, relativeName, mimeType,
         expectedSize, expectedSha256, sourceFingerprint, partSize, idempotencyKey, state, fileId,
-        createdAt, updatedAt, imageOptionsJson
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'receiving', ?, ?, ?, ?)
+        createdAt, updatedAt, imageOptionsJson, publishOptionsJson
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'receiving', ?, ?, ?, ?, ?)
     `).run(
       id, actor.userId, input.deviceId ?? null, targetKind, target.resourceType, target.resourceId,
       input.usage, relativeName, input.mimeType, input.expectedSize, input.expectedSha256,
       input.sourceFingerprint, partSize, input.idempotencyKey, fileId, at, at,
       imageOptions ? JSON.stringify(imageOptions) : null,
+      publishOptionsJson,
     );
   } catch (error) {
     if ((error as { code?: string }).code?.startsWith('SQLITE_CONSTRAINT')) {
@@ -671,6 +679,12 @@ function publishReadyFile(
   }).immediate();
   const file = db.prepare('SELECT * FROM team_files WHERE id = ?').get(upload.fileId) as TeamFileRecord;
   schedulePublishedTeamImagePreview(db, storageRoot, file);
+  if (upload.targetKind === 'batch_asset') {
+    const ready = readUpload(db, upload.id)!;
+    if (ready.resultResourceType === 'batch_asset' && ready.resultResourceId) {
+      scheduleAssetThumbnailWarmup(db, upload.targetResourceId, ready.resultResourceId);
+    }
+  }
   return fileManifest(file, upload.relativeName);
 }
 
@@ -723,7 +737,7 @@ async function performComplete(
     else await input.spaceProbe?.(upload.expectedSize);
     moveIntoManagedLocation(upload, input.storageRoot, assembled, digest);
     if (input.failAfterMoveForTest) throw new Error('injected after move');
-    const prepared = await prepareBusinessPublication(upload, finalPath(input.storageRoot, upload));
+    const prepared = await prepareBusinessPublication(db, upload, finalPath(input.storageRoot, upload));
     const file = publishReadyFile(db, upload, prepared, input.storageRoot);
     fs.rmSync(stagingRoot(input.storageRoot, upload.id), { recursive: true, force: true });
     const ready = readUpload(db, upload.id)!;

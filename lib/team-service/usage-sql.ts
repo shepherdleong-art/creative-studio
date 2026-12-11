@@ -59,7 +59,7 @@ export function tableExists(db: Database.Database, table: string): boolean {
 export function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
   if (!tableExists(db, table)) return false;
   try {
-    return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>)
+    return (db.prepare(`PRAGMA table_xinfo(${table})`).all() as Array<{ name: string }>)
       .some((item) => item.name === column);
   } catch {
     return false;

@@ -22,6 +22,7 @@ export const CHANNELS = {
   setThemePreference: 'desktop:set-theme-preference',
   quitRequested: 'desktop:quit-requested',
   chooseUploadFiles: 'desktop:client-choose-upload-files',
+  uploadDroppedFiles: 'desktop:client-upload-dropped-files',
   createDownloads: 'desktop:client-create-downloads',
   pauseTransfer: 'desktop:client-pause-transfer',
   resumeTransfer: 'desktop:client-resume-transfer',
@@ -60,6 +61,7 @@ export interface DesktopIpcHandlers {
   revealItem(relativePath: string): Promise<RevealItemResult>;
   setThemePreference(preference: ThemePreference): void;
   chooseUploadFiles(target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
+  uploadDroppedFiles(filePaths: string[], target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
   createDownloads(manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): void;
   resumeTransfer(transferId: string): void;
@@ -148,6 +150,10 @@ export function registerIpcHandlers(options: RegisterIpcOptions): () => void {
   ipcMain.handle(
     CHANNELS.chooseUploadFiles,
     protectedHandler((target: RemoteUploadTarget) => options.handlers.chooseUploadFiles(target)),
+  );
+  ipcMain.handle(
+    CHANNELS.uploadDroppedFiles,
+    protectedHandler((filePaths: string[], target: RemoteUploadTarget) => options.handlers.uploadDroppedFiles(filePaths, target)),
   );
   ipcMain.handle(
     CHANNELS.createDownloads,

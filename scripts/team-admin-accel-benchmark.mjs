@@ -56,7 +56,7 @@ const ATTEMPTS = Number(process.env.BENCH_ATTEMPTS ?? 50_000);
 const RELEASED_CONCURRENCY = Number(process.env.BENCH_RELEASED ?? 100_000);
 const FILM_SHARE = Number(process.env.BENCH_FILM_EVERY ?? 10);
 const POOLS = 6;
-const BGM_TRACKS = 120;
+const BGM_TRACKS = Number(process.env.BENCH_BGM ?? 120);
 const WARMUP = Number(process.env.BENCH_WARMUP ?? 3);
 const SAMPLES = Number(process.env.BENCH_SAMPLES ?? 30);
 
@@ -93,6 +93,7 @@ ensureServerDeploymentMarker(config);
 const { getDb, closeDb } = await import('../lib/db.ts');
 const { checkTeamServiceReadiness } = await import('../lib/team-service/readiness.ts');
 const { checkExecutionReadiness } = await import('../lib/media-core/execution/readiness.ts');
+const { ensureScriptStudioSchemaReady } = await import('../lib/script-studio/schema.ts');
 const { schemaUpgradeRuntimePaths } = await import('../lib/schema-upgrade/runtime.ts');
 const { EXECUTION_ACTIVE_READ_INDEXES, EXECUTION_MEMBER_READ_INDEXES } = await import('../lib/media-core/execution/schema.ts');
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
@@ -104,6 +105,8 @@ const {
 } = await import('../lib/team-service/usage.ts');
 const { queryTeamFilmCost } = await import('../lib/team-service/film-cost.ts');
 const { readPoolAdminState } = await import('../lib/team-service/pools.ts');
+const { listPublicResourceCandidates } = await import('../lib/team-service/resource-candidates.ts');
+const { checkTeamReadCacheHealth } = await import('../lib/team-service/model-option-cache.ts');
 const { readWorkspaceBadgeCounts } = await import('../lib/team-service/workspace-counts.ts');
 const { listTeamModelOptions } = await import('../lib/team-service/model-permissions.ts');
 const { getShanghaiUsagePeriods } = await import('../lib/usage-query.ts');
@@ -115,6 +118,10 @@ if (!(await checkTeamServiceReadiness({ db, ...schemaUpgradeRuntimePaths(root) }
 }
 if (!(await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available) {
   throw new Error('execution schema not ready');
+}
+if ((await ensureScriptStudioSchemaReady({ db, backupRoot: path.join(root, 'script-backups') })).state
+  === 'compatibility_only') {
+  throw new Error('script studio schema not ready');
 }
 if (seedOnly && (db.prepare('SELECT 1 FROM team_users LIMIT 1').get()
   || db.prepare('SELECT 1 FROM execution_attempts LIMIT 1').get())) {
@@ -211,10 +218,30 @@ db.transaction(() => {
   for (let index = 0; index < 5; index++) {
     insertProvider.run(`bench-provider-${index}`, `bench-provider-${index}`, `bench-key-${index}`, `bench-model-${index}`);
   }
+  fs.mkdirSync(path.join(root, 'storage', 'bgm'), { recursive: true });
   for (let index = 0; index < BGM_TRACKS; index++) {
     db.prepare(`INSERT INTO final_edit_bgm_tracks (id, relativePath, fileFingerprint, durationUs, format, status, scannedAt)
       VALUES (?, ?, ?, 120000000, 'mp3', 'ready', ?) ON CONFLICT(id) DO NOTHING`)
       .run(`bench-bgm-${index}`, `bgm/bench-${index}.mp3`, `bench-fingerprint-${index}`, iso(monthStart));
+    insertScope.run('bgm', `bench-bgm-${index}`, adminId, null, null, 'bgm', `bench-bgm-${index}`, iso(monthStart), iso(monthStart));
+    fs.writeFileSync(path.join(root, 'storage', 'bgm', `bench-${index}.mp3`), '');
+  }
+  db.exec(`CREATE TABLE IF NOT EXISTS creative_canvas_tasks (
+    id TEXT PRIMARY KEY,
+    providerSnapshot TEXT NOT NULL,
+    providerIdentity TEXT
+  )`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_cct_provider_identity
+    ON creative_canvas_tasks(providerIdentity) WHERE providerIdentity IS NOT NULL`);
+  const insertCanvasTask = db.prepare(
+    'INSERT INTO creative_canvas_tasks (id, providerSnapshot, providerIdentity) VALUES (?, ?, ?)',
+  );
+  for (let index = 0; index < 19; index += 1) {
+    const providerIdentity = `bench-canvas-provider-${index}`;
+    insertCanvasTask.run(`bench-canvas-${index}`, JSON.stringify({
+      providerIdentity: `bench-canvas-provider-${index}`,
+      padding: 'x'.repeat(64 * 1024),
+    }), providerIdentity);
   }
   for (let index = 0; index < PROJECTS; index++) {
     const id = `bench-project-${String(index).padStart(4, '0')}`;
@@ -369,11 +396,45 @@ function sample(label, run, limitMs) {
     samples: samples.map((value) => Number(value.toFixed(2))),
   };
 }
+async function sampleAsync(label, run, limitMs) {
+  process.stderr.write(`[bench] start ${label}\n`);
+  for (let index = 0; index < WARMUP; index++) await run();
+  const samples = [];
+  for (let index = 0; index < SAMPLES; index++) {
+    const startedAt = performance.now();
+    await run();
+    samples.push(performance.now() - startedAt);
+  }
+  const sorted = [...samples].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  return {
+    label,
+    medianMs: Number(median.toFixed(2)),
+    p95Ms: Number(sorted[Math.ceil(sorted.length * 0.95) - 1].toFixed(2)),
+    maxMs: Number(sorted.at(-1).toFixed(2)),
+    limitMs,
+    pass: median <= limitMs,
+    samples: samples.map((value) => Number(value.toFixed(2))),
+  };
+}
 
 const monthFilters = { from: periods.month.from, to: periods.month.to };
 
 
 const results = [];
+function countPrepared(run, predicate) {
+  const original = db.prepare.bind(db);
+  let count = 0;
+  db.prepare = ((sql) => {
+    if (predicate(sql)) count += 1;
+    return original(sql);
+  });
+  try { run(); } finally { db.prepare = original; }
+  return count;
+}
+const selfFilters = { ...monthFilters, actorUserId: adminId };
+const selfViewer = { userId: adminId, role: 'admin' };
 // Keep the first isolated pool read independent of the larger usage scans.
 results.push(sample('readPoolAdminState', () => {
   readPoolAdminState(db, viewer);
@@ -381,6 +442,10 @@ results.push(sample('readPoolAdminState', () => {
 results.push(sample('month-team-summary', () => {
   queryTeamUsageSummary(db, viewer, monthFilters, now);
 }, 192));
+results.push(sample('month-self-summary', () => {
+  queryTeamUsageSummary(db, selfViewer, selfFilters, now);
+}, 192));
+results.push(await sampleAsync('public-resource-candidates', () => listPublicResourceCandidates(db, admin), 50));
 results.push(sample('production-tasks-page-1', () => {
   listTeamUsageTasks(db, viewer, monthFilters, { page: 1, pageSize: 25 });
 }, 29));
@@ -397,6 +462,21 @@ let firstModelOptionMs;
   listTeamModelOptions(db);
   firstModelOptionMs = Number((performance.now() - startedAt).toFixed(2));
 }
+const selfSummaryMemberListCalls = countPrepared(
+  () => queryTeamUsageSummary(db, selfViewer, selfFilters, now),
+  (sql) => sql.includes('FROM team_users') && sql.includes('WHERE deletedAt IS NULL')
+    && sql.includes('mustChangePassword') && sql.includes('ORDER BY employeeId'),
+);
+checkTeamReadCacheHealth(db, () => {});
+const productionSelectionCallsPerViewSwitch = countPrepared(
+  () => {
+    queryTeamUsageSummary(db, selfViewer, selfFilters, now);
+    listTeamUsageTasks(db, selfViewer, selfFilters, { page: 1, pageSize: 25 });
+  },
+  (sql) => sql.includes('FROM execution_media_tasks t')
+    && sql.includes('UNION ALL')
+    && sql.includes('execution_attempts a'),
+);
 results.push(sample('team-model-options-cached', () => {
   listTeamModelOptions(db);
 }, 100));
@@ -467,10 +547,12 @@ if (wantPlans) {
       [projectIds[0]]),
     activeConcurrency: plan("SELECT poolKey, COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'held' GROUP BY poolKey"),
     releasedConcurrencyIgnored: plan("SELECT COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'released'"),
+    canvasProviderIdentities: plan('SELECT DISTINCT providerIdentity FROM creative_canvas_tasks WHERE providerIdentity IS NOT NULL'),
     memberCostByPeriod: plan("SELECT actorId, SUM(reservedMinor) FROM execution_reservations WHERE kind = 'cost' AND accountingPeriod = ? AND state IN ('held','settled') GROUP BY actorId",
       [currentPeriod]),
     poolRead: profileReads(() => readPoolAdminState(db, viewer)),
     usageSummary: profileReads(() => queryTeamUsageSummary(db, viewer, monthFilters, now)),
+    selfSummary: profileReads(() => queryTeamUsageSummary(db, selfViewer, selfFilters, now)),
     taskPage: profileReads(() => listTeamUsageTasks(db, viewer, monthFilters, { page: 1, pageSize: 25 })),
   };
 }
@@ -524,6 +606,8 @@ const report = {
   },
   warmup: WARMUP, samples: SAMPLES,
   firstModelOptionMs,
+  selfSummaryMemberListCalls,
+  productionSelectionCallsPerViewSwitch,
   results,
   ...(breakdown ? { breakdown } : {}),
   ...(plans ? { plans } : {}),
@@ -554,6 +638,8 @@ if (jsonOnly) {
     ...results.map((row) => `| ${row.label} | ${row.medianMs} | ${row.p95Ms} | ${row.limitMs} | ${row.pass ? 'yes' : 'no'} |`),
     '',
     `first model options build: ${firstModelOptionMs} ms (cache miss)`,
+    `self summary full-member list queries: ${selfSummaryMemberListCalls}`,
+    `production selection executions per self view switch: ${productionSelectionCallsPerViewSwitch}`,
   ];
   if (breakdown) {
     lines.push('', '## summary breakdown');

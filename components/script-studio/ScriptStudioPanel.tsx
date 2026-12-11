@@ -31,6 +31,7 @@ import {
   summarizeSellingPoints,
 } from '@/lib/script-studio/panel-rules';
 import { readTeamModels } from '@/lib/team-session-config';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 
 interface Props {
   projectId: string;
@@ -1541,7 +1542,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                   {assets.map((asset) => (
                     <div key={asset.id} className="group relative rounded-[14px] border border-hairline bg-surface p-2">
                       <div className="aspect-[4/3] overflow-hidden rounded-[10px] bg-surface">
-                        {asset.imageUrl ? <img src={asset.imageUrl} alt={asset.filename} className="h-full w-full object-cover" /> : <div className="h-full w-full" />}
+                        {asset.imageUrl ? <img src={toPreviewThumbnailUrl(asset.imageUrl, 480)} alt={asset.filename} className="h-full w-full object-cover" /> : <div className="h-full w-full" />}
                       </div>
                       <div className="mt-2 truncate text-xs text-ink-secondary">{asset.filename}</div>
                       <button
@@ -2536,7 +2537,7 @@ function RecommendationBlock({ recommendation }: { recommendation: Recommendatio
           {assetIds.map((assetId) => (
             <img
               key={assetId}
-              src={`/api/script-studio/template-assets/${assetId}`}
+              src={toPreviewThumbnailUrl(`/api/script-studio/template-assets/${assetId}`, 480)}
               alt="画面钩子参考图"
               className="h-16 w-16 rounded-lg border border-hairline object-cover"
               loading="lazy"

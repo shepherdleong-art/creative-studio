@@ -218,6 +218,7 @@ export interface LocalDesktopWindowHost extends DesktopWindowHostBase {
 
 export interface RemoteClientIpc {
   chooseUploadFiles(window: BrowserWindow, target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
+  uploadDroppedFiles(window: BrowserWindow, filePaths: string[], target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
   createDownloads(window: BrowserWindow, manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): void;
   resumeTransfer(transferId: string): void;
@@ -473,6 +474,7 @@ function createDesktopIpcHandlers(
       applyThemePreference(preference);
     },
     chooseUploadFiles: async () => { throw new Error('仅轻客户端支持受控上传'); },
+    uploadDroppedFiles: async () => { throw new Error('仅轻客户端支持受控上传'); },
     createDownloads: async () => { throw new Error('仅轻客户端支持受管下载'); },
     pauseTransfer: () => { throw new Error('仅轻客户端支持受管传输'); },
     resumeTransfer: () => { throw new Error('仅轻客户端支持受管传输'); },
@@ -496,6 +498,7 @@ function createRemoteIpcHandlers(window: BrowserWindow, host: RemoteDesktopWindo
     revealItem: async () => { localOnly(); throw new Error('unreachable'); },
     setThemePreference: (preference) => applyThemePreference(preference),
     chooseUploadFiles: (target) => host.remote.chooseUploadFiles(window, target),
+    uploadDroppedFiles: (filePaths, target) => host.remote.uploadDroppedFiles(window, filePaths, target),
     createDownloads: (manifests, options) => host.remote.createDownloads(window, manifests, options),
     pauseTransfer: (transferId) => host.remote.pauseTransfer(transferId),
     resumeTransfer: (transferId) => host.remote.resumeTransfer(transferId),

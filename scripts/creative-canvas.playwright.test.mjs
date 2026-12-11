@@ -41,8 +41,8 @@ import { runFfmpeg } from '../lib/ffmpeg.ts';
 import { directSeedanceCapability } from '../lib/creative-canvas/adapters/seedance-capabilities.ts';
 import { SEEDANCE_20, SEEDANCE_25, SEEDANCE_FAST } from '../lib/video-providers/seedance-contract.ts';
 
-const SUITES = ['assets', 'interaction', 'editor', 'execution', 'recovery', 'export', 'performance', 'legacy', 'regression', 'seedance', 'mentions', 'all'];
-const IMPLEMENTED_SUITES = ['assets', 'interaction', 'editor', 'execution', 'recovery', 'export', 'performance', 'legacy', 'regression', 'seedance', 'mentions'];
+const SUITES = ['assets', 'interaction', 'editor', 'resilience', 'execution', 'recovery', 'export', 'performance', 'legacy', 'regression', 'seedance', 'mentions', 'all'];
+const IMPLEMENTED_SUITES = ['assets', 'interaction', 'editor', 'resilience', 'execution', 'recovery', 'export', 'performance', 'legacy', 'regression', 'seedance', 'mentions'];
 
 const suiteArgIndex = process.argv.indexOf('--suite');
 const suite = suiteArgIndex >= 0 ? process.argv[suiteArgIndex + 1] : 'all';
@@ -194,6 +194,7 @@ function expectHttpError(url, method, status = 409, errorCode = 'conflict') {
     url,
     method,
     status,
+    expectedMatches: 1,
     errorCode,
     matches: 0,
     bodyMatches: 0,
@@ -203,12 +204,34 @@ function expectHttpError(url, method, status = 409, errorCode = 'conflict') {
   return expectation;
 }
 
+function expectHttpStatus(url, method, status, expectedMatches = 1) {
+  const expectation = {
+    url,
+    method,
+    status,
+    expectedMatches,
+    errorCode: null,
+    matches: 0,
+    bodyMatches: 0,
+    consoleAllowance: 0,
+  };
+  expectedHttpErrors.push(expectation);
+  return expectation;
+}
+
 async function assertExpectedHttpError(expectation, label) {
-  for (let attempt = 0; attempt < 40 && (expectation.matches < 1 || expectation.bodyMatches < 1); attempt += 1) {
+  const bodyReady = () => !expectation.errorCode || expectation.bodyMatches >= 1;
+  for (let attempt = 0; attempt < 40 && (expectation.matches < expectation.expectedMatches || !bodyReady()); attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.equal(expectation.matches, 1, `${label} 应精确命中一次 ${expectation.method} ${expectation.url} ${expectation.status}`);
-  assert.equal(expectation.bodyMatches, 1, `${label} 响应应包含 error=${expectation.errorCode}`);
+  assert.equal(
+    expectation.matches,
+    expectation.expectedMatches,
+    `${label} 应精确命中 ${expectation.expectedMatches} 次 ${expectation.method} ${expectation.url} ${expectation.status}`,
+  );
+  if (expectation.errorCode) {
+    assert.equal(expectation.bodyMatches, 1, `${label} 响应应包含 error=${expectation.errorCode}`);
+  }
   const index = expectedHttpErrors.indexOf(expectation);
   if (index >= 0) expectedHttpErrors.splice(index, 1);
 }
@@ -405,6 +428,23 @@ async function waitSaved(page) {
   }, null, { timeout: 15_000 });
 }
 
+async function waitUntil(predicate, timeout = 15_000, interval = 50, message = null) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, interval));
+  }
+  assert.fail(message ?? `等待条件超时（${timeout}ms）`);
+}
+
+async function domClick(page, selector) {
+  await page.evaluate((value) => {
+    const element = document.querySelector(value);
+    if (!(element instanceof HTMLElement)) throw new Error(`找不到可点击元素：${value}`);
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  }, selector);
+}
+
 async function addNode(page, kind) {
   const before = await nodeIds(page, kind);
   await page.click(`[data-testid="add-${kind}"]`);
@@ -417,6 +457,14 @@ async function addNode(page, kind) {
   await page.waitForTimeout(350);
   const after = await nodeIds(page, kind);
   return after.find((id) => !before.includes(id));
+}
+
+async function serverCanvas(page, canvasId) {
+  return page.evaluate(async (id) => {
+    const response = await fetch(`/api/canvas/${id}`);
+    const payload = await response.json();
+    return payload.canvas;
+  }, canvasId);
 }
 
 async function createCanvas(page, name) {
@@ -2125,6 +2173,291 @@ async function editorSuite(page) {
   return { canvasId: evidenceCanvasId, edgeInteraction };
 }
 
+async function selectionOverlayReproduction(page) {
+  const canvasId = await createCanvas(page, '框选释放残留复现');
+  const nodeId = await addNode(page, 'image-generation');
+  await page.waitForSelector(`.react-flow__node[data-id="${nodeId}"] [data-testid="run-node"]`);
+  await waitSaved(page);
+
+  const surface = await surfaceBox(page);
+  const start = await page.evaluate(({ box }) => {
+    for (const yRatio of [0.12, 0.2, 0.78, 0.86]) {
+      for (const xRatio of [0.12, 0.2, 0.78, 0.86]) {
+        const point = { x: box.x + box.width * xRatio, y: box.y + box.height * yRatio };
+        const element = document.elementFromPoint(point.x, point.y);
+        if (element?.closest('.react-flow__pane') && !element.closest('.react-flow__node, button, input, textarea, select')) {
+          return point;
+        }
+      }
+    }
+    throw new Error('找不到可开始框选的空白点');
+  }, { box: surface });
+  const end = {
+    x: surface.x + surface.width - 20,
+    y: surface.y + surface.height + 18,
+  };
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 16 });
+  await page.mouse.up();
+  await page.waitForTimeout(180);
+
+  const residue = await page.evaluate(() => {
+    const button = document.querySelector('[data-testid="run-node"]');
+    if (!(button instanceof HTMLElement)) throw new Error('找不到生成按钮');
+    const rect = button.getBoundingClientRect();
+    const selectors = '.react-flow__selection, .react-flow__selectionpane';
+    const visibleSelection = [...document.querySelectorAll(selectors)].filter((element) => {
+      if (!(element instanceof HTMLElement)) return false;
+      const style = getComputedStyle(element);
+      const box = element.getBoundingClientRect();
+      return style.display !== 'none' && style.visibility !== 'hidden' && box.width > 0 && box.height > 0;
+    });
+    const blockers = document.elementsFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
+      .map((element) => element.closest(selectors))
+      .filter(Boolean);
+    const stack = document.elementsFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
+      .slice(0, 8)
+      .map((element) => ({
+        tag: element.tagName.toLowerCase(),
+        className: typeof element.className === 'string' ? element.className : '',
+        pointerEvents: getComputedStyle(element).pointerEvents,
+      }));
+    return { visibleSelection: visibleSelection.length, blockers: blockers.length, stack };
+  });
+  assert.equal(residue.visibleSelection, 0, '框选拖出画布释放后不应残留选择矩形');
+  assert.equal(residue.blockers, 0, '框选残留层不得覆盖生成按钮');
+
+  const before = runPosts.length;
+  const button = await page.locator(`.react-flow__node[data-id="${nodeId}"] [data-testid="run-node"]`).boundingBox();
+  assert.ok(button);
+  await page.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+  await waitUntil(
+    () => runPosts.length === before + 1,
+    10_000,
+    50,
+    `框选释放后的第一次生成点击被吞；命中栈：${JSON.stringify(residue.stack)}`,
+  );
+  return { ...residue, firstClickSubmitted: true, canvasId };
+}
+
+async function imeButtonShiftReproduction(page) {
+  const canvasId = await createCanvas(page, '输入法按钮位移复现');
+  const nodeId = await addNode(page, 'image-generation');
+  await page.waitForSelector(`.react-flow__node[data-id="${nodeId}"] [data-testid="run-node"]`);
+  await waitSaved(page);
+
+  const inputSelector = `.react-flow__node[data-id="${nodeId}"] [data-testid="generation-prompt"]`;
+  const buttonSelector = `.react-flow__node[data-id="${nodeId}"] [data-testid="run-node"]`;
+  await page.click(inputSelector);
+  const beforeBox = await page.locator(buttonSelector).boundingBox();
+  assert.ok(beforeBox);
+  const cdp = await page.context().newCDPSession(page);
+  const composition = '这是输入法组合状态下的长文本用于推动生成按钮位移'.repeat(5);
+  await cdp.send('Input.imeSetComposition', {
+    text: composition,
+    selectionStart: composition.length,
+    selectionEnd: composition.length,
+  });
+  await page.waitForTimeout(120);
+  const duringBox = await page.locator(buttonSelector).boundingBox();
+  assert.ok(duringBox);
+  await cdp.send('Input.insertText', { text: composition });
+  await page.waitForTimeout(100);
+  const afterBox = await page.locator(buttonSelector).boundingBox();
+  assert.ok(afterBox);
+
+  const before = runPosts.length;
+  await page.mouse.click(afterBox.x + afterBox.width / 2, afterBox.y + afterBox.height / 2);
+  await waitUntil(() => runPosts.length === before + 1, 10_000);
+  return {
+    canvasId,
+    shifted: Math.abs(afterBox.y - beforeBox.y) > 2,
+    beforeY: beforeBox.y,
+    duringY: duringBox.y,
+    afterY: afterBox.y,
+    firstClickSubmitted: true,
+  };
+}
+
+async function resilienceSuite(page) {
+  // Ticket 07 asks for reproduction before any UI change. These two probes
+  // intentionally fail if the suspected overlay/IME click loss is real.
+  const selectionReproduction = await selectionOverlayReproduction(page);
+  const imeReproduction = await imeButtonShiftReproduction(page);
+
+  const defaultsCanvasId = await createCanvas(page, '新建节点默认参数');
+  const imageNodeId = await addNode(page, 'image-generation');
+  const videoNodeId = await addNode(page, 'video-generation');
+  await waitSaved(page);
+  const defaultsCanvas = await serverCanvas(page, defaultsCanvasId);
+  const imageNode = defaultsCanvas.graph.nodes.find((node) => node.id === imageNodeId);
+  const videoNode = defaultsCanvas.graph.nodes.find((node) => node.id === videoNodeId);
+  assert.deepEqual(imageNode?.data.parameters, { ratio: '1:1' }, '图片生成节点创建时应带模型默认参数');
+  assert.deepEqual(videoNode?.data.parameters, { durationSec: 5, withAudio: false }, '视频生成节点创建时应带模型默认参数');
+
+  const lostResponseCanvasId = await createCanvas(page, '保存响应丢失后继续生成');
+  const lostResponseNodeId = await addNode(page, 'image-generation');
+  await waitSaved(page);
+  let lostResponseIntercepted = false;
+  const lostResponsePattern = `**/api/canvas/${lostResponseCanvasId}`;
+  const lostResponseUrl = `${baseUrl}/api/canvas/${lostResponseCanvasId}`;
+  const lostResponse502 = expectHttpStatus(lostResponseUrl, 'PATCH', 502, 1);
+  const lostResponse409 = expectHttpStatus(lostResponseUrl, 'PATCH', 409, 1);
+  await page.route(lostResponsePattern, async (route) => {
+    const request = route.request();
+    const payload = request.method() === 'PATCH' ? request.postDataJSON() : null;
+    if (!payload?.graph || lostResponseIntercepted) {
+      await route.continue();
+      return;
+    }
+    lostResponseIntercepted = true;
+    // 让服务端真实落库，但把成功响应替换成代理式非 JSON 502。
+    await route.fetch();
+    await route.fulfill({
+      status: 502,
+      contentType: 'text/html',
+      body: '<html><body>Bad gateway</body></html>',
+    });
+  });
+  const lostResponseRuns = runPosts.length;
+  await fillPrompt(page, lostResponseNodeId, '保存响应丢失后仍只点一次生成');
+  await domClick(page, `.react-flow__node[data-id="${lostResponseNodeId}"] [data-testid="run-node"]`);
+  await waitUntil(() => runPosts.length === lostResponseRuns + 1, 20_000);
+  assert.equal(lostResponseIntercepted, true, '测试必须真实命中一次“服务端已落库但响应 502”');
+  assert.equal(await page.locator('[data-testid="save-conflict"]').count(), 0,
+    '上次保存已落库时，重试撞 409 不应显示真实冲突横幅');
+  await page.unroute(lostResponsePattern);
+  await assertExpectedHttpError(lostResponse502, '丢失响应后的代理式 502');
+  await assertExpectedHttpError(lostResponse409, '丢失响应后的真实 409');
+
+  const persistentCanvasId = await createCanvas(page, '持续保存失败不生成');
+  const persistentNodeId = await addNode(page, 'image-generation');
+  await waitSaved(page);
+  let persistentAttempts = 0;
+  const persistentPattern = `**/api/canvas/${persistentCanvasId}`;
+  const persistentUrl = `${baseUrl}/api/canvas/${persistentCanvasId}`;
+  const persistent502 = expectHttpStatus(persistentUrl, 'PATCH', 502, 4);
+  await page.route(persistentPattern, async (route) => {
+    const request = route.request();
+    const payload = request.method() === 'PATCH' ? request.postDataJSON() : null;
+    if (!payload?.graph) {
+      await route.continue();
+      return;
+    }
+    persistentAttempts += 1;
+    await route.fulfill({
+      status: 502,
+      contentType: 'text/html',
+      body: '<html><body>Bad gateway</body></html>',
+    });
+  });
+  const persistentRuns = runPosts.length;
+  await fillPrompt(page, persistentNodeId, '持续失败时不得提交');
+  await domClick(page, `.react-flow__node[data-id="${persistentNodeId}"] [data-testid="run-node"]`);
+  await page.waitForFunction(() => {
+    const message = document.querySelector('[data-testid="status-message"]');
+    return message?.textContent?.includes('保存失败，未提交生成。') === true;
+  }, null, { timeout: 20_000 });
+  assert.equal(persistentAttempts, 4, '瞬时保存错误应首发后最多退避重试三次');
+  assert.equal(runPosts.length, persistentRuns, '保存最终失败时不得提交生成');
+  assert.equal(await page.locator('.sc-canvas-toast-error').count(), 1, '保存失败与未提交生成必须合并为一条提示');
+  await page.unroute(persistentPattern);
+  await assertExpectedHttpError(persistent502, '持续保存失败的四次 502');
+
+  const retryEntryRuns = runPosts.length;
+  await domClick(page, `.react-flow__node[data-id="${persistentNodeId}"] [data-testid="run-node"]`);
+  await waitUntil(() => runPosts.length === retryEntryRuns + 1, 15_000);
+
+  const submittingCanvasId = await createCanvas(page, '单击即时提交');
+  const submittingNodeId = await addNode(page, 'image-generation');
+  await waitSaved(page);
+  let releaseRun;
+  const runGate = new Promise((resolve) => { releaseRun = resolve; });
+  let runIntercepted = false;
+  const runPattern = `**/api/canvas/${submittingCanvasId}/runs`;
+  await page.route(runPattern, async (route) => {
+    runIntercepted = true;
+    await runGate;
+    await route.continue();
+  });
+  const submittingRuns = runPosts.length;
+  try {
+    await domClick(page, `.react-flow__node[data-id="${submittingNodeId}"] [data-testid="run-node"]`);
+    await waitUntil(() => runIntercepted, 10_000);
+    const button = page.locator(`.react-flow__node[data-id="${submittingNodeId}"] [data-testid="run-node"]`);
+    await page.waitForFunction((selector) => {
+      const element = document.querySelector(selector);
+      return element?.textContent?.includes('提交中…') === true
+        && element instanceof HTMLButtonElement
+        && element.disabled;
+    }, `.react-flow__node[data-id="${submittingNodeId}"] [data-testid="run-node"]`, { timeout: 2_000 });
+    await domClick(page, `.react-flow__node[data-id="${submittingNodeId}"] [data-testid="run-node"]`);
+    await page.waitForTimeout(180);
+    assert.equal(runPosts.length, submittingRuns + 1, '提交中再次点击不得重复提交');
+    assert.equal(await button.isDisabled(), true, '生成提交期间按钮必须禁用');
+  } finally {
+    releaseRun?.();
+  }
+  await waitUntil(() => runPosts.length === submittingRuns + 1, 15_000);
+  await page.unroute(runPattern);
+
+  const conflictCanvasId = await createCanvas(page, '上次保存不一致保留草稿');
+  const conflictNodeId = await addNode(page, 'image-generation');
+  await waitSaved(page);
+  let conflictIntercepted = false;
+  const conflictPattern = `**/api/canvas/${conflictCanvasId}`;
+  const conflictUrl = `${baseUrl}/api/canvas/${conflictCanvasId}`;
+  const conflict502 = expectHttpStatus(conflictUrl, 'PATCH', 502, 1);
+  const conflict409 = expectHttpStatus(conflictUrl, 'PATCH', 409, 1);
+  await page.route(conflictPattern, async (route) => {
+    const request = route.request();
+    const payload = request.method() === 'PATCH' ? request.postDataJSON() : null;
+    if (!payload?.graph || conflictIntercepted) {
+      await route.continue();
+      return;
+    }
+    conflictIntercepted = true;
+    const generation = payload.graph.nodes.find((node) => node.kind === 'image-generation');
+    generation.data.title = '另一个窗口改过的标题';
+    await route.fetch({ postData: JSON.stringify(payload) });
+    await route.fulfill({
+      status: 502,
+      contentType: 'text/html',
+      body: '<html><body>Bad gateway</body></html>',
+    });
+  });
+  const conflictRuns = runPosts.length;
+  const localPrompt = '本地草稿必须保留';
+  await fillPrompt(page, conflictNodeId, localPrompt);
+  await domClick(page, `.react-flow__node[data-id="${conflictNodeId}"] [data-testid="run-node"]`);
+  await page.waitForSelector('[data-testid="save-conflict"]', { timeout: 20_000 });
+  assert.equal(runPosts.length, conflictRuns, '真实保存冲突时不得提交生成');
+  assert.equal(
+    await page.locator(`.react-flow__node[data-id="${conflictNodeId}"] [data-testid="generation-prompt"]`).inputValue(),
+    localPrompt,
+    '真实冲突不得用服务端图覆盖本地草稿',
+  );
+  const conflictServer = await serverCanvas(page, conflictCanvasId);
+  assert.equal(
+    conflictServer.graph.nodes.find((node) => node.id === conflictNodeId)?.data?.title,
+    '另一个窗口改过的标题',
+  );
+  await page.unroute(conflictPattern);
+  await assertExpectedHttpError(conflict502, '真实冲突前的丢失响应 502');
+  await assertExpectedHttpError(conflict409, '真实冲突的 409');
+
+  return {
+    selectionReproduction,
+    imeReproduction,
+    nodeDefaults: true,
+    lostResponseRetry: true,
+    persistentSaveFailure: { attempts: persistentAttempts, retryEntrySubmitted: true },
+    instantSubmitting: true,
+    trueConflictPreservedDraft: true,
+  };
+}
+
 async function connectionDropSuite(page, imagePath) {
   await createCanvas(page, '整框连线与快捷新建');
   const materialId = await addMaterialWithImage(page, imagePath);
@@ -3312,6 +3645,20 @@ async function openTestPage(context) {
     // 触发下载（window.location.href → 附件响应）会中止在途请求，
     // 浏览器把这类中止记为资源错误，属于下载流程的正常噪声。
     if (/ERR_INCOMPLETE_CHUNKED_ENCODING|net::ERR_ABORTED/.test(text)) return;
+    const location = message.location();
+    const statusMatch = /status of (\d{3})/.exec(text);
+    if (statusMatch) {
+      const status = Number(statusMatch[1]);
+      const expectation = expectedHttpErrors.find((candidate) => (
+        candidate.url === location.url
+        && candidate.status === status
+        && candidate.consoleAllowance > 0
+      ));
+      if (expectation) {
+        expectation.consoleAllowance -= 1;
+        return;
+      }
+    }
     if (/\b409\b|Conflict/i.test(text)) {
       const expectation = expectedHttpErrors.find((candidate) => candidate.consoleAllowance > 0);
       if (expectation) {
@@ -3319,7 +3666,6 @@ async function openTestPage(context) {
         return;
       }
     }
-    const location = message.location();
     browserErrors.push(`console: ${text}${location.url ? ` @ ${location.url}` : ''}`);
   });
 }
@@ -3352,6 +3698,7 @@ try {
     if (name === 'seedance') evidence.seedance = await seedanceSuite(page);
     if (name === 'editor') evidence.editor = await editorSuite(page);
     if (name === 'mentions') evidence.mentions = await mentionsSuite(page);
+    if (name === 'resilience') evidence.resilience = await resilienceSuite(page);
     if (name === 'execution') evidence.execution = await executionSuite(page);
     if (name === 'recovery') {
       // 这一套件需要「首次下载失败」的故障注入，单独用一份服务实例

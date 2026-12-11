@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type {
   DesktopBridge,
@@ -24,6 +24,7 @@ const LINKED_IMPORT_PROGRESS_CHANNEL = 'desktop:linked-import-progress';
 const SET_THEME_PREFERENCE_CHANNEL = 'desktop:set-theme-preference';
 const QUIT_REQUESTED_CHANNEL = 'desktop:quit-requested';
 const CHOOSE_UPLOAD_FILES_CHANNEL = 'desktop:client-choose-upload-files';
+const UPLOAD_DROPPED_FILES_CHANNEL = 'desktop:client-upload-dropped-files';
 const CREATE_DOWNLOADS_CHANNEL = 'desktop:client-create-downloads';
 const PAUSE_TRANSFER_CHANNEL = 'desktop:client-pause-transfer';
 const RESUME_TRANSFER_CHANNEL = 'desktop:client-resume-transfer';
@@ -75,6 +76,21 @@ const desktopBridge: DesktopBridge = Object.freeze({
     preference,
   ),
   chooseUploadFiles: (target: RemoteUploadTarget) => ipcRenderer.invoke(CHOOSE_UPLOAD_FILES_CHANNEL, target),
+  uploadDroppedFiles: (files: File[], target: RemoteUploadTarget) => {
+    if (!Array.isArray(files) || files.length < 1 || files.length > 100) {
+      return Promise.reject(new Error('上传文件数量无效'));
+    }
+    let paths: string[];
+    try {
+      paths = files.map((file) => webUtils.getPathForFile(file));
+    } catch {
+      return Promise.reject(new Error('只能上传员工本机选择或拖入的文件'));
+    }
+    if (paths.some((filePath) => typeof filePath !== 'string' || !filePath)) {
+      return Promise.reject(new Error('只能上传员工本机选择或拖入的文件'));
+    }
+    return ipcRenderer.invoke(UPLOAD_DROPPED_FILES_CHANNEL, paths, target);
+  },
   createDownloads: (manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions) => ipcRenderer.invoke(
     CREATE_DOWNLOADS_CHANNEL,
     manifests,

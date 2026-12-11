@@ -2222,6 +2222,14 @@ html[data-theme='dark'] .video-multishot-toggle.is-on .video-multishot-toggle-tr
  * 所以这几个深色覆盖必须写在任何 @layer 之外，否则深色下控件白底白图标。 */
 /* 连线配色同理：.react-flow__edge-path 的基样式未分层，边的颜色/流动动画
  * 也必须写在这里才能生效（浅深两态共用同一组令牌，无需再分主题）。 */
+/* 单选时 NodesSelection 会铺在节点上方，吞掉节点内按钮的第一次点击；
+ * 多选仍保留拖拽整组节点的命中层。 */
+.react-flow__nodesselection-rect {
+  pointer-events: none;
+}
+.sc-canvas-editor-multi-selection .react-flow__nodesselection-rect {
+  pointer-events: all;
+}
 .sc-canvas-edge {
   stroke: var(--color-ink-tertiary);
   stroke-width: 1.5;

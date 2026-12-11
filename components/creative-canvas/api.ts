@@ -138,32 +138,89 @@ export interface CanvasPlanDto {
 export class CanvasApiError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly retryable: boolean;
   readonly details: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string, details: Record<string, unknown> = {}) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: Record<string, unknown> = {},
+    retryable = isTransientCanvasStatus(status),
+  ) {
     super(message);
     this.name = 'CanvasApiError';
     this.status = status;
     this.code = code;
+    this.retryable = retryable;
     this.details = details;
   }
 }
 
+export function isTransientCanvasStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+function httpErrorMessage(status: number): string {
+  if (status === 502) return '画布服务暂时不可用（HTTP 502），请稍后重试。';
+  if (status === 503) return '画布服务正在恢复（HTTP 503），请稍后重试。';
+  if (status === 504) return '画布服务响应超时（HTTP 504），请稍后重试。';
+  return `画布服务返回错误（HTTP ${status}），请稍后重试。`;
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    ...init,
-    headers: {
-      ...(init?.body instanceof FormData ? {} : { 'content-type': 'application/json' }),
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await response.text();
-  const payload = text ? JSON.parse(text) as Record<string, unknown> : {};
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(url, {
+      ...init,
+      headers: {
+        ...(init?.body instanceof FormData ? {} : { 'content-type': 'application/json' }),
+        ...(init?.headers ?? {}),
+      },
+    });
+    text = await response.text();
+  } catch (error) {
+    if (init?.signal?.aborted) throw error;
+    throw new CanvasApiError(
+      0,
+      'network_error',
+      '网络连接中断，请检查网络后重试。',
+      {},
+      true,
+    );
+  }
+
+  let payload: Record<string, unknown> = {};
+  if (text.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>;
+      } else {
+        throw new Error('not_object');
+      }
+    } catch {
+      throw new CanvasApiError(
+        response.status,
+        'invalid_response',
+        response.ok
+          ? `画布服务返回了无法识别的响应（HTTP ${response.status}）。`
+          : httpErrorMessage(response.status),
+        {
+          httpStatus: response.status,
+          contentType: response.headers.get('content-type'),
+        },
+        isTransientCanvasStatus(response.status),
+      );
+    }
+  }
+
   if (!response.ok) {
     throw new CanvasApiError(
       response.status,
       String(payload.error ?? 'canvas_error'),
-      String(payload.message ?? `请求失败（${response.status}）`),
+      String(payload.message ?? httpErrorMessage(response.status)),
       payload,
     );
   }

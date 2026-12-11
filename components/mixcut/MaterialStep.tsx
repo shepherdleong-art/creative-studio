@@ -2,6 +2,15 @@ import { useDeferredValue, useEffect, useRef, useState, type ChangeEvent, type D
 import Image from 'next/image';
 import { Icon } from '@/components/ui/Icon';
 import styles from './mixcut-content.module.css';
+import {
+  ControlledUploadHint,
+  ControlledUploadProgress,
+  type ControlledUploadsController,
+} from '@/components/team/ControlledUploads';
+import {
+  MIXCUT_VIDEO_FILE_ACCEPT,
+  MIXCUT_VIDEO_FILE_EXTENSIONS,
+} from '@/lib/video-file-types';
 
 export interface MaterialCardView {
   key: string;
@@ -24,11 +33,9 @@ function formatDuration(durationUs: number): string {
   return `${minutes}:${(seconds % 60).toFixed(1).padStart(4, '0')}`;
 }
 
-const SUPPORTED_VIDEO_EXTENSIONS = ['.mp4', '.mov', '.avi', '.webm', '.gif'] as const;
-
 function isSupportedVideoFile(file: File): boolean {
   const filename = file.name.toLowerCase();
-  return SUPPORTED_VIDEO_EXTENSIONS.some((extension) => filename.endsWith(extension));
+  return MIXCUT_VIDEO_FILE_EXTENSIONS.some((extension) => filename.endsWith(extension));
 }
 
 // V2 素材池语义（规格 §5 第 1 步）：默认全部参与混剪，点击卡片=排除/恢复。
@@ -42,6 +49,7 @@ export function MaterialStep({
   onSelectAll,
   onRefresh,
   onImportFiles,
+  videoUpload,
   onContinue,
   importDisabledReason,
   loading,
@@ -55,6 +63,7 @@ export function MaterialStep({
   onSelectAll: () => void;
   onRefresh: () => void;
   onImportFiles?: (files: File[]) => void;
+  videoUpload?: ControlledUploadsController;
   onContinue?: () => void;
   importDisabledReason?: string;
   loading?: boolean;
@@ -69,7 +78,10 @@ export function MaterialStep({
   const included = new Set(selectedMaterialKeys);
   const readyCount = materials.filter((material) => material.status === 'ready').length;
   const excludedCount = materials.filter((material) => material.status === 'ready' && !included.has(material.key)).length;
-  const importEnabled = Boolean(onImportFiles) && !loading;
+  const remoteImport = Boolean(videoUpload && videoUpload.mode !== 'local');
+  const importEnabled = remoteImport
+    ? Boolean(videoUpload?.canImport) && !loading && !videoUpload?.busy
+    : Boolean(onImportFiles) && !loading;
 
   useEffect(() => {
     if (!active || !previewMaterial) return;
@@ -110,7 +122,9 @@ export function MaterialStep({
     setDragActive(false);
     if (!importEnabled) return;
     const files = Array.from(event.dataTransfer.files);
-    if (files.length) submitFiles(files);
+    if (!files.length) return;
+    if (remoteImport) void videoUpload?.drop(files).catch(() => undefined);
+    else submitFiles(files);
   };
 
   const handleImportKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -137,7 +151,10 @@ export function MaterialStep({
           <button
             type="button"
             className={`${styles.btn} ${styles.primary}`}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              if (remoteImport) void videoUpload?.choose().catch(() => undefined);
+              else fileInputRef.current?.click();
+            }}
             disabled={!importEnabled}
             title={importDisabledReason}
           >
@@ -148,9 +165,9 @@ export function MaterialStep({
             className={styles.hiddenInput}
             type="file"
             multiple
-            accept=".mp4,.mov,.avi,.webm,.gif,video/mp4,video/quicktime,video/x-msvideo,video/webm,image/gif"
+            accept={MIXCUT_VIDEO_FILE_ACCEPT}
             onChange={handleFiles}
-            disabled={!importEnabled}
+            disabled={remoteImport || !importEnabled}
           />
         </div>
       </header>
@@ -162,7 +179,11 @@ export function MaterialStep({
           tabIndex={importEnabled ? 0 : -1}
           aria-disabled={!importEnabled}
           aria-describedby="mixcut-import-help mixcut-import-status"
-          onClick={() => importEnabled && fileInputRef.current?.click()}
+          onClick={() => {
+            if (!importEnabled) return;
+            if (remoteImport) void videoUpload?.choose().catch(() => undefined);
+            else fileInputRef.current?.click();
+          }}
           onKeyDown={handleImportKeyDown}
           onDragEnter={(event) => {
             event.preventDefault();
@@ -176,6 +197,12 @@ export function MaterialStep({
           <div className={styles.dropzoneT2} id="mixcut-import-help">支持 MP4 / MOV / AVI / WebM / GIF，可一次多选；GIF 会自动转为 MP4，透明区域铺白</div>
         </div>
         <p id="mixcut-import-status" className={styles.importStatus} aria-live="polite">{importStatus}</p>
+        {remoteImport && (
+          <>
+            <ControlledUploadHint controller={videoUpload!} />
+            <ControlledUploadProgress controller={videoUpload!} className="mt-2" />
+          </>
+        )}
 
         <div className={styles.poolToolbar}>
           <span><b>{readyCount}</b> 个可用视频 · <b>{included.size}</b> 个将参与混剪</span>

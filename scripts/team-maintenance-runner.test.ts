@@ -452,7 +452,7 @@ try {
     ownerUserId: cleanupActor.userId, references: [project],
   });
   const renditions = [path.join(dataRoot, 'storage'), activeStorage, path.join(workerDirectory, 'storage')].map(storageRoot =>
-    path.join(storageRoot, '.preview-thumbnails', '480', registered.sha256 + '.webp'));
+    path.join(storageRoot, '.preview-thumbnails', 'v2', '480', registered.sha256 + '.webp'));
   const webp = await sharp(png).resize(480).webp().toBuffer();
   for (const copy of renditions) {
     fs.mkdirSync(path.dirname(copy), { recursive: true });

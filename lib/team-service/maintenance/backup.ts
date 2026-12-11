@@ -671,6 +671,7 @@ interface RotateDailyOptions {
 }
 
 export async function rotateDailyTeamBackups(options: RotateDailyOptions): Promise<TeamBackupRotationReport> {
+  if (!options.db || !options.principal) throw new Error('日备退役必须提供数据库和管理员，以释放备份 pin');
   const lock = await lockDailyMedia(options.backupRoot);
   try { return await rotateLockedDailyTeamBackups(options); }
   finally { lock.release(); }

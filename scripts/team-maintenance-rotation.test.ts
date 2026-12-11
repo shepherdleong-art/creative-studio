@@ -100,6 +100,7 @@ try {
       references: [{ resourceType: 'project', resourceId: 'project-1' }] });
   };
   const changing = addFile('version.bin', 'A');
+  let firstDailyPin = '';
   // 同长度、同路径的新内容，以及后来才出现的素材，各自只在首次出现时写入。
   let firstOnlyObject = '';
   let mutableObject = '';
@@ -118,6 +119,7 @@ try {
     }
     const backupId = `daily-${String(index).padStart(2, '0')}`;
     const result = await createTeamBackup(input('daily', backupId));
+    if (index === 1) firstDailyPin = result.manifest.pin!.id;
     const written = index === 1 ? Buffer.byteLength('shared-production-object') + 1
       : index === 6 ? Buffer.byteLength('added-on-six') : index === 2 || index === 7 ? 1 : 0;
     assert.equal(result.success.newMediaBytes, written);
@@ -126,6 +128,8 @@ try {
     if (index === 1) firstOnlyObject = mutableObject;
     if (index === 15) {
       assert.deepEqual(result.rotation?.deletedBackupIds, ['daily-01']);
+      assert.notEqual(db.prepare('SELECT releasedAt FROM team_backup_pins WHERE id = ?')
+        .pluck().get(firstDailyPin), null, '日备退役必须释放备份 pin');
       assert.equal(fs.readFileSync(backupMediaPath(result.directory, result.manifest, result.manifest.files.find(file => file.relativePath === 'media/shared.bin')!), 'utf8'), 'shared-production-object');
     }
   }
@@ -196,6 +200,7 @@ try {
 
   const retry = await rotateDailyTeamBackups({ backupRoot, db, principal: admin });
   assert.deepEqual(retry.deletedBackupIds, ['daily-02']);
+  await assert.rejects(() => rotateDailyTeamBackups({ backupRoot }), /数据库和管理员/);
   assert.equal(publishedIds('daily').length, 14);
   assert.deepEqual(publishedIds('manual'), ['manual-keep']);
   assert.deepEqual(publishedIds('pre-upgrade'), ['pre-upgrade-keep']);

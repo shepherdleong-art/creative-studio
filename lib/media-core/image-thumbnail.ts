@@ -21,10 +21,16 @@ import {
 export const SIZES = [240, 480, 1280] as const;
 export type ThumbnailSize = typeof SIZES[number];
 const CACHE_DIRECTORY = '.preview-thumbnails';
+export const PREVIEW_THUMBNAIL_CACHE_VERSION = 'v2';
 const VIDEO_CACHE_SUBDIRECTORIES = ['video-frames', 'video-strips'] as const;
-const CACHE_SUBDIRECTORIES = [...SIZES.map(String), ...VIDEO_CACHE_SUBDIRECTORIES] as const;
+const LEGACY_CACHE_SUBDIRECTORIES = SIZES.map(String);
+const CACHE_SUBDIRECTORIES = [
+  ...SIZES.map((size) => path.join(PREVIEW_THUMBNAIL_CACHE_VERSION, String(size))),
+  ...VIDEO_CACHE_SUBDIRECTORIES,
+] as const;
 const FINGERPRINT = /^[a-f0-9]{64}$/;
 const DEFAULT_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
+const ACCESS_WRITE_INTERVAL_MS = 5 * 60 * 1000;
 
 interface ThumbnailSource {
   storageRoot: string;
@@ -45,6 +51,7 @@ interface ThumbnailState {
   writing?: Set<string>;
   queued: Map<string, ThumbnailSource>;
   warming: Map<string, Promise<void>>;
+  legacyCleanup?: Map<string, Promise<void>>;
   generationSlots?: { active: number; waiters: Array<() => void> };
   stopping: boolean;
   previewLifecycle?: PreviewJobLifecycle;
@@ -121,14 +128,38 @@ async function renderPreview(bytes: Buffer, size: ThumbnailSize, signal?: AbortS
   signal?.throwIfAborted();
   const { default: sharp } = await import('sharp');
   signal?.throwIfAborted();
-  const result = await sharp(bytes).rotate().resize(size, size === 240 ? size : undefined, {
-    fit: 'inside', withoutEnlargement: true,
-  }).webp({ quality: size === 1280 ? 82 : 76 }).toBuffer();
+  const image = sharp(bytes).rotate();
+  let result: Buffer;
+  if (size === 480) {
+    const metadata = await image.metadata();
+    const width = metadata.autoOrient?.width ?? metadata.width;
+    const height = metadata.autoOrient?.height ?? metadata.height;
+    if (width > 0 && height > width * 2) {
+      const outputWidth = Math.min(480, width);
+      result = await image.resize(outputWidth, outputWidth * 2, {
+        fit: 'cover', position: 'top', withoutEnlargement: true,
+      }).webp({ quality: 76 }).toBuffer();
+    } else {
+      result = await image.resize(size, undefined, {
+        fit: 'inside', withoutEnlargement: true,
+      }).webp({ quality: 76 }).toBuffer();
+    }
+  } else {
+    result = await image.resize(size, size === 240 ? size : undefined, {
+      fit: 'inside', withoutEnlargement: true,
+    }).webp({ quality: size === 1280 ? 82 : 76 }).toBuffer();
+  }
   signal?.throwIfAborted();
   return result;
 }
 
 function cacheFile(storageRoot: string, fingerprint: string, size: ThumbnailSize): string {
+  return assertNoStorageSymlink(storageRoot, path.join(
+    CACHE_DIRECTORY, PREVIEW_THUMBNAIL_CACHE_VERSION, String(size), fingerprint + '.webp',
+  ));
+}
+
+function legacyCacheFile(storageRoot: string, fingerprint: string, size: ThumbnailSize): string {
   return assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, String(size), fingerprint + '.webp'));
 }
 
@@ -141,7 +172,10 @@ export async function readPreviewThumbnailCache(file: string): Promise<Buffer | 
     const [bytes, digest] = await Promise.all([readFile(file), readFile(file + '.sha256', 'utf8')]);
     if (sha256(bytes) !== digest) return null;
     // Only the sidecar's mtime is used for LRU.
-    await writeFile(file + '.access', '', { mode: 0o600 }).catch(() => undefined);
+    const access = await stat(file + '.access').catch(() => null);
+    if (!access || Date.now() - access.mtimeMs >= ACCESS_WRITE_INTERVAL_MS) {
+      await writeFile(file + '.access', '', { mode: 0o600 }).catch(() => undefined);
+    }
     // Maintenance can unlink the preview while the access timestamp is being written.
     if (!fs.existsSync(file)) {
       await rm(file + '.access', { force: true });
@@ -218,6 +252,7 @@ async function pruneDiskCache(storageRoot: string, budget: number): Promise<numb
 
 export function schedulePreviewThumbnailCachePrune(storageRoot: string, addedBytes = 0): void {
   if (state.stopping) return;
+  scheduleLegacyCacheCleanup(storageRoot);
   const limit = maxCacheBytes();
   let usage = state.usage.get(storageRoot);
   if (!usage) {
@@ -237,6 +272,19 @@ export function schedulePreviewThumbnailCachePrune(storageRoot: string, addedByt
       current.bytes = Infinity;
     }).finally(() => { current.prune = null; });
   }
+}
+
+function scheduleLegacyCacheCleanup(storageRoot: string): void {
+  if (state.stopping) return;
+  const cleanup = state.legacyCleanup ??= new Map<string, Promise<void>>();
+  if (cleanup.has(storageRoot)) return;
+  const task = (async () => {
+    for (const directory of LEGACY_CACHE_SUBDIRECTORIES) {
+      const legacy = assertNoStorageSymlink(storageRoot, path.join(CACHE_DIRECTORY, directory));
+      await rm(legacy, { recursive: true, force: true });
+    }
+  })().catch(() => undefined);
+  cleanup.set(storageRoot, task);
 }
 
 function assertOriginal(source: ThumbnailSource, originalIdentity: string): void {
@@ -421,10 +469,9 @@ export async function imageThumbnailResponse(
   storageRoot: string,
 ): Promise<Response> {
   const grant = authorizeManagedFileRead(file);
-  const bytes = grant
-    ? await teamThumbnail({ storageRoot, absolutePath: file, fingerprint: grant.sha256 }, size)
-    : await localThumbnail(file, size);
-  const etag = grant ? managedMediaEtag(grant, ['preview-thumbnail', size]) : null;
+  const etag = grant
+    ? managedMediaEtag(grant, ['preview-thumbnail', size, PREVIEW_THUMBNAIL_CACHE_VERSION])
+    : null;
   if (etag && requestAllowsConditionalRead(request)) {
     const ifNoneMatch = request.headers.get('if-none-match');
     if (ifNoneMatch !== null && ifNoneMatchMatches(ifNoneMatch, etag)) {
@@ -435,6 +482,9 @@ export async function imageThumbnailResponse(
       } });
     }
   }
+  const bytes = grant
+    ? await teamThumbnail({ storageRoot, absolutePath: file, fingerprint: grant.sha256 }, size)
+    : await localThumbnail(file, size);
   return new Response(new Uint8Array(bytes), { headers: {
     'Content-Type': 'image/webp',
     'Cache-Control': grant ? TEAM_PRIVATE_REVALIDATE : 'private, max-age=3600',
@@ -472,6 +522,7 @@ export async function stopPreviewThumbnailWarmup(): Promise<void> {
   state.queued.clear();
   await Promise.all([...state.warming.values(), stopPreviewSourceOperations(), stopPreviewJobs(previewLifecycle, state.inflight.values())]);
   await Promise.all(Array.from(state.usage.values(), usage => usage.prune));
+  await Promise.all(Array.from(state.legacyCleanup?.values() ?? []));
 }
 
 /** Use the current operation's storage root, including when invoked by maintenance. */
@@ -479,12 +530,16 @@ export function removePreviewThumbnails(storageRoot: string, fingerprint: string
   if (!FINGERPRINT.test(fingerprint)) return;
   state.queued.delete(path.resolve(storageRoot, fingerprint));
   for (const size of SIZES) {
-    const file = cacheFile(storageRoot, fingerprint, size);
-    const inflight = state.inflight.get(file);
-    if (inflight) inflight.invalidated = true;
-    fs.rmSync(file, { force: true });
-    fs.rmSync(file + '.sha256', { force: true });
-    fs.rmSync(file + '.access', { force: true });
+    for (const file of [
+      cacheFile(storageRoot, fingerprint, size),
+      legacyCacheFile(storageRoot, fingerprint, size),
+    ]) {
+      const inflight = state.inflight.get(file);
+      if (inflight) inflight.invalidated = true;
+      fs.rmSync(file, { force: true });
+      fs.rmSync(file + '.sha256', { force: true });
+      fs.rmSync(file + '.access', { force: true });
+    }
   }
   for (const directory of VIDEO_CACHE_SUBDIRECTORIES) {
     const videoDirectory = previewThumbnailCachePath(storageRoot, directory);

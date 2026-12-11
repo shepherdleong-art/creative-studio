@@ -4,6 +4,7 @@ import { useRef, useState, type DragEvent } from 'react';
 import { GroupList, GroupRow, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { Icon } from '@/components/ui/Icon';
 import { uploadImages } from '@/lib/image-upload-client';
+import { toPreviewThumbnailUrl } from '@/lib/media-core/preview-thumbnail-url';
 import { analysisRejectionTitle, DETAIL_USAGE, SCENE_USAGE, type FilmImage, type FilmState } from './types';
 import styles from './one-click-film.module.css';
 
@@ -214,7 +215,7 @@ function MaterialCard({
       {images.length ? <div className={styles.grid}>
         {images.map((image) => <figure key={image.id} className={styles.tile}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={image.url} alt={image.filename} loading="lazy" />
+          <img src={toPreviewThumbnailUrl(image.url, 480)} alt={image.filename} loading="lazy" />
           <figcaption title={image.filename}>
             <label className={styles.tileChoice}>
               <input type="checkbox" checked={selectedImageIds.has(image.id)} disabled={disabled}
@@ -244,7 +245,7 @@ export function SourceSummary({ images }: { images: FilmImage[] }) {
   return <GroupList>
     {images.map((image) => <GroupRow key={image.id} label={<span className={styles.sourceName}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src={image.url} alt="" />{image.filename}
+      <img src={toPreviewThumbnailUrl(image.url, 480)} alt="" />{image.filename}
     </span>}>
       <Tag tone="idle">{image.usage === DETAIL_USAGE ? '详情页' : '场景图'}</Tag>
     </GroupRow>)}

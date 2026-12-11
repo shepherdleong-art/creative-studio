@@ -6,13 +6,32 @@ import { resolveStoragePath } from '../media-core/storage-path.ts';
 import type { AuthPrincipal } from './auth/types.ts';
 import { findTeamVersionedRoot, type TeamVersionedResourceKind } from '../script-studio/team-publications.ts';
 
-function managedFileAvailable(relativePath: string): boolean {
+async function managedFileAvailable(relativePath: string): Promise<boolean> {
   try {
     const file = resolveStoragePath(dataRoot(), relativePath);
-    return fs.lstatSync(file).isFile();
+    return (await fs.promises.lstat(file)).isFile();
   } catch {
     return false;
   }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  map: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      results[index] = await map(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 export type NonVersionedResourceType = 'video_prompt_template' | 'title_preset' | 'lut' | 'bgm';
@@ -50,10 +69,10 @@ export const VERSIONED_RESOURCE_TYPES = new Set([
  * 读取既有受管实体及同一份 scope，不复制内容。员工永不应通过此管理查询
  * 发现其他人的私人资源；调用路由和管理页都必须验证 admin。
  */
-export function listPublicResourceCandidates(
+export async function listPublicResourceCandidates(
   db: Database.Database,
   principal: AuthPrincipal,
-): PublicResourceCandidate[] {
+): Promise<PublicResourceCandidate[]> {
   if (principal.role !== 'admin') return [];
   const versioned = listVersionedCandidates(db, principal.userId);
   // 管理员在既有项目权限边界内处理 LUT；候选自己的 visibility 决定待发布状态。
@@ -63,7 +82,7 @@ export function listPublicResourceCandidates(
   );
   const lutJoin = tableExists('batch_luts')
     ? 'LEFT JOIN batch_luts lut ON scope.resourceType = \'lut\' AND lut.id = scope.resourceId' : '';
-  const nonVersioned = db.prepare(`
+  const rows = db.prepare(`
     SELECT scope.resourceType, scope.resourceId, scope.visibility,
       template.name AS templateName, template.description AS templateDescription,
       template.prompt AS templatePrompt,
@@ -82,8 +101,8 @@ export function listPublicResourceCandidates(
         OR (scope.resourceType = 'lut' AND scope.parentType = 'project'))
       AND scope.resourceType IN ('video_prompt_template', 'title_preset', 'lut', 'bgm')
     ORDER BY scope.resourceType, scope.updatedAt DESC, scope.resourceId
-  `).all(principal.userId).flatMap((value): PublicResourceCandidate[] => {
-    const row = value as Record<string, unknown>;
+  `).all(principal.userId) as Array<Record<string, unknown>>;
+  const nonVersioned = (await mapWithConcurrency(rows, 16, async (row): Promise<PublicResourceCandidate[]> => {
     const resourceType = String(row.resourceType) as NonVersionedResourceType;
     const base = {
       resourceType,
@@ -110,21 +129,23 @@ export function listPublicResourceCandidates(
       }];
     }
     if (resourceType === 'lut') {
-      if (typeof row.lutName !== 'string' || row.lutStatus !== 'active' || typeof row.lutPath !== 'string' || !managedFileAvailable(row.lutPath)) return [];
+      if (typeof row.lutName !== 'string' || row.lutStatus !== 'active'
+        || typeof row.lutPath !== 'string' || !(await managedFileAvailable(row.lutPath))) return [];
       return [{
         ...base, typeLabel: 'LUT', name: row.lutName,
         preview: '已验证的色彩转换，可在批量制作中选用',
         sourceInfo: String(row.lutPath || '受管 LUT 文件'), settingsHref: '/',
       }];
     }
-    if (typeof row.bgmPath !== 'string' || row.bgmStatus !== 'ready' || !managedFileAvailable(`storage/${row.bgmPath}`)) return [];
+    if (typeof row.bgmPath !== 'string' || row.bgmStatus !== 'ready'
+      || !(await managedFileAvailable(`storage/${row.bgmPath}`))) return [];
     return [{
       ...base, typeLabel: 'BGM', name: row.bgmPath.split(/[\\/]/).at(-1) || row.bgmPath,
       preview: '可在公共 BGM 音乐库试听', sourceInfo: '公共 BGM 音乐库',
       category: String(row.bgmCategory || ''),
       settingsHref: '/team/admin/resources#public-bgm-heading',
     }];
-  });
+  })).flat();
   return [...nonVersioned, ...versioned];
 }
 

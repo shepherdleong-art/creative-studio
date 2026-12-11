@@ -7,6 +7,10 @@ import {
 } from '../../schema-upgrade/versioned.ts';
 import type { SchemaUpgradeDiskSpaceProbe } from '../../schema-upgrade/backup.ts';
 import type { ExecutionInstanceIdentity } from './contracts.ts';
+import {
+  TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
+  installTeamReadCacheTriggers,
+} from '../../team-service/read-cache-triggers.ts';
 
 export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
   {
@@ -520,6 +524,26 @@ export const EXECUTION_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
         WHERE status IN ('pending', 'deferred') AND waitReason IS NOT NULL;
     `,
   },
+  {
+    version: 17,
+    // Structure only. Historical snapshots are migrated in maintenance ticket 11.
+    sql: `
+      CREATE TABLE execution_operation_payloads (
+        contentSha256 TEXT PRIMARY KEY,
+        payloadText TEXT NOT NULL,
+        byteLength INTEGER NOT NULL CHECK(byteLength >= 0),
+        createdAt TEXT NOT NULL
+      );
+      ALTER TABLE execution_operations ADD COLUMN inputSnapshotSha256 TEXT;
+    `,
+  },
+  {
+    // 执行域表已就绪后补齐团队读缓存触发器；版本表与域种子保持幂等，
+    // 使单独运行执行迁移的测试/工具也不依赖 team-service 先完成迁移。
+    version: 18,
+    sql: TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
+    run: (db) => installTeamReadCacheTriggers(db),
+  },
 ];
 
 /** v14 新增索引的权威清单：启动结构校验与迁移回归测试共用。 */
@@ -690,7 +714,20 @@ function validateExecutionSchema(db: Database.Database): void {
       }
     }
   }
-
+  if (schemaVersion >= 17) {
+    if (!db.prepare(`SELECT 1 FROM sqlite_master
+      WHERE type = 'table' AND name = 'execution_operation_payloads'`).get()) {
+      throw new Error('execution payload structure is missing');
+    }
+    const operationColumns = db.prepare('PRAGMA table_info(execution_operations)').all() as Array<{
+      name: string;
+      notnull: number;
+    }>;
+    const snapshotHash = operationColumns.find(column => column.name === 'inputSnapshotSha256');
+    if (!snapshotHash || snapshotHash.notnull !== 0) {
+      throw new Error('execution snapshot hash column is missing or not nullable');
+    }
+  }
 }
 
 export function ensureExecutionSchemaReady(options: {

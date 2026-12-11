@@ -107,7 +107,7 @@ try {
 
   const configPath = path.join(fixtureRoot, 'protected-config.json');
   fs.writeFileSync(configPath, '{"version":"config-1","fixtureSecret":"not-logged"}');
-  const previewPath = '.preview-thumbnails/480/' + fileA.sha256 + '.webp';
+  const previewPath = '.preview-thumbnails/v2/480/' + fileA.sha256 + '.webp';
   media(previewPath, 'cache-only media preview');
   const videoFramePreviewPath = `.preview-thumbnails/video-frames/${fileA.sha256}-4-480.webp`;
   const legacyFramePath = media(videoFramePreviewPath, 'cache-only video frame preview');
