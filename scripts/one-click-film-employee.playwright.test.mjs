@@ -970,9 +970,16 @@ try {
   const reworkPreview = page.getByRole('img', { name: reworkReferenceName, exact: true });
   await expect(reworkPreview).toBeVisible();
   await expect.poll(() => reworkPreview.evaluate(image => image.naturalWidth)).toBe(2048);
-  await page.getByRole('button', { name: `放大预览：${reworkReferenceName}` }).click();
+  const reworkPreviewTrigger = page.getByRole('button', { name: `放大预览：${reworkReferenceName}` });
+  await expect(reworkPreviewTrigger).toHaveAttribute('data-preview-mode', 'progressive');
+  await expect(reworkPreviewTrigger).not.toHaveAttribute('aria-busy');
+  const reworkPreviewSrc = await reworkPreview.getAttribute('src');
+  await reworkPreviewTrigger.click();
   const reworkDialog = page.getByRole('dialog', { name: reworkReferenceName });
   await expect(reworkDialog.getByRole('img')).toBeVisible();
+  await expect(reworkDialog.getByRole('img')).toHaveAttribute('src', reworkPreviewSrc);
+  assert.equal(await reworkDialog.getByRole('status').filter({ hasText: '正在读取原图' }).count(), 0,
+    '一键成片沿用直接打开原图的默认 progressive 行为');
   await page.keyboard.press('Escape');
   await expect(reworkDialog).toHaveCount(0);
   await page.getByRole('button', { name: '重新生成片段' }).click();

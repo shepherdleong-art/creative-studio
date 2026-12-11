@@ -110,7 +110,7 @@ assert.equal(cropped.format, 'png');
 assert.equal(donor.format, 'png');
 assert.equal(auto.format, 'jpeg');
 
-// ── 显式 JPG 交付：质量 95、4:4:4；无几何变化也编码一次，源 JPEG 无变化则原字节复用 ──
+// ── 显式 JPG 交付：质量 95、4:4:4；只有调用方声明的已验证 JPEG 才复用原字节 ──
 const detailPng = await sharp(Buffer.from(`
   <svg width="720" height="960" xmlns="http://www.w3.org/2000/svg">
     <rect width="720" height="960" fill="#d8c8b8"/>
@@ -134,9 +134,48 @@ assert.equal(deliveryResized.width, 360);
 assert.equal(deliveryResized.height, 480);
 
 const verifiedJpeg = await sharp(detailPng).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
-const reusedJpeg = await normalizeGeneratedImageToSize(verifiedJpeg, '720x960', { deliveryFormat: 'jpeg' });
+const reencodedWithoutAllowlist = await normalizeGeneratedImageToSize(
+  verifiedJpeg,
+  '720x960',
+  { deliveryFormat: 'jpeg' },
+);
+await assertDeliveryJpeg(reencodedWithoutAllowlist.imageBuffer);
+assert.equal(reencodedWithoutAllowlist.changed, true, '未声明可复用的 JPEG 必须重新编码');
+assert.equal(reencodedWithoutAllowlist.imageBuffer.equals(verifiedJpeg), false);
+
+const lowQualityJpeg = await sharp(detailPng).jpeg({ quality: 30, chromaSubsampling: '4:2:0' }).toBuffer();
+const lowQualityResult = await normalizeGeneratedImageToSize(
+  lowQualityJpeg,
+  '720x960',
+  { deliveryFormat: 'jpeg' },
+);
+await assertDeliveryJpeg(lowQualityResult.imageBuffer);
+assert.equal(lowQualityResult.changed, true, 'q30/4:2:0 不得因后缀是 JPEG 而绕过 q95 编码');
+assert.equal(lowQualityResult.imageBuffer.equals(lowQualityJpeg), false);
+
+const lowQualityWithAllowlist = await normalizeGeneratedImageToSize(
+  lowQualityJpeg,
+  '720x960',
+  { deliveryFormat: 'jpeg', preserveProviderJpeg: true },
+);
+await assertDeliveryJpeg(lowQualityWithAllowlist.imageBuffer);
+assert.equal(lowQualityWithAllowlist.imageBuffer.equals(lowQualityJpeg), false,
+  '即使模型在 allowlist，q30/4:2:0 回包仍必须重新编码');
+
+const reusedJpeg = await normalizeGeneratedImageToSize(
+  verifiedJpeg,
+  '720x960',
+  { deliveryFormat: 'jpeg', preserveProviderJpeg: true },
+);
 assert.equal(reusedJpeg.changed, false);
 assert.equal(reusedJpeg.imageBuffer.equals(verifiedJpeg), true, 'verified JPEG bytes must not be re-encoded');
+
+const notReusedAfterResize = await normalizeGeneratedImageToSize(
+  verifiedJpeg,
+  '360x480',
+  { deliveryFormat: 'jpeg', preserveProviderJpeg: true },
+);
+await assertDeliveryJpeg(notReusedAfterResize.imageBuffer);
 
 const resizedJpeg = await normalizeGeneratedImageToSize(verifiedJpeg, '360x480', { deliveryFormat: 'jpeg' });
 await assertDeliveryJpeg(resizedJpeg.imageBuffer);

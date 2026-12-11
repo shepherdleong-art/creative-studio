@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
-import { buildGenericZipStream, createZipNameRegistry, reserveZipFilename } from '@/lib/zip-download';
+import {
+  assertStorageImagePath,
+  buildGenericZipStream,
+  createZipNameRegistry,
+  reserveZipFilename,
+} from '@/lib/zip-download';
 import type { GeneratedZipTextEntry, ZipImageEntry } from '@/lib/zip-download';
 import path from 'path';
 import fs from 'fs';
@@ -25,20 +30,71 @@ async function __teamRouteGET(
     const project = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(projectId) as Record<string, unknown> | undefined;
     if (!project) return NextResponse.json({ error: 'Project not found' }, { status: 404 });
 
-    // Gather shots with generated images
+    // Gather shot identities and their source images. Result versions are read
+    // separately so the package never collapses history to latestGeneratedImageId.
     const shots = db.prepare(`
-      SELECT s.indexNum, s.id as shotId, src.filename as sourceFilename,
-        out.path as imagePath, out.filename as imageFilename
+      SELECT s.indexNum, s.id as shotId, s.latestGeneratedImageId,
+        src.filename as sourceFilename
       FROM shots s
       JOIN shot_sets ss ON ss.id = s.shotSetId
-      LEFT JOIN image_assets out ON out.id = s.latestGeneratedImageId
       LEFT JOIN image_assets src ON src.id = s.sourceImageId
       WHERE ss.projectId = ?
       ORDER BY ss.createdAt, s.indexNum
     `).all(projectId) as Array<{
-      indexNum: number; shotId: string; sourceFilename: string | null;
-      imagePath: string | null; imageFilename: string | null;
+      indexNum: number; shotId: string; sourceFilename: string | null; latestGeneratedImageId: string | null;
     }>;
+
+    type PackageImageAsset = {
+      imageAssetId: string;
+      filename: string;
+      path: string;
+      mimeType: string;
+      width: number | null;
+      height: number | null;
+      createdAt: string;
+    };
+    const sceneResults = db.prepare(`
+      SELECT ia.id AS imageAssetId, ia.filename, ia.path, ia.mimeType,
+        ia.width, ia.height, ia.createdAt
+      FROM image_assets ia
+      WHERE ia.projectId = ? AND ia.role = 'output' AND ia.usage = 'scene_gen'
+      ORDER BY ia.createdAt, ia.rowid
+    `).all(projectId) as PackageImageAsset[];
+
+    const shotCandidateResults = db.prepare(`
+      SELECT s.id AS shotId, c.imageAssetId, ia.filename, ia.path, ia.mimeType,
+        ia.width, ia.height, c.createdAt
+      FROM shot_sets ss
+      JOIN shots s ON s.shotSetId = ss.id
+      JOIN shot_result_candidates c ON c.shotId = s.id
+      JOIN image_assets ia ON ia.id = c.imageAssetId
+      WHERE ss.projectId = ?
+      ORDER BY ss.createdAt, s.indexNum, c.createdAt, c.rowid
+    `).all(projectId) as Array<PackageImageAsset & { shotId: string }>;
+
+    // Legacy rows created before candidate backfill may only have the latest
+    // pointer. Include it when no candidate row exists, without duplicating.
+    const latestShotResults = db.prepare(`
+      SELECT s.id AS shotId, ia.id AS imageAssetId, ia.filename, ia.path, ia.mimeType,
+        ia.width, ia.height, ia.createdAt
+      FROM shot_sets ss
+      JOIN shots s ON s.shotSetId = ss.id
+      JOIN image_assets ia ON ia.id = s.latestGeneratedImageId
+      WHERE ss.projectId = ?
+      ORDER BY ss.createdAt, s.indexNum
+    `).all(projectId) as Array<PackageImageAsset & { shotId: string }>;
+
+    const resultVersionsByShot = new Map<string, PackageImageAsset[]>();
+    for (const row of shotCandidateResults) {
+      const versions = resultVersionsByShot.get(row.shotId) ?? [];
+      if (!versions.some((version) => version.imageAssetId === row.imageAssetId)) versions.push(row);
+      resultVersionsByShot.set(row.shotId, versions);
+    }
+    for (const row of latestShotResults) {
+      const versions = resultVersionsByShot.get(row.shotId) ?? [];
+      if (!versions.some((version) => version.imageAssetId === row.imageAssetId)) versions.push(row);
+      resultVersionsByShot.set(row.shotId, versions);
+    }
 
     // Gather video jobs
     const videos = db.prepare(`
@@ -79,10 +135,57 @@ async function __teamRouteGET(
       entries.push({ filePath, filename: zipFilename });
       return zipFilename;
     };
+    const prefix = `${String(project.name || 'project').replace(/[/\\:*?"<>|]/g, '_')}-package/`;
+    const storageRoot = path.join(dataRoot(), 'storage');
+    const resultImages = new Map<string, {
+      imageAssetId: string;
+      filename: string;
+      mimeType: string;
+      width: number | null;
+      height: number | null;
+      createdAt: string;
+      zipFilename: string;
+    }>();
+    const addResultImage = (asset: PackageImageAsset, directory: string) => {
+      const existing = resultImages.get(asset.imageAssetId);
+      if (existing) return existing;
+      let filePath: string;
+      try {
+        const candidatePath = path.isAbsolute(asset.path)
+          ? asset.path
+          : path.join(dataRoot(), 'storage', asset.path);
+        filePath = assertStorageImagePath(candidatePath);
+      } catch {
+        return null;
+      }
+      const filename = path.basename(asset.filename || filePath);
+      const entry = {
+        imageAssetId: asset.imageAssetId,
+        filename,
+        mimeType: asset.mimeType,
+        width: asset.width,
+        height: asset.height,
+        createdAt: asset.createdAt,
+        zipFilename: addEntry(filePath, `${prefix}${directory}/${filename}`),
+      };
+      resultImages.set(asset.imageAssetId, entry);
+      return entry;
+    };
     const manifestShots: Array<{
       shotId: string;
       shotIndex: number;
       sourceImage: string;
+      selectedImageAssetId: string | null;
+      resultVersions: Array<{
+        imageAssetId: string;
+        filename: string;
+        mimeType: string;
+        width: number | null;
+        height: number | null;
+        createdAt: string;
+        zipFilename: string;
+        selected: boolean;
+      }>;
       videos: Array<{
         filename: string;
         provider: string;
@@ -92,10 +195,21 @@ async function __teamRouteGET(
       script?: { voiceover: string; subtitle: string };
     }> = [];
 
-    const prefix = `${String(project.name || 'project').replace(/[/\\:*?"<>|]/g, '_')}-package/`;
+    const manifestSceneResults: Array<{
+      imageAssetId: string;
+      filename: string;
+      mimeType: string;
+      width: number | null;
+      height: number | null;
+      createdAt: string;
+      zipFilename: string;
+    }> = [];
+    for (const sceneResult of sceneResults) {
+      const entry = addResultImage(sceneResult, 'images/scenes');
+      if (entry) manifestSceneResults.push(entry);
+    }
 
     const manifestArtifacts: Array<{ kind: string; filename: string; sourceJobId: string | null }> = [];
-    const storageRoot = path.join(dataRoot(), 'storage');
     // 打包导出必须收齐该项目所有导出身份目录（当前 + 历史切换过的旧目录）与历史 UUID 目录，
     // 不能只认当前身份——切换新身份后旧成片仍在旧身份目录里，漏掉会破坏历史产物可读性。
     const exportDirNames = [
@@ -122,16 +236,30 @@ async function __teamRouteGET(
       manifestArtifacts.push({ kind: artifact.kind, filename, sourceJobId: artifact.sourceJobId });
     }
 
-    // Add shot images
+    // Add every stored shot result version, preserving the real filename and bytes.
     for (const shot of shots) {
-      let shotEntry = shot.imagePath ? `${prefix}images/shot-${String(shot.indexNum).padStart(2, '0')}.png` : null;
-      if (shot.imagePath) {
-        const storageRoot = path.resolve(path.join(dataRoot(), 'storage'));
-        const resolved = path.resolve(shot.imagePath);
-        if (resolved.startsWith(storageRoot + path.sep) && fs.existsSync(resolved)) {
-          shotEntry = addEntry(resolved, shotEntry!);
-        }
+      const manifestVersions: Array<{
+        imageAssetId: string;
+        filename: string;
+        mimeType: string;
+        width: number | null;
+        height: number | null;
+        createdAt: string;
+        zipFilename: string;
+        selected: boolean;
+      }> = [];
+      for (const version of resultVersionsByShot.get(shot.shotId) ?? []) {
+        const entry = addResultImage(
+          version,
+          `images/shots/shot-${String(shot.indexNum).padStart(2, '0')}`,
+        );
+        if (!entry) continue;
+        manifestVersions.push({
+          ...entry,
+          selected: version.imageAssetId === shot.latestGeneratedImageId,
+        });
       }
+      const selectedVersion = manifestVersions.find((version) => version.selected) ?? manifestVersions.at(-1);
 
       const shotVideos = videos.filter((v) => v.shotId === shot.shotId);
       const manifestVideos: Array<{
@@ -161,7 +289,9 @@ async function __teamRouteGET(
       manifestShots.push({
         shotId: shot.shotId,
         shotIndex: shot.indexNum,
-        sourceImage: shotEntry || '',
+        sourceImage: selectedVersion?.zipFilename ?? '',
+        selectedImageAssetId: shot.latestGeneratedImageId,
+        resultVersions: manifestVersions,
         videos: manifestVideos,
       });
     }
@@ -274,6 +404,7 @@ async function __teamRouteGET(
       projectName: project.name || '',
       exportedAt: new Date().toISOString(),
       ...(manifestScript ? { script: manifestScript } : {}),
+      sceneResults: manifestSceneResults,
       shots: manifestShots,
       artifacts: manifestArtifacts,
     };
