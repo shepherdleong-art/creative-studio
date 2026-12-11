@@ -320,6 +320,42 @@ interface Module4VideoJobRow {
   filename: string | null;
 }
 
+export interface Module4SourceIndexEntry {
+  sourceId: string;
+  assetId: string;
+  locationJson: string;
+  health: string;
+  lastVerifiedIdentityJson: string | null;
+  projectId: string;
+  status: string;
+}
+
+/**
+ * 按项目一次建立 module4 来源索引（videoJobId → 已登记来源）。
+ * 准备区逐条登记 40 个视频任务时复用这份索引，避免每个任务都全表扫描
+ * batch_asset_sources；其他项目的来源不会进入当前项目索引。
+ */
+export function createModule4SourceIndex(
+  db: Database.Database,
+  projectId: string,
+): Map<string, Module4SourceIndexEntry> {
+  const rows = db.prepare(`
+    SELECT s.id AS sourceId, s.assetId, s.locationJson, s.health,
+           s.lastVerifiedIdentityJson, a.projectId, a.status
+    FROM batch_asset_sources s
+    JOIN batch_assets a ON a.id = s.assetId
+    WHERE s.sourceKind = 'module4' AND a.projectId = ?
+    ORDER BY s.createdAt, s.id
+  `).all(projectId) as Module4SourceIndexEntry[];
+  const index = new Map<string, Module4SourceIndexEntry>();
+  for (const row of rows) {
+    const location = parseSourceLocation('module4', row.locationJson);
+    if (location.kind !== 'module4' || !location.videoJobId || index.has(location.videoJobId)) continue;
+    index.set(location.videoJobId, row);
+  }
+  return index;
+}
+
 /**
  * 登记第 4 步成功视频为项目素材(模块 4 Adapter)。
  * 只信任数据库记录:videoJobId 必须存在、属于该项目、处于成功状态;
@@ -328,7 +364,7 @@ interface Module4VideoJobRow {
  */
 export async function registerModule4Video(
   db: Database.Database,
-  input: { videoJobId: string },
+  input: { videoJobId: string; sourceIndex?: Map<string, Module4SourceIndexEntry> },
 ): Promise<{ assetId: string; projectId: string }> {
   const row = db.prepare(`
     SELECT id, projectId, shotSetId, shotId, status, localVideoPath, filename
@@ -359,24 +395,19 @@ export async function registerModule4Video(
   // P0-a 快速路径:同一视频任务已登记过 module4 来源,且来源仍健康、文件身份
   // 与最近一次完整核验一致时直接复用既有素材身份,跳过 ffprobe 与全量哈希。
   // 身份缺失/变化、来源健康异常都会落到下方的完整核验,行为与升级前一致。
-  const registered = db.prepare(`
-    SELECT s.id AS sourceId, s.assetId, s.locationJson, s.health, s.lastVerifiedIdentityJson, a.projectId, a.status
-    FROM batch_asset_sources s
-    JOIN batch_assets a ON a.id = s.assetId
-    WHERE s.sourceKind = 'module4'
-  `).all() as Array<{
-    sourceId: string;
-    assetId: string;
-    locationJson: string;
-    health: string;
-    lastVerifiedIdentityJson: string | null;
-    projectId: string;
-    status: string;
-  }>;
-  const existing = registered.find((entry) => {
-    const location = parseSourceLocation('module4', entry.locationJson);
-    return location.kind === 'module4' && location.videoJobId === row.id;
-  });
+  const existing = input.sourceIndex
+    ? input.sourceIndex.get(row.id)
+    : (db.prepare(`
+        SELECT s.id AS sourceId, s.assetId, s.locationJson, s.health,
+               s.lastVerifiedIdentityJson, a.projectId, a.status
+        FROM batch_asset_sources s
+        JOIN batch_assets a ON a.id = s.assetId
+        WHERE s.sourceKind = 'module4' AND a.projectId = ?
+        ORDER BY s.createdAt, s.id
+      `).all(row.projectId) as Module4SourceIndexEntry[]).find((entry) => {
+        const location = parseSourceLocation('module4', entry.locationJson);
+        return location.kind === 'module4' && location.videoJobId === row.id;
+      });
   if (existing && existing.projectId === row.projectId && existing.status === 'online' && existing.health === 'healthy') {
     try {
       const filePath = resolveSourceFilePath(parseSourceLocation('module4', existing.locationJson));
@@ -516,11 +547,8 @@ export async function registerManagedCopy(
   return assetId;
 }
 
-export function listAssetSources(db: Database.Database, assetId: string): BatchAssetSourceView[] {
-  const rows = db.prepare(`
-    SELECT * FROM batch_asset_sources WHERE assetId = ? ORDER BY createdAt, id
-  `).all(assetId) as BatchAssetSourceRow[];
-  return rows.map((row) => ({
+function sourceRowView(row: BatchAssetSourceRow): BatchAssetSourceView {
+  return {
     id: row.id,
     assetId: row.assetId,
     sourceKind: row.sourceKind,
@@ -528,7 +556,31 @@ export function listAssetSources(db: Database.Database, assetId: string): BatchA
     health: row.health,
     lastVerifiedIdentityJson: row.lastVerifiedIdentityJson ?? null,
     createdAt: row.createdAt,
-  }));
+  };
+}
+
+export function listAssetSources(db: Database.Database, assetId: string): BatchAssetSourceView[] {
+  return listAssetSourcesForAssets(db, [assetId]).get(assetId) ?? [];
+}
+
+/** 一次取回一批素材的来源，准备区不再逐条查询。 */
+export function listAssetSourcesForAssets(
+  db: Database.Database,
+  assetIds: readonly string[],
+): Map<string, BatchAssetSourceView[]> {
+  const ids = [...new Set(assetIds.filter((id) => typeof id === 'string' && id))];
+  const result = new Map<string, BatchAssetSourceView[]>();
+  for (const id of ids) result.set(id, []);
+  if (ids.length === 0) return result;
+  const rows = db.prepare(`
+    SELECT * FROM batch_asset_sources
+    WHERE assetId IN (${ids.map(() => '?').join(', ')})
+    ORDER BY createdAt, id
+  `).all(...ids) as BatchAssetSourceRow[];
+  for (const row of rows) {
+    result.get(row.assetId)?.push(sourceRowView(row));
+  }
+  return result;
 }
 
 /**
@@ -645,8 +697,11 @@ export function resolveModule4AssetGroupKeys(
  * current input. If the same content has a managed/linked source, that source
  * is still a valid way to use the asset.
  */
-export function isBatchAssetEligible(db: Database.Database, assetId: string): boolean {
-  const sources = listAssetSources(db, assetId);
+export function isBatchAssetEligible(
+  db: Database.Database,
+  assetId: string,
+  sources: readonly BatchAssetSourceView[] = listAssetSources(db, assetId),
+): boolean {
   if (sources.length === 0) return true;
   return sources.some((source) => {
     if (source.sourceKind !== 'module4') return true;
@@ -673,33 +728,77 @@ function persistSourceIdentity(db: Database.Database, sourceId: string, stat: St
  * 身份缺失或不一致(文件被替换、改写过)才重新完整核验并刷新身份记录。
  */
 export async function verifyAssetSources(db: Database.Database, assetId: string): Promise<void> {
-  const rows = listAssetSources(db, assetId);
-  const assetFingerprint = (db.prepare(`
-    SELECT contentFingerprint FROM batch_assets WHERE id = ?
-  `).get(assetId) as { contentFingerprint: string } | undefined)?.contentFingerprint;
+  await verifyAssetSourcesBatch(db, [assetId]);
+}
+
+/**
+ * 批量核验素材来源。准备区一次取回全部来源与素材指纹，避免 40 条视频
+ * 各自重复查询 batch_asset_sources / batch_assets。返回更新后的来源视图，
+ * 供同一轮准备区直接组装展示数据。
+ */
+export async function verifyAssetSourcesBatch(
+  db: Database.Database,
+  assetIds: readonly string[],
+): Promise<Map<string, BatchAssetSourceView[]>> {
+  const ids = [...new Set(assetIds.filter((id) => typeof id === 'string' && id))];
+  const result = new Map<string, BatchAssetSourceView[]>();
+  for (const id of ids) result.set(id, []);
+  if (ids.length === 0) return result;
+  const rows = db.prepare(`
+    SELECT s.*, a.contentFingerprint AS assetFingerprint
+    FROM batch_asset_sources s
+    JOIN batch_assets a ON a.id = s.assetId
+    WHERE s.assetId IN (${ids.map(() => '?').join(', ')})
+    ORDER BY s.createdAt, s.id
+  `).all(...ids) as Array<BatchAssetSourceRow & { assetFingerprint: string }>;
+  const byAsset = new Map<string, Array<BatchAssetSourceRow & { assetFingerprint: string }>>();
   for (const row of rows) {
-    let health: BatchAssetSourceHealth = 'offline';
-    try {
-      const filePath = resolveSourceFilePath(row.locationJson);
-      if (filePath && existsSync(filePath)) {
-        const stat = lstatSync(filePath);
-        if (stat.isFile() && !stat.isSymbolicLink()) {
-          if (statMatchesIdentityJson(stat, row.lastVerifiedIdentityJson)) {
-            continue;
-          }
-          const fingerprint = await computeFileSha256(filePath);
-          health = assetFingerprint === `sha256:${fingerprint}` ? 'healthy' : 'changed';
-          persistSourceIdentity(db, row.id, stat);
-        }
-      }
-    } catch {
-      health = 'offline';
-    }
-    if (health !== row.health) {
-      db.prepare(`UPDATE batch_asset_sources SET health = ? WHERE id = ?`).run(health, row.id);
-    }
+    const list = byAsset.get(row.assetId) ?? [];
+    list.push(row);
+    byAsset.set(row.assetId, list);
   }
-  syncAssetStatusFromSources(db, assetId);
+  for (const assetId of ids) {
+    const views: BatchAssetSourceView[] = [];
+    for (const row of byAsset.get(assetId) ?? []) {
+      let health: BatchAssetSourceHealth = row.health;
+      try {
+        const filePath = resolveSourceFilePath(parseSourceLocation(row.sourceKind, row.locationJson));
+        if (filePath && existsSync(filePath)) {
+          const stat = lstatSync(filePath);
+          if (stat.isFile() && !stat.isSymbolicLink()) {
+            if (statMatchesIdentityJson(stat, row.lastVerifiedIdentityJson)) {
+              views.push(sourceRowView(row));
+              continue;
+            }
+            const fingerprint = await computeFileSha256(filePath);
+            health = row.assetFingerprint === `sha256:${fingerprint}` ? 'healthy' : 'changed';
+            persistSourceIdentity(db, row.id, stat);
+          } else {
+            health = 'offline';
+          }
+        } else {
+          health = 'offline';
+        }
+      } catch {
+        health = 'offline';
+      }
+      if (health !== row.health) {
+        db.prepare(`UPDATE batch_asset_sources SET health = ? WHERE id = ?`).run(health, row.id);
+      }
+      views.push({
+        id: row.id,
+        assetId: row.assetId,
+        sourceKind: row.sourceKind,
+        locationJson: parseSourceLocation(row.sourceKind, row.locationJson),
+        health,
+        lastVerifiedIdentityJson: row.lastVerifiedIdentityJson ?? null,
+        createdAt: row.createdAt,
+      });
+    }
+    syncAssetStatusFromSources(db, assetId, undefined, views.map(({ health }) => health));
+    result.set(assetId, views);
+  }
+  return result;
 }
 
 /**

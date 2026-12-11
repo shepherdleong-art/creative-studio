@@ -5,6 +5,7 @@ import type { InspectorTab, SelectionTarget, TimelineTool } from './types';
 /** One currently selected batch, memory only. No DOM, media, blobs or history. */
 interface ReviewSnapshot {
     key: string;
+    revisions: Record<string, string>;
     arrangements: Record<string, BatchOutputClipEditView>;
     playheadSec: number;
     selectedPlanId: string | null;
@@ -21,16 +22,19 @@ interface ReviewSnapshot {
 
 export class BatchReviewMemory {
   private snapshot: ReviewSnapshot | null = null;
-  constructor(readonly batchId: string) {}
+  readonly batchId: string;
+  constructor(batchId: string) { this.batchId = batchId; }
   read(key: string) { return this.snapshot?.key === key ? this.snapshot : null; }
   write(snapshot: ReviewSnapshot | null) { this.snapshot = snapshot; }
   clear() { this.snapshot = null; }
 }
 
-export function batchReviewRevision(workspace: BatchWorkspaceView): string {
-  return JSON.stringify([
-    workspace.batch.currentVersionId, workspace.batch.controlState, workspace.exclusions,
-    workspace.cards.map(card => [card.planId, card.versionId, card.arrangementRevision,
-      card.narrationTask?.id, card.narrationTask?.status, card.sourceWarnings, card.sourceConflictAssetIds, card.sourceConflictGroups]),
-  ]);
+/**
+ * 每张成片的详情修订。arrangementRevision 已覆盖安排内容、纯结构编辑和
+ * 当前授权可见曲库；任务进度、选择集等不进入详情身份。
+ */
+export function batchReviewRevisions(workspace: BatchWorkspaceView): Record<string, string> {
+  return Object.fromEntries(workspace.cards
+    .filter(card => card.versionId)
+    .map(card => [card.planId, card.arrangementRevision ?? '']));
 }

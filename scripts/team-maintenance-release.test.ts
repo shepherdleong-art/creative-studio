@@ -7,6 +7,7 @@ const {
   runTeamRelease, rollbackTeamRelease, writeTeamReleasePointer, readTeamReleasePointer,
   switchTeamReleasePointerIdempotent,
 } = await import('../lib/team-service/maintenance/release.ts');
+const { synchronizeCaddyConfiguration } = await import('./team-server/caddy-sync.mjs');
 const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'team-maintenance-release-'));
 const backupRoot = path.join(fixtureRoot, 'backups');
 const deploymentRoot = path.join(fixtureRoot, 'deployment');
@@ -194,6 +195,186 @@ try {
   assert.equal(firstSwitch.alreadyCurrent, false);
   assert.equal(repeatedSwitch.alreadyCurrent, true);
   assert.equal(repeatedSwitch.pointer.switchedAt, firstSwitch.pointer.switchedAt);
+
+  const caddyUpgrade = operation({
+    operationId: 'release-operation-caddy-sync',
+    stateDirectory: path.join(fixtureRoot, 'caddy-sync-upgrade'),
+  });
+  caddyUpgrade.adapters.switchRelease = async () => { caddyUpgrade.events.push('switch'); };
+  caddyUpgrade.adapters.startMaintenance = async () => {
+    caddyUpgrade.events.push('start-maintenance');
+    throw new Error('injected Caddy transport keepalive verification failure');
+  };
+  await assert.rejects(
+    () => runTeamRelease(caddyUpgrade),
+    (error: unknown) => (error as { stage?: string }).stage === 'start_maintenance',
+  );
+  assert.equal(caddyUpgrade.events.includes('resume'), false, 'Caddy 重载或核验失败时升级不得恢复接单');
+  assert.equal(
+    JSON.parse(fs.readFileSync(
+      path.join(fixtureRoot, 'caddy-sync-upgrade', 'release-operation-caddy-sync.json'),
+      'utf8',
+    )).maintenance,
+    true,
+  );
+
+  const caddyRoot = path.join(fixtureRoot, 'caddy');
+  const caddyfile = path.join(caddyRoot, 'Caddyfile');
+  fs.mkdirSync(caddyRoot, { recursive: true });
+  const caddyContent = [
+    'reverse_proxy 127.0.0.1:3300 {',
+    '\tflush_interval -1',
+    '\ttransport http {',
+    '\t\tkeepalive 30s',
+    '\t\tkeepalive_idle_conns_per_host 64',
+    '\t}',
+    '}',
+    '',
+  ].join('\n');
+  fs.writeFileSync(caddyfile, caddyContent);
+  const loadedConfig = (idleTimeout = 30_000_000_000) => ({
+    apps: {
+      http: {
+        servers: {
+          srv0: {
+            routes: [{
+              handle: [{
+                handler: 'reverse_proxy',
+                transport: {
+                  protocol: 'http',
+                  keep_alive: { idle_timeout: idleTimeout, max_idle_conns_per_host: 64 },
+                },
+                upstreams: [{ dial: '127.0.0.1:3300' }],
+              }],
+            }],
+          },
+        },
+      },
+    },
+  });
+
+  {
+    const calls: string[] = [];
+    let fetches = 0;
+    const result = await synchronizeCaddyConfiguration({
+      caddyfile,
+      previousContent: 'previous Caddyfile',
+      caddyExecutable: 'C:\\controlled\\caddy.exe',
+      serviceId: 'CreativeStudioCaddy',
+      spawn: (executable: string, args: string[]) => {
+        calls.push(`${executable} ${args.join(' ')}`);
+        return { status: 0, stdout: '', stderr: '' };
+      },
+      fetchImpl: async () => {
+        fetches += 1;
+        return { ok: true, status: 200, json: async () => loadedConfig() };
+      },
+      restartService: async () => { throw new Error('restart must not be called'); },
+    });
+    assert.equal(result.changed, true);
+    assert.equal(result.reloaded, true);
+    assert.equal(result.restarted, false);
+    assert.equal(result.keepaliveMs, 30_000);
+    assert.equal(fetches, 1);
+    assert.match(calls[0], /reload --config .*Caddyfile --adapter caddyfile --address 127\.0\.0\.1:2019/);
+  }
+
+  {
+    let reloads = 0;
+    let fetches = 0;
+    const result = await synchronizeCaddyConfiguration({
+      caddyfile,
+      previousContent: caddyContent,
+      caddyExecutable: 'C:\\controlled\\caddy.exe',
+      serviceId: 'CreativeStudioCaddy',
+      spawn: () => {
+        reloads += 1;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+      fetchImpl: async () => {
+        fetches += 1;
+        return { ok: true, status: 200, json: async () => loadedConfig() };
+      },
+      restartService: async () => undefined,
+    });
+    assert.equal(result.changed, false);
+    assert.equal(reloads, 0, 'Caddyfile 内容未变化时不得重载');
+    assert.equal(fetches, 0, 'Caddyfile 内容未变化时不得读取运行态配置');
+  }
+
+  {
+    const stateFile = path.join(caddyRoot, 'Caddyfile.applied.sha256');
+    fs.writeFileSync(stateFile, 'stale-applied-hash\n');
+    let reloads = 0;
+    const result = await synchronizeCaddyConfiguration({
+      caddyfile,
+      previousContent: caddyContent,
+      stateFile,
+      caddyExecutable: 'C:\\controlled\\caddy.exe',
+      serviceId: 'CreativeStudioCaddy',
+      spawn: () => {
+        reloads += 1;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig() }),
+      restartService: async () => undefined,
+    });
+    assert.equal(result.reloaded, true, '上次核验未落盘时重试必须重新重载并核验');
+    assert.equal(reloads, 1);
+    assert.notEqual(fs.readFileSync(stateFile, 'utf8').trim(), 'stale-applied-hash');
+  }
+
+  {
+    let restarts = 0;
+    const result = await synchronizeCaddyConfiguration({
+      caddyfile,
+      previousContent: 'previous Caddyfile',
+      caddyExecutable: 'C:\\controlled\\caddy.exe',
+      serviceId: 'CreativeStudioCaddy',
+      spawn: () => ({ status: 1, stdout: '', stderr: 'admin endpoint unavailable' }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig() }),
+      restartService: async () => { restarts += 1; },
+    });
+    assert.equal(result.reloaded, false);
+    assert.equal(result.restarted, true);
+    assert.equal(restarts, 1, 'reload 失败时必须重启 Caddy 服务');
+    assert.equal(result.verified, true);
+  }
+
+  {
+    await assert.rejects(
+      () => synchronizeCaddyConfiguration({
+        caddyfile,
+        previousContent: 'previous Caddyfile',
+        caddyExecutable: 'C:\\controlled\\caddy.exe',
+        serviceId: 'CreativeStudioCaddy',
+        spawn: () => ({ status: 1, stdout: '', stderr: 'reload failed' }),
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig() }),
+        restartService: async () => { throw new Error('restart failed'); },
+      }),
+      /reload.*重启失败|reload.*restart/i,
+      'reload 与服务重启都失败时必须向上抛出',
+    );
+  }
+
+  {
+    await assert.rejects(
+      () => synchronizeCaddyConfiguration({
+        caddyfile,
+        previousContent: 'previous Caddyfile',
+        caddyExecutable: 'C:\\controlled\\caddy.exe',
+        serviceId: 'CreativeStudioCaddy',
+        spawn: () => ({ status: 0, stdout: '', stderr: '' }),
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => loadedConfig(120_000_000_000) }),
+        restartService: async () => undefined,
+        verificationTimeoutMs: 0,
+        verificationPollMs: 0,
+        sleep: async () => undefined,
+      }),
+      /keepalive|30|核验/i,
+      '运行态 transport keepalive 不是 30 秒时升级必须失败',
+    );
+  }
 
   console.log('team maintenance release and rollback tests passed');
 } finally {

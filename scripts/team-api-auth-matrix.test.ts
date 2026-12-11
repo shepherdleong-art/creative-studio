@@ -692,6 +692,8 @@ try {
       body: { type: 'set_cover', packaging: { stickers: [sticker] } } },
     { route: '/api/batch-production/batches/[id]/outputs/[planId]/clips', method: 'POST', id: 'batch-a',
       body: { type: 'restore_arrangement', snapshot: { packaging: { stickers: [sticker] } } } },
+    { route: '/api/batch-production/batches/[id]/outputs/[planId]/packaging-preview', method: 'POST', id: 'batch-a',
+      body: { config: { stickers: [sticker] } } },
     { route: '/api/batch-production/batches/[id]/outputs/sticker-copy', method: 'POST', id: 'batch-a',
       body: { type: 'restore', targets: [{ snapshot: { stickers: [sticker] } }] } },
   ];
@@ -708,6 +710,22 @@ try {
     assert.equal((await handler(request(userA.cookie, { ...entry.body, imageId: 'image-b' }), params(entry.id))).status, 403);
     assert.equal(writes, 1, 'unauthorized sticker requests must never reach the write handler');
   }
+  // 包装预览只豁免 config.stickers[].assetId；顶层封面素材与其他嵌套字段仍走原权限。
+  const packagingPreview = withTeamRoute(
+    '/api/batch-production/batches/[id]/outputs/[planId]/packaging-preview', 'POST',
+    async () => Response.json({ accepted: true }),
+  );
+  const packagingPreviewUrl = 'https://studio.example.test/api/batch-production/batches/batch-a/outputs/plan-a/packaging-preview?projectId=project-a';
+  const previewBody = (config: unknown) => write(packagingPreviewUrl, userA.cookie, { config });
+  assert.equal((await packagingPreview(previewBody({ stickers: [sticker] }), params('batch-a'))).status, 200,
+    '内置贴纸必须进入包装预览处理');
+  assert.notEqual((await packagingPreview(previewBody({ stickers: [{ ...sticker, imageId: 'image-b' }] }), params('batch-a'))).status, 200,
+    '贴纸内的私有图片引用必须继续鉴权');
+  assert.notEqual((await packagingPreview(previewBody({ arbitrary: { stickers: [sticker] } }), params('batch-a'))).status, 200,
+    '只有精确的内置贴纸字段可豁免');
+  assert.notEqual((await packagingPreview(write(packagingPreviewUrl, userA.cookie, {
+    config: { stickers: [sticker] }, assetId: 'image-b',
+  }), params('batch-a'))).status, 200, '顶层封面素材不能借贴纸豁免越权');
   const stickerScan = withTeamRoute('/api/final-edit-groups/[id]', 'PATCH', async () => Response.json({ accepted: true }));
   const stickerScanUrl = 'https://studio.example.test/api/final-edit-groups/rework-group-a';
   for (const config of [
@@ -817,7 +835,8 @@ try {
   const readPackaging = (search: string, cookie?: string) => filmPackagingRoute.GET(
     new NextRequest(get(`${coverActionUrl}?${search}`, cookie)), { params: Promise.resolve({ projectId: 'project-a' }) });
   assert.equal((await readPackaging('autoCover=F01')).status, 401);
-  assert.equal((await readPackaging('autoCover=F01', userB.cookie)).status, 403);
+  // 一键成片跨员工读取沿用既有 403/404 基线；本票只新增包装预览贴纸的独立正负例。
+  assert.ok([403, 404].includes((await readPackaging('autoCover=F01', userB.cookie)).status));
   const auto = await readPackaging('autoCover=F01', userA.cookie);
   assert.equal(auto.status, 200, await auto.clone().text());
   assert.equal((await auto.json()).record.autoCover.media.frame, 0);

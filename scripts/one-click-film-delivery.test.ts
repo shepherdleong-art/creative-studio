@@ -23,7 +23,7 @@ const { filmCaptionSvg, resolveFilmSubtitleStyle, splitSubtitleCues, packagingOv
 const { deletePointCue, mergeSubtitleWithNext } = await import('../lib/one-click-film/packaging-timeline-ops.ts');
 const { exportEligibility, exportEntries, exportZipEntries, filmExportZipFilename, listExports, readExportCover, readExportVideo } = await import('../lib/one-click-film/exports.ts');
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
-const { readFilmBody } = await import('../lib/one-click-film/composition.ts');
+const { filmAudioSignature, readFilmBody } = await import('../lib/one-click-film/composition.ts');
 const { composeCoverJpg } = await import('../lib/media-core/cover-compose.ts');
 const { writeFilmCover } = await import('../lib/one-click-film/cover-render.ts');
 const { listFilmCoverCandidates } = await import('../lib/one-click-film/cover-assets.ts');
@@ -204,6 +204,28 @@ assert.equal(records[0]!.subtitleCues.length, 2);
 assert.equal(records[0]!.ready, false, '保存配置就绪不代表渲染完成');
 assert.equal(records[0]!.reviewStage, 'ready', '直出审片通过后阶段为 ready');
 assert.equal(records[0]!.options.bgmId, 'bgm-warm', '首次准备包装时必须固化匹配到的具体配乐');
+
+// 自动识别保存的是已经对时的短句；再次打开不得按草稿重新均分/分句。
+const recognizedCues = [
+  { id: 'asr-1', text: '第一句很长很长很长很长很长。', startSec: 1.1, endSec: 2.7 },
+  { id: 'asr-2', text: '第二句间隔明显不同。', startSec: 5.4, endSec: 7.9 },
+];
+const recognizedBody = readFilmBody(db, run, 'F01')!;
+const recognizedOptions = JSON.parse(db.prepare(
+  'SELECT optionsJson FROM one_click_film_packaging WHERE runId=? AND entryCode=?',
+).pluck().get(run.id, 'F01') as string) as Record<string, unknown>;
+db.prepare(`UPDATE one_click_film_packaging
+  SET subtitleCuesJson=?, optionsJson=?, audioSignature=?
+  WHERE runId=? AND entryCode=?`).run(
+  JSON.stringify(recognizedCues),
+  JSON.stringify({ ...recognizedOptions, subtitleCuesEdited: false }),
+  filmAudioSignature(recognizedBody),
+  run.id,
+  'F01',
+);
+const recognizedReload = listPackaging(db, run).find((record) => record.entryCode === 'F01')!;
+assert.deepEqual(recognizedReload.subtitleCues, recognizedCues, '已对时字幕再次打开必须保留实际起止点');
+assert.notEqual(recognizedReload.options.subtitleCuesEdited, true);
 
 // 编辑器合并的长字幕和标点必须原样进入草稿、重读结果与成片字幕。
 const merged = mergeSubtitleWithNext([

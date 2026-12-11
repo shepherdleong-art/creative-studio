@@ -59,6 +59,7 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     // §3：sync=1 时间轴完全由父页面驱动（优先级高于 t）；§6：edit=1 注入编辑桥
     const syncMode = query.get('sync') === '1';
     const editMode = query.get('edit') === '1';
+    const optimistic = query.get('optimistic') === '1';
     const editorOverlay = format === 'html' && syncMode && editMode;
     const db = getDb();
     let group = getFinalEditWorkspace().load(groupId);
@@ -74,7 +75,8 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
         || resolution.inputHash !== currentVariant.layoutInputHash);
     };
     // 卖点提取与当前布局独立，编辑叠加层可直接展示已校验的封面和贴纸。
-    if (format === 'html' && layoutPending(group, variant)) return layoutPendingResponse();
+    const layoutIsPending = format === 'html' && layoutPending(group, variant);
+    if (layoutIsPending && !optimistic) return layoutPendingResponse();
     const templateDir = resolvePackagingTemplateDir(resolvePackagingDir(), template);
 
     const storageRoot = path.join(dataRoot(), 'storage');
@@ -157,10 +159,17 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
       const pointCuesEdited = group.packaging.pointCuesEdited === true;
       return NextResponse.json({ vars, defaults, frameUrl, template, timeline, layouts, stickers: group.packaging.stickers ?? [], stickerDefaults: group.packaging.stickerDefaults ?? { animation: 'follow-template' }, layoutResolution: group.packaging.layoutResolution, pointCuesStale, pointCuesEdited, pointCuesUnavailable }, { headers: { 'Cache-Control': 'no-store' } });
     }
-    if (layoutPending(group, variant)) return layoutPendingResponse();
+    const layoutPendingForRender = format === 'html' && layoutPending(group, variant);
+    if (!optimistic && layoutPendingForRender) return layoutPendingResponse();
 
-    const resources = packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId },
-      `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
+    // 乐观预览：新模板先走当前安装的实时模板资源，旧布局仅作占位；
+    // 精排结果落库后同一 iframe 原地同步几何，不把占位页当作最终画面。
+    const useLiveOptimisticResources = layoutPendingForRender
+      || (optimistic && template !== group.packaging.template);
+    const resources = useLiveOptimisticResources
+      ? packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId, layoutRuntimeBundleVersion: undefined })
+      : packagingPreviewResources({ ...group.packaging, template: template as PackagingTemplateId },
+        `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
     let html = rewritePackagingPreviewResources(
       fs.readFileSync(path.join(resources.templateDir, 'index.html'), 'utf-8'),
       resources,
@@ -212,7 +221,9 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
       .replace('<head>', `<head><base href="${baseHref}">`)
       .replace('</head>', `${headEnd}</head>`)
       .replace('</body>', `${autoPlay}${editBridge}${replay}</body>`);
-    registerPackagingPreviewBundle(group.packaging, `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
+    if (!useLiveOptimisticResources) {
+      registerPackagingPreviewBundle(group.packaging, `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`);
+    }
     return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
   } catch (error) { return finalEditErrorResponse(error); }
 }
