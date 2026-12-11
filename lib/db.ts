@@ -25,6 +25,8 @@ export function getDb(): Database.Database {
 
     db = new Database(DB_PATH);
     db.pragma('journal_mode = WAL');
+    db.pragma('synchronous = NORMAL');
+    db.pragma('busy_timeout = 5000');
     db.pragma('foreign_keys = ON');
     // The team service reuses pages across attempt, operation and cost scans.
     // Keep one bounded SQLite cache and preserve the local workspace budget.

@@ -547,7 +547,11 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
     }
     const request = args[0] as Request | undefined;
     if (method === 'GET' && policy.category !== 'public'
-      && !await waitForTeamReadTurn(request?.signal)) {
+      && !await waitForTeamReadTurn({
+        signal: request?.signal,
+        category: policy.category,
+        priority: policy.readPriority ?? 'heavy',
+      })) {
       return new Response(null, { status: 499, headers: { 'Cache-Control': 'no-store' } });
     }
     let context = null as ReturnType<typeof createTeamAccessContext> | null;

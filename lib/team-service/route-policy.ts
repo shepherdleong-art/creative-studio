@@ -52,8 +52,39 @@ export interface TeamRoutePolicy {
   cachePolicy?: 'no-store' | 'private-revalidate' | 'session-immutable';
   resource?: string;
   action?: 'read' | 'write';
+  readPriority?: 'lightweight' | 'heavy';
   allowMustChangePassword?: boolean;
 }
+
+// These paths only project a badge, serve an already-derived preview or stream a
+// managed file. They may jump ahead of an older aggregate read, but the bounded
+// heavy-read promotion in read-turn.ts prevents starvation.
+const LIGHTWEIGHT_READ_ROUTES = new Set([
+  '/api/team/workspace-counts GET',
+  '/api/images/[...path] GET',
+  '/api/videos/[...path] GET',
+  '/api/team/files/[id] GET',
+  '/api/system-fonts/[id]/file GET',
+  '/api/packaging/templates/[...path] GET',
+  '/api/packaging/stickers/[...path] GET',
+  '/api/packaging/shared-assets/[hash]/[...path] GET',
+  '/api/final-edit-bgm/[id]/file GET',
+  '/api/final-edit-jobs/[id]/cover GET',
+  '/api/final-edit-jobs/[id]/video GET',
+  '/api/final-edit-groups/[id]/cover-frame GET',
+  '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
+  '/api/final-edit-groups/[id]/review-cover GET',
+  '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
+  '/api/final-edit-groups/[id]/packaging-layout-resources/[...path] GET',
+  '/api/batch-production/assets/[assetId]/preview GET',
+  '/api/batch-production/assets/[assetId]/thumbnail GET',
+  '/api/batch-production/preview/[assetId] GET',
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-layout-resources/[...path] GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
+  '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/media GET',
+  '/api/one-click-film/[projectId]/cover-assets/[coverAssetId] GET',
+]);
 
 // route+method 是唯一清单来源；分类与 resolver 由下方显式例外和保守推导生成。
 const ROUTE_METHODS: Record<string, string> = {
@@ -519,6 +550,9 @@ export const TEAM_ROUTE_POLICIES: TeamRoutePolicy[] = Object.entries(ROUTE_METHO
         resource: inferTeamResource(route, httpMethod),
         action: ['GET', 'HEAD', 'OPTIONS'].includes(httpMethod) ? 'read' as const : 'write' as const,
       } : {}),
+      ...(httpMethod === 'GET' && category !== 'public'
+        ? { readPriority: LIGHTWEIGHT_READ_ROUTES.has(key) ? 'lightweight' as const : 'heavy' as const }
+        : {}),
       ...(key === '/api/team/auth/change-password POST' || key === '/api/team/auth/logout POST'
         ? { allowMustChangePassword: true } : {}),
     };

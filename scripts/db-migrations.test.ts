@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { CORE_DB_MIGRATIONS } from '../lib/db-migrations.ts';
@@ -506,4 +507,27 @@ assert.equal(
 );
 
 db.close();
+
+const pragmaRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'core-db-pragmas-'));
+const previousDataRoot = process.env.CREATIVE_STUDIO_DATA_ROOT;
+const previousMode = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE;
+try {
+  process.env.CREATIVE_STUDIO_DATA_ROOT = pragmaRoot;
+  process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = 'local';
+  const { closeDb, getDb } = await import('../lib/db.ts');
+  const live = getDb();
+  assert.equal(live.pragma('journal_mode', { simple: true }), 'wal');
+  assert.equal(live.pragma('synchronous', { simple: true }), 1, 'WAL must explicitly use NORMAL');
+  assert.equal(live.pragma('busy_timeout', { simple: true }), 5000);
+  assert.equal(live.pragma('wal_autocheckpoint', { simple: true }), 1000);
+  closeDb();
+  console.log('fresh WAL database explicitly applies NORMAL and a 5s busy timeout');
+} finally {
+  if (previousDataRoot === undefined) delete process.env.CREATIVE_STUDIO_DATA_ROOT;
+  else process.env.CREATIVE_STUDIO_DATA_ROOT = previousDataRoot;
+  if (previousMode === undefined) delete process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE;
+  else process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = previousMode;
+  fs.rmSync(pragmaRoot, { recursive: true, force: true, maxRetries: 3 });
+}
+
 console.log('db-migrations tests passed');
