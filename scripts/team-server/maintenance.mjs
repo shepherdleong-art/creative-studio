@@ -20,6 +20,13 @@ import { materializeTeamReleaseCandidate } from '../../lib/team-service/maintena
 import { teamMaintenanceStateDirectory } from '../../lib/team-service/maintenance/state.ts';
 import { executeTeamRestoreOperation } from '../../lib/team-service/maintenance/restore-operation.ts';
 import { executeCleanupPreview } from '../../lib/team-service/maintenance/cleanup.ts';
+import {
+  deleteTeamBackupAndReleasePin,
+  inspectBackupPinInventory,
+  inspectTeamBackupDeletion,
+  pruneReleasedBackupPinHistory,
+  releaseMissingBackupPins,
+} from '../../lib/team-service/maintenance/backup-pin-retention.ts';
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -30,6 +37,20 @@ function argument(name, fallback = '') {
 function required(name) {
   const value = argument(name);
   if (!value) throw new Error(`缺少 ${name}`);
+  return value;
+}
+function repeated(name) {
+  const values = [];
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === name && args[index + 1]) values.push(args[index + 1]);
+  }
+  return values;
+}
+function positiveEnvironmentInteger(name, fallback) {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`${name} 必须是正整数`);
   return value;
 }
 function readJson(file) {
@@ -43,6 +64,20 @@ function openDatabase(dataRoot, readonly = false) {
   const db = new Database(path.join(dataRoot, 'data', 'workbench.db'), { readonly, fileMustExist: true });
   db.pragma('foreign_keys = ON');
   return db;
+}
+async function withMaintenanceLocks(config, callback) {
+  const locks = [];
+  try {
+    for (const lockDatabasePath of [
+      maintenanceGlobalLockPath(config.backupRoot),
+      path.join(config.dataRoot, 'data', 'team-backup.lock.db'),
+    ]) {
+      locks.push(await acquireSchemaUpgradeLock({ lockDatabasePath, timeoutMs: 0 }));
+    }
+    return await callback();
+  } finally {
+    for (const lock of locks.reverse()) lock.release();
+  }
 }
 function adminPrincipal(db) {
   const row = db.prepare("SELECT id FROM team_users WHERE role = 'admin' AND status = 'active' ORDER BY createdAt LIMIT 1").get();
@@ -344,6 +379,34 @@ try {
       configPath,
       once: args.includes('--once'),
       jobId: argument('--job-id') || undefined,
+      periodicMaintenanceIntervalMs: positiveEnvironmentInteger(
+        'CREATIVE_STUDIO_BACKUP_PIN_CLEANUP_INTERVAL_HOURS', 6,
+      ) * 60 * 60 * 1000,
+      periodicMaintenance: async () => {
+        const activeConfig = resolveDeploymentConfig(readJson(configPath));
+        const historyDb = openDatabase(activeConfig.dataRoot);
+        try {
+          const result = pruneReleasedBackupPinHistory(historyDb, {
+            apply: true,
+            retentionDays: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_RETENTION_DAYS', 7),
+            referenceBatchSize: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_REFERENCE_BATCH', 1000),
+            entityBatchSize: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_ENTITY_BATCH', 500),
+            maxBatches: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_MAX_BATCHES', 50),
+          });
+          if (result.deletedReferences || result.deletedPins || result.deletedScopes) {
+            process.stderr.write(`${JSON.stringify({
+              status: 'maintenance',
+              backupPinHistory: {
+                deletedReferences: result.deletedReferences,
+                deletedPins: result.deletedPins,
+                deletedScopes: result.deletedScopes,
+              },
+            })}\n`);
+          }
+        } finally {
+          historyDb.close();
+        }
+      },
       recoverInterruptedBackups: async () => {
         const activeConfig = resolveDeploymentConfig(readJson(configPath));
         const db = openDatabase(activeConfig.dataRoot);
@@ -538,7 +601,74 @@ try {
   const db = openDatabase(config.dataRoot);
   try {
     const principal = adminPrincipal(db);
-    if (command === 'backup') {
+    if (command === 'backup-pins') {
+      const scanRoots = repeated('--scan-root');
+      const pendingRoots = repeated('--pending-root');
+      const pinIds = repeated('--pin');
+      const apply = args.includes('--apply');
+      if (args.includes('--prune')) {
+        const pruneOptions = {
+          retentionDays: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_RETENTION_DAYS', 7),
+          referenceBatchSize: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_REFERENCE_BATCH', 1000),
+          entityBatchSize: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_ENTITY_BATCH', 500),
+          maxBatches: positiveEnvironmentInteger('CREATIVE_STUDIO_BACKUP_PIN_MAX_BATCHES', 50),
+        };
+        if (!apply) {
+          process.stdout.write(`${JSON.stringify(pruneReleasedBackupPinHistory(db, { ...pruneOptions, apply: false }))}\n`);
+        } else {
+          const result = await withMaintenanceLocks(config, async () => pruneReleasedBackupPinHistory(db, {
+            ...pruneOptions, apply: true,
+          }));
+          process.stdout.write(`${JSON.stringify(result)}\n`);
+        }
+      } else {
+        const inventory = await inspectBackupPinInventory({
+          db, backupRoot: config.backupRoot, deploymentId: config.deploymentId, scanRoots, pendingRoots,
+        });
+        if (!apply) {
+          process.stdout.write(`${JSON.stringify({
+            safeToApply: inventory.safeToApply,
+            invalidEntries: inventory.invalidEntries,
+            scannedDirectories: inventory.scannedDirectories,
+            activePins: [...inventory.activePinIds].sort(),
+            presentPins: [...inventory.presentPinIds].sort(),
+            pendingPins: [...inventory.pendingPinIds].sort(),
+            missingPins: inventory.missingPinIds,
+            stats: inventory.stats,
+          })}\n`);
+        } else {
+          if (pinIds.length === 0) throw new Error('释放历史 pin 必须逐个提供 --pin');
+          if (!args.includes('--confirm-scan-complete')) {
+            throw new Error('释放历史 pin 必须确认已扫描全部备份及归档根（--confirm-scan-complete）');
+          }
+          const result = await withMaintenanceLocks(config, async () => releaseMissingBackupPins({
+            db, principal, backupRoot: config.backupRoot, deploymentId: config.deploymentId,
+            scanRoots, pendingRoots, pinIds, completeScan: true,
+          }));
+          process.stdout.write(`${JSON.stringify({
+            safeToApply: result.inventory.safeToApply,
+            releasedPinIds: result.releasedPinIds,
+            refused: result.refused,
+          })}\n`);
+        }
+      }
+    } else if (command === 'delete-backup') {
+      const type = required('--type');
+      const backupId = safeId(required('--backup-id'));
+      if (!args.includes('--apply')) {
+        const preview = await inspectTeamBackupDeletion({
+          db, backupRoot: config.backupRoot, deploymentId: config.deploymentId,
+          type, backupId,
+        });
+        process.stdout.write(`${JSON.stringify({ dryRun: true, applyPerformed: false, ...preview })}\n`);
+      } else {
+        const result = await withMaintenanceLocks(config, async () => deleteTeamBackupAndReleasePin({
+          db, principal, backupRoot: config.backupRoot, deploymentId: config.deploymentId,
+          type, backupId,
+        }));
+        process.stdout.write(`${JSON.stringify({ dryRun: false, applyPerformed: true, ...result })}\n`);
+      }
+    } else if (command === 'backup') {
       const type = required('--type');
       const backupId = argument('--backup-id') || createTeamBackupId();
       const dailyLock = type === 'daily' ? await acquireDailyLock(config) : null;
