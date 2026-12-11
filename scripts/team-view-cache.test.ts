@@ -2,6 +2,22 @@ import assert from 'node:assert/strict';
 import { projectListItem } from '../lib/project-list-item.ts';
 import { isTeamProductionSubmission, teamSubmissionCommand } from '../lib/team-production-submission.ts';
 import { TeamViewCache } from '../lib/team-view-cache.ts';
+import { SessionSnapshotCache, TEAM_USAGE_SNAPSHOT_CAPACITY } from '../lib/team-usage-snapshot-cache.ts';
+
+const usageSnapshots = new SessionSnapshotCache<{ label: string }>('admin-a/session-1');
+assert.equal(TEAM_USAGE_SNAPSHOT_CAPACITY, 8);
+for (let index = 1; index <= TEAM_USAGE_SNAPSHOT_CAPACITY; index++) {
+  usageSnapshots.set(`self/month/member-${index}`, { label: String(index) });
+}
+assert.deepEqual(usageSnapshots.get('self/month/member-1'), { label: '1' });
+usageSnapshots.set('team/month', { label: 'team' });
+assert.equal(usageSnapshots.get('self/month/member-2'), undefined, 'least recently used query is evicted');
+assert.deepEqual(usageSnapshots.get('self/month/member-1'), { label: '1' }, 'reading a snapshot refreshes its recency');
+assert.deepEqual(usageSnapshots.get('team/month'), { label: 'team' });
+assert.equal(usageSnapshots.bind('admin-a/session-1'), false, 'the same session keeps query snapshots');
+assert.ok(usageSnapshots.get('team/month'));
+assert.equal(usageSnapshots.bind('admin-b/session-2'), true, 'another session invalidates every usage snapshot');
+assert.equal(usageSnapshots.size, 0);
 
 const cache = new TeamViewCache('employee-a/session-1');
 for (let index = 1; index <= 9; index++) {
@@ -66,6 +82,18 @@ assert.equal(fresh.isRemoved('10'), false, 'a current route can confirm a restor
 fresh.removeProject('10');
 assert.ok(fresh.write(fresh.beginRead('dashboard'), { projects: [{ id: '10' }] }));
 assert.equal(fresh.isRemoved('10'), false, 'a fresh dashboard GET can confirm a restore');
+
+const adminCache = new TeamViewCache('admin/session');
+const adminUsageRead = adminCache.beginRead('admin:usage-summary');
+adminCache.navigate();
+assert.equal(adminCache.write(adminUsageRead, { summary: 'refreshed' }), true,
+  'an admin refresh may populate the window cache after a navigation');
+assert.deepEqual(adminCache.peek('admin:usage-summary'), { summary: 'refreshed' });
+const staleAdminRead = adminCache.beginRead('admin:usage-summary');
+adminCache.bind('admin/another-session');
+assert.equal(adminCache.write(staleAdminRead, { summary: 'late' }), false,
+  'logout or account switch invalidates an in-flight admin refresh');
+assert.equal(adminCache.peek('admin:usage-summary'), undefined);
 
 const previousSession = cache.beginRead('overview');
 const snapshots: unknown[] = [];

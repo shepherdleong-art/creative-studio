@@ -21,6 +21,9 @@ import { EmptyState, GroupList, GroupRow, Segmented, StatusDot, Tag, ToolbarButt
 import { Pagination, type PaginationChange } from '@/components/ui/Pagination';
 import { AttemptUsageDetailDialog, TaskUsageDetailDialog } from './usage-detail-dialog';
 import { attemptCostLabel, attemptResultLabel, taskCostLabel, unitCostLabel, usageMoney, usageTaskSourceLabel, usageTaskStatusLabel } from './usage-display';
+import { SessionSnapshotCache } from '@/lib/team-usage-snapshot-cache';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter, useTeamView } from './TeamViewContext';
 import {
   FILM_COST_EXPORT_STATUS_OPTIONS,
   FILM_COST_SORT_OPTIONS,
@@ -129,6 +132,22 @@ function businessUsageParams(input: {
     params.set('actorUserId', input.selectedMember);
   }
   return params;
+}
+
+function usageListQuery(
+  input: {
+    period: Period; from: string; to: string; model: string; outcome: string;
+    scope: 'self' | 'team'; selectedMember: string | null;
+  },
+  section: TeamUsageSection,
+  page: number,
+  pageSize: TeamPageSize,
+) {
+  const params = businessUsageParams(input);
+  params.set('section', section);
+  params.set('page', String(page));
+  params.set('pageSize', String(pageSize));
+  return params.toString();
 }
 
 function formatTime(value: string): string {
@@ -462,6 +481,9 @@ export default function TeamUsagePanel({
   const serverEnvironment = useSyncExternalStore(subscribe, isServer, serverSnapshot);
   const server = Boolean(role) || serverEnvironment;
   const teamRole = useTeamRole(role);
+  const teamView = useTeamView();
+  const sessionIdentity = teamView?.scope ?? 'team-usage-without-view-context';
+  const beginProjectionWrite = useAdminProjectionWriter();
 
   const [period, setPeriod] = useState<Period>('month');
   const initial = useMemo(() => usagePresetRange('month'), []);
@@ -482,93 +504,137 @@ export default function TeamUsagePanel({
     () => businessUsageParams({ period: 'month', from: initial.from, to: initial.to, model: '', outcome: '', scope: 'self', selectedMember: null }).toString(),
     [initial.from, initial.to],
   );
-  const [loadedSummary, setLoadedSummary] = useState<{ query: string; data: UsageSummaryResponse } | null>(
-    initialSummary ? { query: firstSummaryQuery, data: initialSummary } : null,
+  const firstListQuery = useMemo(
+    () => usageListQuery({
+      period: 'month', from: initial.from, to: initial.to, model: '', outcome: '', scope: 'self', selectedMember: null,
+    }, 'tasks', 1, DEFAULT_TEAM_PAGE_SIZE),
+    [initial.from, initial.to],
   );
-  const summary = loadedSummary?.query === summaryQuery ? loadedSummary.data : null;
-  const [summaryLoading, setSummaryLoading] = useState(!initialSummary);
-  const [summaryError, setSummaryError] = useState('');
+  const [usageSnapshots] = useState(() => {
+    const summaries = new SessionSnapshotCache<UsageSummaryResponse>(sessionIdentity);
+    const lists = new SessionSnapshotCache<UsageListResponse>(sessionIdentity);
+    if (initialSummary) summaries.set(firstSummaryQuery, initialSummary);
+    if (initialTasks) lists.set(firstListQuery, initialTasks);
+    return { summaries, lists };
+  });
+  if (usageSnapshots.summaries.bind(sessionIdentity)) usageSnapshots.lists.bind(sessionIdentity);
+  const [teamPermission, setTeamPermission] = useState({
+    session: sessionIdentity,
+    canViewTeam: initialSummary?.canViewTeam ?? false,
+  });
+  const canViewTeam = teamPermission.session === sessionIdentity ? teamPermission.canViewTeam : false;
+  const [, setSnapshotRevision] = useState(0);
+  const commitSummary = useCallback((query: string, data: UsageSummaryResponse) => {
+    usageSnapshots.summaries.set(query, data);
+    setSnapshotRevision(value => value + 1);
+  }, [usageSnapshots]);
+  const commitList = useCallback((query: string, data: UsageListResponse) => {
+    usageSnapshots.lists.set(query, data);
+    setSnapshotRevision(value => value + 1);
+  }, [usageSnapshots]);
+
+  const summary = usageSnapshots.summaries.get(summaryQuery);
+  const [summaryErrorState, setSummaryErrorState] = useState<{ query: string; message: string } | null>(null);
+  const summaryError = summaryErrorState?.query === summaryQuery ? summaryErrorState.message : '';
+  const summaryLoading = !summary && !summaryError;
   const [summaryNonce, setSummaryNonce] = useState(0);
 
-  const [list, setList] = useState<UsageListResponse | null>(initialTasks ?? null);
-  const [listLoading, setListLoading] = useState(!initialTasks);
-  const [listError, setListError] = useState('');
-  const [listNonce, setListNonce] = useState(0);
   /** 首屏已注入默认视角的摘要与明细时，跳过各自的挂载期首轮请求。 */
   const seedRef = useRef({ summary: Boolean(initialSummary), list: Boolean(initialTasks) });
+  const summaryTrigger = useRef<{ query: string; nonce: number; revalidate: boolean } | undefined>(undefined);
+  const listTrigger = useRef<{ query: string; nonce: number; revalidate: boolean } | undefined>(undefined);
 
   const [detail, setDetail] = useState<DetailState>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
 
-  const canViewTeam = loadedSummary?.data.canViewTeam ?? false;
   const section = resolveSection(tab, otherKind, canViewTeam);
+  const listQuery = usageListQuery({ period, from, to, model, outcome, scope, selectedMember }, section, page, pageSize);
+  const list = usageSnapshots.lists.get(listQuery);
+  const [listErrorState, setListErrorState] = useState<{ query: string; message: string } | null>(null);
+  const listError = listErrorState?.query === listQuery ? listErrorState.message : '';
+  const listLoading = !list && !listError;
+  const [listNonce, setListNonce] = useState(0);
 
   // ── 摘要：业务筛选变化时重新请求；翻页/切 section 不会碰它 ─────────────────
   useEffect(() => {
+    const previous = summaryTrigger.current;
+    const firstRun = previous === undefined;
+    const queryChanged = previous ? previous.query !== summaryQuery : false;
+    const nonceChanged = previous ? previous.nonce !== summaryNonce : false;
+    const revalidateStarted = previous ? !previous.revalidate && revalidate : false;
+    summaryTrigger.current = { query: summaryQuery, nonce: summaryNonce, revalidate };
     if (!server) return;
-    if (seedRef.current.summary) {
+    const seeded = seedRef.current.summary;
+    if (seeded) {
       seedRef.current.summary = false;
-      if (!revalidate) return;
+      if (!revalidate && firstRun) return;
     }
+    if (!firstRun && !queryChanged && !nonceChanged && !revalidateStarted && previous?.revalidate) return;
+    const writeWindow = summaryQuery === firstSummaryQuery
+      ? beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.usageSummary)
+      : undefined;
     const controller = new AbortController();
     let active = true;
-    void Promise.resolve().then(() => {
-      if (!active) return;
-      setSummaryLoading(true);
-      setSummaryError('');
-    });
+    setSummaryErrorState(current => current?.query === summaryQuery ? null : current);
     fetch(`/api/team/usage?${summaryQuery}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
       .then(async (response) => {
         const body = await response.json() as UsageSummaryResponse & { message?: string };
         if (!response.ok) throw new Error(body.message ?? '用量汇总读取失败');
         if (!active) return;
-        setLoadedSummary({ query: summaryQuery, data: body });
+        setTeamPermission({ session: sessionIdentity, canViewTeam: body.canViewTeam });
+        commitSummary(summaryQuery, body);
+        writeWindow?.(body);
       })
       .catch((cause: unknown) => {
         if (!active) return;
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
-        setSummaryError(cause instanceof Error ? cause.message : '用量汇总读取失败');
-      })
-      .finally(() => { if (active) setSummaryLoading(false); });
+        setSummaryErrorState({ query: summaryQuery, message: cause instanceof Error ? cause.message : '用量汇总读取失败' });
+      });
     return () => { active = false; controller.abort(); };
-  }, [server, summaryQuery, summaryNonce, revalidate]);
+  }, [beginProjectionWrite, commitSummary, firstSummaryQuery, revalidate, server, sessionIdentity, summaryNonce, summaryQuery]);
 
   // ── 明细：只请求当前页签对应的 section 的当前页 ────────────────────────────
   useEffect(() => {
+    const previous = listTrigger.current;
+    const firstRun = previous === undefined;
+    const queryChanged = previous ? previous.query !== listQuery : false;
+    const nonceChanged = previous ? previous.nonce !== listNonce : false;
+    const revalidateStarted = previous ? !previous.revalidate && revalidate : false;
+    listTrigger.current = { query: listQuery, nonce: listNonce, revalidate };
     if (!server) return;
     const seeded = seedRef.current.list;
     if (seeded) {
       seedRef.current.list = false;
-      if (!revalidate) return;
+      if (!revalidate && firstRun) return;
     }
+    if (!firstRun && !queryChanged && !nonceChanged && !revalidateStarted && previous?.revalidate) return;
+    const writeWindow = listQuery === firstListQuery
+      ? beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.usageTasks)
+      : undefined;
     const controller = new AbortController();
     let active = true;
-    void Promise.resolve().then(() => {
-      if (!active) return;
-      if (!seeded) setListLoading(true);
-      setListError('');
-    });
-    const params = businessUsageParams({ period, from, to, model, outcome, scope, selectedMember });
-    params.set('section', section);
-    params.set('page', String(page));
-    params.set('pageSize', String(pageSize));
-    fetch(`/api/team/usage?${params}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
+    setListErrorState(current => current?.query === listQuery ? null : current);
+    fetch(`/api/team/usage?${listQuery}`, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
       .then(async (response) => {
         const body = await response.json() as UsageListResponse & { message?: string };
         if (!response.ok) throw new Error(body.message ?? '用量明细读取失败');
         if (!active) return;
-        setList(body);
+        const responseQuery = body.pagination.page === page
+          ? listQuery
+          : usageListQuery({ period, from, to, model, outcome, scope, selectedMember }, section, body.pagination.page, pageSize);
+        commitList(responseQuery, body);
+        if (responseQuery === firstListQuery) writeWindow?.(body);
         // 越界页由服务端归到有效末页并返回实际 page；这里只同步一次状态，不循环重请求。
         if (body.pagination.page !== page) setPage(body.pagination.page);
       })
       .catch((cause: unknown) => {
         if (!active) return;
         if (cause instanceof DOMException && cause.name === 'AbortError') return;
-        setListError(cause instanceof Error ? cause.message : '用量明细读取失败');
-      })
-      .finally(() => { if (active) setListLoading(false); });
+        setListErrorState({ query: listQuery, message: cause instanceof Error ? cause.message : '用量明细读取失败' });
+      });
     return () => { active = false; controller.abort(); };
-  }, [server, period, from, to, model, outcome, scope, selectedMember, section, page, pageSize, listNonce, revalidate]);
+  }, [beginProjectionWrite, commitList, firstListQuery, from, listNonce, listQuery, model, outcome, page, pageSize,
+    period, revalidate, scope, section, selectedMember, server, sessionIdentity, to]);
 
   const member = summary?.member;
   const waiting = member?.waitingReason ? WAITING_LABELS[member.waitingReason] ?? member.waitingReason : null;
