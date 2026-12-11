@@ -183,7 +183,7 @@ function checkDownloadTarget(root: string, target: string): void {
  * 绝不覆盖已有文件。与服务器侧的 `publishVerifiedTeamDownload` 同一语义，
  * 但这里在客户端主进程内跑（桌面端的下载目录可能已有同名旧文件）。
  */
-function publishWithoutOverwrite(partPath: string, desiredPath: string): string {
+async function publishWithoutOverwrite(partPath: string, desiredPath: string): Promise<string> {
   const directory = path.dirname(desiredPath);
   const displayName = path.basename(desiredPath);
   for (let index = 0; index < 10_000; index += 1) {
@@ -195,8 +195,8 @@ function publishWithoutOverwrite(partPath: string, desiredPath: string): string 
           return path.join(directory, `${stem} (${index})${extension}`);
         })();
     try {
-      fs.linkSync(partPath, candidate);
-      fs.unlinkSync(partPath);
+      await fs.promises.link(partPath, candidate);
+      await fs.promises.unlink(partPath);
       return candidate;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
@@ -204,8 +204,8 @@ function publishWithoutOverwrite(partPath: string, desiredPath: string): string 
       if (code === 'EXDEV' || code === 'EPERM' || code === 'ENOTSUP') {
         // 跨卷或文件系统不支持硬链接时回落到排他复制（同样不覆盖）。
         try {
-          fs.copyFileSync(partPath, candidate, fs.constants.COPYFILE_EXCL);
-          fs.unlinkSync(partPath);
+          await fs.promises.copyFile(partPath, candidate, fs.constants.COPYFILE_EXCL);
+          await fs.promises.unlink(partPath);
           return candidate;
         } catch (copyError) {
           if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') continue;
@@ -229,6 +229,7 @@ export class RemoteTransferController {
   private readonly clientDeviceId: string;
   private accountKey: string | null = null;
   private currentUserId: string | null = null;
+  private identityResolved = false;
   private account: AccountState = emptyAccount();
   private readonly running = new Map<string, Promise<void>>();
   private readonly aborts = new Map<string, AbortController>();
@@ -262,6 +263,15 @@ export class RemoteTransferController {
 
   get clientIdentity(): string {
     return this.clientDeviceId;
+  }
+
+  /** 是否已经拿到过一次会话身份（登录或未登录都算）。 */
+  get identityReady(): boolean {
+    return this.identityResolved && !this.synchronizing;
+  }
+
+  get authenticatedUserId(): string | null {
+    return this.currentUserId;
   }
 
   async currentUser(): Promise<string | null> {
@@ -427,7 +437,6 @@ export class RemoteTransferController {
       const previousKey = this.accountKey;
       if (previousKey) this.pauseForIdentity();
       this.csrfToken = null;
-      this.currentUserId = userId;
       if (previousKey) {
         await this.session.clearCache();
         await this.session.clearStorageData({
@@ -436,13 +445,16 @@ export class RemoteTransferController {
         this.pollLifetime.signal.throwIfAborted();
       }
       if (!userId) {
+        this.currentUserId = null;
         this.accountKey = null;
         this.account = emptyAccount();
         return;
       }
       const nextKey = this.keyFor(userId);
+      const nextAccount = this.loadAccount(nextKey);
+      this.currentUserId = userId;
       this.accountKey = nextKey;
-      this.account = this.loadAccount(nextKey);
+      this.account = nextAccount;
       // 异常退出不会触发 stop()；恢复已持久化但已没有执行器的主动下载。
       for (const record of this.account.transfers) {
         if (record.customRoot && (record.state === 'running' || record.state === 'queued')) {
@@ -452,7 +464,15 @@ export class RemoteTransferController {
       }
       if (!this.updateBlocked) this.resumeReason('identity');
     })();
-    try { await this.synchronizing; } finally { this.synchronizing = null; }
+    try {
+      await this.synchronizing;
+      if (!this.pollLifetime.signal.aborted) this.identityResolved = true;
+    } catch (error) {
+      this.identityResolved = false;
+      throw error;
+    } finally {
+      this.synchronizing = null;
+    }
   }
 
   private track(record: TransferRecord, operation: () => Promise<void>): void {
@@ -521,7 +541,11 @@ export class RemoteTransferController {
   }
 
   private requireActive(): void {
-    if (!this.currentUserId || !this.accountKey) throw new Error('请先登录后再传输');
+    if (!this.currentUserId || !this.accountKey) {
+      const error = new Error('请先登录后再传输') as NodeJS.ErrnoException;
+      error.code = 'not_authenticated';
+      throw error;
+    }
     if (this.updateBlocked) throw new Error('客户端更新期间传输已暂停');
   }
 
@@ -767,7 +791,7 @@ export class RemoteTransferController {
       if (record.customRoot) checkDownloadTarget(record.customRoot, record.localPath!);
       fs.mkdirSync(path.dirname(record.localPath!), { recursive: true });
       record.diagnosticPhase = 'publication';
-      record.localPath = publishWithoutOverwrite(partPath, record.localPath!);
+      record.localPath = await publishWithoutOverwrite(partPath, record.localPath!);
       await receipt();
       record.state = 'ready';
     };
@@ -835,7 +859,13 @@ export class RemoteTransferController {
     const manifests = body.items
       .filter((item) => item.deliveryState !== 'suppressed' && item.manifest)
       .map((item) => item.manifest!);
-    return this.createDownloads(manifests);
+    const ids = await this.createDownloads(manifests);
+    // 失败/暂停的自动下载不会在后台重试；不要把这类记录当成活跃交付，
+    // 否则清单每次重放都会把轮询固定在 1 秒。
+    return ids.filter((id) => {
+      const record = this.account.transfers.find((candidate) => candidate.id === id);
+      return record?.state === 'queued' || record?.state === 'running';
+    });
   }
 
   async revealDownload(downloadId: string): Promise<boolean> {
@@ -919,6 +949,7 @@ export class RemoteTransferController {
     await this.waitForIdle();
     this.accountKey = null;
     this.currentUserId = null;
+    this.identityResolved = false;
     this.account = emptyAccount();
   }
 }

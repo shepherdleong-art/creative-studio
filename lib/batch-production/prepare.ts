@@ -8,16 +8,16 @@ import {
 } from './assets.ts';
 import { parseStoredNarrationConfig } from './scripts.ts';
 import {
-  listAssetSources,
+  createModule4SourceIndex,
   isBatchAssetEligible,
   registerModule4Video,
   resolveModule4AssetDisplayNames,
-  verifyAssetSources,
+  verifyAssetSourcesBatch,
   type BatchAssetSourceHealth,
 } from './media-catalog.ts';
 import { listProjectScripts } from './scripts.ts';
 import { syncProjectScripts } from './script-catalog.ts';
-import { getCurrentAssetAnalysis, type AssetAnalysisLevel } from './asset-preparation.ts';
+import { listCurrentAssetAnalyses, type AssetAnalysisLevel } from './asset-preparation.ts';
 import { videoJobNotRejectedSql } from '../media-core/video-job-rejection.ts';
 
 export interface PrepareScriptView {
@@ -131,6 +131,7 @@ export async function prepareBatchProductionInputs(
 
   // 2. 第 4 步成功视频自动登记为项目素材(单条失败不阻塞整体)
   const warnings: string[] = [];
+  const module4SourceIndex = createModule4SourceIndex(db, projectId);
   const succeededJobs = db.prepare(`
     SELECT id FROM video_jobs
     WHERE projectId = ? AND status = 'succeeded' AND localVideoPath IS NOT NULL
@@ -139,17 +140,20 @@ export async function prepareBatchProductionInputs(
   `).all(projectId) as Array<{ id: string }>;
   for (const { id } of succeededJobs) {
     try {
-      await registerModule4Video(db, { videoJobId: id });
+      await registerModule4Video(db, { videoJobId: id, sourceIndex: module4SourceIndex });
     } catch (error) {
       warnings.push(`视频任务 ${id} 登记失败:${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   // 3. 核验所有素材来源健康并聚合可用状态
+  const initialAssets = listProjectAssets(db, projectId);
+  const assetIds = initialAssets.map((asset) => asset.id);
+  const sourcesByAsset = await verifyAssetSourcesBatch(db, assetIds);
+  const currentAnalyses = listCurrentAssetAnalyses(db, projectId, assetIds);
+  // 来源核验会更新素材聚合状态；重新读取，避免把核验前的 online 快照
+  // 展示给准备区（离线原片必须立即显示离线）。
   const assets = listProjectAssets(db, projectId);
-  for (const asset of assets) {
-    await verifyAssetSources(db, asset.id);
-  }
 
   // 4. 组装展示数据
   const scripts: PrepareScriptView[] = listProjectScripts(db, projectId).map((row) => ({
@@ -172,9 +176,9 @@ export async function prepareBatchProductionInputs(
     // 相同的派生名称；只在视图层补齐，不改写 batch_assets.mediaJson。
     const module4DisplayNames = resolveModule4AssetDisplayNames(db, assets.map((row) => row.id));
     return assets
-      .filter((row) => isBatchAssetEligible(db, row.id))
+      .filter((row) => isBatchAssetEligible(db, row.id, sourcesByAsset.get(row.id) ?? []))
       .map((row: BatchAssetRow) => {
-        const current = getCurrentAssetAnalysis(db, projectId, row.id);
+        const current = currentAnalyses.get(row.id) ?? null;
         const encodedProjectId = encodeURIComponent(projectId);
         const encodedAssetId = encodeURIComponent(row.id);
         // 缩略图 URL 携带登记指纹前 16 位作为缓存版本:内容不变时 URL 稳定,
@@ -196,7 +200,7 @@ export async function prepareBatchProductionInputs(
           thumbnailUrl: `/api/batch-production/assets/${encodedAssetId}/thumbnail?projectId=${encodedProjectId}&v=${encodeURIComponent(fingerprintVersion)}`,
           previewUrl: `/api/batch-production/assets/${encodedAssetId}/preview?projectId=${encodedProjectId}`,
           media: media.displayName || !module4DisplayName ? media : { ...media, displayName: module4DisplayName },
-          sources: listAssetSources(db, row.id).map((source) => {
+          sources: (sourcesByAsset.get(row.id) ?? []).map((source) => {
             const fallbackName = source.sourceKind === 'module4'
               ? `视频任务 ${source.locationJson.kind === 'module4' ? source.locationJson.videoJobId : source.id}`
               : source.sourceKind === 'managed' ? '托管文件' : '用户文件';

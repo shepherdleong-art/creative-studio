@@ -52,6 +52,7 @@ import {
   LegacyMediaRemoteFailedError,
   isServerMediaExecution,
   legacyMediaExecutionRevision,
+  captureLegacyMediaSubmitFailure,
   recoverLegacyMediaSubmission,
   settleLegacyMediaRemote,
   captureLegacyMediaFailure,
@@ -67,6 +68,7 @@ import {
   ProviderRequestError,
   submissionEmployeeCopy,
   videoInputRejectionCode,
+  type SubmissionEvidence,
 } from './media-core/submission-evidence.ts';
 import {
   assertUnifiedKlingSubmissionStillCurrent,
@@ -97,13 +99,29 @@ export interface VideoQueueOptions {
   timeoutMs: number;
 }
 
+export interface VideoSubmissionFailureDisposition {
+  retry: false;
+  message: string;
+  evidence?: SubmissionEvidence;
+  attemptId?: string;
+  operationId?: string;
+  channelKey?: string | null;
+}
+
 export function videoSubmissionFailureDisposition(
   error: unknown,
-): { retry: false; message: string } | null {
+): VideoSubmissionFailureDisposition | null {
   if (error instanceof LegacyMediaNotCreatedError) {
     const failure = error.evidence.error;
     if (failure && (failure.httpStatus === 400 || failure.category === 'client_rejected')) {
-      return { retry: false, message: error.message };
+      return {
+        retry: false,
+        message: error.message,
+        evidence: error.evidence,
+        attemptId: error.attemptId,
+        operationId: error.operationId,
+        channelKey: error.channelKey,
+      };
     }
     return null;
   }
@@ -117,7 +135,7 @@ export function videoSubmissionFailureDisposition(
       source: 'adapter',
       error,
     });
-    return { retry: false, message: evidence.employee.detail };
+    return { retry: false, message: evidence.employee.detail, evidence };
   }
   return null;
 }
@@ -700,7 +718,7 @@ async function runAuthorizedVideoJob(
     const adapter = getVideoAdapter(provider.type);
     if (!adapter) throw new Error(`Unknown video provider type: ${provider.type}`);
 
-    logInfo(`Calling video API: ${runtime.baseUrl} (type=${provider.type}, model=${job.model}, duration=${job.durationSec}s)`);
+    logInfo(`Calling video API: ${redactMediaUrlForLog(runtime.baseUrl, apiKey)} (type=${provider.type}, model=${job.model}, duration=${job.durationSec}s)`);
 
     const reqAbort = new AbortController();
     const onAbort = () => reqAbort.abort();
@@ -1408,6 +1426,12 @@ async function runAuthorizedVideoJob(
 
     const deterministicFailure = videoSubmissionFailureDisposition(err);
     if (deterministicFailure) {
+      if (deterministicFailure.attemptId) {
+        await captureLegacyMediaSubmitFailure({
+          attemptId: deterministicFailure.attemptId,
+          errorCode: deterministicFailure.evidence?.error?.code ?? 'provider_rejected',
+        });
+      }
       failLegacyMediaOperation({
         module: 'video', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision),
       });

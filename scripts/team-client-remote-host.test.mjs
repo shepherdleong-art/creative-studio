@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -102,7 +103,9 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
   compatible: true, maintenance: true, uploadConstraints: { partSize: 1 },
   update: { manifestUrl: 'https://studio.example.test/client-updates/current.manifest.json' } };
 
-// 从真实 host.start 进入，慢响应只挂住本轮，恢复时不补发积压的交付查询。
+// 从真实 host.start 进入：空闲交付指数退避到 30 秒，有交付时回到 1 秒；
+// 慢响应只挂住本轮，恢复时不补发积压的交付查询。会话查询只在启动、Cookie
+// 变更和 401/403 时发生，空闲轮询不再每秒读一次会话。
 {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'team-client-poll-'));
   mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
@@ -112,23 +115,42 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
     setTimeout(() => controller.abort(), ms).unref();
     return controller.signal;
   });
-  const PollHost = load('desktop/client/remote-host.ts', {
+  const pollModule = load('desktop/client/remote-host.ts', {
     ...remoteHostModules,
     './remote-transfer': require('../dist-desktop/client/remote-transfer.js'),
     './client-diagnostic-reporter': require('../dist-desktop/client/client-diagnostic-reporter.js'),
-  }, { setTimeout, clearTimeout, setInterval, clearInterval }).RemoteClientController;
-  let identityReads = 0, deliveryReads = 0;
-  let holdIdentity, holdDelivery, deliverySignal;
+  }, { setTimeout, clearTimeout, setInterval, clearInterval });
+  const PollHost = pollModule.RemoteClientController;
+  assert.equal(pollModule.TRANSFER_POLL_ACTIVE_MS, 1_000);
+  assert.equal(pollModule.TRANSFER_POLL_IDLE_MAX_MS, 30_000);
+  assert.equal(pollModule.TRANSFER_POLL_FAILURE_MAX_MS, 30_000);
+  const payloadA = Buffer.from('poll-delivery-a');
+  const payloadB = Buffer.from('poll-delivery-b');
+  const manifestA = {
+    fileId: 'poll-file-a', seriesId: 'poll-series-a', version: 1, size: payloadA.length,
+    sha256: createHash('sha256').update(payloadA).digest('hex'),
+    etag: 'poll-etag-a', displayName: 'poll-a.bin',
+  };
+  const manifestB = {
+    fileId: 'poll-file-b', seriesId: 'poll-series-b', version: 1, size: payloadB.length,
+    sha256: createHash('sha256').update(payloadB).digest('hex'),
+    etag: 'poll-etag-b', displayName: 'poll-b.bin',
+  };
+  let identityReads = 0, deliveryReads = 0, fileDownloads = 0, receipts = 0;
+  let holdDelivery, deliverySignal;
   let offline = false;
+  let account = 'poll-user';
+  const itemsByAccount = new Map([['poll-user', []], ['poll-user-b', []]]);
   const pollHost = new PollHost({ origin: 'https://studio.example.test', stateRoot }, {
     cookies: { get: async () => [], on() {} },
+    async clearCache() {},
+    async clearStorageData() {},
     async fetch(url, init) {
       switch (new URL(url).pathname) {
         case '/api/team/client-capabilities': return Response.json({ ...updateCaps, maintenance: false });
         case '/api/team/auth/session':
           identityReads++;
-          await holdIdentity?.promise;
-          return Response.json({ authenticated: true, user: { id: 'poll-user' } });
+          return Response.json({ authenticated: true, user: { id: account } });
         case '/api/team/auth/csrf': return Response.json({ csrfToken: 'fixture' });
         case '/api/team/devices': return Response.json({ id: 'poll-device' });
         case '/api/team/downloads':
@@ -136,53 +158,174 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
           deliverySignal = init.signal;
           if (offline) return new Response(null, { status: 503 });
           await holdDelivery?.promise;
-          return Response.json({ items: [] });
+          return Response.json({ items: itemsByAccount.get(account) ?? [] });
+        case '/api/team/files/poll-file-a':
+          fileDownloads++;
+          return new Response(payloadA, { status: 200, headers: { etag: manifestA.etag } });
+        case '/api/team/files/poll-file-b':
+          fileDownloads++;
+          return new Response(payloadB, { status: 200, headers: { etag: manifestB.etag } });
+        case '/api/team/downloads/receipts':
+          receipts++;
+          return Response.json({ state: 'completed' });
         default: throw new Error('Unexpected fixture route');
       }
     },
   });
-  async function advance(ms) { mock.timers.tick(ms); await tick(); }
+  async function flush() { await tick(); await tick(); }
+  async function advance(ms) { mock.timers.tick(ms); await flush(); }
   try {
     holdDelivery = Promise.withResolvers();
     await pollHost.start();
-    await tick();
+    await flush();
     assert.equal(deliveryReads, 1);
+    assert.equal(identityReads, 1, '启动时只读一次会话身份');
     await advance(4000);
     assert.equal(deliveryReads, 1, '启动时的交付请求也必须计入正在执行的轮询');
     holdDelivery.resolve();
-    await tick();
-    holdIdentity = Promise.withResolvers();
-    await advance(1000);
-    await advance(6000);
-    assert.equal(identityReads, 2);
-    holdIdentity.resolve();
-    await tick();
-    assert.equal(deliveryReads, 2, '慢会话恢复只能触发一次交付查询');
-    offline = true;
-    await advance(1000);
+    await flush();
+
+    // 连续查空：1s → 2s → 4s → 8s → 16s → 30s 上限。
+    await advance(999);
+    assert.equal(deliveryReads, 1);
+    await advance(1);
+    assert.equal(deliveryReads, 2);
+    await advance(1999);
+    assert.equal(deliveryReads, 2);
+    await advance(1);
     assert.equal(deliveryReads, 3);
-    offline = false;
-    await advance(4000);
-    assert.equal(deliveryReads, 3, '暂时断线后应延迟重试');
-    await advance(1000);
+    await advance(3999);
+    assert.equal(deliveryReads, 3);
+    await advance(1);
     assert.equal(deliveryReads, 4);
-    holdDelivery = Promise.withResolvers();
-    await advance(1000);
-    assert.equal(deliveryReads, 5, '恢复后回到正常间隔');
-    await advance(15000);
-    assert.ok(deliverySignal.aborted, '卡住的清单请求应有超时上限');
-    holdDelivery.resolve();
-    holdDelivery = Promise.withResolvers();
-    await advance(4999);
+    await advance(7999);
+    assert.equal(deliveryReads, 4);
+    await advance(1);
+    assert.equal(deliveryReads, 5);
+    await advance(15999);
     assert.equal(deliveryReads, 5);
     await advance(1);
     assert.equal(deliveryReads, 6);
+    await advance(29999);
+    assert.equal(deliveryReads, 6);
+    await advance(1);
+    assert.equal(deliveryReads, 7);
+    await advance(29999);
+    assert.equal(deliveryReads, 7);
+    await advance(1);
+    assert.equal(deliveryReads, 8, '空闲退避上限为 30 秒');
+    assert.equal(identityReads, 1, '空闲轮询不得重复读取会话');
+
+    // 刚有交付：立即回到 1 秒轮询；同一清单重放不得重复下载。
+    itemsByAccount.set('poll-user', [{ manifest: manifestA, deliveryState: 'pending' }]);
+    await advance(30000);
+    assert.equal(deliveryReads, 9, '新文件最迟在一个退避上限内被发现');
+    await pollHost.transfers.waitForIdle();
+    assert.equal(fileDownloads, 1);
+    assert.equal(receipts, 1);
+    assert.equal(pollHost.transfers.listTransfers().filter((item) => item.kind === 'download').length, 1);
+    await advance(999);
+    assert.equal(deliveryReads, 9);
+    await advance(1);
+    assert.equal(deliveryReads, 10, '有交付时回到 1 秒轮询');
+    assert.equal(fileDownloads, 1, '清单重放不得重复下载');
+    await advance(1000);
+    assert.equal(deliveryReads, 11, '下载完成后下一轮仍按 1 秒空闲起点');
+    itemsByAccount.set('poll-user', []);
+    await advance(1999);
+    assert.equal(deliveryReads, 11);
+    await advance(1);
+    assert.equal(deliveryReads, 12, '终态 ready 不得被当作活跃交付');
+    await advance(3999);
+    assert.equal(deliveryReads, 12);
+    await advance(1);
+    assert.equal(deliveryReads, 13, '清空后按 2/4 秒继续退避');
+
+    // 失败：5s → 10s → 20s → 30s 上限；503 不得触发会话重读。
+    offline = true;
+    await advance(8000);
+    assert.equal(deliveryReads, 14);
+    await advance(4999);
+    assert.equal(deliveryReads, 14);
+    await advance(1);
+    assert.equal(deliveryReads, 15);
+    await advance(9999);
+    assert.equal(deliveryReads, 15);
+    await advance(1);
+    assert.equal(deliveryReads, 16);
+    await advance(19999);
+    assert.equal(deliveryReads, 16);
+    await advance(1);
+    assert.equal(deliveryReads, 17);
+    await advance(29999);
+    assert.equal(deliveryReads, 17);
+    await advance(1);
+    assert.equal(deliveryReads, 18, '失败退避上限为 30 秒');
+    assert.equal(identityReads, 1, '503 不是会话失效，不得重读身份');
+
+    // 断网重连：恢复后按当前空闲退避继续，不补发积压请求。
+    offline = false;
+    await advance(30000);
+    assert.equal(deliveryReads, 19);
+    await advance(15999);
+    assert.equal(deliveryReads, 19);
+    await advance(1);
+    assert.equal(deliveryReads, 20);
+
+    // 慢响应：15 秒超时，超时前不得重叠发起下一轮。
+    holdDelivery = Promise.withResolvers();
+    await advance(30000);
+    assert.equal(deliveryReads, 21);
+    await advance(14999);
+    assert.equal(deliveryReads, 21, '慢响应未超时前不得重叠轮询');
+    assert.equal(deliverySignal.aborted, false);
+    await advance(1);
+    assert.ok(deliverySignal.aborted, '卡住的清单请求应有 15 秒超时上限');
+    holdDelivery.resolve();
+    await flush();
+    assert.equal(deliveryReads, 21, '超时后的迟到响应不得立即补发');
+    await advance(4999);
+    assert.equal(deliveryReads, 21);
+    await advance(1);
+    assert.equal(deliveryReads, 22);
+
+    // 换号：Cookie 变更立即重读身份并切到新账号，旧账号数据不得混入。
+    itemsByAccount.set('poll-user-b', [{ manifest: manifestB, deliveryState: 'pending' }]);
+    account = 'poll-user-b';
+    pollHost.onSessionCookieChanged({ name: '__Host-team_session' });
+    await flush();
+    assert.equal(identityReads, 2, '换号必须重新读取会话身份');
+    assert.equal(deliveryReads, 23, '换号后立即查询新账号清单');
+    assert.deepEqual(
+      pollHost.transfers.listTransfers().filter((item) => item.kind === 'download').map((item) => item.fileId),
+      ['poll-file-b'],
+      '新账号只看到自己的交付',
+    );
+    await advance(1000);
+    assert.equal(deliveryReads, 24);
+    assert.equal(fileDownloads, 2, '新账号交付只下载一次');
+
+    account = 'poll-user';
+    pollHost.onSessionCookieChanged({ name: '__Host-team_session' });
+    await flush();
+    assert.equal(identityReads, 3);
+    assert.deepEqual(
+      pollHost.transfers.listTransfers().filter((item) => item.kind === 'download').map((item) => item.fileId),
+      ['poll-file-a'],
+      '切回原账号只恢复原账号交付',
+    );
+    holdDelivery = Promise.withResolvers();
+    await advance(1000);
+    assert.equal(deliveryReads, 26);
+    assert.equal(fileDownloads, 2, '切回原账号不得重复下载');
+
+    // 退出：取消尚未返回的请求，迟到响应不得重新启动轮询。
     await pollHost.stop();
     assert.ok(deliverySignal.aborted, '退出应取消尚未返回的交付请求');
     holdDelivery.resolve();
-    await tick();
+    await flush();
     await advance(10000);
-    assert.equal(deliveryReads, 6, '迟到响应不得重新启动轮询');
+    assert.equal(deliveryReads, 26, '迟到响应不得重新启动轮询');
   } finally {
     deadline.mock.restore();
     mock.timers.reset();
