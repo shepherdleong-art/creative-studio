@@ -1088,6 +1088,8 @@ export const GenerationNode = memo(function GenerationNode({
   }, [graph, id, data.prompt]);
 
   const [variantCount, setVariantCount] = useState<1 | 2 | 4>(1);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [specOpen, setSpecOpen] = useState(false);
   const specTriggerRef = useRef<HTMLButtonElement>(null);
   const runtime = useNodeRuntime(controller.runtime, id);
@@ -1132,14 +1134,22 @@ export const GenerationNode = memo(function GenerationNode({
   const onConvertLegacyMode = useCallback(() => {
     controller.updateNodeData(id, { generationMode: 'reference-to-video' });
   }, [controller, id]);
-  const onRun = () => {
-    if (capability) {
-      const parameters = canvasGenerationSubmitParameters(capability, currentMode, specParameters);
-      if (JSON.stringify(parameters) !== JSON.stringify(rawParameters)) {
-        controller.updateNodeData(id, { parameters });
+  const onRun = async () => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      if (capability) {
+        const parameters = canvasGenerationSubmitParameters(capability, currentMode, specParameters);
+        if (JSON.stringify(parameters) !== JSON.stringify(rawParameters)) {
+          controller.updateNodeData(id, { parameters });
+        }
       }
+      await controller.runNode(id, { variantCount });
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
-    void controller.runNode(id, { variantCount });
   };
 
   return (
@@ -1291,17 +1301,18 @@ export const GenerationNode = memo(function GenerationNode({
             </button>
           <button
             type="button"
-              className="nodrag sc-canvas-button sc-canvas-button-primary tnum"
+            className="nodrag sc-canvas-button sc-canvas-button-primary tnum"
             data-testid="run-node"
+            disabled={submitting}
             title={activePhase
               ? `已有 ${activeCount} 个任务进行中（${STATUS_TEXT[activePhase] ?? activePhase}），新变体将并行排队。`
               : undefined}
-              onClick={(event) => {
-                event.currentTarget.blur();
-                onRun();
-              }}
+            onClick={(event) => {
+              event.currentTarget.blur();
+              void onRun();
+            }}
           >
-            {runLabel}
+            {submitting ? '提交中…' : runLabel}
           </button>
           </div>
         </div>

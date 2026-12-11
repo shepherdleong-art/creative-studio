@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
+import type { CanvasGraph, CanvasNodeRunProjection } from '../lib/creative-canvas/types.ts';
 
 /**
  * T1 的接口层测试：直接调用 Next 路由处理函数，覆盖真实 HTTP 语义
@@ -40,6 +41,19 @@ registerHooks({
     try {
       return nextResolve(specifier, context);
     } catch (error) {
+      if (
+        (error as { code?: string }).code === 'ERR_MODULE_NOT_FOUND'
+        && specifier.startsWith('.')
+        && !/\.[a-z0-9]+$/i.test(specifier)
+      ) {
+        for (const extension of ['.ts', '.tsx']) {
+          try {
+            return nextResolve(`${specifier}${extension}`, context);
+          } catch (candidateError) {
+            if ((candidateError as { code?: string }).code !== 'ERR_MODULE_NOT_FOUND') throw candidateError;
+          }
+        }
+      }
       // Node 的 ESM 解析不走 next 的 exports 子路径；测试里补上显式 .js
       if (
         (error as { code?: string }).code === 'ERR_MODULE_NOT_FOUND'
@@ -128,19 +142,19 @@ let imageNodeId = '';
 
 // --- 保存编辑定义：修订号、连接对账、运行字段拒写 ------------------------------
 
-function graphPayload(extraNodeData: Record<string, unknown> = {}) {
+function graphPayload(extraNodeData: Record<string, unknown> = {}): CanvasGraph {
   return {
     schemaVersion: 1,
     nodes: [
-      { id: 'm1', kind: 'material', position: { x: 0, y: 0 }, data: { title: '沙发底图', assetId: null, mediaKind: 'image' } },
+      { id: 'm1', kind: 'material' as const, position: { x: 0, y: 0 }, data: { title: '沙发底图', assetId: null, mediaKind: 'image' as const } },
       {
         id: 'g1',
-        kind: 'image-generation',
+        kind: 'image-generation' as const,
         position: { x: 260, y: 0 },
         data: {
           title: '场景图',
           modelKey: null,
-          generationMode: 'image-to-image',
+          generationMode: 'image-to-image' as const,
           prompt: '把 @参考1 放到客厅',
           parameters: {},
           references: [],
@@ -150,7 +164,33 @@ function graphPayload(extraNodeData: Record<string, unknown> = {}) {
       },
     ],
     edges: [{ id: 'e1', source: 'm1', target: 'g1' }],
-  };
+  } as CanvasGraph;
+}
+
+function reconcilableGraph(): CanvasGraph {
+  const graph = graphPayload();
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) => (
+      node.id === 'g1'
+        ? {
+            ...node,
+            data: {
+              ...node.data,
+              references: [{
+                refId: 'ref-m1',
+                label: 1,
+                role: 'subject' as const,
+                note: '',
+                sourceNodeId: 'm1',
+                sourceKind: 'asset' as const,
+              }],
+              referenceLabelCounter: 1,
+            },
+          }
+        : node
+    )),
+  } as CanvasGraph;
 }
 
 {
@@ -619,6 +659,258 @@ const assetBytes = await sharp({ create: { width: 640, height: 480, channels: 3,
   const payload = await body(models);
   assert.deepEqual(payload.models, []);
   assert.equal(payload.executor, 'disabled');
+}
+
+// --- 客户端响应解析与保存重试 ------------------------------------------------
+
+{
+  const { CanvasApiError, canvasApi } = await import('../components/creative-canvas/api.ts');
+  const {
+    canvasGraphsEquivalentForServer,
+    saveCanvasGraphWithRetry,
+  } = await import('../components/creative-canvas/editor/save-retry.ts');
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response('<html><body>Bad gateway</body></html>', {
+      status: 502,
+      headers: { 'content-type': 'text/html' },
+    })) as typeof fetch;
+    const nonJson = await canvasApi.get('parse-502').catch((error: unknown) => error);
+    assert.ok(nonJson instanceof CanvasApiError);
+    assert.equal(nonJson.status, 502);
+    assert.equal(nonJson.code, 'invalid_response');
+    assert.equal(nonJson.retryable, true);
+    assert.match(nonJson.message, /502/);
+    assert.doesNotMatch(nonJson.message, /JSON|Unexpected token/i);
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      error: 'conflict',
+      message: '画布已在别处被修改。',
+      currentGraphRevision: 7,
+    }), {
+      status: 409,
+      headers: { 'content-type': 'application/json' },
+    })) as typeof fetch;
+    const jsonError = await canvasApi.get('parse-409').catch((error: unknown) => error);
+    assert.ok(jsonError instanceof CanvasApiError);
+    assert.equal(jsonError.status, 409);
+    assert.equal(jsonError.code, 'conflict');
+    assert.equal(jsonError.retryable, false);
+    assert.equal(jsonError.details.currentGraphRevision, 7);
+    assert.equal(jsonError.message, '画布已在别处被修改。');
+
+    globalThis.fetch = (async () => {
+      throw new TypeError('fetch failed');
+    }) as typeof fetch;
+    const networkError = await canvasApi.get('network').catch((error: unknown) => error);
+    assert.ok(networkError instanceof CanvasApiError);
+    assert.equal(networkError.status, 0);
+    assert.equal(networkError.code, 'network_error');
+    assert.equal(networkError.retryable, true);
+    assert.match(networkError.message, /网络/);
+
+    globalThis.fetch = (async () => new Response('not-json', {
+      status: 200,
+      headers: { 'content-type': 'text/plain' },
+    })) as typeof fetch;
+    const invalidSuccess = await canvasApi.get('invalid-success').catch((error: unknown) => error);
+    assert.ok(invalidSuccess instanceof CanvasApiError);
+    assert.equal(invalidSuccess.status, 200);
+    assert.equal(invalidSuccess.code, 'invalid_response');
+    assert.equal(invalidSuccess.retryable, false);
+    assert.doesNotMatch(invalidSuccess.message, /Unexpected token/i);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const attemptedGraph = graphPayload();
+  const serverGraph = reconcilableGraph();
+  assert.equal(canvasGraphsEquivalentForServer(attemptedGraph, serverGraph), true,
+    '服务端自动补参考槽位后应与本次提交图等价');
+  assert.equal(canvasGraphsEquivalentForServer({
+    ...serverGraph,
+    nodes: [...serverGraph.nodes].reverse(),
+    edges: [...serverGraph.edges].reverse(),
+  }, serverGraph), true, '规范化比较不应把节点／连线纯顺序差异误判为冲突');
+  const transient = () => new CanvasApiError(
+    502,
+    'invalid_response',
+    '画布服务暂时不可用（HTTP 502），请稍后重试。',
+    {},
+    true,
+  );
+  const saveResult = (revision: number, graph: CanvasGraph): {
+    canvas: {
+      graphRevision: number;
+      graph: CanvasGraph;
+      nodeStates: CanvasNodeRunProjection[];
+      updatedAt: string;
+    };
+  } => ({
+    canvas: {
+      graphRevision: revision,
+      graph,
+      nodeStates: [],
+      updatedAt: '2026-12-11T00:00:00.000Z',
+    },
+  });
+
+  {
+    let saves = 0;
+    let reads = 0;
+    const result = await saveCanvasGraphWithRetry('retry-success', {
+      expectedGraphRevision: 3,
+      graph: attemptedGraph,
+    }, {
+      delaysMs: [0],
+      api: {
+        saveGraph: async () => {
+          saves += 1;
+          if (saves === 1) throw transient();
+          return saveResult(4, serverGraph);
+        },
+        get: async () => {
+          reads += 1;
+          throw new Error('重试成功时不应读取画布');
+        },
+      },
+    });
+    assert.equal(result.canvas.graphRevision, 4);
+    assert.equal(saves, 2);
+    assert.equal(reads, 0);
+  }
+
+  {
+    let saves = 0;
+    let reads = 0;
+    const result = await saveCanvasGraphWithRetry('retry-conflict-equal', {
+      expectedGraphRevision: 3,
+      graph: attemptedGraph,
+    }, {
+      delaysMs: [0],
+      api: {
+        saveGraph: async () => {
+          saves += 1;
+          if (saves === 1) throw transient();
+          throw new CanvasApiError(409, 'conflict', '画布已在别处被修改。', { currentGraphRevision: 4 });
+        },
+        get: async () => {
+          reads += 1;
+          return {
+            canvas: {
+              id: 'retry-conflict-equal',
+              name: '冲突核对',
+              graphRevision: 4,
+              graph: serverGraph,
+              viewport: { x: 0, y: 0, zoom: 1 },
+              createdAt: '2026-12-11T00:00:00.000Z',
+              updatedAt: '2026-12-11T00:00:00.000Z',
+              nodeStates: [],
+              tasks: [],
+              nodeCandidates: [],
+            },
+          };
+        },
+      },
+    });
+    assert.equal(result.canvas.graphRevision, 4);
+    assert.equal(saves, 2);
+    assert.equal(reads, 1);
+  }
+
+  {
+    let saves = 0;
+    let reads = 0;
+    const differentServerGraph: CanvasGraph = {
+      ...serverGraph,
+      nodes: serverGraph.nodes.map((node) => (
+        node.id === 'g1'
+          ? { ...node, data: { ...node.data, title: '另一窗口的修改' } }
+          : node
+      )) as CanvasGraph['nodes'],
+    };
+    const conflict = await saveCanvasGraphWithRetry('retry-conflict-different', {
+      expectedGraphRevision: 3,
+      graph: attemptedGraph,
+    }, {
+      delaysMs: [0],
+      api: {
+        saveGraph: async () => {
+          saves += 1;
+          if (saves === 1) throw transient();
+          throw new CanvasApiError(409, 'conflict', '画布已在别处被修改。', { currentGraphRevision: 4 });
+        },
+        get: async () => {
+          reads += 1;
+          return {
+            canvas: {
+              id: 'retry-conflict-different',
+              name: '真实冲突',
+              graphRevision: 4,
+              graph: differentServerGraph,
+              viewport: { x: 0, y: 0, zoom: 1 },
+              createdAt: '2026-12-11T00:00:00.000Z',
+              updatedAt: '2026-12-11T00:00:00.000Z',
+              nodeStates: [],
+              tasks: [],
+              nodeCandidates: [],
+            },
+          };
+        },
+      },
+    }).catch((error: unknown) => error);
+    assert.ok(conflict instanceof CanvasApiError);
+    assert.equal(conflict.status, 409);
+    assert.equal(saves, 2);
+    assert.equal(reads, 1);
+  }
+
+  {
+    let saves = 0;
+    let reads = 0;
+    const conflict = await saveCanvasGraphWithRetry('initial-conflict', {
+      expectedGraphRevision: 3,
+      graph: attemptedGraph,
+    }, {
+      delaysMs: [0],
+      api: {
+        saveGraph: async () => {
+          saves += 1;
+          throw new CanvasApiError(409, 'conflict', '画布已在别处被修改。', { currentGraphRevision: 4 });
+        },
+        get: async () => {
+          reads += 1;
+          throw new Error('首次保存就冲突时不应做“上次是否落库”核对');
+        },
+      },
+    }).catch((error: unknown) => error);
+    assert.ok(conflict instanceof CanvasApiError);
+    assert.equal(conflict.status, 409);
+    assert.equal(saves, 1);
+    assert.equal(reads, 0);
+  }
+
+  {
+    let saves = 0;
+    const finalError = await saveCanvasGraphWithRetry('bounded-retry', {
+      expectedGraphRevision: 3,
+      graph: attemptedGraph,
+    }, {
+      delaysMs: [0, 0, 0],
+      api: {
+        saveGraph: async () => {
+          saves += 1;
+          throw transient();
+        },
+        get: async () => {
+          throw new Error('持续瞬时错误不应读取画布');
+        },
+      },
+    }).catch((error: unknown) => error);
+    assert.ok(finalError instanceof CanvasApiError);
+    assert.equal(finalError.status, 502);
+    assert.equal(saves, 4, '首次请求后最多再重试三次');
+  }
 }
 
 {
