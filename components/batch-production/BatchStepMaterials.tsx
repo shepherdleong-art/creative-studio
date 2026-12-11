@@ -46,6 +46,7 @@ export interface BatchStepMaterialsProps {
   visionProviderId: string;
   visionProviderOptions: VisionProviderView[];
   visionProviderMissing: boolean;
+  modelsLoading?: boolean;
   onVisionProviderChange: (providerId: string) => void;
   onToggleSelectAllAssets: () => void;
   onToggleAsset: (assetId: string) => void;
@@ -243,6 +244,7 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
     visionProviderId,
     visionProviderOptions,
     visionProviderMissing,
+    modelsLoading = false,
     frozen,
     hasConfirmedVersion,
     workspace,
@@ -363,7 +365,9 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
              整行撑出容器、右侧按钮被切掉一截。 */
           <div className={styles.tools}>
             <span className={styles.count}>已选 {Object.keys(selectedAssets).length} / 可用 {selectableAssets} 条</span>
-            {visionProviderMissing ? (
+            {modelsLoading ? (
+              <p className="text-xs text-ink-tertiary" role="status">正在读取可用的图片理解供应商…</p>
+            ) : visionProviderMissing ? (
               <p className="text-xs text-warn">没有开启图片理解的供应商 —— 请到「供应商设置」为任一脚本供应商开启视觉能力后再做内容分析。</p>
             ) : (
               <select
@@ -381,7 +385,7 @@ export default function BatchStepMaterials(props: BatchStepMaterialsProps) {
               <button
                 type="button"
                 className="btn-primary"
-                disabled={!visionProviderId || visionProviderMissing || contentAnalysisCandidates.length === 0 || analysisBusy !== null || analysisActive > 0}
+                disabled={modelsLoading || !visionProviderId || visionProviderMissing || contentAnalysisCandidates.length === 0 || analysisBusy !== null || analysisActive > 0}
                 onClick={() => props.onAnalyzeContent(contentAnalysisCandidates.map((asset) => asset.id))}
                 title="调用视觉模型识别真实画面；文件名已写明内容时可选择提取文件名描述"
               >{analysisBusy === '__all__' ? 'AI 分析中…' : analysisActive > 0 ? `AI 分析中 ${analysisDone}/${analysisTotal}` : `AI 画面分析（${contentAnalysisCandidates.length}）`}</button>

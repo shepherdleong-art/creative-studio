@@ -18,6 +18,7 @@ export interface SyncOperationContext {
   businessAttempt?: { id: string; number: number };
   scope: { resourceType: string; resourceId: string };
   requiredPools?: readonly string[];
+  retryFailed?: boolean;
 }
 
 export interface SyncOperationTransport {
@@ -130,9 +131,10 @@ export async function executeSyncOperation<T>(input: {
   const moduleName = context.module ?? 'media';
   const inputRevision = context.inputRevision ?? 'r1';
   const operationKey = `${moduleName}/${context.taskId}/${context.step}/${inputRevision}`;
+  const { retryFailed, ...hashContext } = context;
   const inputHash = createHash('sha256').update(JSON.stringify({
     inputSnapshot: input.inputSnapshot,
-    context,
+    context: hashContext,
   })).digest('hex');
   const businessAttempt = context.businessAttempt ?? { id: `${context.taskId}:${context.step}`, number: 1 };
   const enqueue = () => runtime.facade.enqueue({
@@ -152,6 +154,7 @@ export async function executeSyncOperation<T>(input: {
     credentialVersionRef: input.credentialVersionRef,
     requiredPools: context.requiredPools ?? ['media:remote'],
     quote: input.quote,
+    retryFailed,
   });
   let operation = enqueue().operation;
   for (;;) {

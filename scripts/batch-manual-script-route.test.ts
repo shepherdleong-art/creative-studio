@@ -11,6 +11,7 @@ import { BatchDomainError } from '../lib/batch-production/errors.ts';
 
 const collectionRoute = fs.readFileSync('app/api/batch-production/scripts/route.ts', 'utf8');
 const itemRoute = fs.readFileSync('app/api/batch-production/scripts/[scriptId]/route.ts', 'utf8');
+const importDialog = fs.readFileSync('components/batch-production/BatchScriptImportDialog.tsx', 'utf8');
 
 for (const [name, route] of [['collection', collectionRoute], ['item', itemRoute]] as const) {
   assert.match(route, /runtime\s*=\s*'nodejs'/, `${name} 路由必须使用 nodejs runtime`);
@@ -68,5 +69,14 @@ const unexpected = batchErrorResponse(
 );
 assert.equal(unexpected.status, 500, '裸 Error 兜底为 500');
 assert.equal(unexpected.body.message, '自定义脚本导入失败', '500 不得回传内部错误细节');
+
+// 06 自定义脚本回车保留弹窗：表单级 Enter 只拦截输入框，正文 textarea 仍可换行；
+// 中文输入法组合键不触发提交；保存用同步 ref 防止同一帧重复提交。
+assert.match(importDialog, /onKeyDown=\{handleFormKeyDown\}/, '弹窗表单必须拦截输入框 Enter');
+assert.match(importDialog, /event\.nativeEvent\.isComposing/, '必须识别中文输入法组词态');
+assert.match(importDialog, /event\.keyCode === 229/, '必须兼容 macOS 输入法确认后的 229 键码');
+assert.match(importDialog, /instanceof HTMLInputElement/, '只有 input 的 Enter 需要拦截，正文 textarea 必须放行换行');
+assert.match(importDialog, /event\.preventDefault\(\)/, '非输入法 Enter 必须阻止表单默认提交');
+assert.match(importDialog, /submitInFlightRef/, '保存必须有同步在途锁，双击/回车只提交一次');
 
 console.log('batch manual script route contract tests passed');

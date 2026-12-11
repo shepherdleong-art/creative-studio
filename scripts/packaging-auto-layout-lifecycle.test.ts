@@ -14,7 +14,9 @@ process.env.CREATIVE_STUDIO_DATA_ROOT = root;
 process.env.CREATIVE_STUDIO_PACKAGING_DIR = packaging;
 process.env.CREATIVE_STUDIO_PACKAGING_NODE = process.execPath;
 const markerPath = path.join(root, 'child-started.json');
+const spawnLogPath = path.join(root, 'child-spawns.log');
 process.env.LAYOUT_TEST_MARKER = markerPath;
+process.env.LAYOUT_TEST_SPAWN_LOG = spawnLogPath;
 const puppetDir = path.join(packaging, 'node_modules/puppeteer-core');
 fs.mkdirSync(puppetDir, { recursive: true });
 fs.writeFileSync(path.join(puppetDir, 'index.js'), `
@@ -29,6 +31,7 @@ exports.default = { launch: async options => {
   return { close: async () => {}, newPage: async () => ({
     setViewport: async () => {}, on: () => {},
     goto: async url => {
+      fs.appendFileSync(process.env.LAYOUT_TEST_SPAWN_LOG, '1\\n');
       fs.writeFileSync(process.env.LAYOUT_TEST_MARKER, JSON.stringify({
         workDir: path.dirname(fileURLToPath(url)), profile: options.userDataDir, pid: process.pid
       }));
@@ -43,7 +46,7 @@ exports.default = { launch: async options => {
   }) };
 } };
 `);
-const { resolvePackagingAutoLayout } = await import('../lib/media-core/packaging-auto-layout-service.ts');
+const { clearPackagingAutoLayoutCache, resolvePackagingAutoLayout } = await import('../lib/media-core/packaging-auto-layout-service.ts');
 const input = {
   config: { enabled: true, template: 'overlay-poster' as const, varsOverrides: {},
     pointCuesLayoutVersion: 2, layoutRuntimeBundleVersion: 2,
@@ -70,7 +73,29 @@ function assertClean() {
 }
 
 try {
+  // 等价且已授权的完整输入直接复用解析结果；标题变化必须重新排版。
+  clearPackagingAutoLayoutCache();
+  process.env.LAYOUT_TEST_MODE = 'success';
+  fs.rmSync(spawnLogPath, { force: true });
+  assert.equal((await resolvePackagingAutoLayout(input)).status, 'resolved');
+  assert.equal((await resolvePackagingAutoLayout(input)).status, 'resolved');
+  assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).length, 1,
+    'same input hash must reuse the resolved layout without another child');
+  assert.equal((await resolvePackagingAutoLayout({ ...input, vars: { ...input.vars, title: '新标题' } })).status, 'resolved');
+  assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).length, 2,
+    'changed title must recompute the layout');
+  assert.equal((await resolvePackagingAutoLayout({ ...input, outputWidth: 1080, outputHeight: 1920 })).status, 'resolved');
+  assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).length, 3,
+    'changed output aspect must recompute the layout');
+  assert.equal((await resolvePackagingAutoLayout({
+    ...input,
+    config: { ...input.config, titleFont: { family: 'Test', file: 'user-point-test.ttf' } },
+  })).status, 'resolved');
+  assert.equal(fs.readFileSync(spawnLogPath, 'utf8').trim().split(/\r?\n/).length, 4,
+    'changed font must recompute the layout');
+
   for (const stopMode of ['abort', 'timeout'] as const) {
+    clearPackagingAutoLayoutCache();
     process.env.LAYOUT_TEST_MODE = 'block';
     fs.rmSync(markerPath, { force: true });
     const controller = new AbortController();
@@ -89,6 +114,7 @@ try {
     assert.ok(path.resolve(marker.profile).startsWith(`${path.resolve(requestRoot)}${path.sep}`));
   }
   for (const mode of ['fail', 'success']) {
+    clearPackagingAutoLayoutCache();
     process.env.LAYOUT_TEST_MODE = mode;
     fs.rmSync(markerPath, { force: true });
     const result = resolvePackagingAutoLayout(input).catch(error => error);
@@ -99,6 +125,7 @@ try {
     assertClean();
   }
   process.env.CREATIVE_STUDIO_PACKAGING_NODE = path.join(root, 'missing-node');
+  clearPackagingAutoLayoutCache();
   await assert.rejects(resolvePackagingAutoLayout(input), /进程启动失败/);
   assertClean();
   const cancelled = new AbortController();

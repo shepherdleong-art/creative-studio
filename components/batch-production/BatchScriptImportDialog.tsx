@@ -1,6 +1,6 @@
 'use client';
 
-import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import {
   MANUAL_SCRIPT_BATCH_MAX,
@@ -67,6 +67,7 @@ function BatchScriptImportDialogContent({
   const [error, setError] = useState('');
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const submitInFlightRef = useRef(false);
   const pending = saving || readingFiles;
 
   // 焦点/Escape 处理照 BatchStepMaterials.tsx 的画质弹窗:打开时聚焦关闭钮,
@@ -119,7 +120,7 @@ function BatchScriptImportDialogContent({
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (pending) return;
+    if (pending || submitInFlightRef.current) return;
 
     let scripts: Array<{ title: string; bodyText: string; targetDurationSec: number }>;
     if (editing || tab === 'single') {
@@ -161,6 +162,7 @@ function BatchScriptImportDialogContent({
       }));
     }
 
+    submitInFlightRef.current = true;
     setSaving(true);
     setError('');
     try {
@@ -192,9 +194,18 @@ function BatchScriptImportDialogContent({
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      submitInFlightRef.current = false;
       setSaving(false);
     }
   }
+
+  // 标题/时长等 input 的 Enter 只用于输入法确认，不触发表单提交；正文 textarea 保留换行。
+  // macOS 输入法确认候选时可能已清除 isComposing，229 仍表示组合按键。
+  const handleFormKeyDown = (event: ReactKeyboardEvent<HTMLFormElement>) => {
+    if (event.key !== 'Enter' || !(event.target instanceof HTMLInputElement)) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+  };
 
   const batchTab = !editing && tab === 'batch';
 
@@ -211,7 +222,7 @@ function BatchScriptImportDialogContent({
         aria-labelledby="batch-script-import-title"
         className="max-h-[85vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-surface shadow-xl"
       >
-        <form onSubmit={(event) => void submit(event)}>
+        <form onSubmit={(event) => void submit(event)} onKeyDown={handleFormKeyDown}>
           <header className="flex items-start justify-between gap-4 px-5 pb-4 pt-5">
             <div>
               <h3 id="batch-script-import-title" className="font-semibold text-ink">

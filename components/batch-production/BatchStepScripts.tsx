@@ -103,6 +103,7 @@ export interface BatchStepScriptsProps {
   outputPlans: Array<{ id: string; seq: number }>;
   batchStatus: string;
   ttsConfigured: boolean;
+  modelsLoading?: boolean;
   ttsProviders: BatchTtsProviderView[];
   bgmParams: BatchBgmParamsDraft;
   bgmLibrary: BatchBgmTrackView[];
@@ -181,6 +182,7 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
     outputPlans,
     batchStatus,
     ttsConfigured,
+    modelsLoading = false,
     ttsProviders,
     bgmParams,
     bgmLibrary,
@@ -294,7 +296,7 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
         : batchStatus !== 'draft'
           ? '批次已开始生产'
           : !ttsConfigured
-            ? '尚未配置口播配音供应商，请在设置中配置'
+            ? modelsLoading ? '正在读取配音与模型配置' : '尚未配置口播配音供应商，请在设置中配置'
             : bgmLibrary.length === 0
               ? '背景音乐曲库为空，请先放入音频并重新扫描'
               : undefined;
@@ -554,7 +556,9 @@ export default function BatchStepScripts(props: BatchStepScriptsProps) {
     const config = configs[scriptId] ?? defaultConfigFor(configuredProvider);
     if (!config) {
       return (
-        <p className="text-xs text-warn">尚未配置口播配音供应商，请先在设置中启用并配置后再选择音色。</p>
+        <p className={`text-xs ${modelsLoading ? 'text-ink-tertiary' : 'text-warn'}`} role={modelsLoading ? 'status' : undefined}>
+          {modelsLoading ? '正在读取配音供应商…' : '尚未配置口播配音供应商，请先在设置中启用并配置后再选择音色。'}
+        </p>
       );
     }
     const provider = ttsProviders.find((item) => item.id === config.providerId);
