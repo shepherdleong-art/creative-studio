@@ -10,6 +10,7 @@ import type { ProjectListItem } from '@/lib/project-list-item';
 import type { ImageModelSummary } from '@/lib/image-model-summary';
 import type { ProjectWorkbenchBundle } from '@/components/workbench/ProjectDetailPage';
 import TeamDashboard from './TeamDashboard';
+import AdminViewSkeleton from './AdminViewSkeleton';
 import { TeamViewContext, useTeamView, type TeamBadgeCounts, type TeamViewIdentity } from './TeamViewContext';
 import { ADMIN_VIEW_PATHS, adminViewForPath, workspaceBadgeCounts, type AdminViewKind } from '@/lib/workspace-navigation';
 
@@ -46,9 +47,9 @@ export const ADMIN_VIEW_PROJECTIONS: Record<AdminViewKind, Array<[string, string
   ],
 };
 
-/** 从暖切缓存拼一次「冷开 seed」：任一投影缺失就整体按冷开处理。 */
+/** 从暖切缓存拼一次客户端 seed：任一投影缺失就由目标页骨架接管。 */
 function adminSeed(view: AdminViewKind, data: AdminViewData): TeamViewSeedData {
-  return { kind: 'admin', view, data, warm: true };
+  return { kind: 'admin', view, data };
 }
 
 function peekAdminData(cache: TeamViewCache, view: AdminViewKind): AdminViewData | undefined {
@@ -68,12 +69,13 @@ export type TeamViewSeedData =
   | { kind: 'home'; displayName: string; canvasEnabled: boolean; dashboard?: EmployeeDashboard; overview?: ConsoleOverviewView }
   | { kind: 'projects'; projects?: ProjectListItem[]; models?: ImageModelSummary }
   | { kind: 'project'; id: string; bundle?: ProjectWorkbenchBundle }
-  | { kind: 'admin'; view: AdminViewKind; data: AdminViewData; warm?: boolean };
+  | { kind: 'admin'; view: AdminViewKind; data: AdminViewData };
 interface Selection {
   href: string;
   originalPath: string;
   targetPath: string;
   seed?: TeamViewSeedData;
+  skeleton?: AdminViewKind;
   revalidate?: boolean;
   committed?: boolean;
   seededRoute?: boolean;
@@ -82,36 +84,41 @@ interface Selection {
 
 const homeProjection = (identity: TeamViewIdentity) => identity.role === 'admin' ? 'overview' : 'dashboard';
 
-function AdminView({ view, data, role, warm }: { view: AdminViewKind; data: AdminViewData; role: TeamViewIdentity['role']; warm?: boolean }) {
+function AdminView({ view, data, role, revalidate }: {
+  view: AdminViewKind;
+  data: AdminViewData;
+  role: TeamViewIdentity['role'];
+  revalidate: boolean;
+}) {
   switch (view) {
     case 'pools':
       return <TeamPoolsPanel
         initialPools={data.pools as never}
         initialChannelHealth={data.channelHealth as never}
-        revalidate={warm}
+        revalidate={revalidate}
       />;
     case 'members':
       return <TeamUsersPanel role="admin"
         initialMembers={data.members as never}
         initialModelOptions={data.modelOptions as never}
         initialConcurrencyPolicy={data.concurrencyPolicy as never}
-        revalidate={warm}
+        revalidate={revalidate}
       />;
     case 'resources':
-      return <TeamPublicResourcesPanel role="admin" initialCandidates={data.candidates as never} revalidate={warm} />;
+      return <TeamPublicResourcesPanel role="admin" initialCandidates={data.candidates as never} revalidate={revalidate} />;
     case 'usage':
       return <TeamUsagePanel
         role={role}
         initialSummary={data.summary as never}
         initialTasks={data.tasks as never}
-        revalidate={warm}
+        revalidate={revalidate}
       />;
     case 'providers':
       return <SettingsProvidersPanel
         role={role}
         initialProviders={data.providers as never}
         initialCompanyStatus={data.companyStatus as never}
-        revalidate={warm}
+        revalidate={revalidate}
       />;
   }
 }
@@ -132,7 +139,7 @@ function View({ seed, identity, href, revalidate = false }: {
     case 'project':
       return <ProjectDetailPage id={seed.id} session={identity} initialBundle={seed.bundle} navigationHref={href} />;
     case 'admin':
-      return <AdminView view={seed.view} data={seed.data} role={identity.role} warm={seed.warm} />;
+      return <AdminView view={seed.view} data={seed.data} role={identity.role} revalidate={revalidate} />;
   }
 }
 
@@ -335,10 +342,11 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
         if (data) seed = adminSeed(adminView, data);
       }
     }
+    const skeleton = !seed ? adminViewForPath(targetPath) : undefined;
     if (!seed && targetPath === pathname && !history) {
       updateSelection(undefined);
     } else {
-      updateSelection({ href: targetPath + dest.search, originalPath: pathname, targetPath, seed });
+      updateSelection({ href: targetPath + dest.search, originalPath: pathname, targetPath, seed, skeleton });
     }
   }, [cache, clearSession, identity, pathname, updateSelection]);
 
@@ -430,8 +438,11 @@ export default function TeamViewPresenter({ children, identity }: { children: Re
   }, [beginNavigation, clearSession, identity]);
 
   const seed = selection?.seed;
+  const revalidate = Boolean(selection?.committed && !selection.seededRoute);
   const outlet = identity && cache.matches(identity.scope) && seed
-    ? <View seed={seed} identity={identity} key={currentPath} href={selection.href} revalidate={selection.committed && !selection.seededRoute} />
+    ? <View seed={seed} identity={identity} key={currentPath} href={selection.href} revalidate={revalidate} />
+    : identity && cache.matches(identity.scope) && selection?.skeleton
+      ? <AdminViewSkeleton view={selection.skeleton} role={identity.role} />
     : undefined;
   const targetProject = useCallback(() => teamProjectPath(selectionRef.current?.targetPath ?? window.location.pathname), []);
   return <TeamViewContext.Provider value={{
