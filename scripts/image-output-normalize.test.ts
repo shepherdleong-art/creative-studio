@@ -6,6 +6,36 @@ import {
   parseImageTargetSize,
 } from '../lib/image-output-normalize.ts';
 
+function firstJpegQuantizationValue(bytes: Buffer): number {
+  let offset = 2;
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = bytes[offset + 1];
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    if (marker === 0xda) break;
+    const segmentLength = bytes.readUInt16BE(offset + 2);
+    if (marker === 0xdb) {
+      const precision = bytes[offset + 4] >> 4;
+      return precision ? bytes.readUInt16BE(offset + 5) : bytes[offset + 5];
+    }
+    offset += 2 + segmentLength;
+  }
+  throw new Error('JPEG quantization table missing');
+}
+
+async function assertDeliveryJpeg(bytes: Buffer): Promise<void> {
+  const jpegMetadata = await sharp(bytes).metadata();
+  assert.equal(jpegMetadata.format, 'jpeg');
+  assert.equal(jpegMetadata.chromaSubsampling, '4:4:4');
+  assert.equal(firstJpegQuantizationValue(bytes), 2, 'libjpeg quality 95 luminance table');
+}
+
 assert.deepEqual(parseImageTargetSize('864x1152'), { width: 864, height: 1152 });
 assert.deepEqual(parseImageTargetSize('1728x2304'), { width: 1728, height: 2304 });
 assert.equal(parseImageTargetSize('auto'), null);
@@ -79,5 +109,75 @@ assert.equal(exact.format, 'jpeg');
 assert.equal(cropped.format, 'png');
 assert.equal(donor.format, 'png');
 assert.equal(auto.format, 'jpeg');
+
+// ── 显式 JPG 交付：质量 95、4:4:4；无几何变化也编码一次，源 JPEG 无变化则原字节复用 ──
+const detailPng = await sharp(Buffer.from(`
+  <svg width="720" height="960" xmlns="http://www.w3.org/2000/svg">
+    <rect width="720" height="960" fill="#d8c8b8"/>
+    <g opacity="0.55" stroke="#7e5e43" stroke-width="2">
+      <path d="M0 40C180 90 360 0 720 55M0 180C240 120 430 235 720 165M0 310C150 360 500 275 720 340"/>
+      <path d="M40 0C95 220 15 520 70 960M210 0C160 260 260 610 205 960M520 0C590 330 460 690 540 960"/>
+    </g>
+    <text x="36" y="860" font-family="sans-serif" font-size="13" fill="#28211d">SOFA-02 / 原木纹理 / 仅限室内使用</text>
+  </svg>
+`)).png().toBuffer();
+const deliveryFormatOnly = await normalizeGeneratedImageToSize(detailPng, '720x960', { deliveryFormat: 'jpeg' });
+await assertDeliveryJpeg(deliveryFormatOnly.imageBuffer);
+assert.equal(deliveryFormatOnly.format, 'jpeg');
+assert.equal(deliveryFormatOnly.changed, true);
+assert.equal(deliveryFormatOnly.width, 720);
+assert.equal(deliveryFormatOnly.height, 960);
+
+const deliveryResized = await normalizeGeneratedImageToSize(detailPng, '360x480', { deliveryFormat: 'jpeg' });
+await assertDeliveryJpeg(deliveryResized.imageBuffer);
+assert.equal(deliveryResized.width, 360);
+assert.equal(deliveryResized.height, 480);
+
+const verifiedJpeg = await sharp(detailPng).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+const reusedJpeg = await normalizeGeneratedImageToSize(verifiedJpeg, '720x960', { deliveryFormat: 'jpeg' });
+assert.equal(reusedJpeg.changed, false);
+assert.equal(reusedJpeg.imageBuffer.equals(verifiedJpeg), true, 'verified JPEG bytes must not be re-encoded');
+
+const resizedJpeg = await normalizeGeneratedImageToSize(verifiedJpeg, '360x480', { deliveryFormat: 'jpeg' });
+await assertDeliveryJpeg(resizedJpeg.imageBuffer);
+assert.equal(resizedJpeg.width, 360);
+assert.equal(resizedJpeg.height, 480);
+
+const nativeDeliveryJpeg = await normalizeGeneratedImageToNativeRatio(
+  await makeJpeg(1024, 1376),
+  '1024x1366',
+  { deliveryFormat: 'jpeg' },
+);
+await assertDeliveryJpeg(nativeDeliveryJpeg.imageBuffer);
+assert.equal(nativeDeliveryJpeg.width, 1024);
+assert.equal(nativeDeliveryJpeg.height, 1366);
+
+const nativePngCrop = await normalizeGeneratedImageToNativeRatio(detailPng, '600x960', { deliveryFormat: 'jpeg' });
+await assertDeliveryJpeg(nativePngCrop.imageBuffer);
+assert.equal(nativePngCrop.width, 600);
+assert.equal(nativePngCrop.height, 960);
+
+const transparentPng = await sharp({
+  create: { width: 320, height: 240, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+}).composite([{
+  input: Buffer.from('<svg width="320" height="240" xmlns="http://www.w3.org/2000/svg"><rect x="72" y="48" width="176" height="144" fill="#4b78a8"/></svg>'),
+  left: 0,
+  top: 0,
+}]).png().toBuffer();
+const transparentDelivery = await normalizeGeneratedImageToSize(transparentPng, '320x240', { deliveryFormat: 'jpeg' });
+assert.equal(transparentDelivery.format, 'png');
+assert.equal(transparentDelivery.changed, false);
+assert.equal(transparentDelivery.imageBuffer.equals(transparentPng), true);
+const transparentMetadata = await sharp(transparentDelivery.imageBuffer).metadata();
+assert.equal(transparentMetadata.hasAlpha, true);
+const transparentStats = await sharp(transparentDelivery.imageBuffer).stats();
+assert.equal(transparentStats.channels[3].min, 0);
+assert.equal(transparentStats.channels[3].max, 255);
+
+const transparentResized = await normalizeGeneratedImageToSize(transparentPng, '160x120', { deliveryFormat: 'jpeg' });
+assert.equal(transparentResized.format, 'png');
+const transparentResizedStats = await sharp(transparentResized.imageBuffer).stats();
+assert.equal(transparentResizedStats.channels[3].min, 0);
+assert.equal(transparentResizedStats.channels[3].max, 255);
 
 console.log('image-output-normalize tests passed');

@@ -1,6 +1,7 @@
 // node scripts/unified-image-queue.test.ts
 // Real SQLite + execution facade + image queue; all HTTP is intercepted and unpriced.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,16 +36,31 @@ const { queryTeamUsage } = await import('../lib/team-service/usage.ts');
 
 const originalFetch = globalThis.fetch;
 const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#eeeeee' } }).png().toBuffer();
-const requests: Array<{ url: string; method: string; model?: string; size?: string }> = [];
+const opaqueDeliveryPng = await sharp({
+  create: { width: 1440, height: 1920, channels: 3, background: '#d7c7b5' },
+}).png().toBuffer();
+const requests: Array<{
+  url: string; method: string; model?: string; size?: string; response_format?: string; images?: string[];
+}> = [];
 let qiniuPosts = 0;
 let tencentPosts = 0;
+let fixtureImageBytes = png;
+let fixtureImageMime = 'image/png';
+
+function fixtureImageResponse(): Response {
+  return new Response(new Uint8Array(fixtureImageBytes), {
+    headers: { 'Content-Type': fixtureImageMime },
+  });
+}
 
 globalThis.fetch = (async (input, init) => {
   const url = String(input);
   const method = String(init?.method || 'GET').toUpperCase();
-  let body: { model?: string; size?: string } = {};
+  let body: { model?: string; size?: string; response_format?: string; images?: string[] } = {};
   if (typeof init?.body === 'string') {
-    try { body = JSON.parse(init.body) as { model?: string; size?: string }; } catch { /* non-JSON fixture */ }
+    try {
+      body = JSON.parse(init.body) as { model?: string; size?: string; response_format?: string; images?: string[] };
+    } catch { /* non-JSON fixture */ }
   }
   requests.push({ url, method, ...body });
   if (url.startsWith('https://qiniu.example.test/')) {
@@ -52,11 +68,11 @@ globalThis.fetch = (async (input, init) => {
       qiniuPosts += 1;
       return Response.json({
         id: 'qiniu-image-1', status: 'completed',
-        metadata: { url: 'https://qiniu.example.test/result.png' },
+        metadata: { url: 'https://qiniu.example.test/result-image' },
       });
     }
-    if (method === 'GET' && url.endsWith('/result.png')) {
-      return new Response(new Uint8Array(png), { headers: { 'Content-Type': 'image/png' } });
+    if (method === 'GET' && url.endsWith('/result-image')) {
+      return fixtureImageResponse();
     }
   }
   if (url.startsWith('https://tencent.example.test/')) {
@@ -64,11 +80,11 @@ globalThis.fetch = (async (input, init) => {
       tencentPosts += 1;
       return Response.json({
         id: 'tencent-image-1', status: 'completed',
-        metadata: { url: 'https://tencent.example.test/result.png' },
+        metadata: { url: 'https://tencent.example.test/result-image' },
       });
     }
-    if (method === 'GET' && url.endsWith('/result.png')) {
-      return new Response(new Uint8Array(png), { headers: { 'Content-Type': 'image/png' } });
+    if (method === 'GET' && url.endsWith('/result-image')) {
+      return fixtureImageResponse();
     }
   }
   throw new Error(`unexpected fixture request: ${method} ${url}`);
@@ -79,6 +95,7 @@ function insertMemberAndProject(
   projectId: string,
   providerId: string,
   model: string,
+  usage: string = 'scene_seed',
 ): string {
   const now = new Date().toISOString();
   const imagePath = path.join(root, `${projectId}.png`);
@@ -86,8 +103,8 @@ function insertMemberAndProject(
   db.prepare(`INSERT INTO projects (id, name, providerId, model, prompt, size, quality)
     VALUES (?, ?, ?, ?, 'prompt', '1728x2304', 'auto')`).run(projectId, projectId, providerId, model);
   db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, mimeType, usage)
-    VALUES (?, ?, 'input', ?, ?, 'image/png', 'scene_seed')`)
-    .run(`image-${projectId}`, projectId, `${projectId}.png`, imagePath);
+    VALUES (?, ?, 'input', ?, ?, 'image/png', ?)`)
+    .run(`image-${projectId}`, projectId, `${projectId}.png`, imagePath, usage);
   db.prepare(`INSERT INTO team_resource_scopes
     (resourceType, resourceId, ownerUserId, rootType, rootId, createdAt, updatedAt)
     VALUES ('project', ?, 'member', 'project', ?, ?, ?)`).run(projectId, projectId, now, now);
@@ -159,6 +176,50 @@ function findChannel(taskId: string): { channelKey: string; state: string; opera
   `).get(taskId) as { channelKey: string; state: string; operationId: string | null; remoteId: string | null };
 }
 
+interface PublishedImageRow {
+  jobStatus: string;
+  outputImageId: string;
+  filename: string;
+  path: string;
+  mimeType: string;
+  usage: string;
+  width: number;
+  height: number;
+}
+
+function publishedImage(jobId: string): PublishedImageRow {
+  const row = getDb().prepare(`
+    SELECT j.status AS jobStatus, j.outputImageId, a.filename, a.path, a.mimeType, a.usage, a.width, a.height
+    FROM jobs j JOIN image_assets a ON a.id = j.outputImageId
+    WHERE j.id = ?
+  `).get(jobId) as PublishedImageRow | undefined;
+  assert.ok(row, `published image for ${jobId}`);
+  return row;
+}
+
+function managedFileFor(absolutePath: string) {
+  const relativePath = path.relative(path.join(root, 'storage'), absolutePath).split(path.sep).join('/');
+  return getDb().prepare(`SELECT state, mimeType, byteSize, sha256
+    FROM team_files WHERE relativePath = ?`).get(relativePath) as {
+    state: string; mimeType: string; byteSize: number; sha256: string;
+  } | undefined;
+}
+
+function assertManagedDelivery(row: PublishedImageRow): void {
+  const bytes = fs.readFileSync(row.path);
+  const managed = managedFileFor(row.path);
+  assert.ok(managed, 'generated output must be registered as a managed team file');
+  assert.equal(managed.state, 'ready');
+  assert.equal(managed.mimeType, row.mimeType);
+  assert.equal(managed.byteSize, bytes.byteLength);
+  assert.equal(managed.sha256, createHash('sha256').update(bytes).digest('hex'));
+}
+
+function setFixtureImage(bytes: Buffer, mimeType: 'image/png' | 'image/jpeg'): void {
+  fixtureImageBytes = bytes;
+  fixtureImageMime = mimeType;
+}
+
 try {
   const runtime = await startTeamServiceRuntime();
   assert.equal(runtime.ready, true, runtime.code);
@@ -180,6 +241,7 @@ try {
   configureLegacyMediaProviderPool({ baseUrl: 'https://tencent.example.test', apiKey: 'fixture-tencent-key', capacity: 4 });
 
   const qiniuImageId = insertMemberAndProject(db, 'project-qiniu', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY);
+  setFixtureImage(opaqueDeliveryPng, 'image/png');
   insertUnifiedJob(db, { id: 'job-qiniu', projectId: 'project-qiniu', inputImageId: qiniuImageId, tier: '2k', ratio: '3:4' });
   await queue.runQueue({ projectId: 'project-qiniu', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
 
@@ -195,6 +257,20 @@ try {
   assert.equal(tencentPosts, 0, 'both-compatible request starts on qiniu');
   assert.equal(requests.filter((item) => item.method === 'POST')[0]?.model, 'qiniuyun/gpt-image-2-medium');
   assert.equal(requests.filter((item) => item.method === 'POST')[0]?.size, '1440x1920');
+  assert.equal(requests.filter((item) => item.method === 'POST')[0]?.response_format, 'png',
+    'qiniu must keep receiving the verified lossless PNG response format');
+  const qiniuOutput = publishedImage('job-qiniu');
+  assert.equal(qiniuOutput.jobStatus, 'succeeded');
+  assert.equal(qiniuOutput.mimeType, 'image/jpeg');
+  assert.match(qiniuOutput.filename, /\.jpg$/);
+  assert.equal(qiniuOutput.usage, 'scene_gen');
+  assert.equal(qiniuOutput.width, 1440);
+  assert.equal(qiniuOutput.height, 1920);
+  const qiniuOutputMetadata = await sharp(fs.readFileSync(qiniuOutput.path)).metadata();
+  assert.equal(qiniuOutputMetadata.format, 'jpeg');
+  assert.equal(qiniuOutputMetadata.width, 1440);
+  assert.equal(qiniuOutputMetadata.height, 1920);
+  assertManagedDelivery(qiniuOutput);
   assert.deepEqual(findChannel('job-qiniu'), {
     channelKey: 'qiniu', state: 'succeeded', operationId: findChannel('job-qiniu').operationId, remoteId: 'qiniu-image-1',
   });
@@ -251,11 +327,24 @@ try {
   assert.equal(qiniuPosts, 1, 're-running a finished queue must not submit again');
 
   const tencentImageId = insertMemberAndProject(db, 'project-tencent', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY);
+  const verifiedJpeg = await sharp({
+    create: { width: 1024, height: 1024, channels: 3, background: '#d5c5b4' },
+  }).jpeg({ quality: 95, chromaSubsampling: '4:4:4' }).toBuffer();
+  setFixtureImage(verifiedJpeg, 'image/jpeg');
   insertUnifiedJob(db, { id: 'job-tencent', projectId: 'project-tencent', inputImageId: tencentImageId, tier: '1k', ratio: '1:1' });
   await queue.runQueue({ projectId: 'project-tencent', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
   assert.equal(db.prepare(`SELECT status FROM jobs WHERE id = 'job-tencent'`).pluck().get(), 'succeeded');
   assert.equal(qiniuPosts, 1, 'a tencent-only combination never probes qiniu');
   assert.equal(tencentPosts, 1);
+  const tencentPost = requests.filter((item) => item.method === 'POST' && item.url.startsWith('https://tencent.example.test/')).at(-1);
+  assert.equal(tencentPost?.response_format, 'jpeg');
+  const tencentOutput = publishedImage('job-tencent');
+  assert.equal(tencentOutput.mimeType, 'image/jpeg');
+  assert.equal(tencentOutput.width, 1024);
+  assert.equal(tencentOutput.height, 1024);
+  assert.equal(fs.readFileSync(tencentOutput.path).equals(verifiedJpeg), true,
+    'an already compliant JPEG delivery must reuse the provider bytes');
+  assertManagedDelivery(tencentOutput);
   assert.deepEqual(findChannel('job-tencent'), {
     channelKey: 'tencent', state: 'succeeded', operationId: findChannel('job-tencent').operationId, remoteId: 'tencent-image-1',
   });
@@ -265,6 +354,79 @@ try {
     158,
     'tencent-only work is priced by the real tencent channel',
   );
+
+  const shotDeliveryImageId = insertMemberAndProject(
+    db, 'project-shot-delivery', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY, 'shot_source',
+  );
+  setFixtureImage(opaqueDeliveryPng, 'image/png');
+  insertUnifiedJob(db, {
+    id: 'job-shot-delivery', projectId: 'project-shot-delivery',
+    inputImageId: shotDeliveryImageId, tier: '2k', ratio: '3:4',
+  });
+  await queue.runQueue({ projectId: 'project-shot-delivery', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
+  const shotDeliveryOutput = publishedImage('job-shot-delivery');
+  assert.equal(shotDeliveryOutput.usage, 'shot_gen');
+  assert.equal(shotDeliveryOutput.mimeType, 'image/jpeg');
+  assert.match(shotDeliveryOutput.filename, /\.jpg$/);
+  assert.equal(shotDeliveryOutput.width, 1440);
+  assert.equal(shotDeliveryOutput.height, 1920);
+  assert.equal((await sharp(fs.readFileSync(shotDeliveryOutput.path)).metadata()).format, 'jpeg');
+  assertManagedDelivery(shotDeliveryOutput);
+
+  insertUnifiedJob(db, {
+    id: 'job-jpg-input', projectId: 'project-shot-delivery',
+    inputImageId: shotDeliveryOutput.outputImageId, tier: '2k', ratio: '3:4',
+  });
+  await queue.runQueue({ projectId: 'project-shot-delivery', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
+  const jpegInputPost = requests.filter((item) => item.method === 'POST' && item.url.startsWith('https://qiniu.example.test/')).at(-1);
+  assert.match(jpegInputPost?.images?.[0] ?? '', /^data:image\/jpeg;base64,/,
+    'a delivered JPG must be reusable as a model input without a preview copy');
+  assert.equal(publishedImage('job-jpg-input').mimeType, 'image/jpeg');
+
+  const transparentPng = await sharp({
+    create: { width: 1440, height: 1440, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
+  }).composite([{
+    input: Buffer.from('<svg width="1440" height="1440" xmlns="http://www.w3.org/2000/svg"><rect x="216" y="216" width="1008" height="1008" fill="#376d92"/></svg>'),
+    left: 0,
+    top: 0,
+  }]).png().toBuffer();
+  const transparentImageId = insertMemberAndProject(
+    db, 'project-transparent-delivery', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY, 'scene_seed',
+  );
+  setFixtureImage(transparentPng, 'image/png');
+  insertUnifiedJob(db, {
+    id: 'job-transparent-delivery', projectId: 'project-transparent-delivery',
+    inputImageId: transparentImageId, tier: '2k', ratio: '1:1',
+  });
+  await queue.runQueue({ projectId: 'project-transparent-delivery', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
+  const transparentOutput = publishedImage('job-transparent-delivery');
+  assert.equal(transparentOutput.mimeType, 'image/png');
+  assert.match(transparentOutput.filename, /\.png$/);
+  assert.equal(transparentOutput.usage, 'scene_gen');
+  assert.equal(transparentOutput.width, 1440);
+  assert.equal(transparentOutput.height, 1440);
+  const transparentOutputBytes = fs.readFileSync(transparentOutput.path);
+  const transparentOutputMetadata = await sharp(transparentOutputBytes).metadata();
+  assert.equal(transparentOutputMetadata.format, 'png');
+  assert.equal(transparentOutputMetadata.hasAlpha, true);
+  const transparentOutputStats = await sharp(transparentOutputBytes).stats();
+  assert.equal(transparentOutputStats.channels[3].min, 0);
+  assert.equal(transparentOutputStats.channels[3].max, 255);
+  assertManagedDelivery(transparentOutput);
+
+  const nonSceneImageId = insertMemberAndProject(
+    db, 'project-non-scene-delivery', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY, 'video_source',
+  );
+  setFixtureImage(opaqueDeliveryPng, 'image/png');
+  insertUnifiedJob(db, {
+    id: 'job-non-scene-delivery', projectId: 'project-non-scene-delivery',
+    inputImageId: nonSceneImageId, tier: '2k', ratio: '1:1',
+  });
+  await queue.runQueue({ projectId: 'project-non-scene-delivery', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
+  const nonSceneOutput = publishedImage('job-non-scene-delivery');
+  assert.equal(nonSceneOutput.mimeType, 'image/png');
+  assert.match(nonSceneOutput.filename, /\.png$/);
+  setFixtureImage(png, 'image/png');
 
   const retryImageId = insertMemberAndProject(db, 'project-generation-turn', UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY);
   insertUnifiedJob(db, {
@@ -301,6 +463,8 @@ try {
   await queue.runQueue({ projectId: 'project-legacy', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
   assert.equal(db.prepare(`SELECT status FROM jobs WHERE id = 'job-legacy'`).pluck().get(), 'succeeded');
   assert.equal(qiniuPosts, qiniuPostsBeforeLegacy + 1, 'legacy jobs keep their original single-channel provider path');
+  assert.equal(publishedImage('job-legacy').mimeType, 'image/jpeg',
+    'legacy team jobs in the same scene/shot context use the same JPG delivery policy');
   assert.equal(
     db.prepare('SELECT COUNT(*) FROM execution_media_tasks').pluck().get(),
     taskCountBeforeLegacy,
