@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { resolveDeploymentConfig } from './generate-config.mjs';
+import { synchronizeCaddyConfiguration } from './caddy-sync.mjs';
 import { sha256File, verifyReleaseManifest } from './distribution.mjs';
 import { runControlledServiceAction } from './service-control.mjs';
 import { createTeamBackup, createTeamBackupId, recoverInterruptedTeamBackup, TeamBackupSnapshotTimeoutError, verifyTeamBackup } from '../../lib/team-service/maintenance/backup.ts';
@@ -99,6 +100,22 @@ function startApp(config) {
     env: { ...process.env, CREATIVE_STUDIO_EXACT_APP_SERVICE: app.id },
   });
   if (result.status !== 0) throw new Error('精确 app SCM 服务启动失败');
+}
+function caddyfileSnapshot(config) {
+  const file = path.join(config.serviceRoot, 'Caddyfile');
+  return { file, content: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null };
+}
+async function syncCaddyConfiguration(config, releaseId, previous) {
+  const resolved = resolvedFor(config, releaseId);
+  const caddy = resolved.services.find((service) => service.role === 'caddy');
+  if (!caddy) throw new Error('部署配置缺少 Caddy 服务');
+  return synchronizeCaddyConfiguration({
+    caddyfile: previous.file,
+    previousContent: previous.content,
+    stateFile: path.join(config.serviceRoot, 'Caddyfile.applied.sha256'),
+    caddyExecutable: resolved.caddyExecutable,
+    serviceId: caddy.id,
+  });
 }
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitService(config, releaseId, expected) {
@@ -426,10 +443,12 @@ try {
             },
             async startMaintenance() {
               const { generateDeploymentConfiguration } = await import('./generate-config.mjs');
+              const previousCaddyfile = caddyfileSnapshot(config);
               generateDeploymentConfiguration({ ...readJson(configPath), releaseId: target.releaseId }, config.serviceRoot);
               const state = fs.existsSync(persistedPath) ? readJson(persistedPath) : null;
               if (!state?.completedStages?.includes('start_maintenance')) startApp({ ...config, releaseId: target.releaseId });
               await waitService(config, target.releaseId, 'maintenance');
+              await syncCaddyConfiguration(config, target.releaseId, previousCaddyfile);
             },
             async migrate() {
               const team = workerDb.prepare('SELECT MAX(version) AS version FROM team_schema_migrations').pluck().get();
@@ -599,9 +618,11 @@ try {
         },
         async startMaintenance() {
           const { generateDeploymentConfiguration } = await import('./generate-config.mjs');
+          const previousCaddyfile = caddyfileSnapshot(config);
           generateDeploymentConfiguration({ ...readJson(configPath), releaseId: toRelease.releaseId }, config.serviceRoot);
           startApp({ ...config, releaseId: toRelease.releaseId });
           await waitService(config, toRelease.releaseId, 'maintenance');
+          await syncCaddyConfiguration(config, toRelease.releaseId, previousCaddyfile);
         },
         async migrate() {
           const team = db.prepare('SELECT MAX(version) AS version FROM team_schema_migrations').pluck().get();

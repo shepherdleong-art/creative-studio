@@ -104,6 +104,11 @@ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_schema_migrations').pluc
 
 // 模拟 v13 旧库，验证所有后续读路径索引都由升级闸门重建。
 const upgradeIndexes = [...EXECUTION_READ_PATH_INDEXES, ...EXECUTION_ACTIVE_READ_INDEXES, ...EXECUTION_MEMBER_READ_INDEXES];
+db.exec('DROP TABLE IF EXISTS execution_operation_payloads');
+if ((db.prepare('PRAGMA table_info(execution_operations)').all() as Array<{ name: string }>)
+  .some(column => column.name === 'inputSnapshotSha256')) {
+  db.exec('ALTER TABLE execution_operations DROP COLUMN inputSnapshotSha256');
+}
 db.prepare('DELETE FROM execution_schema_migrations WHERE version >= 14').run();
 for (const indexName of upgradeIndexes) db.prepare(`DROP INDEX IF EXISTS ${indexName}`).run();
 assert.equal((await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) })).available, true);

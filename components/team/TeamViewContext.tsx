@@ -46,6 +46,23 @@ export function useTeamViewCache() {
   return cache;
 }
 
+/**
+ * Capture a session-bound write token before an admin refresh starts. A successful
+ * response can only repopulate the window cache while the same view session and
+ * revision are still active; logout, account switch, 401/403, or a newer write
+ * invalidates the token and the late response is discarded.
+ */
+export function useAdminProjectionWriter() {
+  const cache = useTeamViewCache();
+  return useCallback((projection: string) => {
+    const read = cache?.beginRead(projection);
+    return (value: unknown) => {
+      if (!cache || !read) return false;
+      return cache.write(read, value);
+    };
+  }, [cache]);
+}
+
 const emptyStamp = () => '';
 
 function readViewStamp(cache: TeamViewCache | undefined) {

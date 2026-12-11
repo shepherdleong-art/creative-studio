@@ -70,7 +70,7 @@ assert.match(usage, /params\.set\('pageSize', String\(pageSize\)\)/, '明细请�
 assert.doesNotMatch(usage, /section=summary.*page=/, '摘要请求不得携带分页参数');
 assert.match(
   usage,
-  /\}, \[server, summaryQuery, summaryNonce, revalidate\]\);/,
+  /\}, \[beginProjectionWrite, commitSummary, firstSummaryQuery, revalidate, server, sessionIdentity, summaryNonce, summaryQuery\]\);/,
   '摘要请求不得依赖页码/页签：翻页与切 section 不能重新下载汇总',
 );
 assert.match(usage, /signal: controller\.signal/, '两个请求都必须可取消（防止旧响应覆盖新页）');
@@ -79,6 +79,10 @@ assert.match(usage, /if \(body\.pagination\.page !== page\) setPage\(body\.pagin
 assert.match(usage, /setListError/, '明细失败必须单独保留错误');
 assert.match(usage, /setSummaryError/, '摘要失败必须单独保留错误');
 assert.match(usage, /setListNonce/, '明细失败必须提供重试入口');
+assert.match(usage, /SessionSnapshotCache/, '摘要与明细必须按查询身份保留多组快照');
+assert.match(usage, /\.bind\(sessionIdentity\)/, '用量快照必须绑定当前会话身份');
+assert.match(usage, /const summaryLoading = !summary && !summaryError;/, '命中快照时不得进入空白加载态');
+assert.match(usage, /const listLoading = !list && !listError;/, '命中任务快照时不得进入空白加载态');
 assert.match(usage, /const changeTab = \(next: DetailTab\) => \{ setTab\(next\); setPage\(1\); \}/, '切页签必须回第 1 页');
 assert.match(usage, /const changeOtherKind = \(next: OtherKind\) => \{ setOtherKind\(next\); setPage\(1\); \}/, '切其他记录类型必须回第 1 页');
 assert.match(usage, /if \(next\.pageSize !== pageSize\) \{ setPageSize\(next\.pageSize\); setPage\(1\); return; \}/, '改 pageSize 必须回第 1 页');
