@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
 import type { CompanyProviderRuntimeStatus as RuntimeStatus } from '@/lib/company-provider-runtime';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter } from '@/components/team/TeamViewContext';
 
 const STATUS_LABELS: Record<RuntimeStatus['status'], string> = {
   not_configured: '未配置',
@@ -39,6 +41,7 @@ async function fetchRuntimeStatus(signal?: AbortSignal, fresh = false): Promise<
 }
 
 export default function CompanyProviderRuntimeStatus({ initialStatus }: { initialStatus?: RuntimeStatus | null }) {
+  const beginProjectionWrite = useAdminProjectionWriter();
   const [status, setStatus] = useState<RuntimeStatus | null>(initialStatus ?? null);
   const [refreshing, setRefreshing] = useState(false);
   const requestIdRef = useRef(0);
@@ -46,14 +49,16 @@ export default function CompanyProviderRuntimeStatus({ initialStatus }: { initia
 
   const refresh = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    const writeStatus = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.companyStatus);
     setRefreshing(true);
     // 手动刷新显式走一次新的实时本机探测，不复用管理侧正向缓存。
     const nextStatus = await fetchRuntimeStatus(undefined, true);
     if (mountedRef.current && requestId === requestIdRef.current) {
       setStatus(nextStatus);
+      writeStatus(nextStatus);
       setRefreshing(false);
     }
-  }, []);
+  }, [beginProjectionWrite]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -61,17 +66,19 @@ export default function CompanyProviderRuntimeStatus({ initialStatus }: { initia
     if (initialStatus) return () => { mountedRef.current = false; };
     const controller = new AbortController();
     const requestId = ++requestIdRef.current;
+    const writeStatus = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.companyStatus);
     void (async () => {
       const nextStatus = await fetchRuntimeStatus(controller.signal);
       if (mountedRef.current && requestId === requestIdRef.current) {
         setStatus(nextStatus);
+        writeStatus(nextStatus);
       }
     })();
     return () => {
       mountedRef.current = false;
       controller.abort();
     };
-  }, [initialStatus]);
+  }, [beginProjectionWrite, initialStatus]);
 
   const current = status ?? EMPTY_STATUS;
   return (

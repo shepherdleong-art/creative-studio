@@ -6,6 +6,8 @@ import type { PublicResourceCandidate } from '@/lib/team-service/resource-candid
 import { cleanBgmCategory, MAX_BGM_CATEGORY_CHARS } from '@/lib/media-core/bgm-category';
 import { teamError, teamWrite } from './client';
 import { EmptyState, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter } from './TeamViewContext';
 
 export type TeamResourceCandidate = PublicResourceCandidate;
 const PAGE_SIZE = 20;
@@ -21,9 +23,12 @@ export default function TeamResourceCandidates({ refreshKey = 0, initialCandidat
   initialCandidates?: TeamResourceCandidate[];
   revalidate?: boolean;
 }) {
+  const beginProjectionWrite = useAdminProjectionWriter();
   const [candidates, setCandidates] = useState<TeamResourceCandidate[]>(initialCandidates ?? []);
   const [loaded, setLoaded] = useState(Boolean(initialCandidates));
   const seededRef = useRef(Boolean(initialCandidates));
+  const previousRevalidate = useRef(revalidate);
+  const previousRefreshKey = useRef(refreshKey);
   const [busyId, setBusyId] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -37,31 +42,45 @@ export default function TeamResourceCandidates({ refreshKey = 0, initialCandidat
   const [bgmBatchBusy, setBgmBatchBusy] = useState(false);
 
   async function refresh() {
+    const writeResources = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.resources);
     const response = await fetch('/api/team/public-resources', { cache: 'no-store' });
     if (!response.ok) throw new Error(await teamError(response, '资源读取失败'));
     const body = await response.json() as { candidates: TeamResourceCandidate[] };
     setCandidates(body.candidates);
+    writeResources(body.candidates);
     setError('');
   }
 
   useEffect(() => {
     // 首屏已随服务端注入候选列表时跳过首轮重复拉取（`refreshKey` 变化是本次页面内的写后刷新）。
+    const wasRevalidate = previousRevalidate.current;
+    const refreshRequested = previousRefreshKey.current !== refreshKey;
+    previousRevalidate.current = revalidate;
+    previousRefreshKey.current = refreshKey;
     if (seededRef.current && refreshKey === 0) {
       seededRef.current = false;
-      if (!revalidate) return;
+      if (!revalidate && !refreshRequested) return;
+    } else if (!revalidate && wasRevalidate && !refreshRequested) {
+      return;
     }
     seededRef.current = false;
+    const writeResources = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.resources);
     const controller = new AbortController();
     void fetch('/api/team/public-resources', { cache: 'no-store', signal: controller.signal })
       .then(async response => {
         if (!response.ok) throw new Error(await teamError(response, '资源读取失败'));
         return response.json() as Promise<{ candidates: TeamResourceCandidate[] }>;
       })
-      .then(body => { if (!controller.signal.aborted) { setCandidates(body.candidates); setError(''); } })
+      .then(body => {
+        if (controller.signal.aborted) return;
+        setCandidates(body.candidates);
+        writeResources(body.candidates);
+        setError('');
+      })
       .catch(cause => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '资源读取失败'); })
       .finally(() => { if (!controller.signal.aborted) setLoaded(true); });
     return () => controller.abort();
-  }, [refreshKey, revalidate]);
+  }, [beginProjectionWrite, refreshKey, revalidate]);
 
   async function update(candidate: TeamResourceCandidate, action: ResourceAction) {
     if (action === 'withdraw' && !window.confirm(`撤回「${candidate.name}」的团队发布？撤回后成员不能在新创作中选用，可稍后重新发布。`)) return;
