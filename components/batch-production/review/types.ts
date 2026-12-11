@@ -18,6 +18,8 @@ export interface UnifiedFilmState {
   coverStatus: string | null;
   durationSec: number;
   arrangement: BatchOutputClipEditView | null;
+  /** 详情刷新状态；loading/error 时保留上一次可用画面，但停止编辑。 */
+  arrangementStatus?: 'loading' | 'ready' | 'error';
   visible: boolean;
   warnings: string[];
   sourceWarnings?: string[];

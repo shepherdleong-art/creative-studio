@@ -657,6 +657,14 @@ assert.equal(
   await running;
   assert.equal(savedWhileSlow, 1, '快方案应在慢方案未完成时保存，不能等待整组 Promise.all');
   assert.equal(liveCount, 1, '运行中成功数应立即更新，供前端加载结果');
+  const firstPersistedStage = JSON.parse((db.prepare(
+    `SELECT payloadJson FROM script_studio_task_stages WHERE taskId = ? AND stage = 'generate'`,
+  ).get(streamingTask.id) as { payloadJson: string }).payloadJson) as {
+    firstPersistedAt?: string;
+    firstPersistedScriptId?: string;
+  };
+  assert.ok(firstPersistedStage.firstPersistedAt, '首份持久化时刻必须随 generate 阶段落库');
+  assert.ok(firstPersistedStage.firstPersistedScriptId, '首份持久化必须能关联到具体脚本');
   const resumedPlans: number[] = [];
   const resumed = await executeScriptStudioTask({
     ...streamingDeps, signal: undefined,

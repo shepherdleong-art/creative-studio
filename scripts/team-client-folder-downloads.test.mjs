@@ -162,6 +162,53 @@ try {
   await assert.rejects(() => controller.createDownloads(manifests, { targetRoot: 'relative/path' }), /保存目录无效/);
 
   const stateOf = (id) => controller.listTransfers().find((item) => item.id === id).state;
+
+  // 8. 跨盘硬链接失败时走异步复制，且同名的用户文件仍不能覆盖。
+  const crossVolumeFolder = path.join(root, 'CrossVolume');
+  const crossVolumeExisting = path.join(
+    crossVolumeFolder, '20261203-XQ22A', '01-v1', '20261203-XQ22A-01.mp4',
+  );
+  fs.mkdirSync(path.dirname(crossVolumeExisting), { recursive: true });
+  fs.writeFileSync(crossVolumeExisting, 'cross-volume-user-file');
+  const realLinkSync = fs.linkSync;
+  const realLink = fs.promises.link;
+  const realCopyFileSync = fs.copyFileSync;
+  const realCopyFile = fs.promises.copyFile;
+  let syncCopyCalls = 0;
+  let asyncCopyCalls = 0;
+  const failCrossDeviceLink = () => {
+    throw Object.assign(new Error('forced cross-device link'), { code: 'EXDEV' });
+  };
+  fs.linkSync = failCrossDeviceLink;
+  fs.promises.link = async () => failCrossDeviceLink();
+  fs.copyFileSync = (...args) => {
+    syncCopyCalls += 1;
+    return realCopyFileSync(...args);
+  };
+  fs.promises.copyFile = async (...args) => {
+    asyncCopyCalls += 1;
+    return realCopyFile(...args);
+  };
+  try {
+    const [crossVolumeId] = await controller.createDownloads([manifests[0]], { targetRoot: crossVolumeFolder });
+    await controller.waitForIdle();
+    assert.equal(stateOf(crossVolumeId), 'ready');
+    assert.equal(syncCopyCalls, 0, 'cross-volume publication must not block on fs.copyFileSync');
+    assert.ok(asyncCopyCalls >= 2, 'EEXIST must retry through asynchronous exclusive copies');
+    assert.equal(fs.readFileSync(crossVolumeExisting, 'utf8'), 'cross-volume-user-file');
+    assert.deepEqual(
+      fs.readFileSync(path.join(
+        crossVolumeFolder, '20261203-XQ22A', '01-v1', '20261203-XQ22A-01 (1).mp4',
+      )),
+      videoA,
+    );
+  } finally {
+    fs.linkSync = realLinkSync;
+    fs.promises.link = realLink;
+    fs.copyFileSync = realCopyFileSync;
+    fs.promises.copyFile = realCopyFile;
+  }
+
   const sharedFolder = path.join(root, 'Shared');
   fs.mkdirSync(sharedFolder);
   const sameName = manifests.map((item) => ({ ...item, relativeDirectory: '', displayName: 'film.mp4' }));
