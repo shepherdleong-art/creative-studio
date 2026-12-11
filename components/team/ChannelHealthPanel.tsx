@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GroupHeading, StatusDot, Tag, ToolbarButton } from '@/components/ui/Appearance';
 import { teamError, teamWrite } from './client';
 import type { TeamChannelHealthView } from '@/lib/team-service/channel-health';
+import { ADMIN_VIEW_PROJECTION_KEYS } from '@/lib/team-view-cache';
+import { useAdminProjectionWriter } from './TeamViewContext';
 
 interface ResponseBody {
   items: TeamChannelHealthView[];
@@ -33,27 +35,34 @@ function stateText(item: TeamChannelHealthView): string {
 }
 
 export default function ChannelHealthPanel({ initialData, revalidate = false }: { initialData?: ResponseBody; revalidate?: boolean } = {}) {
+  const beginProjectionWrite = useAdminProjectionWriter();
   const [data, setData] = useState<ResponseBody | null>(initialData ?? null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const seededRef = useRef(Boolean(initialData));
+  const previousRevalidate = useRef(revalidate);
 
   const refresh = useCallback(async () => {
+    const writeHealth = beginProjectionWrite(ADMIN_VIEW_PROJECTION_KEYS.channelHealth);
     const response = await fetch('/api/team/channel-health', {
       credentials: 'same-origin',
       cache: 'no-store',
     });
     if (!response.ok) throw new Error(await teamError(response, '无法读取通道健康状态'));
-    setData(await response.json() as ResponseBody);
-  }, []);
+    const body = await response.json() as ResponseBody;
+    setData(body);
+    writeHealth(body);
+  }, [beginProjectionWrite]);
 
   useEffect(() => {
     // 首屏已随服务端注入通道健康时不再重复首轮拉取。
+    const wasRevalidate = previousRevalidate.current;
+    previousRevalidate.current = revalidate;
     if (seededRef.current) {
       seededRef.current = false;
       if (!revalidate) return;
-    }
+    } else if (!revalidate && wasRevalidate) return;
     void Promise.resolve()
       .then(refresh)
       .catch((cause) => setError(cause instanceof Error ? cause.message : '无法读取通道健康状态'));
