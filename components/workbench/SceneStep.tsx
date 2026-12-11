@@ -465,10 +465,11 @@ export default function SceneStep({
                   {selectedSeed?.imageUrl
                     ? <ImagePreview
                         active={active}
-                        src={toPreviewThumbnailUrl(selectedSeed.imageUrl, 1280)}
-                        previewSrc={toPreviewThumbnailUrl(selectedSeed.imageUrl, 480)}
+                        src={toPreviewThumbnailUrl(selectedSeed.imageUrl, team ? 480 : 1280)}
+                        previewSrc={team ? undefined : toPreviewThumbnailUrl(selectedSeed.imageUrl, 480)}
                         zoomSrc={selectedSeed.imageUrl}
                         alt="原始场景图"
+                        previewMode={team ? 'fixed' : 'progressive'}
                       />
                     : <span className={s.placeholder}><Icon name="image" size={22} /><span>原图不可用</span></span>}
                 </div>
@@ -483,10 +484,11 @@ export default function SceneStep({
                     selectedResultUrl
                       ? <ImagePreview
                           active={active}
-                          src={toPreviewThumbnailUrl(selectedResultUrl, 1280)}
-                          previewSrc={toPreviewThumbnailUrl(selectedResultUrl, 480)}
+                          src={toPreviewThumbnailUrl(selectedResultUrl, team ? 480 : 1280)}
+                          previewSrc={team ? undefined : toPreviewThumbnailUrl(selectedResultUrl, 480)}
                           zoomSrc={selectedResultUrl}
                           alt="候选结果"
+                          previewMode={team ? 'fixed' : 'progressive'}
                         />
                       : <span className={`${s.placeholder} ${selectedKind === 'failed' ? s.placeholderFail : ''}`}>
                           {selectedKind === 'failed'
