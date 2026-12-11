@@ -96,6 +96,58 @@ try {
   assert.ok(Array.isArray(emptyBody.candidates), '候选必须来自真实资源列表');
   assert.ok(emptyBody.candidates.every((value) => (value as { published: boolean }).published), '首管理员只登记明确的内置公共资源');
 
+  const bgmRoot = path.join(root, 'storage', 'bgm');
+  fs.mkdirSync(bgmRoot, { recursive: true });
+  fs.writeFileSync(path.join(bgmRoot, 'candidate-ready.mp3'), '');
+  fs.mkdirSync(path.join(bgmRoot, 'candidate-directory.mp3'));
+  const addBgmTrack = (id: string, relativePath: string) => {
+    db.prepare(`INSERT INTO final_edit_bgm_tracks (
+      id, relativePath, fileFingerprint, durationUs, format, status, scannedAt
+    ) VALUES (?, ?, ?, 120000000, 'mp3', 'ready', ?)`)
+      .run(id, relativePath, `fingerprint-${id}`, new Date().toISOString());
+    db.prepare(`INSERT INTO team_resource_scopes (
+      resourceType, resourceId, ownerUserId, visibility, parentType, parentId,
+      rootType, rootId, createdAt, updatedAt
+    ) VALUES ('bgm', ?, ?, 'private', NULL, NULL, 'bgm', ?, ?, ?)`)
+      .run(id, admin.userId, id, new Date().toISOString(), new Date().toISOString());
+  };
+  addBgmTrack('bgm-ready', 'bgm/candidate-ready.mp3');
+  addBgmTrack('bgm-missing', 'bgm/candidate-missing.mp3');
+  addBgmTrack('bgm-directory', 'bgm/candidate-directory.mp3');
+  const symlinkTarget = path.join(bgmRoot, 'candidate-symlink-target.mp3');
+  const symlinkPath = path.join(bgmRoot, 'candidate-symlink.mp3');
+  fs.writeFileSync(symlinkTarget, '');
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(symlinkTarget, symlinkPath, 'file');
+    symlinkCreated = true;
+    addBgmTrack('bgm-symlink', 'bgm/candidate-symlink.mp3');
+  } catch {
+    // Windows 未开启开发者模式时普通用户不能创建符号链接；其余类型仍覆盖。
+  }
+  const mutableFs = fs as unknown as { lstatSync: typeof fs.lstatSync };
+  const originalLstatSync = mutableFs.lstatSync;
+  let syncLstatCalls = 0;
+  mutableFs.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+    syncLstatCalls += 1;
+    return originalLstatSync(...args);
+  }) as typeof fs.lstatSync;
+  let bgmCandidates: Array<{ resourceId: string }>;
+  try {
+    const response = await publicRoute.GET(request('GET', adminCookie));
+    assert.equal(response.status, 200);
+    bgmCandidates = (await response.json() as { candidates: Array<{ resourceId: string }> }).candidates;
+  } finally {
+    mutableFs.lstatSync = originalLstatSync;
+  }
+  assert.equal(syncLstatCalls, 0, '公共资源核验不得在请求线程调用同步 lstat');
+  assert.ok(bgmCandidates.some((item) => item.resourceId === 'bgm-ready'), '普通文件配乐必须保留');
+  assert.equal(bgmCandidates.some((item) => item.resourceId === 'bgm-missing'), false, '缺失文件配乐必须排除');
+  assert.equal(bgmCandidates.some((item) => item.resourceId === 'bgm-directory'), false, '非普通文件配乐必须排除');
+  if (symlinkCreated) {
+    assert.equal(bgmCandidates.some((item) => item.resourceId === 'bgm-symlink'), false, '符号链接配乐必须排除');
+  }
+
   const createdTemplate = await templateRoute.POST(new Request('https://studio.example.test/api/video-prompt-templates', {
     method: 'POST',
     headers: {

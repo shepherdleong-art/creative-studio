@@ -17,6 +17,7 @@ import {
   summarizeUnifiedAttemptCosts,
   type UnifiedTaskCostStatus,
 } from './unified-usage-contract.ts';
+import { readProductionTaskSelectionCached } from './model-option-cache.ts';
 
 class UnifiedUsageError extends Error {
   readonly status: number;
@@ -302,19 +303,18 @@ function taskFilter(
       filters.from && `${alias}.createdAt >= ?`,
       filters.to && `${alias}.createdAt < ?`,
     ].filter(Boolean).join(' AND ');
-    // 已在账期内创建的父任务无需检查尝试。仅为其余父任务构建账期内的尝试集合。
     const dates = [filters.from, filters.to].filter(Boolean);
+    // Keep both sides of the UNION independently indexable. A CASE expression
+    // here makes SQLite scan the whole media-task index even though every row
+    // carries a usable createdAt value.
     clauses.push(`t.id IN (
       SELECT mt.id FROM execution_media_tasks mt WHERE ${dateRange('mt')}
       UNION ALL
-      SELECT mt.id FROM execution_media_tasks mt WHERE CASE WHEN ${dateRange('mt')} THEN 0 ELSE mt.id IN (
-          SELECT o.mediaTaskId FROM execution_attempts a
-          JOIN execution_operations o ON o.id = a.operationId
-          WHERE o.mediaTaskId IS NOT NULL AND ${dateRange('a')}
-        ) END
+      SELECT o.mediaTaskId FROM execution_attempts a
+      JOIN execution_operations o ON o.id = a.operationId
+      WHERE o.mediaTaskId IS NOT NULL AND ${dateRange('a')}
     )`);
     values.push(...dates, ...dates);
-    values.push(...attemptValues);
   }
   if (filters.model) {
     const modelFilter = taskModelFilterValues(filters.model);
@@ -390,17 +390,19 @@ function productionTaskSelection(
   viewer: TeamViewer,
   filters: TeamUsageFilters,
 ) {
-  const unified = unifiedTaskSelection(viewer, filters);
+  const unified = taskFilter(viewer, filters);
   const standalone = standaloneAttemptSelection(db, viewer, filters);
-  // 一个执行操作可有多次传输尝试，沿用原操作冻结的模型和原始尝试费用。
+  // This is the compact filtered result shared by counts, model summaries and
+  // pagination. Full task projections are loaded only for the selected page.
   return {
-    sql: `${unified.sql}
+    sql: `SELECT t.id AS id, t.unifiedModel AS unifiedModel,
+        t.unifiedModel AS model, t.createdAt AS createdAt
+      FROM execution_media_tasks t
+      JOIN team_users u ON u.id = t.actorId
+      ${taskWhere(unified.clauses)}
       UNION ALL
-      SELECT o.id, o.actorId, o.scopeType, o.scopeId, o.module, o.taskId,
-        NULL, NULL, o.status, NULL,
-        CASE o.scopeType WHEN 'canvas' THEN 'canvas_node' ELSE 'one_click_film' END,
-        NULL, o.createdAt, o.updatedAt, u.employeeId, u.displayName,
-        COALESCE(MAX(${standalone.model}), '未定价模型'), o.step
+      SELECT o.id AS id, NULL AS unifiedModel,
+        COALESCE(MAX(${standalone.model}), '未定价模型') AS model, o.createdAt AS createdAt
       ${standalone.from}
       ${taskWhere(standalone.clauses)}
       GROUP BY o.id`,
@@ -414,22 +416,84 @@ function countSelectedTasks(db: Database.Database, { sql, values }: TaskSelectio
   return Number(db.prepare(`SELECT COUNT(*) FROM (${sql})`).pluck().get(...values) ?? 0);
 }
 
+interface ProductionTaskIdentityRow {
+  id: string;
+  unifiedModel: string | null;
+  model: string;
+  createdAt: string;
+}
+
+function productionTaskSelectionScope(viewer: TeamViewer, filters: TeamUsageFilters): string {
+  return JSON.stringify({
+    viewerRole: viewer.role,
+    viewerUserId: viewer.userId,
+    actorUserId: filters.actorUserId ?? null,
+    from: filters.from ?? null,
+    to: filters.to ?? null,
+    module: filters.module ?? null,
+    model: filters.model ?? null,
+    outcome: filters.outcome ?? null,
+  });
+}
+
+function loadProductionTaskIdentities(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters,
+): ProductionTaskIdentityRow[] {
+  const { sql, values } = productionTaskSelection(db, viewer, filters);
+  const rows = db.prepare(sql).all(...values) as ProductionTaskIdentityRow[];
+  rows.sort((left, right) => right.createdAt.localeCompare(left.createdAt)
+    || right.id.localeCompare(left.id)
+    || (right.unifiedModel ?? '').localeCompare(left.unifiedModel ?? ''));
+  return rows;
+}
+
+/**
+ * Compact filtered result shared by the summary and the first task page. The
+ * DB triggers from the attempt-aggregate domain invalidate it on every source
+ * write, so a view switch runs this UNION once instead of once per consumer.
+ */
+function productionTaskIdentities(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters,
+  ownReadTransaction = false,
+): ProductionTaskIdentityRow[] {
+  return readProductionTaskSelectionCached(
+    db,
+    productionTaskSelectionScope(viewer, filters),
+    () => loadProductionTaskIdentities(db, viewer, filters),
+    ownReadTransaction,
+  );
+}
+
 export function countTeamProductionUsageTasks(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
 ): number {
-  return countSelectedTasks(db, productionTaskSelection(db, viewer, filters));
+  return productionTaskIdentities(db, viewer, filters).length;
 }
 
 export function countProductionUsageTasksByModel(
   db: Database.Database,
   viewer: TeamViewer,
   filters: TeamUsageFilters = {},
+  options: { ownReadTransaction?: boolean } = {},
 ): Array<{ unifiedModel: string | null; model: string; taskCount: number }> {
-  const { sql, values } = productionTaskSelection(db, viewer, filters);
-  return db.prepare(`SELECT unifiedModel, model, COUNT(*) AS taskCount
-    FROM (${sql}) GROUP BY unifiedModel, model`).all(...values) as ReturnType<typeof countProductionUsageTasksByModel>;
+  const counts = new Map<string, { unifiedModel: string | null; model: string; taskCount: number }>();
+  for (const row of productionTaskIdentities(db, viewer, filters, options.ownReadTransaction)) {
+    const key = `${row.unifiedModel ?? '\u0000null'}\u0000${row.model}`;
+    const bucket = counts.get(key) ?? {
+      unifiedModel: row.unifiedModel,
+      model: row.model,
+      taskCount: 0,
+    };
+    bucket.taskCount += 1;
+    counts.set(key, bucket);
+  }
+  return [...counts.values()];
 }
 
 function channelRows(db: Database.Database, taskIds: readonly string[]): ChannelRow[] {
@@ -587,6 +651,34 @@ function taskRowsByMediaTaskIds(
   `).all(...values) as TaskRow[];
 }
 
+function standaloneTaskRowsByOperationIds(
+  db: Database.Database,
+  identities: readonly ProductionTaskIdentityRow[],
+): StandaloneTaskRow[] {
+  const byId = new Map(identities.map((row) => [row.id, row]));
+  if (byId.size === 0) return [];
+  const rows = db.prepare(`
+    SELECT o.id, o.actorId, o.scopeType, o.scopeId, o.module, o.taskId, o.status,
+      CASE o.scopeType WHEN 'canvas' THEN 'canvas_node' ELSE 'one_click_film' END AS sourceType,
+      NULL AS sourceId, o.createdAt, o.updatedAt,
+      u.employeeId, u.displayName AS actorDisplayName, o.step
+    FROM execution_operations o
+    JOIN team_users u ON u.id = o.actorId
+    WHERE o.id IN (${identities.map(() => '?').join(',')})
+    ORDER BY o.createdAt DESC, o.id DESC
+  `).all(...identities.map((row) => row.id)) as Array<Omit<StandaloneTaskRow, 'model' | 'unifiedModel'>>;
+  return rows.flatMap((row) => {
+    const identity = byId.get(row.id);
+    if (!identity) return [];
+    const standalone: StandaloneTaskRow = {
+      ...row,
+      unifiedModel: null,
+      model: identity.model,
+    };
+    return [standalone];
+  });
+}
+
 function buildTaskViews(
   db: Database.Database,
   viewer: TeamViewer,
@@ -720,6 +812,38 @@ function pageTaskRows(
   return { rows, pagination };
 }
 
+function pageProductionTaskRows(
+  db: Database.Database,
+  viewer: TeamViewer,
+  filters: TeamUsageFilters,
+  page: TeamPageParamInput,
+): { rows: ProductionTaskRow[]; pagination: TeamPagination } {
+  const identities = productionTaskIdentities(db, viewer, filters, true);
+  const { pagination, offset } = resolveTeamPage(parseTeamPage(page), identities.length);
+  const selected = identities.slice(offset, offset + pagination.pageSize);
+  if (selected.length === 0) return { rows: [], pagination };
+
+  const unifiedRows = taskRowsByMediaTaskIds(
+    db,
+    viewer,
+    selected.filter((row) => row.unifiedModel !== null).map((row) => row.id),
+  );
+  const standaloneRows = standaloneTaskRowsByOperationIds(
+    db,
+    selected.filter((row) => row.unifiedModel === null),
+  );
+  const unifiedById = new Map(unifiedRows.map((row) => [row.id, row]));
+  const standaloneById = new Map(standaloneRows.map((row) => [row.id, row]));
+  const rows = selected.map((identity): ProductionTaskRow => {
+    const row = identity.unifiedModel === null
+      ? standaloneById.get(identity.id)
+      : unifiedById.get(identity.id);
+    if (!row) throw new Error('制作任务在读取期间消失，请刷新后重试。');
+    return row;
+  });
+  return { rows, pagination };
+}
+
 export function listTeamUnifiedUsageTasks(
   db: Database.Database,
   viewer: TeamViewer,
@@ -740,13 +864,16 @@ export function listTeamProductionUsageTasks(
   page: TeamPageParamInput = {},
 ): { items: TeamProductionTaskView[]; pagination: TeamPagination } {
   return db.transaction(() => {
-    const { rows, pagination } = pageTaskRows(db, productionTaskSelection(db, viewer, filters), page);
+    const { rows, pagination } = pageProductionTaskRows(db, viewer, filters, page);
     const unified = buildTaskViews(db, viewer, rows.filter((row) => row.unifiedModel !== null), filters);
     const standalone = buildStandaloneTaskViews(db, viewer, rows.filter((row) => row.unifiedModel === null), filters);
-    // 各投影保持输入顺序，按选页的顺序重新交错。
-    const unifiedItems = unified.values();
-    const standaloneItems = standalone.values();
-    const items = rows.map((row) => (row.unifiedModel === null ? standaloneItems : unifiedItems).next().value!);
+    const unifiedById = new Map(unified.map((item) => [item.mediaTaskId, item]));
+    const standaloneById = new Map(standalone.map((item) => [item.operationId, item]));
+    const items = rows.map((row) => {
+      const item = row.unifiedModel === null ? standaloneById.get(row.id) : unifiedById.get(row.id);
+      if (!item) throw new Error('制作任务详情在读取期间消失，请刷新后重试。');
+      return item;
+    });
     return { items, pagination };
   }).deferred();
 }

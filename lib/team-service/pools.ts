@@ -21,7 +21,7 @@ import {
   legacyMediaProviderPoolKey,
 } from '../media-core/execution/media-provider-pool.ts';
 import type { TeamViewer } from './diagnostics.ts';
-import { indexHint } from './usage-sql.ts';
+import { indexHint, tableHasColumn } from './usage-sql.ts';
 import { ensureCanvasCapabilitiesRegistered } from '../creative-canvas/capabilities-bootstrap.ts';
 import {
   UNIFIED_IMAGE_ANCHOR_ID,
@@ -445,9 +445,14 @@ export function listPoolRequirements(
     protocol: 'tts-remote/1', modules: ['tts', 'alignment'],
   }, ttsCount, ttsCount > 0, lookup));
   if (tableExists(db, 'creative_canvas_tasks')) {
+    const hasProviderIdentity = tableHasColumn(db, 'creative_canvas_tasks', 'providerIdentity');
+    const providerIdentity = hasProviderIdentity
+      ? 'providerIdentity'
+      : "json_extract(providerSnapshot, '$.providerIdentity')";
     const historical = db.prepare(`
-      SELECT DISTINCT json_extract(providerSnapshot, '$.providerIdentity') AS providerIdentity
-      FROM creative_canvas_tasks WHERE json_valid(providerSnapshot)
+      SELECT DISTINCT ${providerIdentity} AS providerIdentity
+      FROM creative_canvas_tasks
+      WHERE ${hasProviderIdentity ? 'providerIdentity IS NOT NULL' : 'json_valid(providerSnapshot)'}
     `).all() as Array<{ providerIdentity: string | null }>;
     const identities = new Set([
       ...ensureCanvasCapabilitiesRegistered(db).map((capability) => capability.providerIdentity),

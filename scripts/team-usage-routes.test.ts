@@ -96,6 +96,20 @@ function request(url: string, cookie: string, init: RequestInit = {}): Request {
   return new Request(url, { ...init, headers });
 }
 const json = (value: unknown) => ({ body: JSON.stringify(value), headers: { 'content-type': 'application/json' } }) satisfies RequestInit;
+async function countPreparedSql(run: () => Promise<unknown>, predicate: (sql: string) => boolean): Promise<number> {
+  const original = db.prepare.bind(db);
+  let count = 0;
+  db.prepare = ((sql: string) => {
+    if (predicate(sql)) count += 1;
+    return original(sql);
+  }) as typeof db.prepare;
+  try {
+    await run();
+  } finally {
+    db.prepare = original;
+  }
+  return count;
+}
 
 try {
   const ownPolicy = await policyRoute.GET(request(`https://studio.example.test/api/team/members/${alice.principal.userId}/policy`, alice.cookie), { params: Promise.resolve({ id: alice.principal.userId }) });
@@ -224,17 +238,27 @@ try {
   assert.equal(runtime.facade.admit({ ...identity, operationId: operation.operation.id }).kind, 'admitted');
   runtime.closeNewWork();
 
-  const adminOwn = await usageRoute.GET(request('https://studio.example.test/api/team/usage', adminCookie));
+  const adminTeam = await usageRoute.GET(request('https://studio.example.test/api/team/usage?scope=team', adminCookie));
+  const teamBody = await adminTeam.json();
+  let adminFullMemberListQueries = 0;
+  const adminOwn = await usageRoute.GET(request('https://studio.example.test/api/team/usage?scope=self', adminCookie));
   const adminOwnBody = await adminOwn.json();
+  adminFullMemberListQueries = await countPreparedSql(
+    () => usageRoute.GET(request('https://studio.example.test/api/team/usage?scope=self', adminCookie)),
+    (sql) => sql.includes('status AS accountStatus, mustChangePassword FROM team_users')
+      && sql.includes('WHERE deletedAt IS NULL')
+      && sql.includes('ORDER BY employeeId'),
+  );
   assert.equal(adminOwnBody.section, 'summary', '省略 section 时默认返回摘要');
   assert.equal(adminOwnBody.scope, 'self');
   assert.equal(adminOwnBody.totals.estimatedMinor, 0);
   assert.equal(adminOwnBody.canViewTeam, true);
   assert.equal(adminOwnBody.member.userId, admin.userId);
+  assert.equal(adminFullMemberListQueries, 0, '管理员仅看自己时不得再执行全员 listTeamMembers 查询');
+  assert.deepEqual(adminOwnBody.teamQuota, teamBody.teamQuota, '仅看自己仍返回同一团队额度数字');
+  assert.deepEqual(adminOwnBody.member, teamBody.member, '仅看自己仍返回当前管理员同一额度详情');
   assert.equal('items' in adminOwnBody, false, '摘要不再携带全量尝试数组');
   assert.equal('tasks' in adminOwnBody, false, '摘要不再携带全量制作任务数组');
-  const adminTeam = await usageRoute.GET(request('https://studio.example.test/api/team/usage?scope=team', adminCookie));
-  const teamBody = await adminTeam.json();
   assert.equal(teamBody.scope, 'team');
   assert.equal(teamBody.totals.estimatedMinor, 25);
   assert.equal(teamBody.teamQuota.chargedMinor, 25);

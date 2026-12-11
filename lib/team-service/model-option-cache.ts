@@ -169,5 +169,9 @@ export const readAttemptAggregatesCached = createTeamReadCache(
   TEAM_READ_CACHE_DEFINITIONS.attemptAggregates,
 );
 
+export const readProductionTaskSelectionCached = createTeamReadCache(
+  TEAM_READ_CACHE_DEFINITIONS.productionTaskSelection,
+);
+
 // Compatibility alias for callers that still use the original generic name.
 export const readModelOptionsCached = readUsageModelOptionsCached;

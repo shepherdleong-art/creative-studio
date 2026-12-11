@@ -17,7 +17,7 @@ async function __teamRouteGET(request: Request) {
   if (readRuntimeConfig().mode !== 'server') return NextResponse.json({ error: 'not_found' }, { status: 404 });
   const principal = requirePrincipal(request, { admin: true });
   const { listPublicResourceCandidates } = await import('@/lib/team-service/resource-candidates');
-  return NextResponse.json({ candidates: listPublicResourceCandidates(getDb(), principal) }, {
+  return NextResponse.json({ candidates: await listPublicResourceCandidates(getDb(), principal) }, {
     headers: { 'Cache-Control': 'no-store' },
   });
 }
@@ -41,7 +41,8 @@ async function __teamRoutePOST(request: Request) {
     }
     try {
       const { listPublicResourceCandidates } = await import('@/lib/team-service/resource-candidates');
-      const candidate = listPublicResourceCandidates(getDb(), principal).find((item) => item.resourceType === body.resourceType && item.resourceId === body.resourceId);
+      const candidate = (await listPublicResourceCandidates(getDb(), principal))
+        .find((item) => item.resourceType === body.resourceType && item.resourceId === body.resourceId);
       if (!candidate) return NextResponse.json({ error: 'candidate_unavailable', message: '目标版本不存在、无权处理或已失效，请刷新候选列表。' }, { status: 404 });
       if (action === 'withdraw') {
         const { withdrawVersionedTeamResource } = await import('@/lib/team-service/versioned-publication');
@@ -72,7 +73,8 @@ async function __teamRoutePOST(request: Request) {
   try {
     const db = getDb();
     const { listPublicResourceCandidates } = await import('@/lib/team-service/resource-candidates');
-    const candidate = listPublicResourceCandidates(db, principal).find((item) => item.resourceType === body.resourceType && item.resourceId === body.resourceId);
+    const candidate = (await listPublicResourceCandidates(db, principal))
+      .find((item) => item.resourceType === body.resourceType && item.resourceId === body.resourceId);
     if (!candidate) {
       const scope = db.prepare('SELECT 1 FROM team_resource_scopes WHERE resourceType = ? AND resourceId = ?').get(body.resourceType, body.resourceId);
       return NextResponse.json({

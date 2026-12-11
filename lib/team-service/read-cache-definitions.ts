@@ -85,6 +85,14 @@ export const TEAM_READ_CACHE_DEFINITIONS = {
     sources: USAGE_MODEL_SOURCES,
     maxEntries: 12,
   },
+  productionTaskSelection: {
+    name: 'usage-production-task-selection',
+    // The selection reads the same result-affecting tables as the attempt
+    // aggregate, so it deliberately shares the existing trigger domain.
+    domains: [TEAM_READ_CACHE_DOMAINS.attemptAggregates],
+    sources: USAGE_MODEL_SOURCES,
+    maxEntries: 8,
+  },
 } as const satisfies Record<string, TeamReadCacheDefinition>;
 
 export type TeamReadCacheTriggerEvent = 'insert' | 'update' | 'delete';
