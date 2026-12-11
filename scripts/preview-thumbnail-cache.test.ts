@@ -35,12 +35,22 @@ process.env.CREATIVE_STUDIO_DATA_ROOT = root;
 const storageRoot = path.join(root, 'storage');
 const cacheDirectory = path.join(storageRoot, '.preview-thumbnails');
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-const thumbnail = (hash: string) => path.join(cacheDirectory, '480', hash + '.webp');
+const thumbnail = (hash: string) => path.join(cacheDirectory, 'v2', '480', hash + '.webp');
 const sharpPrototype = Object.getPrototypeOf(sharp()) as { toBuffer(this: sharp.Sharp): Promise<Buffer> };
 const originalToBuffer = sharpPrototype.toBuffer;
 const source = path.join(storageRoot, 'inputs', 'preview.png');
 fs.mkdirSync(path.dirname(source), { recursive: true });
 await sharp({ create: { width: 800, height: 1200, channels: 3, background: '#df8a48' } }).png().toFile(source);
+
+const uploadStage = fs.readFileSync(new URL('../components/one-click-film/UploadStage.tsx', import.meta.url), 'utf8');
+const scriptStudioPanel = fs.readFileSync(new URL('../components/script-studio/ScriptStudioPanel.tsx', import.meta.url), 'utf8');
+const sellingPointEvidence = fs.readFileSync(new URL('../components/script-studio/SellingPointEvidence.tsx', import.meta.url), 'utf8');
+assert.match(uploadStage, /toPreviewThumbnailUrl\(image\.url,\s*480\)/,
+  'one-click-film list previews use the 480 cache');
+assert.match(scriptStudioPanel, /toPreviewThumbnailUrl\(asset\.imageUrl,\s*480\)/,
+  'script-studio asset list previews use the 480 cache');
+assert.doesNotMatch(sellingPointEvidence, /toPreviewThumbnailUrl/,
+  'selling-point evidence keeps the original pixels');
 
 try {
   // A Next development process can retain this state across a module reload.
@@ -246,7 +256,7 @@ try {
       throw new Error('rollback');
     }).immediate, /rollback/);
     const result = db.transaction(() => managed(generated)).immediate();
-    const warmed = path.join(storageRoot, '.preview-thumbnails', '480', result.sha256 + '.webp');
+    const warmed = thumbnail(result.sha256);
     await Promise.race([renderStarted.promise, delay(2000).then(() => {
       assert.fail('committed generated image should start background rendering');
     })]);

@@ -171,7 +171,7 @@ try {
   await Promise.all(foreground);
   for (const source of warmupSources) {
     const hash = fingerprint(source);
-    await waitForFile(path.join(warmupRoot, '.preview-thumbnails', '480', `${hash}.webp`));
+    await waitForFile(path.join(warmupRoot, '.preview-thumbnails', 'v2', '480', `${hash}.webp`));
   }
   await bounded(stopPreviewThumbnailWarmup(), 'warmup stop');
   assert.equal(maxActive, 2, 'request-path and warmup generation must share the same limit');

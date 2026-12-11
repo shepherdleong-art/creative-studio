@@ -112,7 +112,7 @@ function request(url: string, init: RequestInit = {}): Request {
 const json = (value: unknown) => ({ body: JSON.stringify(value), headers: { 'content-type': 'application/json' } }) satisfies RequestInit;
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const storageRoot = path.join(root, 'storage');
-const thumbnail = (bytes: Buffer) => path.join(storageRoot, '.preview-thumbnails', '480', sha256(bytes) + '.webp');
+const thumbnail = (bytes: Buffer) => path.join(storageRoot, '.preview-thumbnails', 'v2', '480', sha256(bytes) + '.webp');
 const sharpPrototype = Object.getPrototypeOf(sharp()) as { toBuffer(this: sharp.Sharp, ...args: unknown[]): Promise<Buffer> };
 const originalToBuffer = sharpPrototype.toBuffer;
 
