@@ -10,6 +10,7 @@ import {
 export interface VersionedSchemaMigration {
   version: number;
   sql: string;
+  run?: (db: Database.Database) => void;
 }
 
 export type VersionedSchemaFailureCode =
@@ -150,6 +151,7 @@ export async function ensureVersionedSchemaReady(options: {
           )
         `);
         db.exec(migration.sql);
+        migration.run?.(db);
         db.prepare(`INSERT INTO ${migrationTable} (version, appliedAt) VALUES (?, ?)`)
           .run(migration.version, now().toISOString());
       });

@@ -6,6 +6,7 @@ import {
   type VersionedSchemaFailureCode,
 } from '../schema-upgrade/versioned.ts';
 import type { SchemaUpgradeDiskSpaceProbe } from '../schema-upgrade/backup.ts';
+import { TEAM_READ_CACHE_VERSION_SCHEMA_SQL, installTeamReadCacheTriggers } from './read-cache-triggers.ts';
 
 export const TEAM_SERVICE_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
   {
@@ -493,7 +494,13 @@ export const TEAM_SERVICE_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = 
     sql: `ALTER TABLE team_files ADD COLUMN verifiedIdentityJson TEXT;`,
   },
   {
+    // 团队读缓存按业务域失效：表写入由触发器维护版本号，跨进程同样生效。
     version: 19,
+    sql: TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
+    run: (db) => installTeamReadCacheTriggers(db),
+  },
+  {
+    version: 20,
     sql: `ALTER TABLE team_uploads ADD COLUMN publishOptionsJson TEXT;`,
   },
 ];
@@ -535,6 +542,7 @@ function validateTeamServiceSchema(db: Database.Database): void {
     'team_lifecycle_events', 'team_lifecycle_event_scopes', 'team_lifecycle_barriers',
     'team_backup_pins', 'team_cleanup_jobs', 'team_cleanup_files',
     'team_uploads', 'team_upload_parts', 'team_devices', 'team_download_receipts', 'team_error_records',
+    'team_cache_versions',
   ]) {
     if (!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table)) {
       throw new Error(`team-service 缺少 ${table} 结构`);

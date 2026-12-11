@@ -20,6 +20,7 @@ import { createExecutionJournal } from '../media-core/execution/journal.ts';
 import type { ExecutionRuntime } from '../media-core/execution/context.ts';
 import type { ServerRuntimeConfig } from './config.ts';
 import { checkTeamServiceReadiness } from './readiness.ts';
+import { checkTeamReadCacheHealth } from './model-option-cache.ts';
 import { recoverTeamUploads } from './transfers/uploads.ts';
 import { teamTransferSpace } from './transfers/space.ts';
 import { recordTeamExecutionError, markTeamTaskErrorRecovered } from './diagnostics.ts';
@@ -166,6 +167,7 @@ export function createTeamServiceBootstrap(options: {
       const execution = await checkExecutionReadiness(sharedOptions);
       if (!execution.available) readinessFailure(execution);
       for (const lifecycle of modules) await lifecycle.ensureSchemaReady();
+      checkTeamReadCacheHealth(options.db);
       stage = 1;
       setTeamRuntimePhase('schema_ready', { ready: false, maintenance: true });
     } catch (error) {
