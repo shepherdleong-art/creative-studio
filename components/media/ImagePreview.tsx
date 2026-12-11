@@ -8,6 +8,8 @@ import styles from './image-preview.module.css';
 
 const HIGH_RES_PREVIEW_SETTLE_MS = 120;
 type ZoomStatus = 'idle' | 'loading' | 'loaded' | 'failed';
+type ZoomFailure = { src: string; kind: 'permission' | 'unavailable' | 'transient' | 'decode' };
+type LoadedZoom = { src: string; objectUrl: string };
 
 /**
  * Comparison surface with an optional cached placeholder. The high-resolution
@@ -35,11 +37,12 @@ export default function ImagePreview({
   const [loadedHighResolutionSrc, setLoadedHighResolutionSrc] = useState<string | null>(null);
   const [loadedPreviewSrc, setLoadedPreviewSrc] = useState<string | null>(null);
   const [failedPreviewSrc, setFailedPreviewSrc] = useState<string | null>(null);
-  const [loadedZoomSrc, setLoadedZoomSrc] = useState<string | null>(null);
-  const [failedZoomSrc, setFailedZoomSrc] = useState<string | null>(null);
+  const [loadedZoom, setLoadedZoom] = useState<LoadedZoom | null>(null);
+  const [failedZoom, setFailedZoom] = useState<ZoomFailure | null>(null);
   const [zoomAttempt, setZoomAttempt] = useState(0);
   const trigger = useRef<HTMLButtonElement>(null);
   const zoomRequest = useRef(0);
+  const loadedObjectUrl = useRef<string | null>(null);
   const fixedPreview = previewMode === 'fixed';
   const displaySrc = fixedPreview
     ? src
@@ -52,9 +55,9 @@ export default function ImagePreview({
       : 'loading';
   const zoomStatus: ZoomStatus = !open
     ? 'idle'
-    : zoomSrc === zoomPlaceholderSrc || loadedZoomSrc === zoomSrc
+    : zoomSrc === zoomPlaceholderSrc || loadedZoom?.src === zoomSrc
       ? 'loaded'
-      : failedZoomSrc === zoomSrc ? 'failed' : 'loading';
+      : failedZoom?.src === zoomSrc ? 'failed' : 'loading';
 
   const close = useCallback(() => {
     zoomRequest.current += 1;
@@ -95,33 +98,83 @@ export default function ImagePreview({
   }, [active, fixedPreview, loadedHighResolutionSrc, previewSrc, settledPreviewSrc, src]);
 
   useEffect(() => {
-    if (!active || !open) return;
-    if (zoomSrc === zoomPlaceholderSrc) return;
+    if (!fixedPreview || !active || !open || zoomSrc === zoomPlaceholderSrc) return;
     const request = zoomRequest.current + 1;
     zoomRequest.current = request;
-    const image = new Image();
-    image.decoding = 'async';
-    image.fetchPriority = 'high';
-    image.onload = () => {
-      if (zoomRequest.current === request) {
-        setLoadedZoomSrc(zoomSrc);
-        setFailedZoomSrc(null);
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    let decoding = false;
+    const fail = (kind: ZoomFailure['kind']) => {
+      if (zoomRequest.current === request && !controller.signal.aborted) {
+        setLoadedZoom(null);
+        setFailedZoom({ src: zoomSrc, kind });
       }
     };
-    image.onerror = () => {
-      if (zoomRequest.current === request) {
-        setLoadedZoomSrc(null);
-        setFailedZoomSrc(zoomSrc);
+
+    void (async () => {
+      try {
+        // Same-origin managed image route: keep the team session cookie and let
+        // the browser HTTP cache validate with If-None-Match as usual.
+        const response = await fetch(zoomSrc, {
+          credentials: 'include',
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          void response.body?.cancel().catch(() => undefined);
+          fail([401, 403, 404].includes(response.status)
+            ? 'permission'
+            : response.status >= 500 ? 'transient' : 'unavailable');
+          return;
+        }
+        if (!(response.headers.get('content-type') || '').toLowerCase().startsWith('image/')) {
+          void response.body?.cancel().catch(() => undefined);
+          fail('permission');
+          return;
+        }
+        const blob = await response.blob();
+        if (!blob.size) {
+          fail('transient');
+          return;
+        }
+        objectUrl = URL.createObjectURL(blob);
+        const image = new Image();
+        image.decoding = 'async';
+        image.fetchPriority = 'high';
+        image.src = objectUrl;
+        decoding = true;
+        await image.decode();
+        if (controller.signal.aborted || zoomRequest.current !== request) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = null;
+          return;
+        }
+        if (loadedObjectUrl.current) URL.revokeObjectURL(loadedObjectUrl.current);
+        loadedObjectUrl.current = objectUrl;
+        setLoadedZoom({ src: zoomSrc, objectUrl });
+        setFailedZoom(null);
+      } catch {
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = null;
+        }
+        if (!controller.signal.aborted) fail(decoding ? 'decode' : 'transient');
       }
-    };
-    image.src = zoomSrc;
+    })();
+
     return () => {
+      controller.abort();
       if (zoomRequest.current === request) zoomRequest.current += 1;
-      image.onload = null;
-      image.onerror = null;
-      image.removeAttribute('src');
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        if (loadedObjectUrl.current === objectUrl) loadedObjectUrl.current = null;
+      }
     };
-  }, [active, open, zoomAttempt, zoomPlaceholderSrc, zoomSrc]);
+  }, [active, fixedPreview, open, zoomAttempt, zoomPlaceholderSrc, zoomSrc]);
+
+  useEffect(() => () => {
+    if (loadedObjectUrl.current) URL.revokeObjectURL(loadedObjectUrl.current);
+    loadedObjectUrl.current = null;
+  }, []);
 
   const settlePreview = () => {
     setLoadedPreviewSrc(displaySrc);
@@ -129,17 +182,28 @@ export default function ImagePreview({
   };
   const failPreview = () => setFailedPreviewSrc(displaySrc);
   const openZoom = () => {
-    setLoadedZoomSrc(null);
-    setFailedZoomSrc(null);
-    setZoomAttempt((attempt) => attempt + 1);
+    if (fixedPreview) {
+      setLoadedZoom(null);
+      setFailedZoom(null);
+      setZoomAttempt((attempt) => attempt + 1);
+    }
     setOpen(true);
   };
   const retryZoom = () => {
-    setLoadedZoomSrc(null);
-    setFailedZoomSrc(null);
+    setLoadedZoom(null);
+    setFailedZoom(null);
     setZoomAttempt((attempt) => attempt + 1);
   };
-  const modalImageSrc = zoomStatus === 'loaded' ? zoomSrc : zoomPlaceholderSrc;
+  const modalImageSrc = fixedPreview
+    ? zoomStatus === 'loaded' ? loadedZoom?.objectUrl || zoomSrc : zoomPlaceholderSrc
+    : zoomSrc;
+  const zoomFailureMessage = failedZoom?.kind === 'permission'
+    ? '无权读取原图，请重新登录或联系管理员。'
+    : failedZoom?.kind === 'unavailable'
+      ? '原图无法读取，请关闭后重试。'
+    : failedZoom?.kind === 'decode'
+      ? '原图无法解码，请关闭后重试。'
+      : '原图加载失败，可重试或关闭。';
 
   return <>
     <button
@@ -147,9 +211,9 @@ export default function ImagePreview({
       type="button"
       className={styles.trigger}
       aria-label={`放大预览：${alt}`}
-      aria-busy={previewStatus === 'loading'}
+      aria-busy={fixedPreview ? previewStatus === 'loading' : undefined}
       data-preview-mode={previewMode}
-      data-preview-status={previewStatus}
+      data-preview-status={fixedPreview ? previewStatus : undefined}
       onClick={openZoom}
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -157,14 +221,14 @@ export default function ImagePreview({
         src={displaySrc}
         alt={alt}
         draggable={false}
-        data-load-state={previewStatus}
+        data-load-state={fixedPreview ? previewStatus : undefined}
         onLoad={settlePreview}
-        onError={failPreview}
+        onError={fixedPreview ? failPreview : settlePreview}
         data-preview-tier={fixedPreview || displaySrc !== src ? 'preview' : 'full'}
       />
       <span className={styles.hint}><Icon name="search" size={14} />点击放大</span>
-      {previewStatus === 'loading' ? <span className={styles.previewState} role="status">正在加载预览…</span> : null}
-      {previewStatus === 'error' ? (
+      {fixedPreview && previewStatus === 'loading' ? <span className={styles.previewState} role="status">正在加载预览…</span> : null}
+      {fixedPreview && previewStatus === 'error' ? (
         <span className={`${styles.previewState} ${styles.previewStateError}`} role="alert">
           预览加载失败，点击查看原图
         </span>
@@ -172,20 +236,22 @@ export default function ImagePreview({
     </button>
     {active && open && createPortal(
       <Dialog open title={alt} width="wide" onClose={close}>
-        <div className={styles.stage} data-zoom-status={zoomStatus}>
+        <div className={styles.stage} data-zoom-status={fixedPreview ? zoomStatus : undefined}>
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src={modalImageSrc}
             alt={`${alt} · 大图`}
-            data-zoom-state={zoomStatus === 'loaded' ? 'original' : 'preview'}
+            data-zoom-state={fixedPreview ? zoomStatus === 'loaded' ? 'original' : 'preview' : undefined}
           />
-          {zoomStatus === 'loading' ? (
+          {fixedPreview && zoomStatus === 'loading' ? (
             <span className={styles.zoomState} role="status">正在读取原图…</span>
           ) : null}
-          {zoomStatus === 'failed' ? (
+          {fixedPreview && zoomStatus === 'failed' ? (
             <span className={`${styles.zoomState} ${styles.zoomError}`} role="alert">
-              <span>原图加载失败，可重试或关闭。</span>
-              <button type="button" className="cap" onClick={retryZoom}>重试</button>
+              <span>{zoomFailureMessage}</span>
+              {failedZoom?.kind === 'transient' ? (
+                <button type="button" className="cap" onClick={retryZoom}>重试</button>
+              ) : null}
             </span>
           ) : null}
         </div>

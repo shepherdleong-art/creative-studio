@@ -148,15 +148,21 @@ function insertUnifiedJob(
 
 function insertLegacyJob(
   db: ReturnType<typeof getDb>,
-  input: { id: string; projectId: string; inputImageId: string; providerId: string },
+  input: {
+    id: string; projectId: string; inputImageId: string; providerId: string;
+    model?: string; size?: string;
+  },
 ): void {
   const now = new Date().toISOString();
   db.prepare(`INSERT INTO jobs (
       id, projectId, inputImageId, referenceImageIds, providerId, model, prompt, size, quality,
       status, attempt, maxAttempts, referenceGuidanceMode, createdAt, creationIndex
-    ) VALUES (?, ?, ?, '[]', ?, 'qiniuyun/gpt-image-2-medium', 'legacy prompt', '1440x1440', 'auto',
+    ) VALUES (?, ?, ?, '[]', ?, ?, 'legacy prompt', ?, 'auto',
       'pending', 0, 2, 'none', ?, 0)`)
-    .run(input.id, input.projectId, input.inputImageId, input.providerId, now);
+    .run(
+      input.id, input.projectId, input.inputImageId, input.providerId,
+      input.model ?? 'qiniuyun/gpt-image-2-medium', input.size ?? '1440x1440', now,
+    );
   db.prepare(`INSERT INTO team_resource_scopes
     (resourceType, resourceId, ownerUserId, parentType, parentId, rootType, rootId, createdAt, updatedAt)
     VALUES ('job', ?, 'member', 'project', ?, 'project', ?, ?, ?)`)
@@ -481,6 +487,31 @@ try {
   const legacyUsage = queryTeamUsage(db, viewer, { module: 'image' }).items.find((item) => item.taskId === 'job-legacy');
   assert.equal(legacyUsage?.unifiedModel, null, 'legacy usage projections must not infer a unified model');
   assert.equal(legacyUsage?.model, 'qiniuyun/gpt-image-2-medium');
+
+  const lowQualityProviderId = UNIFIED_IMAGE_CHANNELS[1].providerId;
+  const lowQualityImageId = insertMemberAndProject(
+    db, 'project-low-quality-jpeg', lowQualityProviderId, 'image2-low',
+  );
+  const lowQualityJpeg = await sharp({
+    create: { width: 1024, height: 1024, channels: 3, background: '#d5c5b4' },
+  }).jpeg({ quality: 30, chromaSubsampling: '4:2:0' }).toBuffer();
+  setFixtureImage(lowQualityJpeg, 'image/jpeg');
+  insertLegacyJob(db, {
+    id: 'job-low-quality-jpeg', projectId: 'project-low-quality-jpeg',
+    inputImageId: lowQualityImageId, providerId: lowQualityProviderId,
+    model: 'image2-low', size: '1024x1024',
+  });
+  await queue.runQueue({ projectId: 'project-low-quality-jpeg', concurrency: 2, maxAttempts: 5, timeoutMs: 30_000 });
+  const lowQualityOutput = publishedImage('job-low-quality-jpeg');
+  const lowQualityOutputBytes = fs.readFileSync(lowQualityOutput.path);
+  const lowQualityOutputMetadata = await sharp(lowQualityOutputBytes).metadata();
+  assert.equal(lowQualityOutput.jobStatus, 'succeeded');
+  assert.equal(lowQualityOutput.mimeType, 'image/jpeg');
+  assert.equal(lowQualityOutputMetadata.format, 'jpeg');
+  assert.equal(lowQualityOutputMetadata.chromaSubsampling, '4:4:4');
+  assert.equal(lowQualityOutputBytes.equals(lowQualityJpeg), false,
+    'image2-* 前缀里的未验证别名也必须重新编码，不能复用低质量 JPEG');
+  assertManagedDelivery(lowQualityOutput);
 
   const postsBeforeInvalid = qiniuPosts + tencentPosts;
   const jobsBeforeInvalid = db.prepare('SELECT COUNT(*) FROM jobs').pluck().get() as number;

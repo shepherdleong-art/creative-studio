@@ -327,7 +327,7 @@ try {
   const sceneV2OriginalGate = new Promise((resolve) => { sceneV2OriginalRelease = resolve; });
   let seedThumbBlocked = true;
   let seedOriginalBlocked = true;
-  let sceneV1OriginalFailures = 1;
+  const sceneV1OriginalFailures = [403, 500];
   let sceneV2OriginalBlocked = true;
 
   page.on('pageerror', (error) => pageErrors.push(error.message));
@@ -359,9 +359,9 @@ try {
         seedOriginalBlocked = false;
         await seedOriginalGate;
       }
-      if (tier === 'original' && pathname === IMAGE_PATHS.sceneV1 && sceneV1OriginalFailures > 0) {
-        sceneV1OriginalFailures -= 1;
-        return route.fulfill({ status: 500, contentType: 'text/plain', body: 'fixture original failure' });
+      if (tier === 'original' && pathname === IMAGE_PATHS.sceneV1 && sceneV1OriginalFailures.length > 0) {
+        const status = sceneV1OriginalFailures.shift();
+        return route.fulfill({ status, contentType: 'text/plain', body: `fixture original ${status}` });
       }
       if (tier === 'original' && pathname === IMAGE_PATHS.sceneV2 && sceneV2OriginalBlocked) {
         sceneV2OriginalBlocked = false;
@@ -409,7 +409,23 @@ try {
   });
 
   const sceneThumb = (url) => thumbnail(url, 480);
-  const rawImage = (url) => url;
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem('light-preview-decode-gated') === '1') return;
+    sessionStorage.setItem('light-preview-decode-gated', '1');
+    const originalDecode = HTMLImageElement.prototype.decode;
+    window.__decodeBlobStarted = false;
+    window.__releaseDecodeBlob = null;
+    window.__decodeBlobGate = new Promise((resolve) => {
+      window.__releaseDecodeBlob = resolve;
+    });
+    HTMLImageElement.prototype.decode = function decodeWithBlobGate() {
+      if (this.src.startsWith('blob:')) {
+        window.__decodeBlobStarted = true;
+        return window.__decodeBlobGate.then(() => originalDecode.call(this));
+      }
+      return originalDecode.call(this);
+    };
+  });
 
   await page.goto(`${baseUrl}/projects/${project.id}?tab=scene`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
   const scenePanel = page.getByTestId('workbench-scene');
@@ -453,14 +469,34 @@ try {
   await expect(seedModalImage).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneSeed));
   assert.equal(seedOriginalRequests, 1, '弹窗打开后才请求原尺寸文件');
   seedOriginalRelease();
-  await expect(seedModalImage).toHaveAttribute('src', rawImage(IMAGE_PATHS.sceneSeed));
+  await expect.poll(() => page.evaluate(() => window.__decodeBlobStarted)).toBe(true);
+  await expect(seedModalImage).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneSeed));
+  assert.equal(
+    await seedDialog.getByRole('status').filter({ hasText: '正在读取原图' }).count(),
+    1,
+    '原图字节到达后仍须等待真实 decode 完成',
+  );
+  await page.evaluate(() => window.__releaseDecodeBlob());
+  await expect(seedModalImage).toHaveAttribute('src', /^blob:/);
   await seedModalImage.evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
   await seedDialog.waitFor({ state: 'detached' });
   assert.equal(await seedTrigger.evaluate((element) => element === document.activeElement), true, 'Esc 关闭后焦点回到图片');
   page.off('request', countSeedOriginal);
 
-  // 原图失败：保留缩略图，显示可理解提示和重试入口。
+  // 权限失败：保留缩略图，显示权限反馈，不提供误导性的网络重试。
+  await resultTrigger.click();
+  const permissionDialog = page.getByRole('dialog', { name: '候选结果', exact: true });
+  await permissionDialog.waitFor();
+  const permissionModalImage = permissionDialog.locator('img');
+  await expect(permissionModalImage).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
+  await permissionDialog.getByRole('alert').filter({ hasText: '无权读取原图' }).waitFor({ timeout: 15_000 });
+  assert.equal(await permissionDialog.getByRole('button', { name: '重试', exact: true }).count(), 0,
+    '401/403/404 不得显示网络重试');
+  await page.keyboard.press('Escape');
+  await permissionDialog.waitFor({ state: 'detached' });
+
+  // 5xx 是临时失败：保留缩略图，允许显式重试。
   await resultTrigger.click();
   const failedDialog = page.getByRole('dialog', { name: '候选结果', exact: true });
   await failedDialog.waitFor();
@@ -468,7 +504,7 @@ try {
   await expect(failedModalImage).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
   await failedDialog.getByRole('alert').filter({ hasText: '原图加载失败' }).waitFor({ timeout: 15_000 });
   await failedDialog.getByRole('button', { name: '重试', exact: true }).click();
-  await expect(failedModalImage).toHaveAttribute('src', rawImage(IMAGE_PATHS.sceneV1));
+  await expect(failedModalImage).toHaveAttribute('src', /^blob:/);
   await failedModalImage.evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
   await failedDialog.waitFor({ state: 'detached' });
@@ -490,10 +526,10 @@ try {
   await resultTrigger.click();
   const currentDialog = page.getByRole('dialog', { name: '候选结果', exact: true });
   await currentDialog.waitFor();
-  await expect(currentDialog.locator('img')).toHaveAttribute('src', rawImage(IMAGE_PATHS.sceneV1));
+  await expect(currentDialog.locator('img')).toHaveAttribute('src', /^blob:/);
   sceneV2OriginalRelease();
   await page.waitForTimeout(300);
-  await expect(currentDialog.locator('img')).toHaveAttribute('src', rawImage(IMAGE_PATHS.sceneV1));
+  await expect(currentDialog.locator('img')).toHaveAttribute('src', /^blob:/);
   await page.keyboard.press('Escape');
   await currentDialog.waitFor({ state: 'detached' });
 
@@ -515,7 +551,7 @@ try {
   await sourceTrigger.click();
   const pngDialog = page.getByRole('dialog', { name: '原图', exact: true });
   await pngDialog.waitFor();
-  await expect(pngDialog.locator('img')).toHaveAttribute('src', rawImage(IMAGE_PATHS.shot1Source));
+  await expect(pngDialog.locator('img')).toHaveAttribute('src', /^blob:/);
   await pngDialog.locator('img').evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
   await pngDialog.waitFor({ state: 'detached' });
@@ -543,7 +579,7 @@ try {
   await shotResultTrigger.click();
   const jpgDialog = page.getByRole('dialog', { name: '结果', exact: true });
   await jpgDialog.waitFor();
-  await expect(jpgDialog.locator('img')).toHaveAttribute('src', rawImage(IMAGE_PATHS.shot1V1));
+  await expect(jpgDialog.locator('img')).toHaveAttribute('src', /^blob:/);
   await jpgDialog.locator('img').evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
   await jpgDialog.waitFor({ state: 'detached' });

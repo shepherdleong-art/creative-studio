@@ -21,6 +21,11 @@ export interface GeneratedImageNormalizationOptions {
    * 几何一致时原样返回，需要规整时统一重编码为 PNG。
    */
   deliveryFormat?: 'preserve' | 'jpeg';
+  /**
+   * 仅当供应商与精确模型都已验证会返回交付质量 JPEG 时，队列才传 true。
+   * 无几何变化也只会复用“确为 JPEG”的原始字节；未知模型或低质量样本仍重编码。
+   */
+  preserveProviderJpeg?: boolean;
 }
 
 interface ImageGeometry {
@@ -38,12 +43,14 @@ const DELIVERY_JPEG_OPTIONS = {
   chromaSubsampling: '4:4:4',
 } as const;
 
+type DeliveryEncoding = 'source' | 'jpeg' | 'png';
+
 async function deliveryEncoding(
   imageBuffer: Buffer,
   metadata: Metadata,
   options: GeneratedImageNormalizationOptions | undefined,
-): Promise<'preserve' | 'jpeg' | 'png'> {
-  if (options?.deliveryFormat !== 'jpeg') return 'preserve';
+): Promise<DeliveryEncoding> {
+  if (options?.deliveryFormat !== 'jpeg') return 'source';
   if (!metadata.hasAlpha) return 'jpeg';
   const stats = await sharp(imageBuffer).stats();
   const alpha = stats.channels.at(-1);
@@ -71,6 +78,92 @@ async function encodeImage(
   return { imageBuffer: encoded, format: encoding };
 }
 
+function canReuseWithoutGeometry(
+  imageBuffer: Buffer,
+  metadata: Metadata,
+  sourceFormat: string,
+  outputFormat: DeliveryEncoding,
+  options: GeneratedImageNormalizationOptions | undefined,
+): boolean {
+  if (outputFormat === 'source') return true;
+  if (outputFormat === 'png') return sourceFormat === 'png';
+  return sourceFormat === 'jpeg'
+    && options?.preserveProviderJpeg === true
+    && metadata.chromaSubsampling === '4:4:4'
+    && firstJpegQuantizationValue(imageBuffer) <= 2;
+}
+
+function firstJpegQuantizationValue(bytes: Buffer): number {
+  let offset = 2;
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = bytes[offset + 1];
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    if (marker === 0xda) break;
+    const segmentLength = bytes.readUInt16BE(offset + 2);
+    if (marker === 0xdb) {
+      const precision = bytes[offset + 4] >> 4;
+      return precision ? bytes.readUInt16BE(offset + 5) : bytes[offset + 5];
+    }
+    offset += 2 + segmentLength;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+function transitionReason(sourceFormat: string, format: 'jpeg' | 'png'): string {
+  return `${sourceFormat} -> ${format}（${format === 'jpeg' ? '质量 95, 4:4:4' : '保留透明通道'}）`;
+}
+
+async function finishNormalization(input: {
+  imageBuffer: Buffer;
+  metadata: Metadata;
+  width: number;
+  height: number;
+  encoding: DeliveryEncoding;
+  geometry?: ImageGeometry;
+  geometryReason?: string;
+  options?: GeneratedImageNormalizationOptions;
+}): Promise<NormalizedGeneratedImage> {
+  const sourceFormat = input.metadata.format || 'png';
+  const transformed = Boolean(input.geometry);
+  const outputFormat: DeliveryEncoding = transformed
+    ? (input.encoding === 'jpeg' ? 'jpeg' : 'png')
+    : input.encoding;
+
+  if (!transformed && canReuseWithoutGeometry(
+    input.imageBuffer,
+    input.metadata,
+    sourceFormat,
+    outputFormat,
+    input.options,
+  )) {
+    return {
+      imageBuffer: input.imageBuffer,
+      width: input.width,
+      height: input.height,
+      format: sourceFormat,
+      changed: false,
+    };
+  }
+
+  const actualFormat = outputFormat === 'source' ? 'png' : outputFormat;
+  const encoded = await encodeImage(input.imageBuffer, input.geometry, actualFormat);
+  return {
+    imageBuffer: encoded.imageBuffer,
+    width: input.width,
+    height: input.height,
+    format: encoded.format,
+    changed: true,
+    reason: input.geometryReason ?? transitionReason(sourceFormat, encoded.format),
+  };
+}
+
 export function parseImageTargetSize(size: string | null | undefined): ImageTargetSize | null {
   if (!size || size === 'auto') return null;
 
@@ -95,44 +188,29 @@ export async function normalizeGeneratedImageToSize(
   const sourceWidth = metadata.width || 0;
   const sourceHeight = metadata.height || 0;
   const target = parseImageTargetSize(size);
-  const sourceFormat = metadata.format || 'png';
   const encoding = await deliveryEncoding(imageBuffer, metadata, options);
 
   if (!target || (sourceWidth === target.width && sourceHeight === target.height)) {
-    if (encoding === 'preserve' || sourceFormat === encoding) {
-      return {
-        imageBuffer,
-        width: sourceWidth,
-        height: sourceHeight,
-        format: sourceFormat,
-        changed: false,
-      };
-    }
-    const encoded = await encodeImage(imageBuffer, undefined, encoding);
-    return {
-      imageBuffer: encoded.imageBuffer,
+    return finishNormalization({
+      imageBuffer,
+      metadata,
       width: sourceWidth,
       height: sourceHeight,
-      format: encoded.format,
-      changed: true,
-      reason: `${sourceFormat} -> ${encoded.format}（${encoded.format === 'jpeg' ? '质量 95, 4:4:4' : '保留透明通道'}）`,
-    };
+      encoding,
+      options,
+    });
   }
 
-  const normalized = await encodeImage(
+  return finishNormalization({
     imageBuffer,
-    { resize: target },
-    encoding === 'jpeg' ? 'jpeg' : 'png',
-  );
-
-  return {
-    imageBuffer: normalized.imageBuffer,
+    metadata,
     width: target.width,
     height: target.height,
-    format: normalized.format,
-    changed: true,
-    reason: `${sourceWidth}x${sourceHeight} -> ${target.width}x${target.height}`,
-  };
+    encoding,
+    geometry: { resize: target },
+    geometryReason: `${sourceWidth}x${sourceHeight} -> ${target.width}x${target.height}`,
+    options,
+  });
 }
 
 /**
@@ -150,22 +228,17 @@ export async function normalizeGeneratedImageToNativeRatio(
   const sourceWidth = metadata.width || 0;
   const sourceHeight = metadata.height || 0;
   const target = parseImageTargetSize(ratioOf);
-  const sourceFormat = metadata.format || 'png';
   const encoding = await deliveryEncoding(imageBuffer, metadata, options);
 
   if (!target || sourceWidth <= 0 || sourceHeight <= 0) {
-    if (encoding === 'preserve' || sourceFormat === encoding) {
-      return { imageBuffer, width: sourceWidth, height: sourceHeight, format: sourceFormat, changed: false };
-    }
-    const encoded = await encodeImage(imageBuffer, undefined, encoding);
-    return {
-      imageBuffer: encoded.imageBuffer,
+    return finishNormalization({
+      imageBuffer,
+      metadata,
       width: sourceWidth,
       height: sourceHeight,
-      format: encoded.format,
-      changed: true,
-      reason: `${sourceFormat} -> ${encoded.format}（${encoded.format === 'jpeg' ? '质量 95, 4:4:4' : '保留透明通道'}）`,
-    };
+      encoding,
+      options,
+    });
   }
 
   const targetRatio = target.width / target.height;
@@ -179,23 +252,23 @@ export async function normalizeGeneratedImageToNativeRatio(
   }
 
   if (cropWidth === sourceWidth && cropHeight === sourceHeight) {
-    if (encoding === 'preserve' || sourceFormat === encoding) {
-      return { imageBuffer, width: sourceWidth, height: sourceHeight, format: sourceFormat, changed: false };
-    }
-    const encoded = await encodeImage(imageBuffer, undefined, encoding);
-    return {
-      imageBuffer: encoded.imageBuffer,
+    return finishNormalization({
+      imageBuffer,
+      metadata,
       width: sourceWidth,
       height: sourceHeight,
-      format: encoded.format,
-      changed: true,
-      reason: `${sourceFormat} -> ${encoded.format}（${encoded.format === 'jpeg' ? '质量 95, 4:4:4' : '保留透明通道'}）`,
-    };
+      encoding,
+      options,
+    });
   }
 
-  const cropped = await encodeImage(
+  return finishNormalization({
     imageBuffer,
-    {
+    metadata,
+    width: cropWidth,
+    height: cropHeight,
+    encoding,
+    geometry: {
       extract: {
         left: Math.floor((sourceWidth - cropWidth) / 2),
         top: Math.floor((sourceHeight - cropHeight) / 2),
@@ -203,15 +276,7 @@ export async function normalizeGeneratedImageToNativeRatio(
         height: cropHeight,
       },
     },
-    encoding === 'jpeg' ? 'jpeg' : 'png',
-  );
-
-  return {
-    imageBuffer: cropped.imageBuffer,
-    width: cropWidth,
-    height: cropHeight,
-    format: cropped.format,
-    changed: true,
-    reason: `${sourceWidth}x${sourceHeight} -> ${cropWidth}x${cropHeight}（仅裁齐比例，未缩放）`,
-  };
+    geometryReason: `${sourceWidth}x${sourceHeight} -> ${cropWidth}x${cropHeight}（仅裁齐比例，未缩放）`,
+    options,
+  });
 }

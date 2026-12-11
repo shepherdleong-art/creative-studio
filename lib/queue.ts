@@ -1354,13 +1354,16 @@ async function runAuthorizedJob(
       && teamSceneOrShotResult
       ? 'jpeg' as const
       : 'preserve' as const;
+    const preserveProviderJpeg = deliveryFormat === 'jpeg'
+      && providerType === 'gateway-task-image'
+      && jobCompanyCaps?.verifiedJpegReuse === true;
     const normalizedImage = jobCompanyCaps?.nativeDelivery
       ? await normalizeGeneratedImageToNativeRatio(
         result.imageBuffer,
         companyImageDeliverySize(job.size, jobCompanyCaps),
-        { deliveryFormat },
+        { deliveryFormat, preserveProviderJpeg },
       )
-      : await normalizeGeneratedImageToSize(result.imageBuffer, job.size, { deliveryFormat });
+      : await normalizeGeneratedImageToSize(result.imageBuffer, job.size, { deliveryFormat, preserveProviderJpeg });
     if (normalizedImage.changed) {
       logWarn(`输出已按交付规格规整: ${normalizedImage.reason}`);
     }

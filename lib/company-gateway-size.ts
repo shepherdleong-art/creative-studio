@@ -27,6 +27,8 @@ export interface CompanyModelCaps {
    *（1K 3:4 实返 1024x1376 → 1024x1366）。缺省 false：仍规整到 job.size。
    */
   nativeDelivery?: boolean;
+  /** 精确模型已实测返回可直接交付的 JPEG；只允许同模型、无几何变化时复用原字节。 */
+  verifiedJpegReuse?: boolean;
   /** 模型专用提交尺寸；缺失的档位/比例组合不可执行，不得静默换档或换比例。 */
   imageSizeTable?: Record<string, Record<string, string>>;
 }
@@ -66,6 +68,7 @@ const IMAGE2_CAPS: CompanyModelCaps = {
 // 故只列在 1K/2K；不用 exclude 的 donor 替代语义绕过真实降档限制。
 const IMAGE2_MEDIUM_CAPS: CompanyModelCaps = {
   ...IMAGE2_CAPS,
+  verifiedJpegReuse: true,
   ratios: [...IMAGE2_CAPS.ratios, '9:16', '5:4', '4:5', '2:1', '1:2', '9:21'],
   imageSizeTable: {
     '1K': {

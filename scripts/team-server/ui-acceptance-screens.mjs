@@ -264,10 +264,6 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       });
       if (Math.abs(gap) > 1) throw new Error(`场景图对照操作栏偏离中栏底部 ${Math.round(gap)}px`);
     },
-    actions: [async (page) => {
-      await page.getByRole('button', { name: '放大预览：原始场景图', exact: true }).click();
-      await page.getByRole('dialog', { name: '原始场景图', exact: true }).waitFor({ timeout: 30_000 });
-    }],
   }),
   // 第 1 步的网格视图单独量一屏：网格是另一种排版，同样不能溢出/切控件。
   base('project-scene-grid', '项目工作台 · 第 1 步 网格视图', 'ui-07', {
@@ -309,6 +305,27 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.getByText('结果', { exact: true }).first().waitFor({ timeout: 30_000 });
       // 删除分镜组必须走确认：按钮在，点开后要有 dialog（由 actions 量）
       await page.getByRole('button', { name: '删除', exact: true }).first().waitFor({ timeout: 30_000 });
+    },
+  }),
+  // 票 01：480 主预览上的按需原图弹窗属于轻量预览改动，单独由 01 owner 守尺寸。
+  base('project-scene-light-preview-dialog', '项目工作台 · 第 1 步 按需放大', '01', {
+    href: ({ project }) => `/projects/${project.id}?tab=scene`,
+    skipUnless: 'workbenchAssets',
+    ready: async (page) => {
+      await page.getByTestId('workbench-scene').waitFor({ timeout: 60_000 });
+      await page.getByRole('button', { name: '放大预览：原始场景图', exact: true }).waitFor({ timeout: 30_000 });
+    },
+    actions: [async (page) => {
+      await page.getByRole('button', { name: '放大预览：原始场景图', exact: true }).click();
+      await page.getByRole('dialog', { name: '原始场景图', exact: true }).waitFor({ timeout: 30_000 });
+    }],
+  }),
+  base('project-storyboard-light-preview-dialog', '项目工作台 · 第 2 步 按需放大', '01', {
+    href: ({ project }) => `/projects/${project.id}?tab=storyboard`,
+    skipUnless: 'workbenchAssets',
+    ready: async (page) => {
+      await page.getByTestId('workbench-storyboard').waitFor({ timeout: 60_000 });
+      await page.getByRole('button', { name: '放大预览：原图', exact: true }).waitFor({ timeout: 30_000 });
     },
     actions: [async (page) => {
       await page.getByRole('button', { name: '放大预览：原图', exact: true }).click();
