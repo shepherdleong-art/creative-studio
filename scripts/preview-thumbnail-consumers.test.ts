@@ -131,7 +131,7 @@ try {
   await sharp({ create: { width: 800, height: 600, channels: 3, background: '#49687f' } }).png().toFile(imageSource);
   const imageInput = { storageRoot: path.join(root, 'image'), absolutePath: imageSource,
     fingerprint: createHash('sha256').update(fs.readFileSync(imageSource)).digest('hex') };
-  const imageGate = holdPublication(path.join('.preview-thumbnails', '480'));
+  const imageGate = holdPublication(path.join('.preview-thumbnails', 'v2', '480'));
   const imageOwner = new AbortController();
   const imageReader = joiningReader();
   const imageA = materializeImageThumbnail(imageInput, imageOwner.signal);
@@ -157,7 +157,7 @@ try {
   const changedImage = path.join(root, 'changed-image.png');
   fs.copyFileSync(imageSource, changedImage);
   const changedInput = { ...imageInput, storageRoot: path.join(root, 'changed-image'), absolutePath: changedImage };
-  const changedGate = holdPublication(path.join('.preview-thumbnails', '480'));
+  const changedGate = holdPublication(path.join('.preview-thumbnails', 'v2', '480'));
   const changedOwner = new AbortController(), changedLast = joiningReader(), changedNext = joiningReader();
   const changedA = materializeImageThumbnail(changedInput, changedOwner.signal);
   void changedA.catch(() => undefined);
@@ -177,7 +177,7 @@ try {
     changedGate.release();
     await assert.rejects(changedB, { name: 'AbortError' });
     await assert.rejects(changedC, /图片文件不可用/);
-    assert.deepEqual(fs.readdirSync(path.join(changedInput.storageRoot, '.preview-thumbnails/480')), []);
+    assert.deepEqual(fs.readdirSync(path.join(changedInput.storageRoot, '.preview-thumbnails/v2/480')), []);
     console.log('PASS image A+B last cancellation and changed-source reentry fail closed without cache pollution');
   } finally {
     changedGate.restore(); changedOwner.abort(); changedLast.controller.abort(); changedNext.controller.abort();

@@ -116,7 +116,8 @@ try {
         await bounded(stop);
         await assert.rejects(b, { name: 'AbortError' });
         await assert.rejects(c, { name: 'AbortError' });
-        const cache = path.join(storageRoot, '.preview-thumbnails', kind === 'image' ? '480' : kind === 'video' ? 'video-frames' : 'video-strips');
+        const cache = path.join(storageRoot, '.preview-thumbnails',
+          kind === 'image' ? path.join('v2', '480') : kind === 'video' ? 'video-frames' : 'video-strips');
         assert.deepEqual(fs.readdirSync(cache), [], 'no cancelled publication or staging survives stop');
         assert.equal(closed, opened, 'all real source fds are closed when stop returns');
         const fresh = await call();

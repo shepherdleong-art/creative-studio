@@ -502,7 +502,7 @@ try {
     1280,
     storageRoot,
   ));
-  const imageCache = path.join(storageRoot, '.preview-thumbnails', '1280', `${imageHash}.webp`);
+  const imageCache = path.join(storageRoot, '.preview-thumbnails', 'v2', '1280', `${imageHash}.webp`);
   assert.equal(fs.existsSync(imageCache), true);
   removePreviewThumbnails(storageRoot, imageHash);
   assert.equal(fs.existsSync(imageCache), false, 'physical deletion must remove 1280 image previews');

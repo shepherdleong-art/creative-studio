@@ -248,6 +248,7 @@ const expectedRevalidate = new Set([
   '/api/batch-production/assets/[assetId]/preview GET',
   '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
+  '/api/one-click-film/[projectId]/packaging GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
   '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
@@ -349,6 +350,27 @@ try {
   );
   const thumbnailEtag = await assertConditionalRoute('image 480 thumbnail', thumbnailRead);
   assert.notEqual(thumbnailEtag, originalEtag, 'thumbnail size must participate in ETag');
+  const { managedMediaEtag } = await import('../lib/media-core/conditional-cache.ts');
+  const legacyThumbnailEtag = runWithAccessContext(contextA, () => managedMediaEtag({
+    fileId: imageFile.id,
+    seriesId: imageFile.seriesId,
+    version: imageFile.version,
+    sha256: imageFile.sha256,
+  }, ['preview-thumbnail', 480]));
+  const legacyConditional = await thumbnailRead(userA.cookie, { 'If-None-Match': legacyThumbnailEtag });
+  assert.equal(legacyConditional.status, 200, 'pre-v2 thumbnail ETags must not match the v2 representation');
+  assert.notEqual(assertPrivateRevalidate(legacyConditional, 'legacy thumbnail ETag'), legacyThumbnailEtag);
+
+  const cachedThumbnail = path.join(storageRoot, '.preview-thumbnails', 'v2', '480', imageFile.sha256 + '.webp');
+  const heldSource = imagePath + '.conditional-hold';
+  fs.renameSync(imagePath, heldSource);
+  for (const suffix of ['', '.sha256', '.access']) fs.rmSync(cachedThumbnail + suffix, { force: true });
+  const noDiskConditional = await thumbnailRead(userA.cookie, { 'If-None-Match': thumbnailEtag });
+  assert.equal(noDiskConditional.status, 304,
+    'matching authorized ETags must return before thumbnail cache or source reads');
+  assert.equal(noDiskConditional.headers.get('Cache-Control'), 'private, no-cache');
+  fs.renameSync(heldSource, imagePath);
+
   const largeThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
     get('/api/images/inputs/source.png?thumbnail=1280', cookie, headers),
     { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
@@ -510,10 +532,16 @@ try {
   assert.equal(failed.headers.get('Cache-Control'), 'private, no-store');
   assert.equal(failed.headers.get('ETag'), null);
 
-  const revokedEtag = await assertConditionalRoute('revoked resource', (cookie, headers) => imagesRoute.GET(
+  const revokedRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
     get('/api/images/inputs/revoked.png', cookie, headers),
     { params: Promise.resolve({ path: ['inputs', 'revoked.png'] }) },
-  ));
+  );
+  const revokedEtag = await assertConditionalRoute('revoked resource', revokedRead);
+  const revokedThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => imagesRoute.GET(
+    get('/api/images/inputs/revoked.png?thumbnail=480', cookie, headers),
+    { params: Promise.resolve({ path: ['inputs', 'revoked.png'] }) },
+  );
+  const revokedThumbnailEtag = await assertConditionalRoute('revoked resource thumbnail', revokedThumbnailRead);
   db.prepare('UPDATE team_file_references SET releasedAt = ? WHERE fileId = ?')
     .run('2026-12-01T00:00:00.000Z', revokedFile.id);
   const revoked = await imagesRoute.GET(
@@ -523,6 +551,13 @@ try {
   assert.equal(revoked.status, 404);
   assert.equal(revoked.headers.get('Cache-Control'), 'no-store');
   assert.notEqual(revoked.status, 304);
+  const revokedThumbnail = await revokedThumbnailRead(
+    userA.cookie,
+    { 'If-None-Match': revokedThumbnailEtag },
+  );
+  assert.equal(revokedThumbnail.status, 404);
+  assert.equal(revokedThumbnail.headers.get('Cache-Control'), 'no-store');
+  assert.notEqual(revokedThumbnail.status, 304);
 
   const changedBytes = await sharp({
     create: { width: 960, height: 720, channels: 3, background: '#4879c2' },
@@ -539,7 +574,8 @@ try {
   assert.deepEqual(Buffer.from(await changed.arrayBuffer()), changedBytes);
   const changedThumbnail = await thumbnailRead(userA.cookie, { 'If-None-Match': thumbnailEtag });
   assert.equal(changedThumbnail.status, 200);
-  assert.notEqual(assertPrivateRevalidate(changedThumbnail, 'changed thumbnail'), thumbnailEtag);
+  const changedThumbnailEtag = assertPrivateRevalidate(changedThumbnail, 'changed thumbnail');
+  assert.notEqual(changedThumbnailEtag, thumbnailEtag);
 
   db.prepare('UPDATE team_file_references SET releasedAt = ? WHERE fileId = ?').run('2026-12-04', batchManagedFile.id);
   const revokedBatch = await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag });
@@ -558,6 +594,10 @@ try {
   assert.equal(deleted.status, 404);
   assert.equal(deleted.headers.get('Cache-Control'), 'no-store');
   assert.notEqual(deleted.status, 304);
+  const deletedThumbnail = await thumbnailRead(userA.cookie, { 'If-None-Match': changedThumbnailEtag });
+  assert.equal(deletedThumbnail.status, 404);
+  assert.equal(deletedThumbnail.headers.get('Cache-Control'), 'no-store');
+  assert.notEqual(deletedThumbnail.status, 304);
 
   console.log('PASS: team media conditional caching, scoped ETags and authorization-before-304');
 } finally {
