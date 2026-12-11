@@ -13,6 +13,7 @@ const mediaCatalog = await import('../lib/batch-production/media-catalog.ts');
 const schemaModule = await import('../lib/batch-production/schema.ts');
 const prepareModule = await import('../lib/batch-production/prepare.ts');
 const assetsModule = await import('../lib/batch-production/assets.ts');
+const { stopAssetThumbnailWarmup } = await import('../lib/batch-production/thumbnail-warmup.ts');
 
 function createLegacyDatabase(root: string, name: string): Database.Database {
   const db = new Database(path.join(root, name));
@@ -103,12 +104,40 @@ function insertVideoJob(db: Database.Database, id: string, projectId: string, sh
   `).run(id, projectId, shotSetId, status, localVideoPath);
 }
 
+function instrumentPrepareQueries(db: Database.Database) {
+  const counts = { module4Index: 0, sourceBatch: 0, currentAnalyses: 0 };
+  const proxy = new Proxy(db, {
+    get(target, property) {
+      if (property === 'prepare') {
+        return (sql: string) => {
+          const normalized = sql.replace(/\s+/g, ' ').trim();
+          if (normalized.includes("s.sourceKind = 'module4'") && normalized.includes('JOIN batch_assets a')) {
+            counts.module4Index += 1;
+          }
+          if (normalized.includes('FROM batch_asset_sources s') && normalized.includes('WHERE s.assetId IN')) {
+            counts.sourceBatch += 1;
+          }
+          if (normalized.includes('FROM batch_assets a') && normalized.includes('LEFT JOIN batch_asset_analysis')) {
+            counts.currentAnalyses += 1;
+          }
+          return target.prepare(sql);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as Database.Database;
+  return { db: proxy, counts };
+}
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-batch-prepare-'));
+let cleanupDb: Database.Database | null = null;
 
 try {
   const dbRoot = path.join(root, 'db');
   fs.mkdirSync(dbRoot, { recursive: true });
   const db = createLegacyDatabase(dbRoot, 'workbench.db');
+  cleanupDb = db;
 
   const migrated = await schemaModule.ensureBatchSchemaReady({
     db,
@@ -250,6 +279,61 @@ try {
     'stat 变化后必须重新完整核验并刷新身份',
   );
 
+  // 11：40 条视频 + 大量其他项目。来源索引必须按项目一次建立，
+  // 其他项目的任务不得被登记，也不得让查询次数随项目数量增长。
+  const bulkVideoFiles: string[] = [];
+  for (let index = 0; index < 40; index += 1) {
+    const bulkPath = path.join(videosDir, `bulk-${String(index).padStart(2, '0')}.mp4`);
+    fs.copyFileSync(videoFile, bulkPath);
+    fs.appendFileSync(bulkPath, Buffer.from([index]));
+    bulkVideoFiles.push(bulkPath);
+    insertVideoJob(db, `video-job-bulk-${index}`, 'project-1', 'ss-1', 'succeeded', `videos/${path.basename(bulkPath)}`);
+  }
+  for (let index = 0; index < 60; index += 1) {
+    const projectId = `other-project-${index}`;
+    const shotSetId = `other-shot-set-${index}`;
+    db.prepare(`INSERT INTO projects (id, name) VALUES (?, ?)`).run(projectId, `其他项目 ${index}`);
+    db.prepare(`INSERT INTO shot_sets (id, projectId, name, createdAt) VALUES (?, ?, ?, ?)`)
+      .run(shotSetId, projectId, `其他分镜组 ${index}`, '2026-08-02T00:00:00.000Z');
+    insertVideoJob(db, `other-video-job-${index}`, projectId, shotSetId, 'succeeded', 'videos/module4-a.mp4');
+  }
+  await stopAssetThumbnailWarmup();
+  const instrumented = instrumentPrepareQueries(db);
+  const bulkPreparation = await prepareModule.prepareBatchProductionInputs(instrumented.db, 'project-1');
+  assert.equal(bulkPreparation.assets.length, 41, '当前项目 40 条视频都应登记，其他项目不混入');
+  assert.equal(instrumented.counts.module4Index, 1, 'module4 来源索引每个项目只建立一次');
+  assert.equal(instrumented.counts.sourceBatch, 1, '素材来源按项目一次取回，不逐条扫描');
+  assert.equal(instrumented.counts.currentAnalyses, 1, '当前分析版本按项目一次取回');
+  assert.equal(
+    (db.prepare(`SELECT COUNT(*) AS n FROM batch_assets WHERE projectId LIKE 'other-project-%'`).get() as { n: number }).n,
+    0,
+    '其他项目的视频任务不得登记到当前项目',
+  );
+
+  // 离线素材：删除一条已登记原片后，准备区必须如实标记离线来源。
+  const offlineFile = bulkVideoFiles[0]!;
+  const offlineHash = await mediaCatalog.computeFileSha256(offlineFile);
+  const offlineAsset = db.prepare(`
+    SELECT id FROM batch_assets WHERE projectId = 'project-1' AND contentFingerprint = ?
+  `).get(`sha256:${offlineHash}`) as { id: string } | undefined;
+  assert.ok(offlineAsset, '批量登记后必须能按内容指纹找到素材');
+  fs.unlinkSync(offlineFile);
+  const afterOffline = await prepareModule.prepareBatchProductionInputs(instrumented.db, 'project-1');
+  const offlineView = afterOffline.assets.find(({ id }) => id === offlineAsset.id);
+  assert.equal(offlineView?.status, 'offline', '原片删除后素材必须显示离线');
+  assert.equal(
+    offlineView?.sources.every(({ health }) => health !== 'healthy'),
+    true,
+    '原片删除后所有来源都不得继续标健康',
+  );
+  assert.equal(
+    afterOffline.warnings.some((warning) => warning.includes('video-job-bulk-0')),
+    true,
+    '离线原片登记失败必须给出可定位的 warning',
+  );
+  assert.equal(instrumented.counts.module4Index, 2, '第二次准备仍只建立一次来源索引');
+  assert.equal(instrumented.counts.sourceBatch, 2, '第二次准备仍只取一次来源');
+
   // 不存在的项目
   await assert.rejects(
     () => prepareModule.prepareBatchProductionInputs(db, 'no-such-project'),
@@ -258,8 +342,10 @@ try {
   );
 
   db.close();
+  cleanupDb = null;
   console.log('batch prepare tests passed');
 } finally {
+  try { cleanupDb?.close(); } catch { /* 断言失败时仍要释放文件锁 */ }
   fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(externalDataRoot, { recursive: true, force: true });
 }

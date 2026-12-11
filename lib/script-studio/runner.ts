@@ -36,6 +36,7 @@ import { parseTileRefIndex, tileSourceImages, selectEvidenceTiles, type TileSetR
 import {
   finishStage,
   getTask,
+  mergeStagePayload,
   startStage,
   updateTask,
 } from './tasks.ts';
@@ -1213,6 +1214,13 @@ async function executeAuthorizedScriptStudioTask(
         );
         scriptIds.push(finalized.saved.id);
         createdScripts.push(finalized.content);
+        if (scriptIds.length === 1) {
+          // 首份脚本一旦落库就记录可用时刻，供面板区分“首份可用”和“整单完成”。
+          mergeStagePayload(db, projectId, taskId, 'generate', {
+            firstPersistedAt: (now?.() ?? new Date()).toISOString(),
+            firstPersistedScriptId: finalized.saved.id,
+          }, now);
+        }
       } catch (generationError) {
         // 中断/取消不是单条失败：直接上抛走任务级取消语义（queued 恢复或 cancelled）。
         if (deps.signal?.aborted || (generationError instanceof Error && generationError.name === 'AbortError')) throw generationError;

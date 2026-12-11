@@ -294,6 +294,8 @@ const STICKER_INSTANCE_PATHS: Record<string, readonly string[]> = {
   '/api/batch-production/batches/[id]/outputs/[planId]/clips': [
     'config.stickers[]', 'packaging.stickers[]', 'snapshot.packaging.stickers[]', 'candidatePayload.stickers[]',
   ],
+  // 草稿预览只读取包装配置；内置贴纸的 assetId 是目录键，不是私有素材。
+  '/api/batch-production/batches/[id]/outputs/[planId]/packaging-preview': ['config.stickers[]'],
   '/api/batch-production/batches/[id]/outputs/sticker-copy': ['targets[].snapshot.stickers[]'],
 };
 
@@ -547,7 +549,11 @@ export function withTeamRoute<T>(route: string, method: string, handler: T): T &
     }
     const request = args[0] as Request | undefined;
     if (method === 'GET' && policy.category !== 'public'
-      && !await waitForTeamReadTurn(request?.signal)) {
+      && !await waitForTeamReadTurn({
+        signal: request?.signal,
+        category: policy.category,
+        priority: policy.readPriority ?? 'heavy',
+      })) {
       return new Response(null, { status: 499, headers: { 'Cache-Control': 'no-store' } });
     }
     let context = null as ReturnType<typeof createTeamAccessContext> | null;

@@ -76,14 +76,17 @@ interface JobSeed {
   remoteImageUrl?: string | null;
   providerRawResponse?: string | null;
   submittedAt?: string | null;
+  downloadRecoveryAttempts?: number;
+  downloadRecoveryNextAt?: string | null;
 }
 
 function seedJob(seed: JobSeed): void {
   db.prepare(`INSERT INTO jobs (
       id, projectId, inputImageId, providerId, model, prompt, status, attempt,
-      providerTaskId, providerStatus, errorMessage, remoteImageUrl, providerRawResponse, submittedAt
+      providerTaskId, providerStatus, errorMessage, remoteImageUrl, providerRawResponse, submittedAt,
+      downloadRecoveryAttempts, downloadRecoveryNextAt
     ) VALUES (?, 'project-retry', 'image-retry-input', 'provider-retry', 'gpt-image-2', '生成一张测试图', ?, 2,
-      ?, ?, ?, ?, ?, ?)`).run(
+      ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     seed.id,
     seed.status,
     seed.providerTaskId,
@@ -92,6 +95,8 @@ function seedJob(seed: JobSeed): void {
     seed.remoteImageUrl ?? null,
     seed.providerRawResponse ?? null,
     seed.submittedAt ?? null,
+    seed.downloadRecoveryAttempts ?? 0,
+    seed.downloadRecoveryNextAt ?? null,
   );
 }
 
@@ -104,11 +109,14 @@ interface JobRow {
   errorMessage: string | null;
   remoteImageUrl: string | null;
   attempt: number;
+  downloadRecoveryAttempts: number;
+  downloadRecoveryNextAt: string | null;
 }
 
 function readJob(id: string): JobRow {
   return db.prepare(`SELECT status, providerStatus, providerTaskId, providerRawResponse,
-      submittedAt, errorMessage, remoteImageUrl, attempt FROM jobs WHERE id = ?`).get(id) as JobRow;
+      submittedAt, errorMessage, remoteImageUrl, attempt, downloadRecoveryAttempts, downloadRecoveryNextAt
+      FROM jobs WHERE id = ?`).get(id) as JobRow;
 }
 
 async function retryJob(id: string): Promise<{ response: Response; body: Record<string, unknown> }> {
@@ -130,6 +138,8 @@ try {
     errorMessage: '远端任务失败：内容审核未通过',
     providerRawResponse: '{"id":"remote-terminal-failed-1","status":"failed"}',
     submittedAt: '2026-11-10T10:00:00.000Z',
+    downloadRecoveryAttempts: 3,
+    downloadRecoveryNextAt: '2026-11-10T10:01:00.000Z',
   });
   {
     const { response, body } = await retryJob('job-remote-terminal-failed');
@@ -144,6 +154,8 @@ try {
     assert.equal(row.providerRawResponse, null, '终态失败的上游原始响应必须清空');
     assert.equal(row.submittedAt, null, '重新提交前必须清空 submittedAt');
     assert.equal(row.errorMessage, null, '回到 pending 时必须清空旧的错误信息');
+    assert.equal(row.downloadRecoveryAttempts, 0, '重新提交必须清零旧的补下载计数');
+    assert.equal(row.downloadRecoveryNextAt, null, '重新提交必须清空旧的补下载退避时间');
     assert.equal(body.success, true, '应返回 success:true');
     assert.notEqual(body.status, 'needs_check', '远端终态失败不得再转 needs_check，否则重试永远无法重新提交');
     assert.notEqual(body.resumeRequired, true, '远端终态失败不得要求先补抓结果');

@@ -6,6 +6,7 @@ import path from 'path';
 import { dataRoot } from './data-root.ts';
 
 const LOG_DIR = path.join(dataRoot(), 'storage', 'logs');
+const lastCleanupAt = new Map<string, number>();
 
 export interface WorkbenchLogRetention {
   retentionDays: number;
@@ -61,6 +62,7 @@ export function cleanupBoundedWorkbenchLogs(
   now = new Date(),
 ): void {
   if (!fs.existsSync(directory)) return;
+  lastCleanupAt.set(path.resolve(directory), now.getTime());
   const cutoff = now.getTime() - options.retentionDays * 24 * 60 * 60 * 1000;
   const files = fs.readdirSync(directory, { withFileTypes: true })
     .filter((entry) => entry.isFile() && /^workbench-.*\.log$/.test(entry.name))
@@ -96,15 +98,20 @@ export function appendBoundedWorkbenchLog(
   const dateStr = formatLocalTimestamp(now).slice(0, 10);
   const activePath = path.join(directory, `workbench-${dateStr}.log`);
   const bytes = boundedLogLine(line, options.maxFileBytes);
+  let rotated = false;
   if (fs.existsSync(activePath)) {
     const size = fs.statSync(activePath).size;
     if (size > 0 && size + bytes.length > options.maxFileBytes) {
       const suffix = formatLocalTimestamp(now).replace(/[:.]/g, '-');
       fs.renameSync(activePath, path.join(directory, `workbench-${dateStr}-${suffix}-${uuidv4().slice(0, 8)}.log`));
+      rotated = true;
     }
   }
   fs.appendFileSync(activePath, bytes);
-  cleanupBoundedWorkbenchLogs(directory, options, now);
+  const previousCleanupAt = lastCleanupAt.get(path.resolve(directory));
+  if (rotated || previousCleanupAt === undefined || now.getTime() - previousCleanupAt >= 60_000) {
+    cleanupBoundedWorkbenchLogs(directory, options, now);
+  }
 }
 
 export interface JobLogEntry {

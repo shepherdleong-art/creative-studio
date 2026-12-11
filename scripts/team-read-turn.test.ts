@@ -7,7 +7,12 @@ import path from 'node:path';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { waitForTeamReadTurn } from '../lib/team-service/read-turn.ts';
+import {
+  flushTeamReadTurnDiagnostics,
+  TEAM_READ_TURN_STARVATION_LIMIT,
+  waitForTeamReadTurn,
+} from '../lib/team-service/read-turn.ts';
+import { teamRoutePolicy } from '../lib/team-service/route-policy.ts';
 
 const require = createRequire(import.meta.url);
 const compression = require('next/dist/compiled/compression');
@@ -71,6 +76,102 @@ try {
   assert.deepEqual(order, [0, 1, 2, 4, 5, 6, 7], 'Live readers retain FIFO order');
   assert.equal(await waitForTeamReadTurn(canceled.signal), false);
   console.log('PASS: queued cancellation, FIFO order and independent employee contexts');
+
+  assert.equal(
+    teamRoutePolicy('/api/team/workspace-counts', 'GET').readPriority,
+    'lightweight',
+    'sidebar badges must use the lightweight read tier',
+  );
+  assert.equal(
+    teamRoutePolicy('/api/images/[...path]', 'GET').readPriority,
+    'lightweight',
+    'preview thumbnail reads must use the lightweight read tier',
+  );
+  assert.equal(
+    teamRoutePolicy('/api/team/usage', 'GET').readPriority,
+    'heavy',
+    'aggregate reports must remain in the heavy read tier',
+  );
+
+  // Isolate the priority assertions from the busy-reader measurements above.
+  flushTeamReadTurnDiagnostics();
+  const priorityOrder: string[] = [];
+  const heavy = [0, 1, 2].map(index => waitForTeamReadTurn({
+    category: 'resource',
+    priority: 'heavy',
+  }).then(admitted => {
+    assert.equal(admitted, true);
+    priorityOrder.push(`heavy-${index}`);
+  }));
+  const light = waitForTeamReadTurn({
+    category: 'authenticated',
+    priority: 'lightweight',
+  }).then(admitted => {
+    assert.equal(admitted, true);
+    priorityOrder.push('light');
+  });
+  await Promise.all([...heavy, light]);
+  assert.equal(priorityOrder[0], 'light', 'a newly queued lightweight read must pass in the next turn');
+  assert.deepEqual(priorityOrder.slice(1), ['heavy-0', 'heavy-1', 'heavy-2'], 'heavy reads retain FIFO order');
+
+  let turn = 0;
+  let heavyTurn = -1;
+  let stopLightPump = false;
+  const starvation = waitForTeamReadTurn({
+    category: 'admin',
+    priority: 'heavy',
+  }).then(admitted => {
+    assert.equal(admitted, true);
+    heavyTurn = turn;
+    stopLightPump = true;
+  });
+  const pumpLight = (): Promise<void> => {
+    if (stopLightPump) return Promise.resolve();
+    return waitForTeamReadTurn({
+      category: 'authenticated',
+      priority: 'lightweight',
+    }).then(admitted => {
+      assert.equal(admitted, true);
+      turn += 1;
+      return pumpLight();
+    });
+  };
+  const lightPump = pumpLight();
+  await starvation;
+  await lightPump;
+  assert.ok(
+    heavyTurn >= 0 && heavyTurn < TEAM_READ_TURN_STARVATION_LIMIT,
+    `continuous lightweight reads must admit a heavy read within ${TEAM_READ_TURN_STARVATION_LIMIT} turns`,
+  );
+
+  const diagnosticLines: string[] = [];
+  const originalInfo = console.info;
+  console.info = (...args: unknown[]) => {
+    diagnosticLines.push(args.map(value => String(value)).join(' '));
+  };
+  let diagnostics: ReturnType<typeof flushTeamReadTurnDiagnostics>;
+  try {
+    diagnostics = flushTeamReadTurnDiagnostics();
+  } finally {
+    console.info = originalInfo;
+  }
+  const heavyResource = diagnostics.find(entry =>
+    entry.category === 'resource' && entry.priority === 'heavy');
+  assert.ok(heavyResource, 'read queue diagnostics must aggregate waits by route category and priority');
+  assert.ok(heavyResource.count >= 3);
+  assert.ok(heavyResource.maxWaitMs >= 0);
+  assert.ok(
+    diagnosticLines.some(line => line.startsWith('[team-read-turn] ')
+      && line.includes('"category":"resource"')
+      && line.includes('"priority":"heavy"')),
+    'aggregated read queue waits must be written to the existing diagnostic output',
+  );
+  assert.equal(
+    diagnosticLines.some(line => /employee-|userId|routeId|userName/.test(line)),
+    false,
+    'read queue diagnostics must not include user or resource identifiers',
+  );
+  console.log('PASS: lightweight priority, bounded heavy starvation and sanitized queue diagnostics');
 } finally {
   active = false;
   await Promise.allSettled(clients);

@@ -42,6 +42,7 @@ function runEntry(options: {
     'CREATIVE_STUDIO_TRUSTED_ORIGIN',
     'CREATIVE_STUDIO_SERVER_ROOT',
     'CREATIVE_STUDIO_STANDALONE_SERVER',
+    'KEEP_ALIVE_TIMEOUT',
     'PORT',
     'HOSTNAME',
   ]) delete env[key];
@@ -174,6 +175,150 @@ try {
     portEnv: String(port),
     hostnameEnv: '127.0.0.1',
   }, '公共入口使用固定回环端口，且只在 team readiness 后开放业务处理器');
+
+  const timeoutProbeServer = path.join(fixtureRoot, 'timeout-probe-server.cjs');
+  fs.writeFileSync(timeoutProbeServer, `
+    const { startServer } = require('next/dist/server/lib/start-server');
+    void startServer({ hostname: '0.0.0.0', port: 0 }).then((options) => {
+      process.stdout.write(JSON.stringify(options) + '\\n', () => process.exit(0));
+    }).catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
+  `);
+  const timeoutPreload = path.join(fixtureRoot, 'timeout-preload.cjs');
+  fs.writeFileSync(timeoutPreload, `
+    const http = require('node:http');
+    const Module = require('node:module');
+    const originalLoad = Module._load;
+    Module._load = function (request, parent, isMain) {
+      if (request === 'next/dist/server/lib/start-server') {
+        return { startServer: (options) => new Promise((resolve, reject) => {
+          const server = http.createServer((request, response) => {
+            let body = '';
+            request.setEncoding('utf8');
+            request.on('data', (chunk) => { body += chunk; });
+            request.on('end', () => {
+              response.writeHead(200, { 'Content-Type': 'application/json' });
+              response.end(JSON.stringify({
+                remotePort: request.socket.remotePort,
+                bodyLength: Buffer.byteLength(body),
+              }));
+            });
+          });
+          server.keepAliveTimeout = Number(process.env.FIXTURE_KEEP_ALIVE_TIMEOUT);
+          server.headersTimeout = Number(process.env.FIXTURE_HEADERS_TIMEOUT);
+          server.once('error', reject);
+          server.listen(options.port, options.hostname, () => {
+            const timeouts = {
+              keepAliveTimeout: server.keepAliveTimeout,
+              headersTimeout: server.headersTimeout,
+            };
+            const requestCount = Number(process.env.FIXTURE_SMOKE_REQUESTS || 0);
+            if (!requestCount) {
+              server.close((error) => error ? reject(error) : resolve({ ...options, timeouts }));
+              return;
+            }
+            globalThis[Symbol.for('creative-studio.team-runtime-state')] = {
+              value: { live: true, ready: true, maintenance: false, phase: 'ready' },
+            };
+            const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+            const ports = new Set();
+            const idleMs = Number(process.env.FIXTURE_IDLE_MS || 0);
+            const request = (index) => new Promise((resolveRequest, rejectRequest) => {
+              const body = JSON.stringify({ index, payload: 'write-body' });
+              const clientRequest = http.request({
+                host: '127.0.0.1', port: options.port, path: '/write', method: 'POST', agent,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(body),
+                },
+              }, (response) => {
+                let responseBody = '';
+                response.setEncoding('utf8');
+                response.on('data', (chunk) => { responseBody += chunk; });
+                response.on('end', () => {
+                  if (response.statusCode !== 200) {
+                    rejectRequest(new Error('unexpected status ' + response.statusCode));
+                    return;
+                  }
+                  const parsed = JSON.parse(responseBody);
+                  if (parsed.bodyLength !== Buffer.byteLength(body)) {
+                    rejectRequest(new Error('request body was truncated'));
+                    return;
+                  }
+                  ports.add(parsed.remotePort);
+                  setTimeout(resolveRequest, idleMs);
+                });
+              });
+              clientRequest.once('error', rejectRequest);
+              clientRequest.end(body);
+            });
+            void (async () => {
+              for (let index = 0; index < requestCount; index += 1) await request(index);
+              agent.destroy();
+              server.closeAllConnections();
+              server.close((error) => error ? reject(error) : resolve({
+                ...options,
+                timeouts,
+                smoke: { requests: requestCount, uniquePorts: ports.size },
+              }));
+            })().catch(reject);
+          });
+        }) };
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+  `);
+
+  for (const testCase of [
+    { keepAliveTimeout: 65_000, headersTimeout: 60_000, expected: 66_000 },
+    { keepAliveTimeout: 65_000, headersTimeout: 120_000, expected: 120_000 },
+  ]) {
+    const timeoutResult = await runEntry({
+      serverRoot,
+      preload: timeoutPreload,
+      env: {
+        CREATIVE_STUDIO_STANDALONE_SERVER: timeoutProbeServer,
+        CREATIVE_STUDIO_PORT: String(await availablePort()),
+        KEEP_ALIVE_TIMEOUT: String(testCase.keepAliveTimeout),
+        FIXTURE_KEEP_ALIVE_TIMEOUT: String(testCase.keepAliveTimeout),
+        FIXTURE_HEADERS_TIMEOUT: String(testCase.headersTimeout),
+      },
+    });
+    assert.equal(timeoutResult.code, 0, timeoutResult.stderr);
+    const timeoutReport = JSON.parse(timeoutResult.stdout.trim().split('\n').at(-1) ?? '') as {
+      timeouts: { keepAliveTimeout: number; headersTimeout: number };
+    };
+    assert.equal(timeoutReport.timeouts.keepAliveTimeout, testCase.keepAliveTimeout);
+    assert.equal(
+      timeoutReport.timeouts.headersTimeout,
+      testCase.expected,
+      'headersTimeout 必须大于 keepAliveTimeout，且只能增加，不得缩短已有值',
+    );
+  }
+
+  const smokeResult = await runEntry({
+    serverRoot,
+    preload: timeoutPreload,
+    env: {
+      CREATIVE_STUDIO_STANDALONE_SERVER: timeoutProbeServer,
+      CREATIVE_STUDIO_PORT: String(await availablePort()),
+      KEEP_ALIVE_TIMEOUT: '5000',
+      FIXTURE_KEEP_ALIVE_TIMEOUT: '5000',
+      FIXTURE_HEADERS_TIMEOUT: '4500',
+      FIXTURE_IDLE_MS: '50',
+      FIXTURE_SMOKE_REQUESTS: '100',
+    },
+  });
+  assert.equal(smokeResult.code, 0, smokeResult.stderr);
+  const smokeReport = JSON.parse(smokeResult.stdout.trim().split('\n').at(-1) ?? '') as {
+    timeouts: { keepAliveTimeout: number; headersTimeout: number };
+    smoke: { requests: number; uniquePorts: number };
+  };
+  assert.equal(smokeReport.timeouts.keepAliveTimeout, 5000);
+  assert.ok(smokeReport.timeouts.headersTimeout > smokeReport.timeouts.keepAliveTimeout);
+  assert.deepEqual(smokeReport.smoke, { requests: 100, uniquePorts: 1 }, '空闲短于服务端保持时间时必须复用同一连接完成 100 次带请求体的写入');
 
   // Separate process: a slow synchronous snapshot can defer Node's socket-close
   // notification after the proxy has already expired its idle connection.

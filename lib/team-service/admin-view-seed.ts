@@ -15,7 +15,7 @@ import type { TeamChannelHealthView } from './channel-health.ts';
 
 /** 管理页首屏读数使用统一读轮次。读取失败时由客户端重试。 */
 async function readAdminSeed<T>(read: (db: Database.Database) => T): Promise<T | undefined> {
-  await waitForTeamReadTurn();
+  await waitForTeamReadTurn({ category: 'admin', priority: 'heavy' });
   try {
     return read(getDb());
   } catch {

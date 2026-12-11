@@ -1,10 +1,12 @@
 import type Database from 'better-sqlite3';
 import type { AttemptRecord, OperationRecord } from './context.ts';
+import { restoreStoredSnapshot } from './payloads.ts';
 
 interface OperationRow {
   id: string; operationKey: string; actorId: string; scopeType: string; scopeId: string;
   module: string; taskId: string; step: string; inputRevision: string;
   businessAttemptId: string; businessAttemptNo: number; inputHash: string; inputSnapshotJson: string;
+  inputSnapshotSha256: string | null;
   continuationKey: string; providerSnapshotJson: string; configVersion: string | null;
   credentialVersionRef: string | null; requiredPoolsJson: string; quoteJson: string;
   status: string; readySeq: number; waitReason: string | null; waitDetail: string | null;
@@ -83,6 +85,20 @@ export function readOperation(db: Database.Database, id: string): OperationRecor
   const row = db.prepare('SELECT * FROM execution_operations WHERE id = ?').get(id) as OperationRow | undefined;
   if (!row) throw new Error('执行操作不存在。');
   return mapOperation(row);
+}
+
+export function restoreOperationSnapshot(
+  db: Database.Database,
+  operation: OperationRecord,
+): OperationRecord {
+  return {
+    ...operation,
+    inputSnapshot: restoreStoredSnapshot(
+      db,
+      operation.inputSnapshot,
+      operation.inputSnapshotSha256,
+    ),
+  };
 }
 
 export function readAttempt(db: Database.Database, id: string): AttemptRecord {
