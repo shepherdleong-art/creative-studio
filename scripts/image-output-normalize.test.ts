@@ -6,9 +6,39 @@ import {
   parseImageTargetSize,
 } from '../lib/image-output-normalize.ts';
 
-function firstJpegQuantizationValue(bytes: Buffer): number {
+const LIBJPEG_LUMA_Q95 = [
+  2, 1, 1, 2, 2, 4, 5, 6,
+  1, 1, 1, 2, 3, 6, 6, 6,
+  1, 1, 2, 2, 4, 6, 7, 6,
+  1, 2, 2, 3, 5, 9, 8, 6,
+  2, 2, 4, 6, 7, 11, 10, 8,
+  2, 4, 6, 6, 8, 10, 11, 9,
+  5, 6, 8, 9, 10, 12, 12, 10,
+  7, 9, 10, 10, 11, 10, 10, 10,
+] as const;
+const LIBJPEG_CHROMA_Q95 = [
+  2, 2, 2, 5, 10, 10, 10, 10,
+  2, 2, 3, 7, 10, 10, 10, 10,
+  2, 3, 6, 10, 10, 10, 10, 10,
+  5, 7, 10, 10, 10, 10, 10, 10,
+  10, 10, 10, 10, 10, 10, 10, 10,
+  10, 10, 10, 10, 10, 10, 10, 10,
+  10, 10, 10, 10, 10, 10, 10, 10,
+  10, 10, 10, 10, 10, 10, 10, 10,
+] as const;
+const JPEG_ZIGZAG = [
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+] as const;
+
+function jpegQuantizationTables(bytes: Buffer): Map<number, number[]> {
+  assert.equal(bytes[0], 0xff, 'JPEG must start with SOI');
+  assert.equal(bytes[1], 0xd8, 'JPEG must start with SOI');
+  const tables = new Map<number, number[]>();
   let offset = 2;
-  while (offset + 4 <= bytes.length) {
+  while (offset + 4 <= bytes.length - 2) {
     if (bytes[offset] !== 0xff) {
       offset += 1;
       continue;
@@ -21,19 +51,37 @@ function firstJpegQuantizationValue(bytes: Buffer): number {
     if (marker === 0xda) break;
     const segmentLength = bytes.readUInt16BE(offset + 2);
     if (marker === 0xdb) {
-      const precision = bytes[offset + 4] >> 4;
-      return precision ? bytes.readUInt16BE(offset + 5) : bytes[offset + 5];
+      let tableOffset = offset + 4;
+      const segmentEnd = offset + 2 + segmentLength;
+      while (tableOffset < segmentEnd) {
+        const precision = bytes[tableOffset] >> 4;
+        const tableId = bytes[tableOffset] & 0x0f;
+        assert.equal(precision, 0, 'test fixtures must use 8-bit quantization tables');
+        const values: number[] = [];
+        for (let index = 0; index < 64; index += 1) {
+          values.push(bytes[tableOffset + 1 + index]);
+        }
+        const naturalOrder = new Array<number>(64);
+        for (let index = 0; index < 64; index += 1) {
+          naturalOrder[JPEG_ZIGZAG[index]] = values[index];
+        }
+        tables.set(tableId, naturalOrder);
+        tableOffset += 65;
+      }
     }
     offset += 2 + segmentLength;
   }
-  throw new Error('JPEG quantization table missing');
+  return tables;
 }
 
 async function assertDeliveryJpeg(bytes: Buffer): Promise<void> {
   const jpegMetadata = await sharp(bytes).metadata();
   assert.equal(jpegMetadata.format, 'jpeg');
   assert.equal(jpegMetadata.chromaSubsampling, '4:4:4');
-  assert.equal(firstJpegQuantizationValue(bytes), 2, 'libjpeg quality 95 luminance table');
+  assert.equal(bytes.subarray(-2).toString('hex'), 'ffd9', 'JPEG must be complete');
+  const tables = jpegQuantizationTables(bytes);
+  assert.deepEqual(tables.get(0), [...LIBJPEG_LUMA_Q95], 'full libjpeg quality 95 luminance table');
+  assert.deepEqual(tables.get(1), [...LIBJPEG_CHROMA_Q95], 'full libjpeg quality 95 chrominance table');
 }
 
 assert.deepEqual(parseImageTargetSize('864x1152'), { width: 864, height: 1152 });
@@ -169,6 +217,20 @@ const reusedJpeg = await normalizeGeneratedImageToSize(
 );
 assert.equal(reusedJpeg.changed, false);
 assert.equal(reusedJpeg.imageBuffer.equals(verifiedJpeg), true, 'verified JPEG bytes must not be re-encoded');
+
+const q93Jpeg = await sharp(detailPng).jpeg({ quality: 93, chromaSubsampling: '4:4:4' }).toBuffer();
+assert.equal((await sharp(q93Jpeg).metadata()).chromaSubsampling, '4:4:4');
+assert.equal(jpegQuantizationTables(q93Jpeg).get(0)?.[0], 2,
+  'q93 must not be mistaken for q95 from the first quantization value alone');
+const q93WithAllowlist = await normalizeGeneratedImageToSize(
+  q93Jpeg,
+  '720x960',
+  { deliveryFormat: 'jpeg', preserveProviderJpeg: true },
+);
+await assertDeliveryJpeg(q93WithAllowlist.imageBuffer);
+assert.equal(q93WithAllowlist.changed, true, 'q93/4:4:4 must be re-encoded to q95');
+assert.equal(q93WithAllowlist.imageBuffer.equals(q93Jpeg), false,
+  'q93/4:4:4 bytes must not be reused');
 
 const notReusedAfterResize = await normalizeGeneratedImageToSize(
   verifiedJpeg,

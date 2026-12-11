@@ -327,7 +327,15 @@ try {
   const sceneV2OriginalGate = new Promise((resolve) => { sceneV2OriginalRelease = resolve; });
   let seedThumbBlocked = true;
   let seedOriginalBlocked = true;
-  const sceneV1OriginalFailures = [403, 500];
+  let sceneV2ThumbGated = true;
+  let sceneV2ThumbRelease;
+  const sceneV2ThumbGate = new Promise((resolve) => { sceneV2ThumbRelease = resolve; });
+  const sceneV1OriginalFailures = [
+    { status: 403, contentType: 'text/plain', body: 'fixture original 403' },
+    { status: 200, contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>团队登录</title><p>请登录后继续</p>' },
+    { status: 404, contentType: 'text/plain', body: 'fixture original 404' },
+    { status: 429, contentType: 'text/plain', body: 'fixture original 429' },
+  ];
   let sceneV2OriginalBlocked = true;
 
   page.on('pageerror', (error) => pageErrors.push(error.message));
@@ -355,13 +363,17 @@ try {
         seedThumbBlocked = false;
         await seedThumbGate;
       }
+      if (tier === '480' && pathname === IMAGE_PATHS.sceneV2 && sceneV2ThumbGated) {
+        await sceneV2ThumbGate;
+        return route.fulfill({ status: 503, contentType: 'text/plain', body: 'fixture thumbnail 503' });
+      }
       if (tier === 'original' && pathname === IMAGE_PATHS.sceneSeed && seedOriginalBlocked) {
         seedOriginalBlocked = false;
         await seedOriginalGate;
       }
       if (tier === 'original' && pathname === IMAGE_PATHS.sceneV1 && sceneV1OriginalFailures.length > 0) {
-        const status = sceneV1OriginalFailures.shift();
-        return route.fulfill({ status, contentType: 'text/plain', body: `fixture original ${status}` });
+        const failure = sceneV1OriginalFailures.shift();
+        return route.fulfill(failure);
       }
       if (tier === 'original' && pathname === IMAGE_PATHS.sceneV2 && sceneV2OriginalBlocked) {
         sceneV2OriginalBlocked = false;
@@ -448,10 +460,22 @@ try {
     '团队版对照主预览浏览阶段不得请求 1280',
   );
 
-  // 左右键切候选时两侧继续使用各自的 480。
+  // 缩略图失败后，切走再切回必须恢复为成功状态，旧失败遮罩不能压过新加载。
   await page.keyboard.press('ArrowRight');
   await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV2));
   await expect(seedTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneSeed));
+  sceneV2ThumbGated = false;
+  sceneV2ThumbRelease();
+  await expect(resultTrigger).toHaveAttribute('data-preview-status', 'error');
+  await expect(resultTrigger.getByRole('alert')).toContainText('预览加载失败');
+  await page.keyboard.press('ArrowLeft');
+  await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
+  await expect(resultTrigger).toHaveAttribute('data-preview-status', 'loaded');
+  assert.equal(await resultTrigger.getByRole('alert').count(), 0);
+  await page.keyboard.press('ArrowRight');
+  await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV2));
+  await expect(resultTrigger).toHaveAttribute('data-preview-status', 'loaded');
+  assert.equal(await resultTrigger.getByRole('alert').count(), 0, '缩略图成功恢复后失败遮罩必须消失');
   await page.keyboard.press('ArrowLeft');
   await expect(resultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
 
@@ -496,14 +520,29 @@ try {
   await page.keyboard.press('Escape');
   await permissionDialog.waitFor({ state: 'detached' });
 
-  // 5xx 是临时失败：保留缩略图，允许显式重试。
+  // 登录 HTML 也是权限反馈，不显示误导性的网络重试。
+  await resultTrigger.click();
+  const loginDialog = page.getByRole('dialog', { name: '候选结果', exact: true });
+  await loginDialog.waitFor();
+  await loginDialog.getByRole('alert').filter({ hasText: '无权读取原图' }).waitFor({ timeout: 15_000 });
+  assert.equal(await loginDialog.getByRole('button', { name: '重试', exact: true }).count(), 0,
+    '登录 HTML 不得显示网络重试');
+  await page.keyboard.press('Escape');
+  await loginDialog.waitFor({ state: 'detached' });
+
+  // 404/429 等非权限失败都提供弹窗内重试；重试成功后显示原图。
   await resultTrigger.click();
   const failedDialog = page.getByRole('dialog', { name: '候选结果', exact: true });
   await failedDialog.waitFor();
   const failedModalImage = failedDialog.locator('img');
   await expect(failedModalImage).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.sceneV1));
+  await failedDialog.getByRole('alert').filter({ hasText: '原图无法读取' }).waitFor({ timeout: 15_000 });
+  const retryOriginal = failedDialog.getByRole('button', { name: '重试', exact: true });
+  await retryOriginal.waitFor();
+  await retryOriginal.click();
+  await expect.poll(() => sceneV1OriginalFailures.length).toBe(0);
   await failedDialog.getByRole('alert').filter({ hasText: '原图加载失败' }).waitFor({ timeout: 15_000 });
-  await failedDialog.getByRole('button', { name: '重试', exact: true }).click();
+  await retryOriginal.click();
   await expect(failedModalImage).toHaveAttribute('src', /^blob:/);
   await failedModalImage.evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
