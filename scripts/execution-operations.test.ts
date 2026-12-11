@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { EnqueueInput } from '../lib/media-core/execution/context.ts';
+import { sha256Canonical } from '../lib/canonical-json.ts';
 
 const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-execution-operations-'));
 const previousRoot = process.env.CREATIVE_STUDIO_DATA_ROOT;
@@ -14,7 +15,7 @@ const { checkExecutionReadiness } = await import('../lib/media-core/execution/re
 const { createExecutionFacade } = await import('../lib/media-core/execution/operations.ts');
 const { registerExecutionInstance, EXECUTION_MIGRATIONS } = await import('../lib/media-core/execution/schema.ts');
 const { ensureVersionedSchemaReady } = await import('../lib/schema-upgrade/versioned.ts');
-const { readActorPolicy } = await import('../lib/media-core/execution/pools.ts');
+const { readActorPolicy, updateActorPolicy, upsertExecutionPool } = await import('../lib/media-core/execution/pools.ts');
 
 const root = path.join(fixtureRoot, 'db');
 fs.mkdirSync(path.join(root, 'data'), { recursive: true });
@@ -22,7 +23,15 @@ const db = new Database(path.join(root, 'data', 'workbench.db'));
 db.pragma('foreign_keys = ON');
 const readiness = await checkExecutionReadiness({ db, ...schemaUpgradeRuntimePaths(root) });
 assert.equal(readiness.available, true);
-assert.deepEqual(readiness.appliedVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+assert.deepEqual(readiness.appliedVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_operation_payloads'").get());
+assert.ok((db.prepare('PRAGMA table_info(execution_operations)').all() as Array<{ name: string }>)
+  .some(column => column.name === 'inputSnapshotSha256'));
+const v17 = EXECUTION_MIGRATIONS.find(migration => migration.version === 17)!;
+assert.match(v17.sql, /CREATE TABLE execution_operation_payloads/);
+assert.match(v17.sql, /ALTER TABLE execution_operations ADD COLUMN inputSnapshotSha256 TEXT/);
+assert.equal(v17.sql.includes('UPDATE execution_operations'), false, 'startup migration must not backfill history');
+assert.equal(v17.sql.includes('CREATE INDEX'), false, 'startup migration must not build expensive indexes');
 
 registerExecutionInstance(db, { instanceId: 'instance-a', fence: 1, deploymentId: 'deployment-a' });
 const journal = {
@@ -75,7 +84,7 @@ try {
     legacyDb.prepare("INSERT INTO execution_actor_policies VALUES ('existing', 2000, 'CNY', 3, 1, 'Asia/Shanghai', 7, ?)").run(new Date().toISOString());
     const upgraded = await checkExecutionReadiness({ db: legacyDb, ...paths });
     assert.equal(upgraded.available, true);
-    assert.deepEqual(upgraded.appliedVersions, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    assert.deepEqual(upgraded.appliedVersions, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
     const preUpgradeDb = new Database(path.join(fixtureRoot, 'pre-upgrade.sqlite'));
     try {
       const prePaths = schemaUpgradeRuntimePaths(path.join(fixtureRoot, 'pre-upgrade'));
@@ -180,6 +189,144 @@ try {
     db.prepare('SELECT nextReadySeq, cursorActorId FROM execution_admission_state WHERE id = 1').get(),
     { nextReadySeq: 2, cursorActorId: null },
   );
+
+  upsertExecutionPool(db, {
+    poolKey: 'provider-a:remote', kind: 'remote', capacity: 10, enabled: true,
+    mappingSnapshot: { providerId: 'provider-a' }, expectedVersion: 0,
+  });
+  updateActorPolicy(db, {
+    actorId: 'user-a', monthlyLimitMinor: null, personalConcurrency: 10, paused: false, expectedVersion: 0,
+  });
+
+  const rawA = 'A'.repeat(4096);
+  const dataUrlB = `data:image/jpeg;base64,${'B'.repeat(4096)}`;
+  const multimodalSnapshot = {
+    prompt: 'multimodal',
+    images: [
+      { mimeType: 'image/png', imageBase64: rawA },
+      { mimeType: 'image/png', imageBase64: rawA },
+      { mimeType: 'image/jpeg', imageUrl: dataUrlB },
+    ],
+    evidence: [dataUrlB],
+  };
+  const multimodal = execution.enqueue(input({
+    taskId: 'task-multimodal',
+    operationKey: 'images/task-multimodal/submit/r1',
+    businessAttempt: { id: 'business-attempt-multimodal', number: 1 },
+    inputSnapshot: multimodalSnapshot,
+    inputHash: 'hash-multimodal',
+  }));
+  const stored = db.prepare(
+    'SELECT inputSnapshotJson, inputSnapshotSha256 FROM execution_operations WHERE id = ?',
+  ).get(multimodal.operation.id) as { inputSnapshotJson: string; inputSnapshotSha256: string };
+  assert.match(stored.inputSnapshotSha256, /^[0-9a-f]{64}$/);
+  assert.equal(stored.inputSnapshotSha256, sha256Canonical(multimodalSnapshot));
+  assert.ok(!stored.inputSnapshotJson.includes(rawA));
+  assert.ok(!stored.inputSnapshotJson.includes('base64,'));
+  assert.ok(Buffer.byteLength(stored.inputSnapshotJson) < 2048, 'stored snapshot must contain references, not media');
+  assert.equal(
+    db.prepare('SELECT COUNT(*) FROM execution_operation_payloads WHERE payloadText IN (?, ?)')
+      .pluck().get(rawA, dataUrlB),
+    2,
+    'a repeated image must be stored once by content hash',
+  );
+
+  const reorderedSnapshot = {
+    evidence: [...multimodalSnapshot.evidence],
+    images: [
+      { imageBase64: rawA, mimeType: 'image/png' },
+      { imageBase64: rawA, mimeType: 'image/png' },
+      { imageUrl: dataUrlB, mimeType: 'image/jpeg' },
+    ],
+    prompt: 'multimodal',
+  };
+  assert.equal(execution.enqueue(input({
+    taskId: 'task-multimodal',
+    operationKey: 'images/task-multimodal/submit/r1',
+    businessAttempt: { id: 'business-attempt-multimodal', number: 1 },
+    inputSnapshot: reorderedSnapshot,
+    inputHash: 'hash-multimodal-reordered',
+  })).replayed, true, 'new rows compare canonical whole-snapshot hashes');
+  assert.throws(() => execution.enqueue(input({
+    taskId: 'task-multimodal',
+    operationKey: 'images/task-multimodal/submit/r1',
+    businessAttempt: { id: 'business-attempt-multimodal', number: 1 },
+    inputSnapshot: {
+      ...multimodalSnapshot,
+      images: [{ mimeType: 'image/png', imageBase64: 'C'.repeat(4096) }],
+    },
+    inputHash: 'hash-multimodal-changed',
+  })), (error: unknown) => Boolean(error && typeof error === 'object' && 'code' in error
+    && (error as { code?: string }).code === 'idempotency_conflict'));
+
+  const admitted = execution.admit({
+    instanceId: 'instance-a', fence: 1, operationId: multimodal.operation.id,
+  });
+  assert.equal(admitted.kind, 'admitted');
+  if (admitted.kind === 'admitted') {
+    assert.deepEqual(admitted.grant.inputSnapshot, multimodalSnapshot);
+  }
+
+  const tamperPayload = `data:image/png;base64,${'T'.repeat(1024)}`;
+  const tampered = execution.enqueue(input({
+    taskId: 'task-tamper',
+    operationKey: 'images/task-tamper/submit/r1',
+    businessAttempt: { id: 'business-attempt-tamper', number: 1 },
+    inputSnapshot: { images: [{ mimeType: 'image/png', imageUrl: tamperPayload }] },
+    inputHash: 'hash-tamper',
+  }));
+  db.prepare('UPDATE execution_operation_payloads SET payloadText = payloadText || ? WHERE payloadText = ?')
+    .run('x', tamperPayload);
+  assert.throws(() => execution.admit({
+    instanceId: 'instance-a', fence: 1, operationId: tampered.operation.id,
+  }), (error: unknown) => Boolean(error && typeof error === 'object' && 'code' in error
+    && (error as { code?: string }).code === 'snapshot_integrity_failed'));
+
+  const mismatched = execution.enqueue(input({
+    taskId: 'task-mismatch',
+    operationKey: 'images/task-mismatch/submit/r1',
+    businessAttempt: { id: 'business-attempt-mismatch', number: 1 },
+    inputSnapshot: { marker: 'snapshot-hash-mismatch' },
+    inputHash: 'hash-mismatch',
+  }));
+  db.prepare('UPDATE execution_operations SET inputSnapshotSha256 = ? WHERE id = ?')
+    .run('0'.repeat(64), mismatched.operation.id);
+  assert.throws(() => execution.admit({
+    instanceId: 'instance-a', fence: 1, operationId: mismatched.operation.id,
+  }), (error: unknown) => Boolean(error && typeof error === 'object' && 'code' in error
+    && (error as { code?: string }).code === 'snapshot_integrity_failed'));
+
+  const legacySnapshot = { imageId: 'legacy-image', prompt: 'legacy' };
+  const legacyAt = new Date().toISOString();
+  db.prepare(`INSERT INTO execution_operations (
+    id, operationKey, actorId, scopeType, scopeId, module, taskId, step, inputRevision,
+    businessAttemptId, businessAttemptNo, inputHash, inputSnapshotJson, continuationKey,
+    providerSnapshotJson, requiredPoolsJson, quoteJson, status, readySeq, createdAt, updatedAt
+  ) VALUES (?, ?, 'user-a', 'project', 'project-a', 'images', 'task-legacy', 'submit', 'r1',
+    'business-attempt-legacy', 1, 'hash-legacy', ?, 'images.submit', ?, ?, ?,
+    'pending', (SELECT nextReadySeq FROM execution_admission_state WHERE id = 1), ?, ?)`).run(
+    'legacy-operation', 'images/task-legacy/submit/r1', JSON.stringify(legacySnapshot),
+    JSON.stringify({ providerId: 'provider-a', model: 'model-a' }),
+    JSON.stringify(['provider-a:remote']),
+    JSON.stringify({ kind: 'priced', reserve: { currency: 'CNY', minor: 1 }, pricingSnapshot: {} }),
+    legacyAt, legacyAt,
+  );
+  db.prepare('UPDATE execution_admission_state SET nextReadySeq = nextReadySeq + 1 WHERE id = 1').run();
+  assert.equal(execution.enqueue(input({
+    taskId: 'task-legacy',
+    operationKey: 'images/task-legacy/submit/r1',
+    businessAttempt: { id: 'business-attempt-legacy', number: 1 },
+    inputSnapshot: legacySnapshot,
+    inputHash: 'hash-legacy',
+  })).replayed, true, 'legacy rows retain exact snapshot comparison');
+  assert.throws(() => execution.enqueue(input({
+    taskId: 'task-legacy',
+    operationKey: 'images/task-legacy/submit/r1',
+    businessAttempt: { id: 'business-attempt-legacy', number: 1 },
+    inputSnapshot: { ...legacySnapshot, prompt: 'changed' },
+    inputHash: 'hash-legacy',
+  })), (error: unknown) => Boolean(error && typeof error === 'object' && 'code' in error
+    && (error as { code?: string }).code === 'idempotency_conflict'));
 
   const beforeRuntime = createExecutionFacade({
     db,

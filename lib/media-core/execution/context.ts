@@ -28,6 +28,7 @@ export interface OperationRecord {
   businessAttemptId: string;
   businessAttemptNo: number;
   inputHash: string;
+  inputSnapshotSha256: string | null;
   inputSnapshot: unknown;
   continuationKey: string;
   providerSnapshot: unknown;

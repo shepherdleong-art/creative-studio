@@ -10,6 +10,7 @@ import {
   mapOperationDecision,
   readAttempt,
   readOperation,
+  restoreOperationSnapshot,
   OPERATION_DECISION_COLUMNS,
   type OperationDecision,
   type OperationDecisionRow,
@@ -432,7 +433,10 @@ export function admitOperation(
       }
       if (instance.module && chosen.operation.module !== instance.module) return { kind: 'idle' };
       // 决策阶段只搬运轻量字段；完整输入只在真正授予时按 ID 读取一次。
-      const operation = readOperation(options.db, chosen.operation.id);
+      const operation = restoreOperationSnapshot(
+        options.db,
+        readOperation(options.db, chosen.operation.id),
+      );
       writeAdmissionPriority(options, operation.id, chosen.priority);
 
       const newId = options.newId ?? randomUUID;
