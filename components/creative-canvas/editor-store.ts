@@ -566,7 +566,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   }, [updateNodeData]);
 
   const runNode = useCallback(async (nodeId: string, options?: { variantCount?: number }) => {
-    const saved = await saveWithCoalescing();
+    const saved = await saveWithCoalescing({ failureMessage: '保存失败，未提交生成。' });
     if (!saved) return;
     try {
       await canvasApi.run(canvasId, {
@@ -585,7 +585,7 @@ export function useCanvasEditor(canvasId: string): CanvasEditorController {
   }, [canvasId, revisionRef, saveWithCoalescing, toasts, updateRuntimeFromCanvas]);
 
   const runDraftFinal = useCallback(async (nodeId: string, assetId: string, requestKey: string): Promise<boolean> => {
-    if (!await saveWithCoalescing()) return false;
+    if (!await saveWithCoalescing({ failureMessage: '保存失败，未提交生成。' })) return false;
     try {
       await canvasApi.run(canvasId, {
         mode: 'single', targetNodeId: nodeId, draftAssetId: assetId,

@@ -48,6 +48,7 @@ import { CanvasConnectionIntentStore } from './connection-intent-store';
 import { buildCanvasGraph, useCanvasEditor, type CanvasEditorController, type CanvasFlowNode } from './editor-store';
 import { canvasDisplayEdges } from './editor/edge-presentation';
 import { CanvasNodeContext, type CanvasModelCapabilityDto, type CanvasPromptEditor } from './node-context';
+import { canvasDefaultGenerationSettings } from './generation-defaults';
 import { GenerationNode, MaterialNode, PromptNode } from './nodes';
 import { findOpenPosition } from './placement';
 import { CanvasToastProvider, useCanvasToasts } from './canvas-toasts';
@@ -427,12 +428,12 @@ function EditorInner({ canvasId }: { canvasId: string }) {
   }, [connectionIntent, openDropMenu, resolveDrop, toasts]);
 
   /** 该 mediaKind 下证据等级最高的模型（verified > mapped > candidate）。 */
-  const bestModelKey = useCallback((kind: CanvasNodeKind): string | null => {
+  const bestModel = useCallback((kind: CanvasNodeKind): CanvasModelCapabilityDto | null => {
     const mediaKind = kind === 'video-generation' ? 'video' : 'image';
     const available = capabilities
       .filter((capability) => capability.mediaKind === mediaKind)
       .sort((a, b) => (EVIDENCE_RANK[b.evidence] ?? 0) - (EVIDENCE_RANK[a.evidence] ?? 0));
-    return available[0]?.key ?? null;
+    return available[0] ?? null;
   }, [capabilities]);
 
   /** 创建节点：生成节点自动选中证据等级最高的模型（用户仍可更换）。 */
@@ -443,11 +444,17 @@ function EditorInner({ canvasId }: { canvasId: string }) {
   ): Promise<string | null> => {
     const id = await controllerRef.current.addNode(kind, position, options);
     if (id && (kind === 'image-generation' || kind === 'video-generation')) {
-      const modelKey = bestModelKey(kind);
-      if (modelKey) controllerRef.current.updateNodeData(id, { modelKey });
+      const model = bestModel(kind);
+      if (model) {
+        const settings = canvasDefaultGenerationSettings(
+          model,
+          kind === 'video-generation' ? 'image-to-video' : 'image-to-image',
+        );
+        controllerRef.current.updateNodeData(id, { modelKey: model.key, ...settings });
+      }
     }
     return id;
-  }, [bestModelKey]);
+  }, [bestModel]);
 
   const createFromMenu = useCallback(async (kind: CanvasNodeKind) => {
     const menu = dropMenu;
@@ -771,7 +778,13 @@ function EditorInner({ canvasId }: { canvasId: string }) {
 
   return (
     <CanvasNodeContext.Provider value={contextValue}>
-      <div className="flex min-h-0 w-full flex-1 flex-col bg-surface" data-testid="canvas-editor">
+      <div
+        className={[
+          'flex min-h-0 w-full flex-1 flex-col bg-surface',
+          controller.selection.length > 1 ? 'sc-canvas-editor-multi-selection' : '',
+        ].filter(Boolean).join(' ')}
+        data-testid="canvas-editor"
+      >
         <header className="sc-canvas-toolbar">
           <Link className="sc-canvas-button" href="/canvas">← 画布列表</Link>
           <span className="text-[13px] font-semibold text-ink" data-testid="canvas-name">{controller.name || '创作画布'}</span>

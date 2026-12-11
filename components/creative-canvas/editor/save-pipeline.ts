@@ -11,15 +11,22 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Edge } from '@xyflow/react';
-import { CanvasApiError, canvasApi } from '../api';
+import { CanvasApiError } from '../api';
 import { useCanvasToasts } from '../canvas-toasts';
 import { canvasErrorText } from '../error-copy';
 import type { CanvasFlowNode, SaveState } from '../editor-store';
 import { buildCanvasGraph } from './graph-mapping';
+import { saveCanvasGraphWithRetry } from './save-retry';
 
 const SAVE_DEBOUNCE_MS = 600;
 
 type SaveOutcome = 'clean' | 'saved' | 'changed' | 'conflict' | 'error';
+type SaveFailure = { kind: 'conflict' } | { kind: 'error'; error: unknown };
+
+export interface SaveWithCoalescingOptions {
+  /** 生成入口的最终失败提示；与保存提示合并为一条。 */
+  failureMessage?: string;
+}
 
 export interface CanvasSavePipeline {
   saveState: SaveState;
@@ -27,7 +34,7 @@ export interface CanvasSavePipeline {
   revisionRef: React.MutableRefObject<number>;
   markDirty: () => void;
   scheduleSave: () => void;
-  saveWithCoalescing: () => Promise<boolean>;
+  saveWithCoalescing: (options?: SaveWithCoalescingOptions) => Promise<boolean>;
   /** load 成功后复位保存基准（revision／dirty／conflict／待存定时器）。 */
   resetBaseline: (revision: number) => void;
 }
@@ -47,11 +54,31 @@ export function useCanvasSavePipeline(options: {
   const editVersionRef = useRef(0);
   const saveConflictRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastFailureRef = useRef<SaveFailure | null>(null);
+  const reportedFailureRef = useRef<SaveFailure | null>(null);
+  const failureMessageRef = useRef<string | null>(null);
 
   const markDirty = useCallback(() => {
     editVersionRef.current += 1;
     dirtyRef.current = true;
   }, []);
+
+  const clearPendingSaveTimer = useCallback(() => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+  }, []);
+
+  const reportSaveFailure = useCallback((failure: SaveFailure) => {
+    if (reportedFailureRef.current === failure) return;
+    reportedFailureRef.current = failure;
+    const customMessage = failureMessageRef.current;
+    failureMessageRef.current = null;
+    if (failure.kind === 'conflict') {
+      if (customMessage) toasts.push('error', customMessage);
+      return;
+    }
+    toasts.push('error', customMessage ?? `保存失败：${canvasErrorText(failure.error)}`);
+  }, [toasts]);
 
   const performSave = useCallback(async (): Promise<SaveOutcome> => {
     if (!dirtyRef.current) return 'clean';
@@ -62,11 +89,14 @@ export function useCanvasSavePipeline(options: {
     setSaveState('saving');
     const graph = buildCanvasGraph(nodesRef.current, edgesRef.current);
     try {
-      const result = await canvasApi.saveGraph(canvasId, {
+      const result = await saveCanvasGraphWithRetry(canvasId, {
         expectedGraphRevision: revisionRef.current,
         graph,
       });
       revisionRef.current = result.canvas.graphRevision;
+      lastFailureRef.current = null;
+      reportedFailureRef.current = null;
+      failureMessageRef.current = null;
       // 请求期间若有新编辑，旧响应不能清掉 dirty；补保存由这里串行触发。
       const changedDuringSave = editVersionRef.current !== versionAtStart;
       dirtyRef.current = changedDuringSave;
@@ -78,42 +108,51 @@ export function useCanvasSavePipeline(options: {
         saveConflictRef.current = true;
         // 冲突是持续性状态，由界面顶部的冲突 banner 承担，不用 toast
         setSaveState('conflict');
+        lastFailureRef.current = { kind: 'conflict' };
         return 'conflict';
       }
       setSaveState('error');
-      toasts.push('error', `保存失败：${canvasErrorText(error)}`);
+      lastFailureRef.current = { kind: 'error', error };
       return 'error';
     } finally {
       savingRef.current = false;
       savePromiseRef.current = null;
     }
-  }, [canvasId, nodesRef, edgesRef, toasts]);
+  }, [canvasId, nodesRef, edgesRef]);
 
-  const saveWithCoalescing = useCallback(async (): Promise<boolean> => {
+  const saveWithCoalescing = useCallback(async (options?: SaveWithCoalescingOptions): Promise<boolean> => {
+    // 直接保存（生成、粘贴、分支）必须取消已挂起的防抖定时器，避免随后多跑一次空保存。
+    clearPendingSaveTimer();
+    if (options?.failureMessage) failureMessageRef.current = options.failureMessage;
     while (dirtyRef.current && !saveConflictRef.current) {
       const outcome = await (savePromiseRef.current ?? (savePromiseRef.current = performSave()));
       if (outcome === 'changed') continue;
       if (outcome === 'saved' || outcome === 'clean') return !dirtyRef.current;
-      // 冲突或网络／校验失败已由 performSave 展示错误；保留 dirty，等待新的用户动作。
+      const failure = lastFailureRef.current;
+      if (failure) reportSaveFailure(failure);
+      // 冲突或网络／校验失败保留 dirty，等待新的用户动作重试。
       return false;
     }
+    if (saveConflictRef.current && lastFailureRef.current) reportSaveFailure(lastFailureRef.current);
     return !dirtyRef.current && !saveConflictRef.current;
-  }, [performSave]);
+  }, [clearPendingSaveTimer, performSave, reportSaveFailure]);
 
   const scheduleSave = useCallback(() => {
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    clearPendingSaveTimer();
     saveTimerRef.current = setTimeout(() => {
       void saveWithCoalescing();
     }, SAVE_DEBOUNCE_MS);
-  }, [saveWithCoalescing]);
+  }, [clearPendingSaveTimer, saveWithCoalescing]);
 
   const resetBaseline = useCallback((revision: number) => {
     revisionRef.current = revision;
     dirtyRef.current = false;
     saveConflictRef.current = false;
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = null;
-  }, []);
+    lastFailureRef.current = null;
+    reportedFailureRef.current = null;
+    failureMessageRef.current = null;
+    clearPendingSaveTimer();
+  }, [clearPendingSaveTimer]);
 
   // 离开页面时尽力保存未落盘的编辑；有未保存草稿时先提醒用户
   useEffect(() => {
@@ -137,13 +176,12 @@ export function useCanvasSavePipeline(options: {
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', onPageHide);
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
+      clearPendingSaveTimer();
       // SPA navigation does not fire pagehide. Finish any queued/in-flight save
       // through the same serialized pipeline before discarding this editor.
       void saveWithCoalescing();
     };
-  }, [canvasId, nodesRef, edgesRef, saveWithCoalescing]);
+  }, [canvasId, nodesRef, edgesRef, clearPendingSaveTimer, saveWithCoalescing]);
 
   return {
     saveState,
