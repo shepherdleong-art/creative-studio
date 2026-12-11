@@ -38,7 +38,7 @@ export async function readProvidersAdminSeed(principal: AuthPrincipal | null): P
 }> {
   if (readRuntimeConfig().mode !== 'server' || principal?.role !== 'admin' || principal.mustChangePassword) return {};
   try {
-    await waitForTeamReadTurn();
+    await waitForTeamReadTurn({ category: 'admin', priority: 'heavy' });
     seedProviders();
     const providers: ProvidersAdminSeed = {
       imageProviders: listImageProviderAdminMeta(getDb()),
