@@ -84,6 +84,8 @@ const LIGHTWEIGHT_READ_ROUTES = new Set([
   '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail GET',
   '/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/media GET',
   '/api/one-click-film/[projectId]/cover-assets/[coverAssetId] GET',
+  '/api/canvas/assets/[assetId] GET',
+  '/api/script-studio/template-assets/[assetId] GET',
 ]);
 
 // route+method 是唯一清单来源；分类与 resolver 由下方显式例外和保守推导生成。
@@ -456,6 +458,7 @@ const PRIVATE_REVALIDATE_ROUTES = new Set([
   '/api/batch-production/assets/[assetId]/preview GET',
   '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
+  '/api/script-studio/template-assets/[assetId] GET',
   '/api/one-click-film/[projectId]/packaging GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',

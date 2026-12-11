@@ -11,6 +11,7 @@ import type {
 
 type UploadMode = 'checking' | 'local' | 'ready' | 'outdated' | 'browser' | 'missing-target' | 'failed';
 const ACTIVE_STATES = new Set(['queued', 'running', 'paused']);
+const COMPLETE_STATES = new Set(['ready']);
 const PHASE_LABELS: Record<string, string> = {
   hashing: '校验中',
   uploading: '上传中',
@@ -262,6 +263,33 @@ function transferDetail(transfer: ClientTransferStatus): string {
   return total > 0 ? `${phase} · ${Math.floor(processed / total * 100)}%` : phase;
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / 1024 ** exponent;
+  return `${value >= 100 || exponent === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[exponent]}`;
+}
+
+function uploadSummary(transfers: ClientTransferStatus[]): string {
+  const totalFiles = transfers.length;
+  const completedFiles = transfers.filter((transfer) => COMPLETE_STATES.has(transfer.state)).length;
+  const totalBytes = transfers.reduce((sum, transfer) => sum + Math.max(0, transfer.totalBytes ?? 0), 0);
+  const processedBytes = transfers.reduce((sum, transfer) => {
+    const total = Math.max(0, transfer.totalBytes ?? 0);
+    if (COMPLETE_STATES.has(transfer.state)) return sum + total;
+    return sum + Math.min(Math.max(0, transfer.processedBytes ?? 0), total || Number.MAX_SAFE_INTEGER);
+  }, 0);
+  const percent = totalBytes > 0
+    ? Math.floor(Math.min(processedBytes, totalBytes) / totalBytes * 100)
+    : totalFiles > 0 ? Math.floor(completedFiles / totalFiles * 100) : 0;
+  return [
+    `已完成 ${completedFiles}/${totalFiles} 个文件`,
+    totalBytes > 0 ? `${formatBytes(processedBytes)} / ${formatBytes(totalBytes)}` : null,
+    `${percent}%`,
+  ].filter(Boolean).join(' · ');
+}
+
 export function ControlledUploadProgress({
   controller,
   className = '',
@@ -274,12 +302,15 @@ export function ControlledUploadProgress({
     <div className={`rounded-xl bg-surface-subtle px-3 py-2 text-xs text-ink-secondary ${className}`}
       role="status" aria-live="polite">
       {controller.error && <p className="text-fail">{controller.error}</p>}
+      <p className="tnum mb-1 font-medium text-ink" data-testid="controlled-upload-summary">
+        {uploadSummary(controller.transfers)}
+      </p>
       {controller.transfers.map((transfer) => {
         const active = ACTIVE_STATES.has(transfer.state);
         return (
           <div key={transfer.id} className="flex items-center gap-2 py-0.5">
             <span className="min-w-0 flex-1 truncate" title={transfer.displayName}>{transfer.displayName}</span>
-            <span className={transfer.state === 'failed' ? 'text-fail' : 'text-ink-tertiary'}>
+            <span className={`tnum ${transfer.state === 'failed' ? 'text-fail' : 'text-ink-tertiary'}`}>
               {transferDetail(transfer)}
             </span>
             {transfer.state === 'failed' && (

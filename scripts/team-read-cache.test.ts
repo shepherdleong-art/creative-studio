@@ -5,6 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { TeamReadCacheDefinition } from '../lib/team-service/read-cache-definitions.ts';
 
+const repoRoot = path.resolve(import.meta.dirname, '..');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-team-read-cache-'));
 const previousRoot = process.env.CREATIVE_STUDIO_DATA_ROOT;
 process.env.CREATIVE_STUDIO_DATA_ROOT = root;
@@ -20,6 +21,10 @@ const {
 } = await import('../lib/team-service/model-option-cache.ts');
 const { TEAM_SERVICE_MIGRATIONS } = await import('../lib/team-service/schema.ts');
 const { EXECUTION_MIGRATIONS } = await import('../lib/media-core/execution/schema.ts');
+const {
+  TEAM_READ_CACHE_TEAM_SCHEMA_SQL,
+  EXECUTION_READ_CACHE_SCHEMA_SQL,
+} = await import('../lib/schema-upgrade/read-cache-published-schema.ts');
 
 const definitions = Object.values(TEAM_READ_CACHE_DEFINITIONS) as TeamReadCacheDefinition[];
 
@@ -65,6 +70,8 @@ try {
 
   const teamMigration = TEAM_SERVICE_MIGRATIONS.find((migration) => migration.version === 19);
   assert.ok(teamMigration, 'team-service migration 19 must exist');
+  assert.equal(teamMigration.sql, TEAM_READ_CACHE_TEAM_SCHEMA_SQL,
+    'team migration must consume the frozen published SQL literal');
   applyMigration(db, teamMigration);
   assert.ok(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'team_cache_versions'").get(),
@@ -92,6 +99,10 @@ try {
   createSourceTables(db, { execution: true });
   const executionMigration = EXECUTION_MIGRATIONS.find((migration) => migration.version === 18);
   assert.ok(executionMigration, 'execution migration 18 must exist');
+  assert.equal(executionMigration.sql, EXECUTION_READ_CACHE_SCHEMA_SQL,
+    'execution migration must consume the frozen published SQL literal');
+  assert.equal(executionMigration.run, undefined,
+    'execution migration must not execute live cache-definition logic');
   applyMigration(db, executionMigration);
 
   for (const definition of definitions) {
@@ -99,6 +110,12 @@ try {
       assert.ok(triggerExists(db, triggerName), `missing trigger ${triggerName}`);
     }
   }
+  const publishedSource = fs.readFileSync(
+    path.join(repoRoot, 'lib/schema-upgrade/read-cache-published-schema.ts'),
+    'utf8',
+  );
+  assert.doesNotMatch(publishedSource, /read-cache-definitions|TEAM_READ_CACHE_(?:DEFINITIONS|DOMAINS)/,
+    'published migration SQL must not depend on live cache definitions');
   const selectedUpdateTrigger = teamReadCacheTriggerNames(
     TEAM_READ_CACHE_DEFINITIONS.attemptAggregates,
   ).find((name) => name.includes('execution_attempts') && name.endsWith('_update'));

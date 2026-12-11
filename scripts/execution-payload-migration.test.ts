@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import {
+  assertExecutionPayloadAggregatesUnchanged,
   captureExecutionPayloadAggregates,
   runExecutionPayloadMigration,
 } from './team-server/migrate-execution-payloads.ts';
@@ -67,6 +68,27 @@ try {
   insertLegacyOperation('legacy-plain', { prompt: 'plain snapshot' }, 3);
 
   const before = captureExecutionPayloadAggregates(db);
+  const changedOptionalModels = structuredClone(before);
+  changedOptionalModels.optionalModels[0] = {
+    ...changedOptionalModels.optionalModels[0]!,
+    model: 'changed-optional-model',
+  };
+  assert.throws(
+    () => assertExecutionPayloadAggregatesUnchanged(before, changedOptionalModels),
+    /optional models/,
+  );
+  const changedFilmCost = structuredClone(before);
+  changedFilmCost.filmCost.totals.chargedMinor += 1;
+  assert.throws(
+    () => assertExecutionPayloadAggregatesUnchanged(before, changedFilmCost),
+    /film-cost totals/,
+  );
+  const changedExport = structuredClone(before);
+  changedExport.costExports.projectCsvSha256 = 'f'.repeat(64);
+  assert.throws(
+    () => assertExecutionPayloadAggregatesUnchanged(before, changedExport),
+    /project cost CSV/,
+  );
   const first = runExecutionPayloadMigration(db, { batchSize: 1, maxRows: 1 });
   assert.equal(first.rowsMigrated, 1);
   assert.equal(db.prepare(
@@ -83,7 +105,7 @@ try {
   assert.equal(db.prepare('SELECT COUNT(*) FROM execution_reservations').pluck().get(), 3);
   assert.equal(db.prepare('SELECT COUNT(*) FROM execution_operation_payloads').pluck().get(), 2,
     'the shared image is stored once across operations');
-  assert.deepEqual(captureExecutionPayloadAggregates(db), before, 'migration preserves aggregate facts');
+  assertExecutionPayloadAggregatesUnchanged(before, captureExecutionPayloadAggregates(db));
 
   const rows = db.prepare(
     'SELECT inputSnapshotJson, inputSnapshotSha256 FROM execution_operations ORDER BY id',

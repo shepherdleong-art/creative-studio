@@ -29,6 +29,11 @@ assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 240), '/api/image
 assert.equal(toPreviewThumbnailUrl('/api/images/inputs/a.png', 1280), '/api/images/inputs/a.png?thumbnail=1280');
 assert.equal(toPreviewThumbnailUrl('/api/images/../videos/a.jpg'), '/api/images/../videos/a.jpg');
 assert.equal(toPreviewThumbnailUrl('https://example.test/api/images/a.png'), 'https://example.test/api/images/a.png');
+assert.equal(
+  toPreviewThumbnailUrl('/api/script-studio/template-assets/asset-a', 480),
+  '/api/script-studio/template-assets/asset-a?thumbnail=480',
+  '脚本模板参考图必须真正请求 480 档预览',
+);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'preview-thumbnail-cache-'));
 process.env.CREATIVE_STUDIO_DATA_ROOT = root;

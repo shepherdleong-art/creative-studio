@@ -49,8 +49,8 @@ const tablesAfterMigration = [
   const first = await ensureCreativeCanvasSchemaReady({ db, backupRoot });
   assert.equal(first.state, 'ready');
   // v2（并发多变体）：全新库一次性应用 v1+v2
-  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4, 5, 6]);
-  assert.equal(first.targetVersion, 6);
+  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4, 5]);
+  assert.equal(first.targetVersion, 5);
   assert.equal(typeof first.backupDirectory, 'string');
   assert.equal(first.backupManifest?.scope, 'creative-canvas');
   assert.equal(first.backupManifest?.integrityCheck, 'ok');
@@ -60,7 +60,7 @@ const tablesAfterMigration = [
     assert.ok(row, `缺少表 ${table}`);
   }
   assert.equal(canvasTablesPresent(db), true);
-  assert.deepEqual(readCanvasAppliedVersions(db), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(readCanvasAppliedVersions(db), [1, 2, 3, 4, 5]);
 
   // v2 结构断言：variantIndex 列存在；单任务唯一索引已放开
   const variantColumn = db.prepare(
@@ -71,40 +71,20 @@ const tablesAfterMigration = [
     `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_cct_node_active'`,
   ).get();
   assert.equal(activeIndex, undefined, 'v2 应已删除 idx_cct_node_active 唯一索引');
-  const providerIdentityColumn = db.prepare(
-    `SELECT 1 FROM pragma_table_xinfo('creative_canvas_tasks') WHERE name = 'providerIdentity'`,
-  ).get();
-  assert.ok(providerIdentityColumn, 'v6 应提供提取后的 providerIdentity 列');
-  const providerIdentityIndex = db.prepare(
-    `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_cct_provider_identity'`,
-  ).get();
-  assert.ok(providerIdentityIndex, 'v6 应为 providerIdentity 建索引');
-  db.prepare(`INSERT INTO creative_canvases (id, name, graphJson, viewportJson, createdAt, updatedAt)
-    VALUES ('canvas-provider', 'provider', '{}', '{}', 'now', 'now')`).run();
-  db.prepare(`INSERT INTO creative_canvas_tasks (
-    id, canvasId, nodeId, nodeEpoch, mediaKind, phase, providerSnapshot, parameterSnapshot, createdAt, updatedAt
-  ) VALUES ('task-provider', 'canvas-provider', 'node-provider', 0, 'image', 'queued', ?, '{}', 'now', 'now')`)
-    .run(JSON.stringify({ providerIdentity: 'company-provider' }));
-  assert.equal(
-    db.prepare("SELECT providerIdentity FROM creative_canvas_tasks WHERE id = 'task-provider'").pluck().get(),
-    'company-provider',
-    'v6 提取列必须自动跟随供应商快照',
-  );
-
   // 备份目录名带 canvas slug，能被恢复候选读回并验证通过
   const candidates = await listSchemaUpgradeRecoveryCandidates({ backupRoot, scope: 'creative-canvas' });
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].verification, 'verified');
-  assert.equal(candidates[0].targetVersion, 6);
-  assert.match(candidates[0].backupId, /^pre-canvas-v6-/);
-  assert.equal(path.basename(String(first.backupDirectory)).startsWith('pre-canvas-v6-'), true);
+  assert.equal(candidates[0].targetVersion, 5);
+  assert.match(candidates[0].backupId, /^pre-canvas-v5-/);
+  assert.equal(path.basename(String(first.backupDirectory)).startsWith('pre-canvas-v5-'), true);
 
   // 审计由共享 gate 写入：走 readiness 的升级要留下完整记录
   const gatedDb = createDatabase('gated.db');
   const readiness = await checkCanvasReadiness({ db: gatedDb, backupRoot, lockDatabasePath, auditFilePath });
   assert.equal(readiness.available, true);
   assert.equal(readiness.available === true && readiness.schemaState, 'ready');
-  assert.deepEqual(readiness.appliedVersions, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(readiness.appliedVersions, [1, 2, 3, 4, 5]);
 
   const audit = await readSchemaUpgradeAudit(auditFilePath);
   const canvasRecords = audit.filter((record) => record.scope === 'creative-canvas');
@@ -121,7 +101,7 @@ const tablesAfterMigration = [
   // 重复运行：current，不再新增升级记录，也不再产生备份
   const second = await ensureCreativeCanvasSchemaReady({ db, backupRoot });
   assert.equal(second.state, 'current');
-  assert.deepEqual(second.appliedVersions, [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(second.appliedVersions, [1, 2, 3, 4, 5]);
   const backupsAfterSecondRun = fs.readdirSync(backupRoot).filter((name) => !name.startsWith('.'));
   assert.equal(backupsAfterSecondRun.length, 2);
 
@@ -141,8 +121,8 @@ const tablesAfterMigration = [
   db.prepare(`INSERT INTO creative_canvas_schema_migrations (version, appliedAt) VALUES (1, ?)`).run('now');
   const upgraded = await ensureCreativeCanvasSchemaReady({ db, backupRoot: path.join(root, 'data', 'backups', 'schema-upgrades-v1to2') });
   assert.equal(upgraded.state, 'ready');
-  assert.deepEqual(upgraded.appliedVersions, [2, 3, 4, 5, 6]);
-  assert.deepEqual(readCanvasAppliedVersions(db), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(upgraded.appliedVersions, [2, 3, 4, 5]);
+  assert.deepEqual(readCanvasAppliedVersions(db), [1, 2, 3, 4, 5]);
   const variantColumn = db.prepare(
     `SELECT 1 FROM pragma_table_info('creative_canvas_tasks') WHERE name = 'variantIndex'`,
   ).get();
@@ -212,8 +192,8 @@ const tablesAfterMigration = [
   for (const [scope, slug] of Object.entries(legacySlugs)) {
     assert.equal(SCOPE_SLUGS[scope as keyof typeof legacySlugs], slug);
   }
-  assert.equal(CREATIVE_CANVAS_MIGRATIONS.length, 6);
-  assert.deepEqual(CREATIVE_CANVAS_MIGRATIONS.map((migration) => migration.version), [1, 2, 3, 4, 5, 6]);
+  assert.equal(CREATIVE_CANVAS_MIGRATIONS.length, 5);
+  assert.deepEqual(CREATIVE_CANVAS_MIGRATIONS.map((migration) => migration.version), [1, 2, 3, 4, 5]);
 
   // 旧 scope 在同库上仍能独立升级，且画布表不影响它
   const db = createDatabase('legacy-scope.db');

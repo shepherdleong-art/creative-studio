@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
@@ -9,6 +10,22 @@ import {
   snapshotSha256,
   writeExecutionPayloads,
 } from '../../lib/media-core/execution/payloads.ts';
+import { listTeamModelOptions, type TeamModelOption } from '../../lib/team-service/model-permissions.ts';
+import {
+  queryTeamFilmCost,
+  type TeamFilmCostCategorySummary,
+  type TeamFilmCostMemberSummary,
+  type TeamFilmCostTotals,
+} from '../../lib/team-service/film-cost.ts';
+import { exportTeamCostCsv } from '../../lib/team-service/usage.ts';
+import type { TeamViewer } from '../../lib/team-service/diagnostics.ts';
+
+const AGGREGATE_VIEWER: TeamViewer = { userId: 'execution-payload-migration', role: 'admin' };
+const AGGREGATE_RANGE = { from: '2000-01-01T00:00:00.000Z', to: '2100-01-01T00:00:00.000Z' } as const;
+
+function sha256Text(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
 
 export interface ExecutionPayloadAggregates {
   operations: {
@@ -33,6 +50,19 @@ export interface ExecutionPayloadAggregates {
   finalEditJobs: {
     total: number;
     estimatedCost: number;
+  };
+  optionalModels: TeamModelOption[];
+  filmCost: {
+    totals: TeamFilmCostTotals;
+    categories: TeamFilmCostCategorySummary[];
+    members: TeamFilmCostMemberSummary[];
+    projectsSha256: string;
+  };
+  costExports: {
+    projectCsvSha256: string;
+    memberCsvSha256: string;
+    projectRows: number;
+    memberRows: number;
   };
 }
 
@@ -95,6 +125,9 @@ export function captureExecutionPayloadAggregates(db: Database.Database): Execut
         : 0,
     }
     : { total: 0, estimatedCost: 0 };
+  const filmCost = queryTeamFilmCost(db, AGGREGATE_VIEWER, AGGREGATE_RANGE);
+  const projectCsv = exportTeamCostCsv(db, AGGREGATE_VIEWER, AGGREGATE_RANGE, 'project');
+  const memberCsv = exportTeamCostCsv(db, AGGREGATE_VIEWER, AGGREGATE_RANGE, 'member');
   return {
     operations: {
       total: scalar(db, 'SELECT COUNT(*) FROM execution_operations'),
@@ -118,7 +151,44 @@ export function captureExecutionPayloadAggregates(db: Database.Database): Execut
       statuses: statusCounts(db, 'execution_media_tasks'),
     },
     finalEditJobs,
+    optionalModels: listTeamModelOptions(db),
+    filmCost: {
+      totals: filmCost.totals,
+      categories: filmCost.categories,
+      members: filmCost.members,
+      projectsSha256: sha256Text(JSON.stringify(filmCost.projects)),
+    },
+    costExports: {
+      projectCsvSha256: sha256Text(projectCsv),
+      memberCsvSha256: sha256Text(memberCsv),
+      projectRows: Math.max(0, projectCsv.split(/\r?\n/).filter(Boolean).length - 1),
+      memberRows: Math.max(0, memberCsv.split(/\r?\n/).filter(Boolean).length - 1),
+    },
   };
+}
+
+export function assertExecutionPayloadAggregatesUnchanged(
+  before: ExecutionPayloadAggregates,
+  after: ExecutionPayloadAggregates,
+): void {
+  for (const [label, previous, current] of [
+    ['operations', before.operations, after.operations],
+    ['attempts', before.attempts, after.attempts],
+    ['reservations', before.reservations, after.reservations],
+    ['media tasks', before.mediaTasks, after.mediaTasks],
+    ['final edit jobs', before.finalEditJobs, after.finalEditJobs],
+    ['optional models', before.optionalModels, after.optionalModels],
+    ['film-cost totals', before.filmCost.totals, after.filmCost.totals],
+    ['film-cost categories', before.filmCost.categories, after.filmCost.categories],
+    ['film-cost members', before.filmCost.members, after.filmCost.members],
+    ['film-cost projects', before.filmCost.projectsSha256, after.filmCost.projectsSha256],
+    ['project cost CSV', before.costExports.projectCsvSha256, after.costExports.projectCsvSha256],
+    ['member cost CSV', before.costExports.memberCsvSha256, after.costExports.memberCsvSha256],
+    ['project CSV row count', before.costExports.projectRows, after.costExports.projectRows],
+    ['member CSV row count', before.costExports.memberRows, after.costExports.memberRows],
+  ] as const) {
+    assert.deepEqual(current, previous, `payload migration changed ${label}`);
+  }
 }
 
 function assertMigratedStructure(db: Database.Database): void {
@@ -249,7 +319,7 @@ export function runExecutionPayloadMigration(
     'SELECT COUNT(*) FROM execution_operations WHERE inputSnapshotSha256 IS NULL',
   );
   const after = captureExecutionPayloadAggregates(db);
-  assert.deepEqual(after, before, 'payload migration changed aggregate execution facts');
+  assertExecutionPayloadAggregatesUnchanged(before, after);
   const verifiedSnapshots = options.verify === false ? 0 : verifyStoredSnapshots(db);
   if (Number.isFinite(maxRows) && remainingRows > 0) {
     // Explicitly bounded runs are resumable; the next run picks up at the next NULL row.

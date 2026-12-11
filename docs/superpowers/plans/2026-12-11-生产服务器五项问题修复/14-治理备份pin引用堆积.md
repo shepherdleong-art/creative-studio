@@ -87,3 +87,4 @@
     ```
 
   - 验证：`node scripts/team-maintenance-backup-pin-lifecycle.test.ts` 覆盖备份失败、日备退役、升级备份保留、手动删除、删除中断重试、已释放引用删除前后文件回收判定、未释放保护、作用域/pin 行依赖与周期 worker；`team-maintenance-backup`、`team-maintenance-cleanup`、`team-maintenance-rotation`、`team-upgrade-backup-retention` 均通过。
+  - 2026-12-12 复审修订：释放 pin/作用域行的候选读取移到 `BEGIN IMMEDIATE` 内，并在每次删除前重做文件引用、子/根作用域、任务作用域和上传目标依赖检查；候选读取后并发插入 task/upload/reference 的确定性交错测试已加入，未释放 pin 与新增依赖均不得删除。

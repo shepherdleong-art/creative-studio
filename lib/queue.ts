@@ -19,6 +19,12 @@ import { editImagePacky } from './providers/packy-images.ts';
 import { editImagePackyGemini } from './providers/packy-gemini-image.ts';
 import { getNonRetryablePackyAdvice, isNonRetryablePackyError, isTimeoutLikeError } from './packy-errors.ts';
 import { getEffectiveImageConcurrency } from './provider-concurrency.ts';
+import {
+  IMAGE_DOWNLOAD_RECOVERY_DELAYS_MS,
+  IMAGE_DOWNLOAD_RECOVERY_MAX_ATTEMPTS,
+  IMAGE_DOWNLOAD_RECOVERY_MAX_AUTO_RETRIES,
+  isRetryableGatewayDownloadStatus,
+} from './image-download-recovery.ts';
 import { runMediaQueueWorkers } from './media-queue-workers.ts';
 import { calculateEstimatedCost } from './cost.ts';
 import { normalizeGeneratedImageToSize, normalizeGeneratedImageToNativeRatio } from './image-output-normalize.ts';
@@ -126,8 +132,9 @@ interface JobRecord {
 
 type QueueStatus = 'idle' | 'running' | 'paused';
 
-const DOWNLOAD_RECOVERY_MAX_ATTEMPTS = 3;
-const DOWNLOAD_RECOVERY_DELAYS_MS = [5_000, 15_000, 60_000] as const;
+const DOWNLOAD_RECOVERY_MAX_ATTEMPTS = IMAGE_DOWNLOAD_RECOVERY_MAX_ATTEMPTS;
+const DOWNLOAD_RECOVERY_MAX_AUTO_RETRIES = IMAGE_DOWNLOAD_RECOVERY_MAX_AUTO_RETRIES;
+const DOWNLOAD_RECOVERY_DELAYS_MS = IMAGE_DOWNLOAD_RECOVERY_DELAYS_MS;
 const DOWNLOAD_RECOVERY_PENDING = "providerStatus = 'download_failed' AND remoteImageUrl IS NOT NULL";
 const DOWNLOAD_RECOVERY_PENDING_JOBS = "jobs.providerStatus = 'download_failed' AND jobs.remoteImageUrl IS NOT NULL";
 const DOWNLOAD_RECOVERY_DUE_JOBS_SQL = `(
@@ -479,7 +486,7 @@ async function downloadedImageProblem(buffer: Buffer): Promise<string | null> {
 }
 
 function isPermanentGatewayDownloadFailure(result: { status?: number }): boolean {
-  return result.status !== undefined;
+  return result.status !== undefined && !isRetryableGatewayDownloadStatus(result.status);
 }
 
 async function recordImageDownloadFailure(input: {
@@ -505,11 +512,14 @@ async function recordImageDownloadFailure(input: {
     ? new Date(Date.now() + retryDelay).toISOString()
     : null;
   const detail = sanitizeErrorMessage(input.detail);
+  const automaticRetriesCompleted = Math.max(0, attempts - 1);
   const errorMessage = permanent
     ? `远端图片已生成，但本地补下载遇到不可恢复错误：${detail}。已停止自动重试，请在网关恢复后点“补抓结果”。`
     : canAutoRetry
-      ? `远端图片已生成，但本地补下载失败（第 ${attempts}/${DOWNLOAD_RECOVERY_MAX_ATTEMPTS} 次）：${detail}。将在 ${Math.round(retryDelay / 1000)} 秒后自动重试；也可在网关恢复后点“补抓结果”。`
-      : `远端图片已生成，但本地补下载连续失败 ${attempts} 次：${detail}。已停止自动重试，请在网关恢复后点“补抓结果”。`;
+      ? automaticRetriesCompleted === 0
+        ? `远端图片已生成，但本地补下载失败：${detail}。将在 ${Math.round(retryDelay / 1000)} 秒后自动重试（第 1/${DOWNLOAD_RECOVERY_MAX_AUTO_RETRIES} 次）；也可在网关恢复后点“补抓结果”。`
+        : `远端图片已生成，但第 ${automaticRetriesCompleted}/${DOWNLOAD_RECOVERY_MAX_AUTO_RETRIES} 次自动重试仍失败：${detail}。将在 ${Math.round(retryDelay / 1000)} 秒后自动重试（第 ${attempts}/${DOWNLOAD_RECOVERY_MAX_AUTO_RETRIES} 次）；也可在网关恢复后点“补抓结果”。`
+      : `远端图片已生成，但三次自动重试均失败：${detail}。已停止自动重试，请在网关恢复后点“补抓结果”。`;
   db.prepare(`
     UPDATE jobs SET status = 'needs_check', providerStatus = 'download_failed',
       remoteImageUrl = COALESCE(?, remoteImageUrl),

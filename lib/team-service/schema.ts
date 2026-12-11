@@ -6,7 +6,10 @@ import {
   type VersionedSchemaFailureCode,
 } from '../schema-upgrade/versioned.ts';
 import type { SchemaUpgradeDiskSpaceProbe } from '../schema-upgrade/backup.ts';
-import { TEAM_READ_CACHE_VERSION_SCHEMA_SQL, installTeamReadCacheTriggers } from './read-cache-triggers.ts';
+import {
+  TEAM_READ_CACHE_TEAM_SCHEMA_SQL,
+  installPublishedTeamReadCacheTriggers,
+} from '../schema-upgrade/read-cache-published-schema.ts';
 
 export const TEAM_SERVICE_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = [
   {
@@ -496,8 +499,8 @@ export const TEAM_SERVICE_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = 
   {
     // 团队读缓存按业务域失效：表写入由触发器维护版本号，跨进程同样生效。
     version: 19,
-    sql: TEAM_READ_CACHE_VERSION_SCHEMA_SQL,
-    run: (db) => installTeamReadCacheTriggers(db),
+    sql: TEAM_READ_CACHE_TEAM_SCHEMA_SQL,
+    run: (db) => installPublishedTeamReadCacheTriggers(db),
   },
   {
     version: 20,

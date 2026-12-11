@@ -24,6 +24,13 @@ const png = await sharp({ create: { width: 16, height: 16, channels: 3, backgrou
 const { getDb, closeDb } = await import('../lib/db.ts');
 const { startTeamServiceRuntime, drainTeamRuntime, releaseTeamRuntimeOwner } = await import('../lib/team-service/runtime/index.ts');
 const queue = await import('../lib/queue.ts');
+const { isRetryableGatewayDownloadStatus } = await import('../lib/image-download-recovery.ts');
+for (const status of [408, 425, 429, 500, 502, 503, 504]) {
+  assert.equal(isRetryableGatewayDownloadStatus(status), true, `${status} must be retryable`);
+}
+for (const status of [400, 401, 403, 404, 409, 410, 422, 501]) {
+  assert.equal(isRetryableGatewayDownloadStatus(status), false, `${status} must remain permanent`);
+}
 const { configureLegacyMediaProviderPool } = await import('../lib/legacy-media-execution.ts');
 const { updateActorPolicy } = await import('../lib/media-core/execution/pools.ts');
 const { listTeamErrors } = await import('../lib/team-service/diagnostics.ts');
@@ -33,7 +40,7 @@ let submissions = 0;
 let downloads = 0;
 const activeDownloadsByUrl = new Map<string, number>();
 let maxActiveDownloadsForOneUrl = 0;
-const downloadStatus = 503;
+let downloadStatus = 503;
 let downloadGate: Promise<void> | null = null;
 let downloadMode: 'status' | 'png' | 'html' | 'network' = 'status';
 let pollTransportFailure = false;
@@ -235,7 +242,19 @@ try {
     `补下载连续失败必须收敛，实际尝试 ${downloads - downloadsBeforeLoop} 次`,
   );
 
-  // 网络层失败按 5/15 秒退避，计数持久化；达到上限后彻底停止自动补下载。
+  // 503 是临时网关状态，必须进入自动补下载退避而不是立即永久失败。
+  downloadMode = 'status';
+  downloadStatus = 503;
+  seedDownloadRecoveryJob('download-503');
+  const downloadsBefore503 = downloads;
+  await runBoundedQueue('download-503', 2_000);
+  const transient503 = readDownloadRecovery('download-503');
+  assert.equal(downloads - downloadsBefore503, 1);
+  assert.equal(transient503.downloadRecoveryAttempts, 1);
+  assert.ok(transient503.downloadRecoveryNextAt);
+  assert.match(transient503.errorMessage, /5 秒后自动重试/);
+
+  // 网络层失败按 5/15/60 秒退避，计数持久化；三次自动重试后彻底停止。
   downloadMode = 'network';
   seedDownloadRecoveryJob('download-backoff', 'direct-download');
   const downloadsBeforeBackoff = downloads;
@@ -247,6 +266,7 @@ try {
   assert.equal(backoff.downloadRecoveryAttempts, 1);
   assert.ok(backoff.downloadRecoveryNextAt && new Date(backoff.downloadRecoveryNextAt).getTime() > Date.now());
   assert.match(backoff.errorMessage, /5 秒后自动重试/);
+  assert.match(backoff.errorMessage, /第 1\/3 次/);
   assert.match(backoff.errorMessage, /补抓结果/);
 
   db.prepare(`UPDATE jobs SET downloadRecoveryNextAt = datetime('now', '-1 second') WHERE id = 'download-backoff'`).run();
@@ -256,21 +276,31 @@ try {
   assert.equal(backoff.downloadRecoveryAttempts, 2);
   assert.ok(backoff.downloadRecoveryNextAt);
   assert.match(backoff.errorMessage, /15 秒后自动重试/);
+  assert.match(backoff.errorMessage, /第 2\/3 次/);
 
   db.prepare(`UPDATE jobs SET downloadRecoveryNextAt = datetime('now', '-1 second') WHERE id = 'download-backoff'`).run();
   await runBoundedQueue('download-backoff', 2_000);
   backoff = readDownloadRecovery('download-backoff');
   assert.equal(downloads - downloadsBeforeBackoff, 3);
   assert.equal(backoff.downloadRecoveryAttempts, 3);
+  assert.ok(backoff.downloadRecoveryNextAt);
+  assert.match(backoff.errorMessage, /60 秒后自动重试/);
+  assert.match(backoff.errorMessage, /第 3\/3 次/);
+
+  db.prepare(`UPDATE jobs SET downloadRecoveryNextAt = datetime('now', '-1 second') WHERE id = 'download-backoff'`).run();
+  await runBoundedQueue('download-backoff', 2_000);
+  backoff = readDownloadRecovery('download-backoff');
+  assert.equal(downloads - downloadsBeforeBackoff, 4);
+  assert.equal(backoff.downloadRecoveryAttempts, 4);
   assert.equal(backoff.downloadRecoveryNextAt, null);
-  assert.match(backoff.errorMessage, /已停止自动重试/);
+  assert.match(backoff.errorMessage, /三次自动重试均失败/);
   assert.match(backoff.errorMessage, /补抓结果/);
 
   const persisted = new Database(path.join(root, 'data', 'workbench.db'), { readonly: true });
   try {
     assert.equal(
       persisted.prepare(`SELECT downloadRecoveryAttempts FROM jobs WHERE id = 'download-backoff'`).pluck().get(),
-      3,
+      4,
       '重新打开数据库后补下载计数仍必须存在',
     );
   } finally {
@@ -280,7 +310,7 @@ try {
   const logsAtLimit = db.prepare(`SELECT COUNT(*) FROM job_logs WHERE jobId = 'download-backoff'`).pluck().get() as number;
   await runBoundedQueue('download-backoff', 1_000);
   await runBoundedQueue('download-backoff', 1_000);
-  assert.equal(downloads - downloadsBeforeBackoff, 3, '达到上限后不得再发起补下载');
+  assert.equal(downloads - downloadsBeforeBackoff, 4, '达到上限后不得再发起补下载');
   assert.equal(
     db.prepare(`SELECT COUNT(*) FROM job_logs WHERE jobId = 'download-backoff'`).pluck().get(),
     logsAtLimit,
@@ -290,20 +320,21 @@ try {
   // “补抓结果”清零计数和下次时间，并立即按当前远端结果继续。
   downloadMode = 'png';
   await queue.resumeImageJobPolling('download-backoff');
-  assert.equal(downloads - downloadsBeforeBackoff, 4);
+  assert.equal(downloads - downloadsBeforeBackoff, 5);
   backoff = readDownloadRecovery('download-backoff');
   assert.equal(backoff.status, 'succeeded');
   assert.equal(backoff.downloadRecoveryAttempts, 0);
   assert.equal(backoff.downloadRecoveryNextAt, null);
 
-  // HTTP 状态错误和非图片响应属于不可恢复错误，第一次失败后即停止自动重试。
+  // 非临时 HTTP 状态和非图片响应属于不可恢复错误，第一次失败后即停止自动重试。
   downloadMode = 'status';
+  downloadStatus = 404;
   seedDownloadRecoveryJob('download-http-failure');
   const downloadsBeforeHttpFailure = downloads;
   await runBoundedQueue('download-http-failure', 2_000);
   const httpFailure = readDownloadRecovery('download-http-failure');
   assert.equal(downloads - downloadsBeforeHttpFailure, 1);
-  assert.equal(httpFailure.downloadRecoveryAttempts, 3);
+  assert.equal(httpFailure.downloadRecoveryAttempts, 4);
   assert.equal(httpFailure.downloadRecoveryNextAt, null);
   assert.match(httpFailure.errorMessage, /不可恢复/);
 
@@ -313,7 +344,7 @@ try {
   await runBoundedQueue('download-non-image', 2_000);
   const nonImage = readDownloadRecovery('download-non-image');
   assert.equal(downloads - downloadsBeforeNonImage, 1);
-  assert.equal(nonImage.downloadRecoveryAttempts, 3);
+  assert.equal(nonImage.downloadRecoveryAttempts, 4);
   assert.equal(nonImage.downloadRecoveryNextAt, null);
   assert.match(nonImage.errorMessage, /不可恢复/);
   assert.match(nonImage.errorMessage, /图片/);

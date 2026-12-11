@@ -238,20 +238,6 @@ export const CREATIVE_CANVAS_MIGRATIONS: ReadonlyArray<CanvasMigration> = [
       JOIN creative_canvas_assets a ON a.id = json_extract(n.value, '$.data.assetId') AND a.canvasId = c.id
       WHERE json_extract(n.value, '$.kind') = 'material';`,
   },
-  {
-    version: 6,
-    sql: `
-      ALTER TABLE creative_canvas_tasks ADD COLUMN providerIdentity TEXT
-        GENERATED ALWAYS AS (
-          CASE WHEN json_valid(providerSnapshot)
-            THEN json_extract(providerSnapshot, '$.providerIdentity')
-          END
-        ) VIRTUAL;
-      CREATE INDEX idx_cct_provider_identity
-        ON creative_canvas_tasks(providerIdentity)
-        WHERE providerIdentity IS NOT NULL;
-    `,
-  },
 ];
 
 export type CanvasSchemaFailureCode =

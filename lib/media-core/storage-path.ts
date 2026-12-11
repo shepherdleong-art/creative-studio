@@ -13,6 +13,15 @@ export function toStorageRelativePath(storageRoot: string, relativeOrAbsolute: s
   return path.relative(path.resolve(storageRoot), resolveStoragePath(storageRoot, relativeOrAbsolute, { allowAbsolute: true }));
 }
 
+/** Build a data-root-relative path for a storage-relative database column. */
+export function toDataRootStorageRelativePath(storageRelativePath: string): string {
+  const normalized = storageRelativePath.trim().replaceAll('\\', '/').replace(/^\.\/+/, '');
+  if (!normalized || path.isAbsolute(storageRelativePath) || normalized.split('/').includes('..')) {
+    throw new Error('不安全的 storage 相对路径');
+  }
+  return `storage/${normalized}`;
+}
+
 export function assertNoStorageSymlink(storageRoot: string, relativeOrAbsolute: string, options: { allowAbsolute?: boolean } = {}): string {
   const root = path.resolve(storageRoot);
   const resolved = resolveStoragePath(root, relativeOrAbsolute, options);
