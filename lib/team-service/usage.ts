@@ -742,6 +742,87 @@ function streamAttemptAggregates(db: Database.Database, query: AttemptQuery): St
   };
 }
 
+function teamQuotaFromMembers(
+  memberRows: ReadonlyArray<Pick<TeamMemberSummary,
+    'monthChargedMinor' | 'monthSettledMinor' | 'heldMinor' | 'monthlyLimitMinor' | 'remainingMinor'>>,
+  now: Date,
+): TeamQuotaSummary {
+  const limited = memberRows.filter((member) => member.monthlyLimitMinor !== null);
+  return {
+    accountingPeriod: shanghaiAccountingPeriod(now),
+    chargedMinor: memberRows.reduce((sum, member) => sum + member.monthChargedMinor, 0),
+    settledMinor: memberRows.reduce((sum, member) => sum + member.monthSettledMinor, 0),
+    heldMinor: memberRows.reduce((sum, member) => sum + member.heldMinor, 0),
+    limitedCount: limited.length,
+    limitedTotalMinor: limited.reduce((sum, member) => sum + (member.monthlyLimitMinor ?? 0), 0),
+    limitedRemainingMinor: limited.reduce((sum, member) => sum + (member.remainingMinor ?? 0), 0),
+    unlimitedCount: memberRows.length - limited.length,
+  };
+}
+
+/**
+ * The self view still renders the team quota header, but it must not build all
+ * per-member policy/attention/module details. Read only the fields that feed
+ * that header.
+ */
+function readTeamQuotaSummary(db: Database.Database, now: Date): TeamQuotaSummary {
+  const period = shanghaiAccountingPeriod(now);
+  const memberIds = db.prepare('SELECT id FROM team_users WHERE deletedAt IS NULL ORDER BY employeeId')
+    .pluck().all() as string[];
+  if (memberIds.length === 0) {
+    return {
+      accountingPeriod: period,
+      chargedMinor: 0,
+      settledMinor: 0,
+      heldMinor: 0,
+      limitedCount: 0,
+      limitedTotalMinor: 0,
+      limitedRemainingMinor: 0,
+      unlimitedCount: 0,
+    };
+  }
+  const placeholders = memberIds.map(() => '?').join(',');
+  const policies = new Map(
+    (db.prepare(`SELECT actorId, monthlyLimitMinor FROM execution_actor_policies
+      WHERE actorId IN (${placeholders})`).all(...memberIds) as Array<{
+        actorId: string;
+        monthlyLimitMinor: number | null;
+      }>).map((row) => [row.actorId, row.monthlyLimitMinor]),
+  );
+  const costs = new Map(
+    (db.prepare(`
+      SELECT r.actorId,
+        COALESCE(SUM(${chargedCostExpression()}), 0) AS chargedMinor,
+        COALESCE(SUM(CASE WHEN r.state = 'settled' AND r.costState = 'settled'
+          THEN r.actualMinor ELSE 0 END), 0) AS settledMinor,
+        COALESCE(SUM(CASE WHEN r.state = 'held' THEN r.reservedMinor ELSE 0 END), 0) AS heldMinor
+      FROM execution_reservations r ${indexHint(db, 'idx_execution_cost_month_attempt')}
+      WHERE r.kind = 'cost' AND r.accountingPeriod = ?
+      GROUP BY r.actorId
+    `).all(period) as Array<{
+      actorId: string;
+      chargedMinor: number;
+      settledMinor: number;
+      heldMinor: number;
+    }>).map((row) => [row.actorId, row]),
+  );
+  return teamQuotaFromMembers(memberIds.map((userId) => {
+    const cost = costs.get(userId);
+    const monthlyLimitMinor = policies.has(userId)
+      ? policies.get(userId)!
+      : DEFAULT_ACTOR_POLICY.monthlyLimitMinor;
+    const monthChargedMinor = Number(cost?.chargedMinor ?? 0);
+    return {
+      monthChargedMinor,
+      monthSettledMinor: Number(cost?.settledMinor ?? 0),
+      heldMinor: Number(cost?.heldMinor ?? 0),
+      monthlyLimitMinor,
+      remainingMinor: monthlyLimitMinor === null
+        ? null : Math.max(0, monthlyLimitMinor - monthChargedMinor),
+    };
+  }), now);
+}
+
 /**
  * 完整筛选范围的模型排行、趋势、成员统计、额度卡与模型选项。
  * 全部通过 SQL 聚合/定向查询求值，不依赖当前页或 section。
@@ -791,7 +872,10 @@ export function queryTeamUsageAnalytics(
     };
   }
 
-  const memberRows = listTeamMembers(db, viewer, { now }).items;
+  const selfOnly = filters.actorUserId === viewer.userId;
+  const memberRows = selfOnly
+    ? [readTeamMemberSummary(db, viewer, viewer.userId, now)]
+    : listTeamMembers(db, viewer, { now }).items;
   const byActor = new Map(aggregates.rangeRows.map((row) => [row.userId, row]));
   const members = memberRows.map((member) => {
     const row = byActor.get(member.userId);
@@ -803,17 +887,7 @@ export function queryTeamUsageAnalytics(
     };
   }).sort((left, right) => right.rangeChargedMinor - left.rangeChargedMinor
     || left.employeeId.localeCompare(right.employeeId));
-  const limited = memberRows.filter((member) => member.monthlyLimitMinor !== null);
-  const teamQuota: TeamQuotaSummary = {
-    accountingPeriod: shanghaiAccountingPeriod(now),
-    chargedMinor: memberRows.reduce((sum, member) => sum + member.monthChargedMinor, 0),
-    settledMinor: memberRows.reduce((sum, member) => sum + member.monthSettledMinor, 0),
-    heldMinor: memberRows.reduce((sum, member) => sum + member.heldMinor, 0),
-    limitedCount: limited.length,
-    limitedTotalMinor: limited.reduce((sum, member) => sum + (member.monthlyLimitMinor ?? 0), 0),
-    limitedRemainingMinor: limited.reduce((sum, member) => sum + (member.remainingMinor ?? 0), 0),
-    unlimitedCount: memberRows.length - limited.length,
-  };
+  const teamQuota = selfOnly ? readTeamQuotaSummary(db, now) : teamQuotaFromMembers(memberRows, now);
   return { models, trend, members, teamQuota, modelOptions, taskCount, attemptCount: aggregates.attemptCount };
 }
 
@@ -861,7 +935,7 @@ export function queryTeamUsageSummary(
         ownReadTransaction,
       )
       : load();
-    const productionRows = countProductionUsageTasksByModel(db, viewer, filters);
+    const productionRows = countProductionUsageTasksByModel(db, viewer, filters, { ownReadTransaction });
     const generationTasks = productionRows.reduce((sum, row) => sum + Number(row.taskCount), 0);
     return {
       totals: { ...aggregates.totals },

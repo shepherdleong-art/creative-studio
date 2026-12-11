@@ -238,9 +238,9 @@ assert.throws(() => readPoolAdminState(db, { userId: employees[0].userId, role: 
 assert.equal(JSON.stringify(poolState.occupancy).includes('bench-key'), false, 'occupancy must not leak credentials');
 
 // ── 3. 公共资源候选：逐条查库消除但结果一致 ─────────────────────────────────
-const candidates = listPublicResourceCandidates(db, admin);
+const candidates = await listPublicResourceCandidates(db, admin);
 assert.ok(Array.isArray(candidates), 'candidate list must be an array');
-assert.equal(listPublicResourceCandidates(db, { ...admin, role: 'employee' }).length, 0,
+assert.equal((await listPublicResourceCandidates(db, { ...admin, role: 'employee' })).length, 0,
   'employees must not see any candidate through the admin query');
 
 // ── 4. 模型选项：追加 / 原地改写 / 删除都能被识别 ───────────────────────────

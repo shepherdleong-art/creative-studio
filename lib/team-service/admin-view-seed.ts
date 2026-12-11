@@ -14,10 +14,10 @@ import { getShanghaiUsagePeriods } from '../usage-query.ts';
 import type { TeamChannelHealthView } from './channel-health.ts';
 
 /** 管理页首屏读数使用统一读轮次。读取失败时由客户端重试。 */
-async function readAdminSeed<T>(read: (db: Database.Database) => T): Promise<T | undefined> {
+async function readAdminSeed<T>(read: (db: Database.Database) => T | Promise<T>): Promise<T | undefined> {
   await waitForTeamReadTurn({ category: 'admin', priority: 'heavy' });
   try {
-    return read(getDb());
+    return await read(getDb());
   } catch {
     return undefined;
   }
@@ -58,7 +58,7 @@ export type ResourcesAdminSeed = {
 }
 
 export async function readResourcesAdminSeed(principal: AuthPrincipal): Promise<ResourcesAdminSeed> {
-  const candidates = await readAdminSeed((db) => listPublicResourceCandidates(db, principal));
+  const candidates = await readAdminSeed(async (db) => listPublicResourceCandidates(db, principal));
   return { candidates };
 }
 
