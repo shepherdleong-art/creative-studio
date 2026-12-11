@@ -37,8 +37,22 @@ interface ReceiptRow {
   completedAt: string | null;
 }
 
+/** 设备在线心跳的最长写入间隔；清单查询更频繁时不再每次写库。 */
+export const TEAM_DEVICE_HEARTBEAT_INTERVAL_MS = 5 * 60_000;
+/** 超过该时间没有心跳即视为离线（3 个心跳周期，容忍两次心跳丢失）。 */
+export const TEAM_DEVICE_OFFLINE_AFTER_MS = 15 * 60_000;
+
 function now(): string {
   return new Date().toISOString();
+}
+
+export function isTeamDeviceOnline(
+  device: Pick<TeamDeviceRow, 'lastSeenAt' | 'revokedAt'>,
+  at = Date.now(),
+): boolean {
+  if (device.revokedAt) return false;
+  const lastSeen = Date.parse(device.lastSeenAt);
+  return Number.isFinite(lastSeen) && at - lastSeen <= TEAM_DEVICE_OFFLINE_AFTER_MS;
 }
 
 function safeDeviceText(value: unknown, maximum: number): value is string {
@@ -189,7 +203,13 @@ export function listTeamDownloads(
       deliveryState: suppressed ? 'suppressed' as const : receipt?.state ?? 'pending' as const,
     };
   });
-  db.prepare('UPDATE team_devices SET lastSeenAt = ? WHERE id = ?').run(now(), device.id);
+  const at = Date.now();
+  const lastSeen = Date.parse(device.lastSeenAt);
+  if (!Number.isFinite(lastSeen) || at - lastSeen >= TEAM_DEVICE_HEARTBEAT_INTERVAL_MS) {
+    // 条件更新保证并发清单查询最多只有一个请求写在线时间。
+    db.prepare('UPDATE team_devices SET lastSeenAt = ? WHERE id = ? AND lastSeenAt = ?')
+      .run(new Date(at).toISOString(), device.id, device.lastSeenAt);
+  }
   return { items, nextCursor: items.at(-1)?.readySeq ?? after };
 }
 

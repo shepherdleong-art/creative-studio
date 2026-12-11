@@ -187,6 +187,7 @@ export function syncAssetStatusFromSources(
   db: Database.Database,
   assetId: string,
   now?: () => Date,
+  sourceHealths?: readonly string[],
 ): BatchAssetStatus {
   return db.transaction(() => {
     const current = db.prepare(`
@@ -198,10 +199,10 @@ export function syncAssetStatusFromSources(
     if (current.status === 'archived') {
       return current.status;
     }
-    const sources = db.prepare(`
+    const healths = sourceHealths ?? (db.prepare(`
       SELECT health FROM batch_asset_sources WHERE assetId = ?
-    `).all(assetId) as Array<{ health: string }>;
-    const next: BatchAssetStatus = sources.some(({ health }) => health === 'healthy') ? 'online' : 'offline';
+    `).all(assetId) as Array<{ health: string }>).map(({ health }) => health);
+    const next: BatchAssetStatus = healths.some((health) => health === 'healthy') ? 'online' : 'offline';
     if (next !== current.status) {
       db.prepare(`
         UPDATE batch_assets SET status = ?, updatedAt = ? WHERE id = ?

@@ -167,6 +167,7 @@ try {
   const downloadId = downloads[0].id;
   assert.equal(controller.listTransfers().find((item) => item.id === downloadId).state, 'failed',
     '已发布文件的回执失败应保留可重试状态');
+  assert.deepEqual(await controller.syncDeliveries(), [], '失败下载不得被当作活跃交付');
   const downloadsBeforeReceiptRetry = fileDownloads;
   controller.resumeTransfer(downloadId);
   await controller.waitForIdle();
@@ -184,6 +185,7 @@ try {
     '设备清单重放不得创建重复下载');
   const download = controller.listTransfers().find((item) => item.id === downloadId);
   assert.equal(download.state, 'ready');
+  assert.deepEqual(await controller.syncDeliveries(), [], '已完成的下载不得被当作活跃交付');
   assert.equal(await controller.revealDownload(downloadId), true);
   assert.equal(revealed.length, 1);
   assert.ok(path.resolve(revealed[0]).startsWith(path.resolve(root) + path.sep));

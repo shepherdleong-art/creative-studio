@@ -14,7 +14,7 @@ import type { ReactNode } from 'react';
 import { TEMPLATES, TemplateThumb } from '@/components/packaging/PackagingTemplates';
 import { Icon } from '@/components/ui/Icon';
 import type { GroupCommandInput } from '@/components/final-edit/command-types';
-import type { PackagingLayouts, PackagingVars } from '@/lib/final-edit/packaging-vars';
+import type { FinalEditPackagingConfig, PackagingLayouts, PackagingVars } from '@/lib/final-edit/packaging-vars';
 import type { PackagingStickerDefaults, PackagingStickerInstance } from '@/lib/media-core/packaging-stickers';
 import type { FinalEditGroupView } from '@/lib/final-edit/types';
 import { FINAL_EDIT_INTRO_DURATION_US } from '@/lib/media-core/render-contract';
@@ -90,22 +90,27 @@ function TemplateHoverPreview({ tpl, top, left }: { tpl: { id: string; name: str
   );
 }
 
-export function PackagingCard({ group, variantId, preview, previewError, busy, activeTab, stickerPanel, onTabChange, onApplyGroup, onSeek, onPreviewVarsMerge, onPreviewRefresh, onReextractPoints }: {
+export function PackagingCard({ group, previewConfig, variantId, preview, previewError, saveError, layoutPending, busy, activeTab, stickerPanel, onTabChange, onApplyGroup, onPreviewTemplate, onSeek, onPreviewVarsMerge, onPreviewRefresh, onReextractPoints }: {
   group: FinalEditGroupView;
+  /** 本地乐观预览配置；精排完成前优先于已保存组配置。 */
+  previewConfig?: FinalEditPackagingConfig;
   variantId: string;
   preview: PackagingPreviewData | null;
   previewError: string;
+  saveError?: string;
+  layoutPending?: boolean;
   busy: boolean;
   activeTab: PackagingCardTab;
   stickerPanel: ReactNode;
   onTabChange: (tab: PackagingCardTab) => void;
   onApplyGroup: (request: PackagingGroupCommand) => Promise<boolean>;
+  onPreviewTemplate?: (templateId: string) => void;
   onSeek: (sec: number) => void;
   onPreviewVarsMerge: (saved: Partial<PackagingVars>) => void;
   onPreviewRefresh: () => void;
   onReextractPoints?: () => Promise<boolean>;
 }) {
-  const config = group.packaging;
+  const config = previewConfig ?? group.packaging;
   const [fontBusy, setFontBusy] = useState(false);
   const [fontMessage, setFontMessage] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -205,6 +210,7 @@ export function PackagingCard({ group, variantId, preview, previewError, busy, a
 
   const selectTemplate = (templateId: string) => {
     if (disabled || templateId === config.template) return;
+    onPreviewTemplate?.(templateId);
     void saveConfigPatch({ template: templateId });
   };
 
@@ -361,6 +367,9 @@ export function PackagingCard({ group, variantId, preview, previewError, busy, a
             ))}
           </div>
           {fontMessage && <p className={styles.exportBlocker}><Icon name="alert" size={14} />{fontMessage}</p>}
+          {layoutPending && (
+            <p className={styles.hintLine} role="status">已显示本次选择，正在完成精确排版…</p>
+          )}
 
           {previewError ? (
             <p className={styles.exportBlocker}><Icon name="alert" size={14} />{previewError}</p>
@@ -383,6 +392,9 @@ export function PackagingCard({ group, variantId, preview, previewError, busy, a
           </div>
           <p className={styles.hintLine}>预览为近似效果，最终以导出渲染为准。</p>
         </>
+      )}
+      {saveError && (
+        <p className={styles.exportBlocker} role="alert"><Icon name="alert" size={14} />{saveError}</p>
       )}
       </div>
       <div id="packaging-stickers-panel" role="tabpanel" aria-labelledby="packaging-stickers-tab" hidden={activeTab !== 'stickers'}>

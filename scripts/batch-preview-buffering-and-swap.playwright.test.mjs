@@ -121,25 +121,36 @@ async function checkReviewRevisions() {
     const musicDraft=panel.getByText('音乐音量',{exact:true}).locator('..').locator('..').locator('input');
     await narrationDraft.focus();await narrationDraft.press('ArrowLeft');
     await musicDraft.focus();await musicDraft.press('ArrowLeft');
+    const playhead=panel.getByRole('slider',{name:'播放位置',exact:true}).first();
+    await playhead.evaluate(element=>{
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(element,'2.5');
+      element.dispatchEvent(new Event('input',{bubbles:true}));
+      element.dispatchEvent(new Event('change',{bubbles:true}));
+    });
+    await panel.waitForTimeout(80);
+    await panel.evaluate(()=>{window.__revisionVideo=document.querySelector('[data-media-frame] > video');});
     view.narration.gainDb=3;view.music.gainDb=-25;
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-external'}));
+    workspace.cards=workspace.cards.map(card=>card.planId==='one'?{...card,arrangementRevision:'audio-external'}:card);
     const heldDetails=Promise.withResolvers();arrangementGate=heldDetails.promise;
     const received=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
     void received.catch(()=>undefined); // An earlier assertion may close the browser before the held HTTP reply.
     const revisedWorkspace=panel.waitForResponse(r=>r.url().includes('/workspace')&&r.ok());
+    const twoReadsBefore=requests.filter(r=>r.path.endsWith('/outputs/two/arrangement')).length;
     await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
     await revisedWorkspace;await panel.waitForTimeout(100);
     try {
-      assert.equal(await panel.locator('[data-media-frame]').count(),0,'confirmed revision mismatch must immediately remove the old player before details arrive');
-      assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'old timeline clips must not survive the revision mismatch');
-      assert.equal(await panel.getByAltText('a',{exact:true}).count(),0,'old arrangement pool must not survive the revision mismatch');
-      assert.equal(await narrationDraft.count(),0,'Inspector must show its shell while the saved projection is invalid');
-      assert.equal(await musicDraft.count(),0,'Inspector must not expose old saved BGM through delayed details');
+      assert.equal(await panel.locator('[data-media-frame]').count(),1,'changed plan must keep the player instance while details load');
+      assert.equal(await panel.evaluate(()=>window.__revisionVideo===document.querySelector('[data-media-frame] > video')),true,'player DOM instance must be retained');
+      assert.ok(Math.abs(Number(await playhead.inputValue())-2.5)<.05,'playhead must stay at the current position');
+      assert.equal(requests.filter(r=>r.path.endsWith('/outputs/two/arrangement')).length,twoReadsBefore,'unchanged film must not be re-read');
+      assert.equal(await narrationDraft.inputValue(),'-1','old projection stays visible while revision is unconfirmed');
+      assert.equal(await musicDraft.inputValue(),'-13','old BGM stays visible while revision is unconfirmed');
     } finally { heldDetails.resolve();arrangementGate=Promise.resolve(); }
     assert.equal((await (await received).json()).narration.gainDb,3);
     await panel.waitForTimeout(100);
     assert.equal(await narrationDraft.inputValue(),'-1','new saved narration must not overwrite an edited local draft');
     assert.equal(await musicDraft.inputValue(),'-13','new saved BGM must not overwrite an edited local draft');
+    assert.equal(await panel.getByText('正在更新成片安排，播放器保持当前位置…').count(),0,'successful details clear the loading hint');
     view.narration.gainDb=0;view.music.gainDb=-12;
     workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'audio-reset'}));
     const reset=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
@@ -171,25 +182,45 @@ async function checkReviewRevisions() {
     await panel.setViewportSize({width:1280,height:900});
     console.log('PASS viewport: hidden resize rejects stale geometry and restores an in-bounds 3:4 preview');
     await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
-    workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r2'}));
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2);
+    const playheadBeforeFailure=Number(await playhead.inputValue());
+    await panel.evaluate(()=>{window.__revisionVideo=document.querySelector('[data-media-frame] > video');});
+    workspace.cards=workspace.cards.map(card=>card.planId==='one'?{...card,arrangementRevision:'r2'}:card);
     const failedDetails=Promise.withResolvers();arrangementGate=failedDetails.promise;arrangementStatus=500;
     const failedResponse=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.status()===500);
     void failedResponse.catch(()=>undefined);
     const changedWorkspace=panel.waitForResponse(r=>r.url().includes('/workspace')&&r.ok());
-    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
     await changedWorkspace;await panel.waitForTimeout(100);
     try {
-      assert.equal(await panel.locator('[data-media-frame]').count(),0,'substep return must remove a stale restored player as soon as workspace confirms a revision change');
-      assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'no old timeline while refreshed details are delayed');
+      assert.equal(await panel.locator('[data-media-frame]').count(),1,'5xx must keep the last usable player');
+      assert.equal(await panel.evaluate(()=>window.__revisionVideo===document.querySelector('[data-media-frame] > video')),true,'5xx must not remount the player');
+      assert.ok(Math.abs(Number(await playhead.inputValue())-playheadBeforeFailure)<.05,'5xx keeps the playhead');
     } finally { failedDetails.resolve();arrangementGate=Promise.resolve(); }
     await failedResponse;await panel.waitForTimeout(100);
-    assert.equal(await panel.locator('[data-media-frame]').count(),0,'failed details must never resurrect the stale projection');
-    assert.equal(await panel.locator('[class*="clipBlock"]').count(),0,'failed details retain only the lightweight shell');
-    assert.ok(requests.filter(r=>r.path.endsWith('/arrangement')).length>reads,'return must silently revalidate and discard stale arrangement revision');
-    arrangementStatus=200;workspace.cards=workspace.cards.map(card=>({...card,arrangementRevision:'r3'}));
+    assert.equal(await panel.locator('[data-media-frame]').count(),1,'failed details keep the last usable frame');
+    assert.ok(await panel.getByRole('button',{name:'重试',exact:true}).isVisible(),'failed details expose a retry action');
+    arrangementStatus=200;
+    view.narration.gainDb=4;view.music.gainDb=-26;
+    const retried=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
+    await panel.getByRole('button',{name:'重试',exact:true}).click();
+    await retried;await panel.waitForTimeout(100);
+    assert.equal(await panel.locator('[data-media-frame]').count(),1,'retry keeps the player mounted');
+    assert.equal(await panel.getByText('成片安排更新失败，当前显示上次可用画面。').count(),0,'successful retry clears the error banner');
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    await panel.getByRole('button',{name:'配音BGM',exact:true}).click();
+    assert.equal(await narrationDraft.inputValue(),'4','retry applies the latest saved narration');
+    assert.equal(await musicDraft.inputValue(),'-26','retry applies the latest saved BGM');
+    view.narration.gainDb=0;view.music.gainDb=-12;
+    workspace.cards=workspace.cards.map(card=>card.planId==='one'?{...card,arrangementRevision:'audio-final'}:card);
+    const finalReset=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());
     await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
-    await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2);
-    console.log('PASS revisions: active and restored stale projections disappear during delayed/failed details; matching details recover');
+    await finalReset;await panel.waitForTimeout(100);
+    await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
+    await panel.getByRole('button',{name:'检查成片',exact:true}).click();
+    console.log('PASS revisions: only the changed film reloads; player/playhead survive delayed and failed details; retry recovers');
     return panel;
 }
 try {

@@ -16,6 +16,7 @@ const DEFAULT_RESOURCE = 'volc.seedasr.auc';
 const CONTINUATION = 'media:volc-asr:1';
 const RETRY_DELAYS_MS = [1_000, 3_000, 8_000] as const;
 const END_TOLERANCE_US = 50_000;
+const TRAILING_PUNCTUATION = /[，。！？；：、,.!?;:…“”‘’"'（）()【】[\]]+$/u;
 const VOLC_ASR_PRICED_RESOURCES = new Set(['volc.seedasr.auc', 'volc.bigasr.auc_turbo']);
 const VOLC_ASR_PRICING_VERSION = 'volc-asr-2026-12-08';
 // 火山引擎豆包录音文件识别（volc.seedasr.auc / volc.bigasr.auc_turbo）按量计费标准价：¥0.80 / 小时。
@@ -72,12 +73,15 @@ function keyFor(env: Environment, source: KeySource, db?: Database.Database): st
 function parseWords(payload: VolcPayload, durationUs: number): SpeechTranscription {
   const text = typeof payload.result?.text === 'string' ? payload.result.text.trim() : '';
   const raw = (payload.result?.utterances ?? []).flatMap((utterance) => {
-    const suffix = typeof utterance.text === 'string' ? utterance.text.trim().match(/[。！？.!?]+$/)?.[0] : undefined;
+    const suffix = typeof utterance.text === 'string' ? utterance.text.trim().match(TRAILING_PUNCTUATION)?.[0] : undefined;
     const words = utterance.words ?? [];
-    return words.map((word, index) => {
-      if (index !== words.length - 1 || !suffix || typeof word.text !== 'string' || /[。！？.!?]$/.test(word.text.trim())) return word;
-      return { ...word, text: word.text.trim() + suffix };
-    });
+    const nonBlank = words.filter((word) => typeof word.text !== 'string' || word.text.trim());
+    const last = nonBlank.at(-1);
+    if (!last || !suffix || typeof last.text !== 'string' || TRAILING_PUNCTUATION.test(last.text.trim())) return nonBlank;
+    const lastText = last.text;
+    return nonBlank.map((word, index) => index === nonBlank.length - 1
+      ? { ...word, text: lastText.trim() + suffix }
+      : word);
   });
   if (!/[\p{L}\p{N}]/u.test(text) || !raw.length) throw new Error('豆包 ASR 没有返回正文和逐字时间');
   let previousEnd = 0;

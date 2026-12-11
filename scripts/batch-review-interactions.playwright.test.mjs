@@ -106,8 +106,11 @@ function App() {
   const [filter, setFilter] = React.useState('all');
   const [selectedPlanIds, setSelectedPlanIds] = React.useState([]);
   const [coverStatus, setCoverStatus] = React.useState('succeeded');
+  const [arrangementStatus, setArrangementStatus] = React.useState('ready');
   window.setCoverStatus = setCoverStatus;
   window.setTab = setTab;
+  window.setArrangementStatus = setArrangementStatus;
+  window.retryArrangement = 0;
   window.getView = () => view;
 
   const film = {
@@ -154,7 +157,8 @@ function App() {
       React.createElement(PreviewDock, {
         projectId: 'test', batchId: 'test', outputPreset: window.__preset || '3x4',
         previewFilm: film, previewAsset: null, onClearPreviewAsset: () => {}, playheadSec: 0, onSeek: () => {},
-        poolAssets, packagingEditable: false,
+        poolAssets, packagingEditable: false, arrangementStatus,
+        onRetryArrangement: () => { window.retryArrangement += 1; },
       })),
     React.createElement('div', { style: { gridColumn: '1 / 3', gridRow: 2, minHeight: 0, minWidth: 0 } },
       React.createElement(Timeline, timelineProps)),
@@ -414,6 +418,18 @@ try {
 
   assert.deepEqual(errors, []);
   console.log('batch review interactions: replace / insert / append drop, thumbnail scrub, five-tab apply, filter, review and preview ratio passed');
+
+  // ---- 7.1 成片安排刷新失败：保留上次可用画面并提供重试 ----
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  await page.locator('[data-output-preset]').first().waitFor();
+  await page.evaluate(() => window.setArrangementStatus('error'));
+  await page.getByText('成片安排更新失败，当前显示上次可用画面。', { exact: true }).waitFor();
+  assert.equal(await page.locator('[data-media-frame]').count(), 1, '失败提示不能移除当前播放器');
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.retryArrangement), 1, '重试按钮必须触发当前成片安排刷新');
+  await page.evaluate(() => window.setArrangementStatus('ready'));
+  await page.waitForFunction(() => !document.body.innerText.includes('成片安排更新失败，当前显示上次可用画面。'));
+  console.log('batch review interactions: arrangement refresh failure keeps the player and exposes retry');
 
   // ---- 8. 两内核 × 三窗口 × 浅深：审片工作台不横向滚动、控件不被切 ----
   // 复用 04 的判定意图（整页不横向滚动、控件不被祖先裁掉），矩阵同 04 的默认值。

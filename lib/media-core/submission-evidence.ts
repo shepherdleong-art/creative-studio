@@ -57,6 +57,8 @@ export const VIDEO_REFERENCE_UNREADABLE_HINT =
   '参考图读取失败或格式、大小不受支持，请更换图片后重试';
 export const VIDEO_PARAMETER_REJECTED_HINT =
   '视频模型拒绝了部分生成参数，请检查时长、画幅和参考图后重新提交';
+export const VIDEO_DRAFT_CHANNEL_UNAVAILABLE_HINT =
+  '原样片通道凭据不可用，转高清未提交。请联系管理员核对原样片绑定后重新生成样片；不要重复提交。';
 
 export interface SubmissionEvidenceIdentity {
   entry: SubmissionEntry;
@@ -180,6 +182,10 @@ function errorStatusCode(error: unknown): number | null {
 }
 
 export function videoInputRejectionCode(message: string): string | null {
+  if (/invalid[_ ]draft[_ ]task|draft[_ ]task.{0,60}(?:not found|invalid|unavailable)|原样片.{0,40}(?:通道|凭据)/i
+    .test(message)) {
+    return 'provider_draft_task_rejected';
+  }
   if (/InputImageSensitiveContentDetected|SensitiveContent|may contain real person|reference image.{0,80}(?:sensitive|real person)|参考图.{0,40}(?:真人|敏感)/i
     .test(message)) {
     return 'provider_reference_image_content_rejected';
@@ -255,6 +261,7 @@ function explicitUncertain(error: unknown): boolean {
 }
 
 const videoInputRejectionHints = new Map([
+  ['provider_draft_task_rejected', VIDEO_DRAFT_CHANNEL_UNAVAILABLE_HINT],
   ['provider_reference_image_content_rejected', VIDEO_REFERENCE_CONTENT_FILTER_HINT],
   ['provider_content_rejected', VIDEO_CONTENT_FILTER_HINT],
   ['provider_reference_image_unreadable', VIDEO_REFERENCE_UNREADABLE_HINT],
@@ -282,7 +289,8 @@ export function submissionEmployeeCopy(
     return {
       label: '未创建',
       detail: rejectionDetail ?? '供应商未创建任务，可重新提交。',
-      actionLabel: '重新提交',
+      // 原样片通道凭据不可用时重复提交只会再次失败；引导联系管理员。
+      actionLabel: error?.code === 'provider_draft_task_rejected' ? null : '重新提交',
     };
   }
   if (state === 'accepted') {
@@ -398,7 +406,7 @@ function classifyFailure(identity: SubmissionEvidenceIdentity, input: Submission
       issue: 'submit_rejected',
       remoteId,
       error,
-      allowedActions: ['retry_submit'],
+      allowedActions: error.code === 'provider_draft_task_rejected' ? [] : ['retry_submit'],
       occupancy: { remote: 'release', local: 'release', releaseWhen: 'confirmed_not_created' },
     });
   }
@@ -451,7 +459,7 @@ export function classifySubmissionOutcome(input: SubmissionOutcomeInput): Submis
   if (input.outcome === 'confirmed_not_created') {
     return evidence(identity, {
       state: 'confirmed_not_created', issue: 'submit_rejected', remoteId, error,
-      allowedActions: ['retry_submit'],
+      allowedActions: error?.code === 'provider_draft_task_rejected' ? [] : ['retry_submit'],
       occupancy: { remote: 'release', local: 'release', releaseWhen: 'confirmed_not_created' },
     });
   }

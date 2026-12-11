@@ -17,6 +17,9 @@ const { softDeleteResource } = await import('../lib/team-service/lifecycle/index
 const { resolveTeamFile, teamFileResponse } = await import('../lib/team-service/files/index.ts');
 const { TransferError, createTeamUpload, putTeamUploadPart, completeTeamUpload } = await import('../lib/team-service/transfers/index.ts');
 const {
+  TEAM_DEVICE_HEARTBEAT_INTERVAL_MS,
+  TEAM_DEVICE_OFFLINE_AFTER_MS,
+  isTeamDeviceOnline,
   listTeamDevices,
   listTeamDownloads,
   recordTeamDownloadReceipt,
@@ -61,6 +64,28 @@ try {
     deploymentId: 'deployment-a', clientDeviceId: 'client-original', displayName: '原设备', platform: 'win32-x64',
   });
   assert.equal(original.subscriptionCursor, 0);
+  assert.equal(TEAM_DEVICE_HEARTBEAT_INTERVAL_MS, 5 * 60_000);
+  assert.equal(TEAM_DEVICE_OFFLINE_AFTER_MS, 15 * 60_000);
+  const heartbeatStart = original.lastSeenAt;
+  listTeamDownloads(db, userA, { deviceId: original.id });
+  const firstHeartbeat = (db.prepare('SELECT lastSeenAt FROM team_devices WHERE id = ?').get(original.id) as { lastSeenAt: string }).lastSeenAt;
+  listTeamDownloads(db, userA, { deviceId: original.id });
+  const secondHeartbeat = (db.prepare('SELECT lastSeenAt FROM team_devices WHERE id = ?').get(original.id) as { lastSeenAt: string }).lastSeenAt;
+  assert.equal(firstHeartbeat, heartbeatStart, '刚登记的设备在心跳间隔内不重复写在线时间');
+  assert.equal(secondHeartbeat, firstHeartbeat, '5 分钟内重复清单查询不得重复写在线时间');
+  const staleHeartbeat = new Date(Date.now() - TEAM_DEVICE_HEARTBEAT_INTERVAL_MS - 60_000).toISOString();
+  db.prepare('UPDATE team_devices SET lastSeenAt = ? WHERE id = ?').run(staleHeartbeat, original.id);
+  const compatibility = listTeamDownloads(db, userA, { deviceId: original.id });
+  const refreshedHeartbeat = (db.prepare('SELECT lastSeenAt FROM team_devices WHERE id = ?').get(original.id) as { lastSeenAt: string }).lastSeenAt;
+  assert.ok(Date.parse(refreshedHeartbeat) > Date.parse(staleHeartbeat), '超过心跳间隔后应刷新在线时间');
+  assert.ok(Array.isArray(compatibility.items) && typeof compatibility.nextCursor === 'number',
+    '旧客户端仍收到原有 items/nextCursor 清单结构');
+  assert.equal(isTeamDeviceOnline({ ...original, lastSeenAt: refreshedHeartbeat, revokedAt: null }), true);
+  assert.equal(isTeamDeviceOnline({
+    ...original, lastSeenAt: new Date(Date.now() - TEAM_DEVICE_OFFLINE_AFTER_MS - 1).toISOString(), revokedAt: null,
+  }), false, '超过离线阈值即视为离线');
+  assert.equal(isTeamDeviceOnline({ ...original, lastSeenAt: new Date().toISOString(), revokedAt: '2026-01-01' }), false,
+    '已撤销设备始终离线');
   const first = await publish(userA, 'project-a', '成片.mp4', Buffer.from('first immutable artifact'), 'artifact-1');
   const pending = listTeamDownloads(db, userA, { deviceId: original.id });
   assert.equal(pending.items.length, 1);
