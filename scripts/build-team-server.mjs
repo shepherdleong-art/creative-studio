@@ -136,7 +136,8 @@ try {
   copy(path.join(repoRoot, 'lib'), path.join(staging, 'app', 'lib'));
   for (const name of [
     'init-admin.mjs', 'recover-admin.mjs', 'verify-provider-budgets.mjs', 'maintenance.mjs', 'preview.mjs',
-    'distribution.mjs', 'generate-config.mjs', 'service-control.mjs', 'configure-pools.mjs', 'publish-client-update.mjs',
+    'distribution.mjs', 'generate-config.mjs', 'caddy-sync.mjs', 'service-control.mjs', 'configure-pools.mjs',
+    'publish-client-update.mjs',
   ]) {
     copy(path.join(repoRoot, 'scripts', 'team-server', name), path.join(staging, 'app', 'scripts', 'team-server', name));
   }
@@ -146,7 +147,8 @@ try {
   copy(lockPath, path.join(staging, 'service', 'distribution-lock.json'));
   copy(path.join(repoRoot, 'scripts', 'packaging', 'forbidden-paths.json'), path.join(staging, 'service', 'packaging', 'forbidden-paths.json'));
   for (const name of [
-    'distribution.mjs', 'generate-config.mjs', 'service-control.mjs', 'probe-team-server.mjs', 'configure-pools.mjs',
+    'distribution.mjs', 'generate-config.mjs', 'caddy-sync.mjs', 'service-control.mjs', 'probe-team-server.mjs',
+    'configure-pools.mjs',
     'publish-client-update.mjs',
     'common.ps1', 'generate-config.ps1', 'install.ps1', 'status.ps1', 'stop.ps1', 'preflight.ps1',
     'backup.ps1', 'restore.ps1', 'release.ps1', 'schedule-backup.ps1', 'admin-cli.ps1',

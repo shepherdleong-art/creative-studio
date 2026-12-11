@@ -86,6 +86,7 @@ test('server 独立白名单装配、受控 manifest 与精确敏感边界', (t)
     'app/scripts/team-server/preview.mjs',
     'app/scripts/team-server/distribution.mjs',
     'app/scripts/team-server/generate-config.mjs',
+    'app/scripts/team-server/caddy-sync.mjs',
     'app/scripts/team-server/service-control.mjs',
     'app/scripts/team-server/configure-pools.mjs',
     'app/scripts/team-server/publish-client-update.mjs',
@@ -101,6 +102,7 @@ test('server 独立白名单装配、受控 manifest 与精确敏感边界', (t)
     'tools/caddy/caddy.exe',
     'tools/winsw/WinSW.exe',
     'service/generate-config.mjs',
+    'service/caddy-sync.mjs',
     'service/service-control.mjs',
     'service/configure-pools.mjs',
     'service/publish-client-update.mjs',
@@ -114,6 +116,12 @@ test('server 独立白名单装配、受控 manifest 与精确敏感边界', (t)
     'service/admin-cli.ps1',
     'service/distribution-lock.json',
   ]) assert.ok(fs.existsSync(path.join(output, ...required.split('/'))), required);
+  const caddySync = spawnSync(process.execPath, [
+    path.join(output, 'service', 'caddy-sync.mjs'),
+    '--help',
+  ], { cwd: os.tmpdir(), encoding: 'utf8', windowsHide: true });
+  assert.equal(caddySync.status, 0, caddySync.stdout + caddySync.stderr);
+  assert.match(caddySync.stdout, /caddy-sync/);
   const startHere = fs.readFileSync(path.join(output, 'START-HERE.md'), 'utf8');
   assert.match(startHere, /runtimes\\node\\node\.exe/);
   assert.match(startHere, /init-admin/);
