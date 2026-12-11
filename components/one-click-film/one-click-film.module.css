@@ -1035,6 +1035,7 @@
 .draftMonitor:is(:fullscreen, [data-expanded='true']) .draftCanvas { height: 100%; width: auto; max-height: 100%; border-radius: 0; }
 .previewFooter { display: grid; width: 100%; min-width: 0; gap: 6px; }
 .previewControls { display: flex; width: 100%; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; }
+.draftSubtitleHint { margin: 0; text-align: center; font-size: var(--text-label); color: var(--color-warn); }
 .draftSafeArea { position: absolute; inset: 4%; z-index: 5; border: 1px dashed var(--color-accent); pointer-events: none; }
 .draftCanvas {
   position: relative;

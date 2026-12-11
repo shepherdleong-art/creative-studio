@@ -73,7 +73,7 @@ const initialDraft={
  pointCues:[
   {id:'point-0',text:'稳固，承托',startSec:1,endSec:3},
   {id:'point-1',text:'柔软透气',startSec:4.5,endSec:6}],
- revision:1,ready:false,reason:null,errorMessage:null,videoUrl:null,canExport:true,subtitlesPrepared:true
+ revision:1,ready:false,reason:null,errorMessage:null,videoUrl:null,canExport:true,subtitlesPrepared:true,soundMode:'native'
 };
 const review={jobId:'job-1',entryCode:'F01',durationUs:12000000,fps:24,detection:'cuts',detectionError:null,
  videoUrl:'/source.mp4',approved:true,reviewSourceId:'source',

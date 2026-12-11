@@ -581,6 +581,19 @@ export const ONE_CLICK_FILM_MIGRATIONS: ReadonlyArray<OneClickFilmMigration> = [
           THEN json_type(scriptConfirmedJson, '$.subtitle')='text' ELSE 0 END;
     `,
   },
+  {
+    // v22：包装记录冻结配音方式，供预览判断口播字幕能否随播放显示。
+    version: 22,
+    sql: `
+      ALTER TABLE one_click_film_packaging ADD COLUMN soundMode TEXT NOT NULL DEFAULT 'native'
+        CHECK(soundMode IN ('native', 'tts', 'none'));
+      UPDATE one_click_film_packaging
+      SET soundMode = COALESCE(
+        (SELECT e.soundMode FROM one_click_film_entries e WHERE e.id = one_click_film_packaging.entryId),
+        'native'
+      );
+    `,
+  },
 ];
 
 export type OneClickFilmSchemaFailureCode =

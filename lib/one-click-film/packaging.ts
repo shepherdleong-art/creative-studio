@@ -32,6 +32,7 @@ import {
 import { listReadyBgmTracks } from '../media-core/bgm-catalog.ts';
 import { pickBatchFilmBgm } from './bgm-matcher.ts';
 import type { PackagingReviewStage } from './card-status.ts';
+import type { SoundMode } from './contract.ts';
 
 /**
  * 一键批量包装（13）与包装后继续编辑（14）。
@@ -94,6 +95,11 @@ export interface PackagingRecord {
   autoCoverPublicationPending?: boolean;
   coverFrameClamped?: boolean;
   subtitlesPrepared: boolean;
+  soundMode: SoundMode;
+}
+
+function resolveSoundMode(value: unknown): SoundMode {
+  return value === 'tts' || value === 'none' ? value : 'native';
 }
 
 export function listPackagingPreviewSources(db: Database.Database, run: OneClickFilmRun) {
@@ -240,7 +246,7 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
       id: string; entryCode: string; status: PackagingRecord['status']; template: PackagingTemplateId;
       optionsJson: string; title: string; subtitleCuesJson: string; pointCuesJson: string;
       revision: number; errorMessage: string | null; sourceSignature: string; relativePath: string; coverRelativePath: string | null;
-      audioSignature: string | null; coverClampSignature: string | null;
+      audioSignature: string | null; coverClampSignature: string | null; soundMode: string;
     }>;
   return rows.map((row) => {
     const eligibility = packagingEligibility(db, run, row.entryCode);
@@ -248,6 +254,7 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
     const ready = eligibility.ready && row.status === 'ready' && !!row.relativePath && row.sourceSignature === current?.signature;
     const options = parsePackagingOptions(row.optionsJson);
     const entry = entries.get(row.entryCode);
+    const soundMode = resolveSoundMode(current?.snapshot.soundMode ?? entry?.soundMode ?? row.soundMode);
     const subtitlesPrepared = !!current && row.audioSignature === filmAudioSignature(current);
     const savedSubtitles = parseCues(row.subtitleCuesJson);
     // 已对时的识别结果本身就是最终短句；再次打开时不能按草稿长度/标点
@@ -298,6 +305,7 @@ export function listPackaging(db: Database.Database, run: OneClickFilmRun): Pack
       autoCoverPublicationPending: Boolean(current && autoCover && filmCoverChoiceToReconcile(options.coverMedia, current, autoCover)),
       coverFrameClamped: options.coverMedia?.kind === 'video_frame' && current?.signature === row.coverClampSignature,
       subtitlesPrepared,
+      soundMode,
       reason: eligibility.ready ? (ready ? null : row.errorMessage || '待包装') : eligibility.reason,
       errorMessage: row.errorMessage,
       videoUrl: ready ? videoJobFileUrl(row.relativePath) : null,
@@ -387,6 +395,7 @@ export function preparePackaging(db: Database.Database, input: {
     const fallbackTitle = resolveFilmCoverTitleParts(titleSource, existing);
     const coverTextMode = existing && isManualFilmCoverTitleDraft(titleSource, existing) ? 'manual' : 'auto';
     const body = readFilmBody(db, input.run, entry.code);
+    const soundMode = resolveSoundMode(body?.snapshot.soundMode ?? entry.soundMode);
     const durationSec = body ? body.frames / FINAL_EDIT_FPS : entry.promptDurationSec;
     const narration = body?.snapshot.narration ?? entry.narration;
     const narrationAudio = body?.snapshot.narrationPath ? db.prepare(`
@@ -395,7 +404,7 @@ export function preparePackaging(db: Database.Database, input: {
     const subtitleCues = existing && (existing.subtitlesPrepared || existing.subtitleCues.length) ? existing.subtitleCues : options.subtitles
       ? buildSubtitleCues({
           narration,
-          soundMode: body?.snapshot.soundMode ?? entry.soundMode,
+          soundMode,
           durationSec,
           audioDurationUs: narrationAudio?.durationUs,
         })
@@ -406,12 +415,12 @@ export function preparePackaging(db: Database.Database, input: {
     db.prepare(`
       INSERT INTO one_click_film_packaging
         (id, runId, entryId, entryCode, status, template, optionsJson, title, subtitleCuesJson,
-         pointCuesJson, revision, createdAt, updatedAt)
-      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, 1, ?, ?)
+         pointCuesJson, soundMode, revision, createdAt, updatedAt)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, 1, ?, ?)
       ON CONFLICT(entryId) DO UPDATE SET
         status = 'pending', template = excluded.template, optionsJson = excluded.optionsJson,
         title = excluded.title, subtitleCuesJson = excluded.subtitleCuesJson,
-        pointCuesJson = excluded.pointCuesJson, coverRelativePath = NULL,
+        pointCuesJson = excluded.pointCuesJson, soundMode = excluded.soundMode, coverRelativePath = NULL,
         revision = one_click_film_packaging.revision + 1,
         errorMessage = NULL, updatedAt = excluded.updatedAt
     `).run(
@@ -426,7 +435,7 @@ export function preparePackaging(db: Database.Database, input: {
         subtitleCuesEdited: existing?.options.subtitleCuesEdited,
         assetStickers: existing?.options.assetStickers ?? (options.decoration ? stickersForFilmPoints(pointCues, Math.round(durationSec * FINAL_EDIT_FPS)) : undefined),
         stickerDefaults: existing?.options.stickerDefaults }),
-      fallbackTitle.title, JSON.stringify(subtitleCues), JSON.stringify(pointCues), now, now,
+      fallbackTitle.title, JSON.stringify(subtitleCues), JSON.stringify(pointCues), soundMode, now, now,
     );
     results.push({ entryCode: entry.code, ok: true });
   }
@@ -449,9 +458,12 @@ export function updatePackagingDraft(db: Database.Database, input: {
   options?: unknown;
   expectedRevision?: number;
 }): PackagingRecord[] {
-  const row = db.prepare(`SELECT * FROM one_click_film_packaging WHERE runId = ? AND entryCode = ?`)
+  const row = db.prepare(`SELECT p.*, e.soundMode AS entrySoundMode
+    FROM one_click_film_packaging p JOIN one_click_film_entries e ON e.id = p.entryId
+    WHERE p.runId = ? AND p.entryCode = ?`)
     .get(input.run.id, input.entryCode) as {
       id: string; optionsJson: string; revision: number; audioSignature: string | null; title: string;
+      soundMode: string; entrySoundMode: string;
     } | undefined;
   if (!row) throw new OneClickFilmError('not_found', '这条成片还没有包装记录', 404);
   if (input.expectedRevision !== undefined && row.revision !== input.expectedRevision) {
@@ -473,6 +485,7 @@ export function updatePackagingDraft(db: Database.Database, input: {
     if (titleChanged || subtitleChanged) options.coverTextMode = 'manual';
   }
   const body = readFilmBody(db, input.run, input.entryCode);
+  const soundMode = resolveSoundMode(body?.snapshot.soundMode ?? row.entrySoundMode ?? row.soundMode);
   const previousCover = parseFilmCoverMedia(JSON.parse(row.optionsJson).coverMedia);
   if ('coverMedia' in changes || (options.cover && 'cover' in changes && previousCover)) {
     const selection = 'coverMedia' in changes ? changes.coverMedia : previousCover;
@@ -521,7 +534,7 @@ export function updatePackagingDraft(db: Database.Database, input: {
   if (input.subtitleCues) options.subtitleCuesEdited = true;
   const saved = db.prepare(`
     UPDATE one_click_film_packaging
-    SET title = ?, template = ?, optionsJson = ?, subtitleCuesJson = ?, pointCuesJson = ?, audioSignature = ?,
+    SET title = ?, template = ?, optionsJson = ?, subtitleCuesJson = ?, pointCuesJson = ?, soundMode = ?, audioSignature = ?,
         coverClampSignature=CASE WHEN ? THEN NULL ELSE coverClampSignature END,
         coverRelativePath=NULL, revision = revision + 1, status = 'pending', errorMessage=NULL, updatedAt = ?
     WHERE id = ? AND revision = ?
@@ -530,6 +543,7 @@ export function updatePackagingDraft(db: Database.Database, input: {
     options.template, JSON.stringify(options),
     normalize(input.subtitleCues, current.subtitleCuesJson),
     normalize(input.pointCues, current.pointCuesJson, 60),
+    soundMode,
     input.subtitleCues && body ? filmAudioSignature(body) : row.audioSignature,
     Number(frameChanged), new Date().toISOString(), row.id, row.revision,
   );
