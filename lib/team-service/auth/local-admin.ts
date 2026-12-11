@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { BoundedKdfScheduler, createTeamAuthService } from './service.ts';
+import { BoundedKdfScheduler, createTeamAuthService, SESSION_NO_EXPIRY } from './service.ts';
 import type { ScryptParams } from './passwords.ts';
 import { publishBuiltinResources } from '../public-resources.ts';
 import type { AuthPrincipal } from './types.ts';
@@ -23,7 +23,7 @@ export async function initializeFirstAdministrator(options: LocalAdminOptions) {
     kind: 'user', userId: result.user.id, employeeId: result.user.employeeId,
     displayName: result.user.displayName, role: 'admin', sessionId: 'bootstrap:first-admin',
     sessionVersion: 1, mustChangePassword: false,
-    absoluteExpiresAt: result.user.credentialExpiresAt ?? '',
+    absoluteExpiresAt: SESSION_NO_EXPIRY,
   };
   await publishBuiltinResources(options.db, principal);
   return result;

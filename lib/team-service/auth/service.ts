@@ -17,11 +17,20 @@ import {
   type TeamUserStatus,
   type TeamUserView,
 } from './types.ts';
+import type { TeamLoginEvent, TeamLoginFailureReason } from './login-events.ts';
+import { decodeSessionCookieValue } from './session-cookie.ts';
 
 export { BoundedKdfScheduler } from './passwords.ts';
 
-const SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
-const CREDENTIAL_DURATION_MS = 24 * 60 * 60 * 1000;
+/**
+ * 登录状态和一次性密码都不按时间过期（2026-12-11 起，原为会话 30 天、一次性密码 24 小时）。
+ *
+ * - 会话只在退出登录、改密、管理员重置/停用/删除账号时撤销。`team_sessions.absoluteExpiresAt`
+ *   是 NOT NULL 的历史列：新会话写入这个哨兵值，旧会话里留下的 30 天到期时间不再读取。
+ * - 一次性密码在首次登录前一直有效，仍然只能用一次（`credentialConsumedAt`）；
+ *   `credentialExpiresAt` 新写入一律为 NULL，旧数据里的到期时间同样不再读取。
+ */
+export const SESSION_NO_EXPIRY = '9999-12-31T23:59:59.999Z';
 
 interface UserRow {
   id: string;
@@ -49,6 +58,8 @@ interface LoginFailure {
   count: number;
   windowStartedAt: number;
   blockedUntil: number;
+  /** 记录失败时的账号指纹（见 `accountStamp`）；指纹变了，这条记录就作废。 */
+  accountStamp: string | null;
 }
 
 export interface TeamAuthServiceOptions {
@@ -57,6 +68,8 @@ export interface TeamAuthServiceOptions {
   kdf?: BoundedKdfScheduler;
   passwordParams?: ScryptParams;
   loginRateLimit?: { maxFailures: number; windowMs: number };
+  /** 登录失败、被限流拒绝、锁定解除时回调；默认不记录。回调抛错不影响登录。 */
+  onLoginEvent?: (event: TeamLoginEvent) => void;
 }
 
 export interface LoginResult {
@@ -104,6 +117,15 @@ function validateNewPassword(value: string): void {
   }
 }
 
+/**
+ * 账号凭据状态的指纹。管理员重置一次性密码、启用、恢复账号，或本人改密，都会改变
+ * sessionVersion 或 status，此前累计的登录失败随之作废——管理员处理完不用再等锁定到期。
+ * 这个判断在登录时现查数据库，所以本机命令行恢复管理员（另一个进程）同样生效。
+ */
+function accountStamp(user: UserRow | undefined): string | null {
+  return user ? `${user.sessionVersion}:${user.status}` : null;
+}
+
 export function createTeamAuthService(options: TeamAuthServiceOptions) {
   const db = options.db;
   const now = options.now ?? (() => new Date());
@@ -111,6 +133,16 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
   const passwordParams = options.passwordParams ?? PRODUCTION_SCRYPT_PARAMS;
   const rateLimit = options.loginRateLimit ?? { maxFailures: 5, windowMs: 15 * 60_000 };
   const failures = new Map<string, LoginFailure>();
+  const onLoginEvent = options.onLoginEvent;
+
+  function emit(event: TeamLoginEvent): void {
+    if (!onLoginEvent) return;
+    try {
+      onLoginEvent(event);
+    } catch {
+      // 记日志失败不能把一次登录变成 500。
+    }
+  }
 
   function userById(id: string): UserRow | undefined {
     return db.prepare('SELECT * FROM team_users WHERE id = ? AND deletedAt IS NULL').get(id) as UserRow | undefined;
@@ -130,15 +162,17 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
       sessionId: session.id,
       sessionVersion: row.sessionVersion,
       mustChangePassword: row.mustChangePassword === 1,
-      absoluteExpiresAt: session.absoluteExpiresAt,
+      // 旧会话行里还留着 30 天到期时间；会话已不按时间过期，对外一律报告哨兵值，
+      // 前端（TeamViewPresenter 的到期跳转）不会在旧时间点把人送回登录页。
+      absoluteExpiresAt: SESSION_NO_EXPIRY,
     };
   }
 
   function currentUserForSession(principal: AuthPrincipal): UserRow {
     const session = db.prepare(`
       SELECT * FROM team_sessions
-      WHERE id = ? AND userId = ? AND revokedAt IS NULL AND absoluteExpiresAt > ?
-    `).get(principal.sessionId, principal.userId, now().toISOString()) as SessionRow | undefined;
+      WHERE id = ? AND userId = ? AND revokedAt IS NULL
+    `).get(principal.sessionId, principal.userId) as SessionRow | undefined;
     const user = userById(principal.userId);
     if (!session || !user || user.status !== 'active'
       || session.sessionVersion !== user.sessionVersion
@@ -155,24 +189,50 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
     return user;
   }
 
-  function checkRateLimit(employeeId: string): void {
+  function lockMinutes(untilMs: number, fromMs: number): number {
+    return Math.max(1, Math.ceil((untilMs - fromMs) / 60_000));
+  }
+
+  /**
+   * 锁定期内直接拒绝（在昂贵的 scrypt 之前）。账号指纹变了——管理员重置/启用/恢复了账号，
+   * 或本人改了密码——旧的失败记录作废，不用等锁定到期。
+   */
+  function checkRateLimit(employeeId: string, user: UserRow | undefined): void {
     const timestamp = now().getTime();
     const failure = failures.get(employeeId);
     if (!failure) return;
+    if (failure.accountStamp !== accountStamp(user)) {
+      failures.delete(employeeId);
+      if (user && failure.blockedUntil > timestamp) emit({ type: 'lock_released', employeeId });
+      return;
+    }
     if (failure.blockedUntil > timestamp) {
-      throw new TeamAuthError('login_rate_limited', '登录尝试过多，请稍后重试。', 429);
+      emit({
+        type: 'login_blocked',
+        employeeId: user ? employeeId : null,
+        lockedUntil: new Date(failure.blockedUntil).toISOString(),
+      });
+      throw new TeamAuthError(
+        'login_rate_limited',
+        `登录尝试过多，请 ${lockMinutes(failure.blockedUntil, timestamp)} 分钟后再试，或请管理员重置密码。`,
+        429,
+      );
     }
     if (timestamp - failure.windowStartedAt >= rateLimit.windowMs) failures.delete(employeeId);
   }
 
-  function recordFailure(employeeId: string): void {
+  /** 记一次计入限流的失败，返回给用户看的提示：快到上限时说明还能试几次。 */
+  function recordFailure(employeeId: string, user: UserRow | undefined, reason: TeamLoginFailureReason): string {
     const timestamp = now().getTime();
+    const stamp = accountStamp(user);
     const previous = failures.get(employeeId);
-    const current = previous && timestamp - previous.windowStartedAt < rateLimit.windowMs
+    const current = previous && previous.accountStamp === stamp
+      && timestamp - previous.windowStartedAt < rateLimit.windowMs
       ? previous
-      : { count: 0, windowStartedAt: timestamp, blockedUntil: 0 };
+      : { count: 0, windowStartedAt: timestamp, blockedUntil: 0, accountStamp: stamp };
     current.count += 1;
-    if (current.count >= rateLimit.maxFailures) current.blockedUntil = timestamp + rateLimit.windowMs;
+    const locked = current.count >= rateLimit.maxFailures;
+    if (locked) current.blockedUntil = timestamp + rateLimit.windowMs;
     failures.set(employeeId, current);
     if (failures.size > 10_000) {
       for (const [key, value] of failures) {
@@ -185,6 +245,23 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
         failures.delete(key);
       }
     }
+    emit({
+      type: 'login_failed',
+      employeeId: user ? employeeId : null,
+      reason,
+      failureCount: current.count,
+      lockedUntil: locked ? new Date(current.blockedUntil).toISOString() : null,
+    });
+    const minutes = lockMinutes(timestamp + rateLimit.windowMs, timestamp);
+    if (locked) return `工号或凭据无效。失败次数过多，已锁定 ${minutes} 分钟；也可以请管理员重置密码。`;
+    const remaining = rateLimit.maxFailures - current.count;
+    return remaining <= 2
+      ? `工号或凭据无效。再错 ${remaining} 次将锁定 ${minutes} 分钟。`
+      : '工号或凭据无效。';
+  }
+
+  function rejectLogin(employeeId: string, user: UserRow | undefined, reason: TeamLoginFailureReason): never {
+    throw new TeamAuthError('invalid_credentials', recordFailure(employeeId, user, reason), 401);
   }
 
   async function login(input: { employeeId: string; password: string }): Promise<LoginResult> {
@@ -194,28 +271,34 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
     } catch {
       throw new TeamAuthError('invalid_credentials', '工号或凭据无效。', 401);
     }
-    checkRateLimit(employeeId);
     const user = userByEmployeeId(employeeId);
+    checkRateLimit(employeeId, user);
     const password = typeof input.password === 'string' ? input.password.slice(0, 512) : '';
-    const valid = user ? await verifyPassword(password, user.passwordHash, kdf) : false;
-    const timestamp = now();
-    if (!user || !valid || user.status !== 'active'
-      || (user.mustChangePassword === 1 && user.credentialExpiresAt
-        && new Date(user.credentialExpiresAt).getTime() <= timestamp.getTime())) {
-      recordFailure(employeeId);
-      throw new TeamAuthError('invalid_credentials', '工号或凭据无效。', 401);
+    let valid = false;
+    try {
+      valid = user ? await verifyPassword(password, user.passwordHash, kdf) : false;
+    } catch (error) {
+      if (error instanceof TeamAuthError && error.code === 'kdf_busy') {
+        emit({ type: 'login_failed', employeeId, reason: 'server_busy', failureCount: null, lockedUntil: null });
+      }
+      throw error;
     }
+    const timestamp = now();
+    if (!user) rejectLogin(employeeId, user, 'unknown_employee');
+    if (user.status !== 'active') rejectLogin(employeeId, user, 'account_disabled');
+    if (!valid) rejectLogin(employeeId, user, 'wrong_password');
     const token = randomBytes(32).toString('base64url');
     const session: SessionRow = {
       id: randomUUID(),
       userId: user.id,
       sessionVersion: user.sessionVersion,
-      absoluteExpiresAt: new Date(timestamp.getTime() + SESSION_DURATION_MS).toISOString(),
+      absoluteExpiresAt: SESSION_NO_EXPIRY,
     };
     // 一次性凭据的消费与会话创建必须在同一事务内完成：
     // - KDF 期间账号被重置/停用时，passwordHash 或 status 已变化，登录失败；
-    // - 条件更新保证并发请求最多一个成功；
+    // - 条件更新保证并发请求最多一个成功（passwordHash 每次发放都不同，足以认出是哪一张凭据）；
     // - 建会话失败会回滚消费，不留下“已消费但无会话”的孤立状态。
+    // 一次性凭据不再有到期时间：旧数据里的 credentialExpiresAt 一律忽略。
     const establish = db.transaction((): UserRow => {
       const current = userById(user.id);
       if (!current || current.status !== 'active'
@@ -230,15 +313,11 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
             401,
           );
         }
-        if (!current.credentialExpiresAt
-          || new Date(current.credentialExpiresAt).getTime() <= timestamp.getTime()) {
-          throw new TeamAuthError('invalid_credentials', '工号或凭据无效。', 401);
-        }
         const consumed = db.prepare(`
           UPDATE team_users SET credentialConsumedAt = ?
           WHERE id = ? AND mustChangePassword = 1 AND credentialConsumedAt IS NULL
-            AND passwordHash = ? AND credentialExpiresAt = ? AND status = 'active'
-        `).run(timestamp.toISOString(), current.id, current.passwordHash, current.credentialExpiresAt);
+            AND passwordHash = ? AND status = 'active'
+        `).run(timestamp.toISOString(), current.id, current.passwordHash);
         if (consumed.changes !== 1) {
           throw new TeamAuthError('invalid_credentials', '工号或凭据无效。', 401);
         }
@@ -255,19 +334,32 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
     try {
       current = establish.immediate();
     } catch (error) {
-      if (error instanceof TeamAuthError) recordFailure(employeeId);
+      if (error instanceof TeamAuthError) {
+        if (error.code === 'credential_consumed') {
+          // 能走到这里说明密码本身是对的；不计入限流，管理员重新发放后即可登录。
+          emit({ type: 'login_failed', employeeId, reason: 'credential_consumed', failureCount: null, lockedUntil: null });
+        } else {
+          rejectLogin(employeeId, user, 'account_changed');
+        }
+      }
       throw error;
     }
     failures.delete(employeeId);
     return { principal: principalFrom(current, session), token };
   }
 
-  function resolveSession(token: string): AuthPrincipal | null {
-    if (!token || token.length > 256) return null;
+  /**
+   * 按 Cookie 值解析会话。接受 `<token>`（旧格式）以及带 `.s` / `.pYYYYMMDD` 标记的新格式，
+   * 只取 token 部分做哈希比对（见 session-cookie.ts）。会话不按时间过期。
+   */
+  function resolveSession(cookieValue: string): AuthPrincipal | null {
+    if (!cookieValue || cookieValue.length > 256) return null;
+    const { token } = decodeSessionCookieValue(cookieValue);
+    if (!token) return null;
     const session = db.prepare(`
       SELECT * FROM team_sessions WHERE tokenHash = ? AND revokedAt IS NULL
     `).get(tokenHash(token)) as SessionRow | undefined;
-    if (!session || new Date(session.absoluteExpiresAt).getTime() <= now().getTime()) return null;
+    if (!session) return null;
     const user = userById(session.userId);
     if (!user || user.status !== 'active' || user.sessionVersion !== session.sessionVersion) return null;
     return principalFrom(user, session);
@@ -326,12 +418,12 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
       .run(now().toISOString(), principal.sessionId, principal.userId);
   }
 
-  async function issueCredential(): Promise<{ credential: string; passwordHash: string; expiresAt: string }> {
+  /** 发放一次性密码：首次登录前一直有效，只能用一次（credentialExpiresAt 写 NULL）。 */
+  async function issueCredential(): Promise<{ credential: string; passwordHash: string }> {
     const credential = generateOneTimeCredential();
     return {
       credential,
       passwordHash: await hashPassword(credential, kdf, passwordParams),
-      expiresAt: new Date(now().getTime() + CREDENTIAL_DURATION_MS).toISOString(),
     };
   }
 
@@ -352,8 +444,8 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
         INSERT INTO team_users (
           id, employeeId, displayName, role, status, passwordHash, mustChangePassword,
           credentialExpiresAt, sessionVersion, createdAt, updatedAt
-        ) VALUES (?, ?, ?, 'admin', 'active', ?, 1, ?, 1, ?, ?)
-      `).run(id, employeeId, displayName, issued.passwordHash, issued.expiresAt, timestamp, timestamp);
+        ) VALUES (?, ?, ?, 'admin', 'active', ?, 1, NULL, 1, ?, ?)
+      `).run(id, employeeId, displayName, issued.passwordHash, timestamp, timestamp);
     });
     create.immediate();
     return { user: userView(userById(id)!), credential: issued.credential };
@@ -382,10 +474,10 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
           UPDATE team_users
           SET displayName = ?, role = ?, status = 'active', deletedAt = NULL,
               passwordHash = ?, mustChangePassword = 1,
-              credentialExpiresAt = ?, credentialConsumedAt = NULL,
+              credentialExpiresAt = NULL, credentialConsumedAt = NULL,
               sessionVersion = sessionVersion + 1, updatedAt = ?
           WHERE id = ?
-        `).run(displayName, input.role, issued.passwordHash, issued.expiresAt, timestamp, existing.id);
+        `).run(displayName, input.role, issued.passwordHash, timestamp, existing.id);
         db.prepare('UPDATE team_sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL')
           .run(timestamp, existing.id);
         return { user: userView(userById(existing.id)!), restored: true };
@@ -395,8 +487,8 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
         INSERT INTO team_users (
           id, employeeId, displayName, role, status, passwordHash, mustChangePassword,
           credentialExpiresAt, sessionVersion, createdAt, updatedAt
-        ) VALUES (?, ?, ?, ?, 'active', ?, 1, ?, 1, ?, ?)
-      `).run(id, employeeId, displayName, input.role, issued.passwordHash, issued.expiresAt, timestamp, timestamp);
+        ) VALUES (?, ?, ?, ?, 'active', ?, 1, NULL, 1, ?, ?)
+      `).run(id, employeeId, displayName, input.role, issued.passwordHash, timestamp, timestamp);
       createInheritedActorPolicy(db, id);
       return { user: userView(userById(id)!), restored: false };
     });
@@ -419,9 +511,9 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
       if (!current) throw new TeamAuthError('user_not_found', '账号不存在。', 404);
       const timestamp = now().toISOString();
       db.prepare(`
-        UPDATE team_users SET passwordHash = ?, mustChangePassword = 1, credentialExpiresAt = ?,
+        UPDATE team_users SET passwordHash = ?, mustChangePassword = 1, credentialExpiresAt = NULL,
           credentialConsumedAt = NULL, sessionVersion = sessionVersion + 1, updatedAt = ? WHERE id = ?
-      `).run(issued.passwordHash, issued.expiresAt, timestamp, userId);
+      `).run(issued.passwordHash, timestamp, userId);
       db.prepare('UPDATE team_sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL')
         .run(timestamp, userId);
     });
@@ -498,10 +590,10 @@ export function createTeamAuthService(options: TeamAuthServiceOptions) {
       const timestamp = now().toISOString();
       db.prepare(`
         UPDATE team_users SET role = 'admin', status = 'active', passwordHash = ?,
-          mustChangePassword = 1, credentialExpiresAt = ?, credentialConsumedAt = NULL,
+          mustChangePassword = 1, credentialExpiresAt = NULL, credentialConsumedAt = NULL,
           sessionVersion = sessionVersion + 1,
           updatedAt = ? WHERE id = ?
-      `).run(issued.passwordHash, issued.expiresAt, timestamp, current.id);
+      `).run(issued.passwordHash, timestamp, current.id);
       db.prepare('UPDATE team_sessions SET revokedAt = ? WHERE userId = ? AND revokedAt IS NULL')
         .run(timestamp, current.id);
     });

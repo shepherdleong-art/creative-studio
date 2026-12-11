@@ -28,7 +28,7 @@ function load(file, modules, globals = {}) {
 
 process.env.CREATIVE_STUDIO_CLIENT_INSTALL_ROOT = path.join('fake-electron', 'stable-install');
 process.env.CREATIVE_STUDIO_CLIENT_STATE_ROOT = path.join(process.env.CREATIVE_STUDIO_CLIENT_INSTALL_ROOT, 'client-state');
-const calls = { starts: 0, stops: 0, remoteHosts: 0, remoteStops: 0, exits: 0, shutdownRequests: 0, flushes: 0, userDataPaths: [], errors: [] };
+const calls = { starts: 0, stops: 0, remoteHosts: 0, remoteStops: 0, exits: 0, shutdownRequests: 0, flushes: 0, cookieFlushes: 0, userDataPaths: [], errors: [] };
 const app = new EventEmitter();
 app.requestSingleInstanceLock = () => true;
 app.isPackaged = false;
@@ -38,7 +38,11 @@ app.setPath = (name, value) => { if (name === 'userData') calls.userDataPaths.pu
 app.whenReady = () => Promise.resolve();
 app.quit = () => {};
 app.exit = () => { calls.exits += 1; };
-const remoteSession = { name: 'shared-team-session', async flushStorageData() { calls.flushes += 1; } };
+const remoteSession = {
+  name: 'shared-team-session',
+  async flushStorageData() { calls.flushes += 1; },
+  cookies: { async flushStore() { calls.cookieFlushes += 1; } },
+};
 const remoteController = { async stop() { calls.remoteStops += 1; }, async pauseForUpdate() {}, async resumeAfterUpdate() {}, reportUiError() {}, updateInstallFailed() {} };
 const remoteHost = {
   mode: 'remote', origin: 'https://studio.example.test', preloadPath: 'preload.js',
@@ -338,6 +342,7 @@ await tick();
 await tick();
 assert.equal(calls.remoteStops, 1, 'remote 关闭必须停止本机传输控制器');
 assert.equal(calls.flushes, 1, '退出必须等待持久 Session 的存储落盘');
+assert.equal(calls.cookieFlushes, 1, '退出必须把登录 Cookie 写盘（flushStorageData 不写 Cookie）');
 assert.equal(calls.exits, 1, 'remote 关闭必须退出本机客户端');
 assert.equal(calls.shutdownRequests, 0, 'remote 关闭不得发公共 shutdown');
 remoteSession.flushStorageData = async () => { throw new Error('isolated storage failure'); };
@@ -348,6 +353,7 @@ app.emit('before-quit', { preventDefault() {} });
 await tick();
 await tick();
 assert.equal(calls.exits, 2, 'Cookie 持久化失败也不能阻止本机客户端退出');
+assert.equal(calls.cookieFlushes, 2, '网页存储写盘失败时仍要写 Cookie');
 remoteSession.flushStorageData = () => new Promise(() => {});
 load('desktop/main.ts', modules, { setInterval, clearInterval, setTimeout: safeSetTimeout, clearTimeout });
 await tick();
