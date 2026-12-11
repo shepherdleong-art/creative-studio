@@ -264,6 +264,10 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       });
       if (Math.abs(gap) > 1) throw new Error(`场景图对照操作栏偏离中栏底部 ${Math.round(gap)}px`);
     },
+    actions: [async (page) => {
+      await page.getByRole('button', { name: '放大预览：原始场景图', exact: true }).click();
+      await page.getByRole('dialog', { name: '原始场景图', exact: true }).waitFor({ timeout: 30_000 });
+    }],
   }),
   // 第 1 步的网格视图单独量一屏：网格是另一种排版，同样不能溢出/切控件。
   base('project-scene-grid', '项目工作台 · 第 1 步 网格视图', 'ui-07', {
@@ -306,6 +310,10 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       // 删除分镜组必须走确认：按钮在，点开后要有 dialog（由 actions 量）
       await page.getByRole('button', { name: '删除', exact: true }).first().waitFor({ timeout: 30_000 });
     },
+    actions: [async (page) => {
+      await page.getByRole('button', { name: '放大预览：原图', exact: true }).click();
+      await page.getByRole('dialog', { name: '原图', exact: true }).waitFor({ timeout: 30_000 });
+    }],
   }),
   // 票 01：多个版本 + 切旧版是这一屏新增的两档状态，各自单独量尺寸并截图。
   // 数据由 `workbenchAssets`（分镜组）+ `storyboardVersions`（3 个历史结果候选）提供。
