@@ -39,3 +39,51 @@
 ## Comments
 
 - 2026-12-11 审阅修订：由原 09 拆出；明确只删除已释放的引用（未释放的引用在保护备份仍在用的文件）；增加先统计、补齐退役释放路径的步骤。
+- 2026-12-11 实施记录：
+  - **生产只读统计未执行。** 本工作树没有生产机访问权限，不能读取线上 `workbench.db`，因此没有伪造 44.6 万行的分布或备份目录存在性结果。运维应在生产维护窗口前执行下列只读查询，并用 `backup-pins` 预演核对目录：
+
+    ```sql
+    SELECT
+      CASE WHEN p.releasedAt IS NULL THEN 'active' ELSE 'released' END AS pinState,
+      CASE WHEN r.releasedAt IS NULL THEN 'active' ELSE 'released' END AS referenceState,
+      COUNT(*) AS rows
+    FROM team_file_references r
+    LEFT JOIN team_backup_pins p
+      ON p.id = r.resourceId
+    WHERE r.resourceType = 'backup_pin'
+    GROUP BY pinState, referenceState
+    ORDER BY pinState, referenceState;
+
+    SELECT p.id, p.releaseId, p.configVersion, p.createdAt, p.releasedAt,
+           COUNT(r.fileId) AS referenceRows,
+           SUM(CASE WHEN r.releasedAt IS NULL THEN 1 ELSE 0 END) AS activeReferenceRows
+    FROM team_backup_pins p
+    LEFT JOIN team_file_references r
+      ON r.resourceType = 'backup_pin' AND r.resourceId = p.id
+    GROUP BY p.id
+    ORDER BY p.createdAt
+    LIMIT 100;
+    ```
+
+  - 已核对释放路径：备份失败会释放已建立的 pin；日备退役在内容删除完成后释放；升级备份保留任务在原子退役完成后释放；新增 `delete-backup` 命令也在备份目录删除完成后释放。删除中断时保留退役回执，重试成功后才释放。
+  - 新增周期清理 `pruneReleasedBackupPinHistory`：默认只处理释放超过 7 天的引用，引用分批删除；`team_backup_pins` 与 `backup_pin` 作用域行仅在没有剩余引用、子作用域、根引用、任务作用域或上传目标依赖时删除。未释放引用、未释放 pin、发布中的引用与依赖未清的 pin 都不删除。
+  - 维护 worker 每 6 小时执行一次清理；可用 `CREATIVE_STUDIO_BACKUP_PIN_CLEANUP_INTERVAL_HOURS` 调整间隔，`CREATIVE_STUDIO_BACKUP_PIN_RETENTION_DAYS` 调整保留天数，批大小与单轮批次数分别由 `CREATIVE_STUDIO_BACKUP_PIN_REFERENCE_BATCH`、`CREATIVE_STUDIO_BACKUP_PIN_ENTITY_BATCH`、`CREATIVE_STUDIO_BACKUP_PIN_MAX_BATCHES` 控制。
+  - 运维命令（均默认只读，`--apply` 才写入）：
+
+    ```powershell
+    # 统计 pin/引用与扫描备份目录；外部升级归档和保留任务目录分别追加 --scan-root / --pending-root
+    node scripts/team-server/maintenance.mjs backup-pins --config <维护配置>
+
+    # 仅在扫描确认备份目录不存在且无待完成退役时，逐个释放指定 pin
+    node scripts/team-server/maintenance.mjs backup-pins --config <维护配置> --pin <pinId> --confirm-scan-complete --apply
+
+    # 预演/执行已释放引用与无依赖 pin、作用域行的分批清理
+    node scripts/team-server/maintenance.mjs backup-pins --config <维护配置> --prune
+    node scripts/team-server/maintenance.mjs backup-pins --config <维护配置> --prune --apply
+
+    # 手动备份删除：先预演，再删除目录并在删除确认后释放 pin
+    node scripts/team-server/maintenance.mjs delete-backup --config <维护配置> --type manual --backup-id <backupId>
+    node scripts/team-server/maintenance.mjs delete-backup --config <维护配置> --type manual --backup-id <backupId> --apply
+    ```
+
+  - 验证：`node scripts/team-maintenance-backup-pin-lifecycle.test.ts` 覆盖备份失败、日备退役、升级备份保留、手动删除、删除中断重试、已释放引用删除前后文件回收判定、未释放保护、作用域/pin 行依赖与周期 worker；`team-maintenance-backup`、`team-maintenance-cleanup`、`team-maintenance-rotation`、`team-upgrade-backup-retention` 均通过。

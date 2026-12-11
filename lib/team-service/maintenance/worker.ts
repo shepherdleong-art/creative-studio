@@ -71,6 +71,8 @@ export async function runMaintenanceWorker(options: {
     Promise<{ awaitingConfirmation: boolean; [key: string]: unknown }>;
   executeCleanup?: (job: MaintenanceJob) => Promise<Record<string, unknown>>;
   recoverInterruptedBackups?: () => Promise<void>;
+  periodicMaintenance?: () => Promise<void>;
+  periodicMaintenanceIntervalMs?: number;
   once?: boolean; pollIntervalMs?: number;
 }): Promise<void> {
   // deployment config 已在应用外解析，worker 不接受任意配置、路径或命令。
@@ -81,6 +83,7 @@ export async function runMaintenanceWorker(options: {
   const workerId = `maintenance-${process.pid}`;
   let lock: { release(): void } | null = null;
   let nextBackupRecovery = 0;
+  let nextPeriodicMaintenance = 0;
   try {
     while (true) {
       try {
@@ -93,6 +96,11 @@ export async function runMaintenanceWorker(options: {
       }
       let claimed: { job: MaintenanceJob } | null;
       try {
+        if (options.periodicMaintenance && Date.now() >= nextPeriodicMaintenance) {
+          nextPeriodicMaintenance = Date.now() + (options.periodicMaintenanceIntervalMs ?? 6 * 60 * 60 * 1000);
+          try { await options.periodicMaintenance(); }
+          catch { console.error('[team-maintenance] 周期备份 pin 清理失败，稍后重试'); }
+        }
         if (options.recoverInterruptedBackups && Date.now() >= nextBackupRecovery) {
           nextBackupRecovery = Date.now() + 5_000;
           try { await options.recoverInterruptedBackups(); }
