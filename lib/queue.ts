@@ -32,6 +32,7 @@ import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import { dataRoot } from './data-root.ts';
 import fs from 'fs';
+import sharp from 'sharp';
 import {
   assertLegacyMediaProviderRecovery,
   cancelLegacyMediaNewStage,
@@ -119,9 +120,23 @@ interface JobRecord {
   unifiedTaskId?: string | null;
   unifiedRequestJson?: string | null;
   cancelRequestedAt?: string | null;
+  downloadRecoveryAttempts?: number | null;
+  downloadRecoveryNextAt?: string | null;
 }
 
 type QueueStatus = 'idle' | 'running' | 'paused';
+
+const DOWNLOAD_RECOVERY_MAX_ATTEMPTS = 3;
+const DOWNLOAD_RECOVERY_DELAYS_MS = [5_000, 15_000, 60_000] as const;
+const DOWNLOAD_RECOVERY_PENDING = "providerStatus = 'download_failed' AND remoteImageUrl IS NOT NULL";
+const DOWNLOAD_RECOVERY_PENDING_JOBS = "jobs.providerStatus = 'download_failed' AND jobs.remoteImageUrl IS NOT NULL";
+const DOWNLOAD_RECOVERY_DUE_JOBS_SQL = `(
+  COALESCE(jobs.downloadRecoveryAttempts, 0) < ${DOWNLOAD_RECOVERY_MAX_ATTEMPTS}
+  AND (
+    jobs.downloadRecoveryNextAt IS NULL
+    OR julianday(jobs.downloadRecoveryNextAt) <= julianday('now')
+  )
+)`;
 
 function noteUnifiedChannelFailure(
   db: ReturnType<typeof getDb>,
@@ -162,6 +177,7 @@ interface RunningQueueEntry {
 }
 
 const runningQueues = new Map<string, RunningQueueEntry>();
+const scheduledQueueWakes = new Map<string, ReturnType<typeof setTimeout>>();
 
 export function getQueueStatus(projectId: string): QueueStatus {
   return runningQueues.get(projectId)?.status ?? 'idle';
@@ -173,6 +189,37 @@ export function pauseQueue(projectId: string) {
     entry.status = 'paused';
     if (isServerMediaExecution()) pauseUnifiedImageQueueWaits(getDb(), projectId);
   }
+}
+
+function clearScheduledQueueWake(projectId: string): void {
+  const timer = scheduledQueueWakes.get(projectId);
+  if (!timer) return;
+  clearTimeout(timer);
+  scheduledQueueWakes.delete(projectId);
+}
+
+function scheduleQueueWake(projectId: string, options: QueueOptions, nextAt: string): void {
+  clearScheduledQueueWake(projectId);
+  const delayMs = Math.max(0, new Date(nextAt).getTime() - Date.now());
+  const timer = setTimeout(() => {
+    scheduledQueueWakes.delete(projectId);
+    if (getQueueStatus(projectId) !== 'idle') return;
+    resumeQueue(projectId, options);
+  }, delayMs);
+  timer.unref?.();
+  scheduledQueueWakes.set(projectId, timer);
+}
+
+function nextPendingDownloadRecoveryAt(projectId: string, jobId?: string): string | null {
+  const row = getDb().prepare(`
+    SELECT MIN(downloadRecoveryNextAt) AS nextAt
+    FROM jobs
+    WHERE projectId = ? AND (? IS NULL OR id = ?)
+      AND ${DOWNLOAD_RECOVERY_PENDING}
+      AND COALESCE(downloadRecoveryAttempts, 0) < ${DOWNLOAD_RECOVERY_MAX_ATTEMPTS}
+      AND downloadRecoveryNextAt IS NOT NULL
+  `).get(projectId, jobId || null, jobId || null) as { nextAt: string | null } | undefined;
+  return row?.nextAt ?? null;
 }
 
 export function resumeQueue(projectId: string, options: QueueOptions) {
@@ -196,6 +243,7 @@ export function resumeQueue(projectId: string, options: QueueOptions) {
 }
 
 export function cancelQueue(projectId: string) {
+  clearScheduledQueueWake(projectId);
   const entry = runningQueues.get(projectId);
   const db = getDb();
   const activeJobs = db.prepare(`SELECT id, unifiedModel, status, providerTaskId FROM jobs
@@ -247,6 +295,7 @@ export async function runQueue(options: QueueOptions): Promise<void> {
   if (existingStatus !== 'idle') {
     throw new Error(`Queue is already ${existingStatus} for project ${projectId}`);
   }
+  clearScheduledQueueWake(projectId);
 
   const abort = new AbortController();
   let finish!: () => void;
@@ -353,6 +402,10 @@ export async function runQueue(options: QueueOptions): Promise<void> {
     });
 
     if (!abort.signal.aborted) {
+      if (isServerMediaExecution()) {
+        const nextAt = nextPendingDownloadRecoveryAt(projectId, options.jobId);
+        if (nextAt) scheduleQueueWake(projectId, options, nextAt);
+      }
       const finalStatus = getEffectiveProjectFinalStatus(db, projectId);
 
       db.prepare(`UPDATE projects SET status = ? WHERE id = ?`).run(finalStatus, projectId);
@@ -364,6 +417,7 @@ export async function runQueue(options: QueueOptions): Promise<void> {
 }
 
 export async function drainImageQueues(): Promise<number> {
+  for (const projectId of [...scheduledQueueWakes.keys()]) clearScheduledQueueWake(projectId);
   const entries = [...runningQueues.values()];
   for (const entry of entries) entry.abort.abort();
   await Promise.all(entries.map((entry) => entry.done));
@@ -397,19 +451,72 @@ export async function resumeImageJobPolling(jobId: string, timeoutMs = 300_000):
     throw new Error('No provider task ID or accepted image URL to resume');
   }
   const claimed = db.prepare(`
-    UPDATE jobs SET status = 'running', errorMessage = NULL, finishedAt = NULL
-    WHERE id = ? AND (
-      status IN ('needs_check', 'pending')
-      OR providerStatus = 'download_failed'
-      OR (status = 'canceled' AND cancelRequestedAt IS NOT NULL
-        AND COALESCE(providerStatus, '') NOT IN ('succeeded', 'failed', 'not_created'))
-    )
+    UPDATE jobs SET status = 'running', errorMessage = NULL, finishedAt = NULL,
+      downloadRecoveryAttempts = 0, downloadRecoveryNextAt = NULL
+    WHERE id = ? AND status <> 'running'
+      AND (
+        status IN ('needs_check', 'pending', 'failed')
+        OR providerStatus = 'download_failed'
+        OR (status = 'canceled' AND cancelRequestedAt IS NOT NULL
+          AND COALESCE(providerStatus, '') NOT IN ('succeeded', 'failed', 'not_created'))
+      )
   `).run(jobId);
   if (claimed.changes !== 1) throw new Error('Only accepted jobs waiting for polling or download can be resumed');
   await runJob(
     { ...job, status: 'running' },
     { timeoutMs, maxAttempts: Math.max(1, job.maxAttempts || 2), abort: new AbortController().signal },
   );
+}
+
+async function downloadedImageProblem(buffer: Buffer): Promise<string | null> {
+  try {
+    const metadata = await sharp(buffer).metadata();
+    if (!metadata.width || !metadata.height) return '响应不是可解析的图片';
+    return null;
+  } catch {
+    return '响应不是可解析的图片';
+  }
+}
+
+function isPermanentGatewayDownloadFailure(result: { status?: number }): boolean {
+  return result.status !== undefined;
+}
+
+async function recordImageDownloadFailure(input: {
+  db: ReturnType<typeof getDb>;
+  job: JobRecord;
+  remoteImageUrl: string | null;
+  detail: string;
+  permanent: boolean;
+}): Promise<void> {
+  const { db, job, remoteImageUrl, permanent } = input;
+  const current = db.prepare(`SELECT COALESCE(downloadRecoveryAttempts, 0) AS attempts
+    FROM jobs WHERE id = ?`).get(job.id) as { attempts: number } | undefined;
+  const previousAttempts = Math.max(0, current?.attempts ?? 0);
+  const attempts = permanent
+    ? DOWNLOAD_RECOVERY_MAX_ATTEMPTS
+    : Math.min(DOWNLOAD_RECOVERY_MAX_ATTEMPTS, previousAttempts + 1);
+  const retryDelay = DOWNLOAD_RECOVERY_DELAYS_MS[Math.min(
+    Math.max(0, attempts - 1),
+    DOWNLOAD_RECOVERY_DELAYS_MS.length - 1,
+  )];
+  const canAutoRetry = !permanent && attempts < DOWNLOAD_RECOVERY_MAX_ATTEMPTS;
+  const nextAt = canAutoRetry
+    ? new Date(Date.now() + retryDelay).toISOString()
+    : null;
+  const detail = sanitizeErrorMessage(input.detail);
+  const errorMessage = permanent
+    ? `远端图片已生成，但本地补下载遇到不可恢复错误：${detail}。已停止自动重试，请在网关恢复后点“补抓结果”。`
+    : canAutoRetry
+      ? `远端图片已生成，但本地补下载失败（第 ${attempts}/${DOWNLOAD_RECOVERY_MAX_ATTEMPTS} 次）：${detail}。将在 ${Math.round(retryDelay / 1000)} 秒后自动重试；也可在网关恢复后点“补抓结果”。`
+      : `远端图片已生成，但本地补下载连续失败 ${attempts} 次：${detail}。已停止自动重试，请在网关恢复后点“补抓结果”。`;
+  db.prepare(`
+    UPDATE jobs SET status = 'needs_check', providerStatus = 'download_failed',
+      remoteImageUrl = COALESCE(?, remoteImageUrl),
+      downloadRecoveryAttempts = ?, downloadRecoveryNextAt = ?,
+      errorMessage = ?, finishedAt = datetime('now')
+    WHERE id = ? AND status = 'running'
+  `).run(remoteImageUrl, attempts, nextAt, errorMessage, job.id);
 }
 
 async function runAuthorizedJob(
@@ -776,12 +883,35 @@ async function runAuthorizedJob(
         let imageBuffer: Buffer;
         if (providerType === 'gateway-task-image') {
           const downloaded = await downloadGatewayTaskImage(job.remoteImageUrl, provider.baseUrl, apiKey);
-          if (!downloaded.ok) throw new Error('网关图片补下载失败');
+          if (!downloaded.ok) {
+            await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
+            await recordImageDownloadFailure({
+              db, job, remoteImageUrl: job.remoteImageUrl, detail: downloaded.errorMessage,
+              permanent: isPermanentGatewayDownloadFailure(downloaded),
+            });
+            return;
+          }
           imageBuffer = downloaded.buffer;
         } else {
           const response = await fetch(job.remoteImageUrl, { signal: reqAbort.signal });
-          if (!response.ok) throw new Error(`图片下载失败（HTTP ${response.status}）`);
+          if (!response.ok) {
+            await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
+            await recordImageDownloadFailure({
+              db, job, remoteImageUrl: job.remoteImageUrl,
+              detail: `图片下载失败（HTTP ${response.status}）`,
+              permanent: true,
+            });
+            return;
+          }
           imageBuffer = Buffer.from(await response.arrayBuffer());
+        }
+        const imageProblem = await downloadedImageProblem(imageBuffer);
+        if (imageProblem) {
+          await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
+          await recordImageDownloadFailure({
+            db, job, remoteImageUrl: job.remoteImageUrl, detail: imageProblem, permanent: true,
+          });
+          return;
         }
         result = {
           imageBuffer,
@@ -791,8 +921,9 @@ async function runAuthorizedJob(
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
-        db.prepare(`UPDATE jobs SET status = 'needs_check', providerStatus = 'download_failed', errorMessage = ?
-          WHERE id = ? AND status = 'running'`).run(message, job.id);
+        await recordImageDownloadFailure({
+          db, job, remoteImageUrl: job.remoteImageUrl, detail: message, permanent: false,
+        });
         return;
       }
     } else if (providerType === 'geekai-json') {
@@ -902,14 +1033,11 @@ async function runAuthorizedJob(
               // Remote success, local download failed
               logError(`远端成功但本地下载失败: ${pollResult.imageUrl}`);
               await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
-              db.prepare(
-                `UPDATE jobs SET status = 'failed', errorMessage = ?, providerStatus = 'download_failed', remoteImageUrl = ?
-                 WHERE id = ? AND status = 'running'`
-              ).run(
-                submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail,
-                pollResult.imageUrl,
-                job.id,
-              );
+              await recordImageDownloadFailure({
+                db, job, remoteImageUrl: pollResult.imageUrl,
+                detail: submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail,
+                permanent: false,
+              });
               return; // Don't retry — the money was already spent
             }
           }
@@ -1044,16 +1172,19 @@ async function runAuthorizedJob(
         if (!downloadResult.ok) {
           const failure = describeGatewayDownloadFailure('image', submitResult.immediateImageUrl, downloadResult, apiKey);
           logError(`${failure.errorMessage} URL: ${failure.logUrl}`);
-          db.prepare(
-            `UPDATE jobs SET status = ?, errorMessage = ?, providerStatus = ?, remoteImageUrl = ?, finishedAt = datetime('now')
-             WHERE id = ? AND status = 'running'`
-          ).run(
-            failure.status,
-            submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail,
-            failure.providerStatus,
-            submitResult.immediateImageUrl,
-            job.id,
-          );
+          await recordImageDownloadFailure({
+            db, job, remoteImageUrl: submitResult.immediateImageUrl,
+            detail: downloadResult.errorMessage,
+            permanent: isPermanentGatewayDownloadFailure(downloadResult),
+          });
+          return;
+        }
+        const imageProblem = await downloadedImageProblem(downloadResult.buffer);
+        if (imageProblem) {
+          await recordImageDownloadFailure({
+            db, job, remoteImageUrl: submitResult.immediateImageUrl,
+            detail: imageProblem, permanent: true,
+          });
           return;
         }
         result = {
@@ -1117,6 +1248,14 @@ async function runAuthorizedJob(
             const downloadResult = await downloadGatewayTaskImage(pollResult.imageUrl, provider.baseUrl, apiKey);
 
             if (downloadResult.ok) {
+              const imageProblem = await downloadedImageProblem(downloadResult.buffer);
+              if (imageProblem) {
+                await recordImageDownloadFailure({
+                  db, job, remoteImageUrl: pollResult.imageUrl,
+                  detail: imageProblem, permanent: true,
+                });
+                return;
+              }
               db.prepare(
                 `UPDATE jobs SET providerStatus = 'succeeded', remoteImageUrl = ? WHERE id = ?`
               ).run(pollResult.imageUrl, job.id);
@@ -1131,16 +1270,11 @@ async function runAuthorizedJob(
             } else {
               const failure = describeGatewayDownloadFailure('image', pollResult.imageUrl, downloadResult, apiKey);
               logError(`${failure.errorMessage} URL: ${failure.logUrl}`);
-              db.prepare(
-                `UPDATE jobs SET status = ?, errorMessage = ?, providerStatus = ?, remoteImageUrl = ?, finishedAt = datetime('now')
-                 WHERE id = ? AND status = 'running'`
-              ).run(
-                failure.status,
-                submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail,
-                failure.providerStatus,
-                pollResult.imageUrl,
-                job.id,
-              );
+              await recordImageDownloadFailure({
+                db, job, remoteImageUrl: pollResult.imageUrl,
+                detail: downloadResult.errorMessage,
+                permanent: isPermanentGatewayDownloadFailure(downloadResult),
+              });
               return; // Don't retry — the money was already spent
             }
           }
@@ -1293,14 +1427,32 @@ async function runAuthorizedJob(
     if (isServerMediaExecution() && result.remoteImageUrl && result.imageBuffer.byteLength === 0) {
       try {
         const response = await fetch(result.remoteImageUrl, { signal: reqAbort.signal });
-        if (!response.ok) throw new Error(`图片下载失败（HTTP ${response.status}）`);
-        result.imageBuffer = Buffer.from(await response.arrayBuffer());
-      } catch {
-        const message = submissionEmployeeCopy('terminal_succeeded', 'download_failed').detail;
+        if (!response.ok) {
+          await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
+          await recordImageDownloadFailure({
+            db, job, remoteImageUrl: result.remoteImageUrl,
+            detail: `图片下载失败（HTTP ${response.status}）`,
+            permanent: true,
+          });
+          return;
+        }
+        const imageBuffer = Buffer.from(await response.arrayBuffer());
+        const imageProblem = await downloadedImageProblem(imageBuffer);
+        if (imageProblem) {
+          await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
+          await recordImageDownloadFailure({
+            db, job, remoteImageUrl: result.remoteImageUrl, detail: imageProblem, permanent: true,
+          });
+          return;
+        }
+        result.imageBuffer = imageBuffer;
+      } catch (error) {
         await captureLegacyMediaFailure({ module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision), stage: 'download', errorCode: 'result_download_failed' });
-        db.prepare(`UPDATE jobs SET status = 'needs_check', providerStatus = 'download_failed',
-          remoteImageUrl = ?, errorMessage = ?, finishedAt = datetime('now') WHERE id = ? AND status = 'running'`)
-          .run(result.remoteImageUrl, message, job.id);
+        await recordImageDownloadFailure({
+          db, job, remoteImageUrl: result.remoteImageUrl,
+          detail: error instanceof Error ? error.message : String(error),
+          permanent: false,
+        });
         return;
       }
     }
@@ -1766,25 +1918,42 @@ async function runAuthorizedJob(
 
 function claimNeedsCheckImageJob(projectId: string, jobId?: string): JobRecord | null {
   const db = getDb();
+  const eligibleStatus = isServerMediaExecution()
+    ? `(
+        jobs.status = 'needs_check'
+        OR jobs.providerStatus = 'download_failed'
+        OR (
+          jobs.status = 'canceled' AND jobs.cancelRequestedAt IS NOT NULL
+          AND COALESCE(jobs.providerStatus, '') NOT IN ('succeeded', 'failed', 'not_created')
+        )
+      )`
+    : `jobs.status = 'needs_check'`;
+  const claimable = `
+    jobs.projectId = ?
+    AND jobs.status NOT IN ('pending', 'retrying', 'running', 'deferred')
+    AND ${eligibleStatus}
+    AND (
+      jobs.providerTaskId IS NOT NULL
+      OR (${DOWNLOAD_RECOVERY_PENDING_JOBS})
+    )
+    AND (
+      NOT (${DOWNLOAD_RECOVERY_PENDING_JOBS})
+      OR ${DOWNLOAD_RECOVERY_DUE_JOBS_SQL}
+    )
+    AND (? IS NULL OR jobs.id = ?)
+    ${isServerMediaExecution() ? "AND (jobs.unifiedModel IS NOT NULL OR NOT EXISTS (SELECT 1 FROM final_edit_film_reworks r WHERE r.jobId = jobs.id AND r.kind = 'generate_image'))" : ''}
+  `;
   const job = db.prepare(`
-    SELECT * FROM jobs
-    WHERE projectId = ?
-      AND (
-        status = 'needs_check'
-        ${isServerMediaExecution() ? "OR providerStatus = 'download_failed' OR (status = 'canceled' AND cancelRequestedAt IS NOT NULL AND COALESCE(providerStatus, '') NOT IN ('succeeded', 'failed', 'not_created'))" : ''}
-      )
-      AND (providerTaskId IS NOT NULL OR (providerStatus = 'download_failed' AND remoteImageUrl IS NOT NULL))
-      AND (? IS NULL OR id = ?)
-      ${isServerMediaExecution() ? "AND (jobs.unifiedModel IS NOT NULL OR NOT EXISTS (SELECT 1 FROM final_edit_film_reworks r WHERE r.jobId = jobs.id AND r.kind = 'generate_image'))" : ''}
-    ORDER BY createdAt, rowid LIMIT 1
+    SELECT jobs.* FROM jobs
+    WHERE ${claimable}
+    ORDER BY jobs.createdAt, jobs.rowid LIMIT 1
   `).get(projectId, jobId || null, jobId || null) as JobRecord | undefined;
   if (!job) return null;
-  const claimed = db.prepare(`UPDATE jobs SET status = 'running', errorMessage = NULL
-    WHERE id = ? AND (
-      status = 'needs_check'
-      ${isServerMediaExecution() ? "OR providerStatus = 'download_failed' OR (status = 'canceled' AND cancelRequestedAt IS NOT NULL AND COALESCE(providerStatus, '') NOT IN ('succeeded', 'failed', 'not_created'))" : ''}
-    )`)
-    .run(job.id);
+  const claimed = db.prepare(`
+    UPDATE jobs SET status = 'running', errorMessage = NULL
+    WHERE ${claimable}
+      AND jobs.id = ?
+  `).run(projectId, jobId || null, jobId || null, job.id);
   return claimed.changes === 1 ? { ...job, status: 'running' } : null;
 }
 

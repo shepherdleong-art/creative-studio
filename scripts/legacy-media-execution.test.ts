@@ -571,7 +571,8 @@ try {
   await queue.runQueue({ projectId: 'project-sync-url', concurrency: 1, maxAttempts: 2, timeoutMs: 60_000 });
   assert.equal((db.prepare("SELECT providerStatus FROM jobs WHERE id = 'job-sync-url'").pluck().get() as string), 'download_failed');
   assert.equal(syncImageDownloads, 1);
-  db.prepare(`UPDATE jobs SET status = 'running', providerStatus = NULL, remoteImageUrl = NULL
+  db.prepare(`UPDATE jobs SET status = 'running', providerStatus = NULL, remoteImageUrl = NULL,
+    downloadRecoveryAttempts = 0, downloadRecoveryNextAt = NULL
     WHERE id = 'job-sync-url'`).run();
   await queue.runQueue({ projectId: 'project-sync-url', concurrency: 1, maxAttempts: 2, timeoutMs: 60_000 });
   assert.equal(imageRequests.filter((url) => url === '/sync-url/v1/images/edits').length, 1,

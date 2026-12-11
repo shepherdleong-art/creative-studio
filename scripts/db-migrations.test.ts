@@ -343,6 +343,34 @@ assert.deepEqual(
   { createdAt: null, creationIndex: 0 },
   '历史 jobs 行升级后必须保持 createdAt 为 NULL、creationIndex 为默认 0（不回填）',
 );
+// 补下载恢复：只追加持久化计数与下次可认领时间，历史行从 0/NULL 起步。
+const downloadRecoveryAttemptsColumn = jobColumns.find((column) => column.name === 'downloadRecoveryAttempts') as
+  | { name: string; type?: string; notnull?: number; dflt_value?: string | null }
+  | undefined;
+assert.equal(downloadRecoveryAttemptsColumn?.type, 'INTEGER', 'jobs.downloadRecoveryAttempts must be INTEGER');
+assert.equal(downloadRecoveryAttemptsColumn?.notnull, 1, 'jobs.downloadRecoveryAttempts must be NOT NULL');
+assert.equal(downloadRecoveryAttemptsColumn?.dflt_value, '0', 'jobs.downloadRecoveryAttempts must default to 0');
+const downloadRecoveryNextAtColumn = jobColumns.find((column) => column.name === 'downloadRecoveryNextAt') as
+  | { name: string; type?: string; notnull?: number; dflt_value?: string | null }
+  | undefined;
+assert.equal(downloadRecoveryNextAtColumn?.type, 'TEXT', 'jobs.downloadRecoveryNextAt must be TEXT');
+assert.equal(downloadRecoveryNextAtColumn?.notnull, 0, 'jobs.downloadRecoveryNextAt must remain nullable');
+assert.equal(downloadRecoveryNextAtColumn?.dflt_value, null, 'jobs.downloadRecoveryNextAt must not have a default');
+assert.deepEqual(
+  db.prepare(`SELECT downloadRecoveryAttempts, downloadRecoveryNextAt FROM jobs WHERE id = 'legacy-image-job'`).get(),
+  { downloadRecoveryAttempts: 0, downloadRecoveryNextAt: null },
+  '历史 jobs 行升级后补下载计数为 0、下次时间为 NULL',
+);
+assert.equal(
+  CORE_DB_MIGRATIONS.at(-2),
+  `ALTER TABLE jobs ADD COLUMN downloadRecoveryAttempts INTEGER NOT NULL DEFAULT 0`,
+  '补下载计数迁移必须追加在核心迁移流末尾',
+);
+assert.equal(
+  CORE_DB_MIGRATIONS.at(-1),
+  `ALTER TABLE jobs ADD COLUMN downloadRecoveryNextAt TEXT`,
+  '补下载下次时间迁移必须追加在计数迁移之后',
+);
 assert.deepEqual(
   db.prepare(`SELECT usageSnapshotJson FROM video_jobs WHERE id = 'legacy-video-job'`).get(),
   { usageSnapshotJson: null },

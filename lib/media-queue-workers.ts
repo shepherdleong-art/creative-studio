@@ -30,7 +30,21 @@ function poolDemands(input: MediaQueueWorkers): QueuePoolDemand[] {
   const table = input.module === 'image' ? 'jobs' : 'video_jobs';
   const reworkKind = input.module === 'image' ? 'generate_image' : 'generate_video';
   const runnable = input.module === 'image'
-    ? "status IN ('pending', 'retrying', 'running', 'deferred') OR ((status = 'needs_check' OR providerStatus = 'download_failed') AND (providerTaskId IS NOT NULL OR (providerStatus = 'download_failed' AND remoteImageUrl IS NOT NULL)))"
+    ? `status IN ('pending', 'retrying', 'running', 'deferred')
+      OR (
+        status = 'needs_check' AND providerTaskId IS NOT NULL
+        AND NOT (providerStatus = 'download_failed' AND remoteImageUrl IS NOT NULL)
+      )
+      OR (
+        providerStatus = 'download_failed'
+        AND (providerTaskId IS NOT NULL OR remoteImageUrl IS NOT NULL)
+        AND status NOT IN ('pending', 'retrying', 'running', 'deferred')
+        AND COALESCE(downloadRecoveryAttempts, 0) < 3
+        AND (
+          downloadRecoveryNextAt IS NULL
+          OR julianday(downloadRecoveryNextAt) <= julianday('now')
+        )
+      )`
     : "status IN ('pending', 'running', 'deferred') OR ((status = 'needs_check' OR providerStatus = 'download_failed') AND (providerTaskId IS NOT NULL OR (providerStatus = 'download_failed' AND remoteVideoUrl IS NOT NULL)))";
   const rows = input.db.prepare(`
     SELECT providerId, unifiedModel, unifiedRequestJson,
