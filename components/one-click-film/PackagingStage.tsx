@@ -757,7 +757,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       {state.entries.length === 0 ? <EmptyState icon="film" title="还没有成片" /> : <div className={styles.packagingList}>
         {cardItems.map(({ entry, record, preview, entryHdSummary, status: cardStatus }) => {
           const coverUrl = preview
-            ? `${base}/packaging?${new URLSearchParams({ cover: entry.code, thumbnail: '1', revision: String(record?.revision ?? 0), signature: preview.signature })}` : undefined;
+            ? `${base}/card-covers/${encodeURIComponent(entry.code)}?${new URLSearchParams({ revision: String(record?.revision ?? 0), signature: preview.signature })}` : undefined;
           return <article key={entry.id} className={styles.packagingCard} data-status-tone={cardStatus.tone} data-status-stage={cardStatus.stage}>
             <div className={styles.packagingHead}>
               <b>{entry.code}</b>

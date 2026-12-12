@@ -835,8 +835,7 @@ try {
   const readPackaging = (search: string, cookie?: string) => filmPackagingRoute.GET(
     new NextRequest(get(`${coverActionUrl}?${search}`, cookie)), { params: Promise.resolve({ projectId: 'project-a' }) });
   assert.equal((await readPackaging('autoCover=F01')).status, 401);
-  // 一键成片跨员工读取沿用既有 403/404 基线；本票只新增包装预览贴纸的独立正负例。
-  assert.ok([403, 404].includes((await readPackaging('autoCover=F01', userB.cookie)).status));
+  assert.equal((await readPackaging('autoCover=F01', userB.cookie)).status, 403);
   const auto = await readPackaging('autoCover=F01', userA.cookie);
   assert.equal(auto.status, 200, await auto.clone().text());
   assert.equal((await auto.json()).record.autoCover.media.frame, 0);

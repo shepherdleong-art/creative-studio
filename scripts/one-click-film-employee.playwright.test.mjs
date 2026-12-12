@@ -311,7 +311,7 @@ function pixelsNear(left, right, tolerance = 6) {
 const rgb = hex => Buffer.from(hex.slice(1), 'hex');
 const dataImage = url => Buffer.from(url.split(',')[1], 'base64');
 async function assertCardThumbnail(url, preview) {
-  assert.equal(new URL(url, 'http://localhost').searchParams.get('thumbnail'), '1');
+  assert.match(new URL(url, 'http://localhost').pathname, /\/card-covers\/F\d{2}$/);
   const response = await page.request.get(url);
   assert.equal(response.status(), 200);
   assert.match(response.headers()['cache-control'], /private, no-cache/);
@@ -1301,7 +1301,7 @@ try {
   await assertReachable(page.getByRole('button', { name: '选入导出' }));
   await page.getByRole('button', { name: '选入导出' }).click();
   const savedCover = page.getByRole('button', { name: '打开 F02 预览与编辑' }).locator('img');
-  await expect(savedCover).toHaveAttribute('src', /\/packaging\?cover=F02/);
+  await expect(savedCover).toHaveAttribute('src', /\/card-covers\/F02\?/);
   const savedCoverUrl = await savedCover.getAttribute('src');
   await assertCardThumbnail(savedCoverUrl, chosenCover);
   assert.ok([403, 404].includes((await api.raw(stranger, savedCoverUrl)).status), '成片封面必须拒绝无权限员工');
@@ -1365,7 +1365,7 @@ try {
   assert.deepEqual(f01Draft.options.coverMedia, { kind: 'generated_image', assetId: f01Candidate.id });
   await page.getByRole('button', { name: '选入导出' }).click();
   const generatedCard = beforePackaging.locator('img');
-  await expect(generatedCard).toHaveAttribute('src', /\/packaging\?cover=F01/);
+  await expect(generatedCard).toHaveAttribute('src', /\/card-covers\/F01\?/);
   await assertCardThumbnail(await generatedCard.getAttribute('src'), generatedPreview);
   assert.equal((await readPackaging()).find((item) => item.entryCode === 'F01').subtitlesPrepared, true);
   await page.getByRole('button', { name: '全选可导出成片' }).click();
@@ -1530,7 +1530,7 @@ try {
   assert.equal(deleteReason.error, 'resource_in_use');
   assert.match(deleteReason.message, /一键成片封面/);
   await page.getByRole('button', { name: '选入导出' }).click();
-  await expect(savedCover).toHaveAttribute('src', /\/packaging\?cover=F02/);
+  await expect(savedCover).toHaveAttribute('src', /\/card-covers\/F02\?/);
   await assertCardThumbnail(await savedCover.getAttribute('src'), projectPreview);
   await confirmExport();
   await expect.poll(async () => (await getExports()).length, { timeout: 180_000 }).toBe(3);

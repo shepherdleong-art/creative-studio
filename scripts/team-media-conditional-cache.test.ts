@@ -295,6 +295,25 @@ const batchManagedFile = registerReadyTeamFile(db, {
   references: [{ resourceType: 'batch_asset', resourceId: batchAssetId, role: 'input' }],
 });
 
+// 一键成片卡片缩略图：F01 原片直接复用 video-a。
+const { getOneClickFilmReadiness } = await import('../lib/one-click-film/runtime-readiness.ts');
+const { getOrCreateRun } = await import('../lib/one-click-film/store.ts');
+assert.equal((await getOneClickFilmReadiness()).available, true);
+const filmRun = runWithAccessContext(contextA, () => getOrCreateRun(db, projectId));
+const filmTime = '2026-12-01T00:00:00.000Z';
+db.prepare(`INSERT INTO one_click_film_entries
+  (id, runId, projectId, ordinal, code, structure, structureSource, soundMode, status, promptAspectRatio, analysisId,
+   productNameSnapshot, createdAt, updatedAt)
+  VALUES ('film-entry-a', ?, ?, 1, 'F01', 'scene', 'auto', 'none', 'confirmed', '4:3', 'analysis', '云朵床', ?, ?)`)
+  .run(filmRun.id, projectId, filmTime, filmTime);
+db.prepare(`INSERT INTO one_click_film_video_jobs
+  (id, runId, projectId, entryId, entryCode, requestKey, shotSetId, shotId, videoJobId, status, createdAt, updatedAt)
+  VALUES ('film-job-a', ?, ?, 'film-entry-a', 'F01', 'film-request-a', ?, 'film-shot-a', 'video-a', 'succeeded', ?, ?)`)
+  .run(filmRun.id, projectId, shotSetId, filmTime, filmTime);
+db.prepare(`INSERT INTO one_click_film_reviews (id, runId, videoJobId, entryId, entryCode, durationUs, createdAt, updatedAt)
+  VALUES ('film-review-a', ?, 'film-job-a', 'film-entry-a', 'F01', 1200000, ?, ?)`)
+  .run(filmRun.id, filmTime, filmTime);
+
 const { TEAM_ROUTE_POLICIES } = await import('../lib/team-service/route-policy.ts');
 const expectedRevalidate = new Set([
   '/api/batch-production/preview/[assetId] GET',
@@ -302,7 +321,7 @@ const expectedRevalidate = new Set([
   '/api/videos/[...path] GET',
   '/api/images/[...path] GET',
   '/api/script-studio/template-assets/[assetId] GET',
-  '/api/one-click-film/[projectId]/packaging GET',
+  '/api/one-click-film/[projectId]/card-covers/[entryCode] GET',
   '/api/final-edit-groups/[id]/cover-frame GET',
   '/api/final-edit-groups/[id]/cover-candidates/[coverKey] GET',
   '/api/final-edit-groups/[id]/assets/[videoJobId]/thumbnail GET',
@@ -336,6 +355,7 @@ const groupThumbnailRoute = await import('../app/api/final-edit-groups/[id]/asse
 const module4ThumbnailRoute = await import('../app/api/projects/[id]/final-edit/shot-sets/[shotSetId]/module4-assets/[videoJobId]/thumbnail/route.ts');
 const externalThumbnailRoute = await import('../app/api/projects/[id]/final-edit/shot-sets/[shotSetId]/external-assets/[assetId]/thumbnail/route.ts');
 const batchThumbnailRoute = await import('../app/api/batch-production/assets/[assetId]/thumbnail/route.ts');
+const cardCoverRoute = await import('../app/api/one-click-film/[projectId]/card-covers/[entryCode]/route.ts');
 const templatesRoute = await import('../app/api/packaging/templates/[...path]/route.ts');
 const stickersRoute = await import('../app/api/packaging/stickers/[...path]/route.ts');
 const projectsRoute = await import('../app/api/projects/route.ts');
@@ -505,6 +525,18 @@ try {
     { params: Promise.resolve({ id: projectId, shotSetId, videoJobId: 'video-a' }) },
   );
   await assertConditionalRoute('module4 thumbnail', module4ThumbnailRead);
+
+  const cardCoverRead = (cookie?: string, headers: Record<string, string> = {}) => cardCoverRoute.GET(
+    new NextRequest(`${endpoint}/api/one-click-film/${projectId}/card-covers/F01?revision=0&signature=fixture`, {
+      headers: { ...(cookie ? { Cookie: cookie } : {}), ...headers },
+    }),
+    { params: Promise.resolve({ projectId, entryCode: 'F01' }) },
+  );
+  const cardCoverEtag = await assertConditionalRoute('one-click-film card cover', cardCoverRead);
+  const cardCover = await cardCoverRead(userA.cookie);
+  assert.equal(cardCover.headers.get('Content-Type'), 'image/jpeg');
+  const cardCoverSize = await sharp(Buffer.from(await cardCover.arrayBuffer())).metadata();
+  assert.ok(Math.max(cardCoverSize.width ?? 0, cardCoverSize.height ?? 0) <= 240, 'card cover stays a 240px thumbnail');
 
   const externalThumbnailRead = (cookie?: string, headers: Record<string, string> = {}) => externalThumbnailRoute.GET(
     get(`/api/projects/${projectId}/final-edit/shot-sets/${shotSetId}/external-assets/${externalId}/thumbnail`, cookie, headers),
@@ -689,6 +721,9 @@ try {
 
   softDeleteResource(db, userA.principal, projectRef);
   assert.equal((await batchThumbnailRead(userA.cookie, { 'If-None-Match': batchThumbnailEtag })).status, 404);
+  const deletedCardCover = await cardCoverRead(userA.cookie, { 'If-None-Match': cardCoverEtag });
+  assert.equal(deletedCardCover.status, 404, 'a soft-deleted project must not revalidate its card cover');
+  assert.equal(deletedCardCover.headers.get('Cache-Control'), 'no-store');
   const deleted = await imageRead(userA.cookie, { 'If-None-Match': changedEtag });
   assert.equal(deleted.status, 404);
   assert.equal(deleted.headers.get('Cache-Control'), 'no-store');
