@@ -1,5 +1,6 @@
 /**
- * 07 号票的页面级行为验收（第 1 步场景图 / 第 2 步分镜）。
+ * 07 号票的页面级行为验收（第 1 步场景图 / 第 2 步分镜），
+ * 并在同一 harness 末尾运行 01 号票的团队轻量预览双模式回归。
  *
  *   npm run build && node scripts/workbench-scene-shots.playwright.test.mjs
  *
@@ -447,11 +448,17 @@ try {
       assert.equal(await first.locator('img').evaluate(img=>getComputedStyle(img).objectFit),'contain','原图必须完整显示');
       await expect(first.locator('img')).toHaveAttribute('src', /[?&]thumbnail=1280(?:&|$)/);
       await expect(second.locator('img')).toHaveAttribute('src', /[?&]thumbnail=1280(?:&|$)/);
+      assert.equal(await first.getAttribute('data-preview-mode'), 'progressive');
+      assert.equal(await second.getAttribute('data-preview-mode'), 'progressive');
+      assert.equal(await first.getAttribute('aria-busy'), null, '个人版不得出现新的加载状态');
       if (zoomSrc) {
         await first.click();
         const zoomDialog=page.getByRole('dialog',{name:original,exact:true});
         await zoomDialog.waitFor();
         await expect(zoomDialog.locator('img')).toHaveAttribute('src', zoomSrc);
+        assert.equal(await zoomDialog.getByRole('status').filter({ hasText: '正在读取原图' }).count(), 0,
+          '个人版仍直接显示原图，不进入按需原图状态机');
+        assert.equal(await zoomDialog.getByRole('alert').count(), 0);
         await page.keyboard.press('Escape');
         await zoomDialog.waitFor({state:'detached'});
       }
@@ -1157,7 +1164,17 @@ try {
 
   assert.deepEqual(nativeDialogs, [], '建组和重新生成不得弹出原生提示');
   assert.deepEqual(pageErrors, [], '页面不应出现运行时异常');
-  console.log('workbench scene/shot browser tests passed');
+  const teamMode = spawnSync(process.execPath, [
+    path.join(process.cwd(), 'scripts', 'workbench-light-preview.playwright.test.mjs'),
+  ], {
+    cwd: process.cwd(),
+    env: process.env,
+    stdio: 'inherit',
+    windowsHide: true,
+    timeout: 240_000,
+  });
+  assert.equal(teamMode.status, 0, '既有工作台 harness 必须覆盖团队版 480/按需放大模式');
+  console.log('workbench scene/shot browser tests passed (personal + team modes)');
 } finally {
   await browser?.close();
   const exited = new Promise((resolve) => server.once('exit', resolve));

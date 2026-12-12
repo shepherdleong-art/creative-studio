@@ -279,9 +279,10 @@ async function checkMainPath() {
     const scriptEntry = files.find(f => f.name.endsWith('latest-script.json'));
     assert.ok(scriptEntry, '导出包应包含已保存的脚本');
     assert.equal(JSON.parse(await scriptEntry.async('string')).fullScript, narration);
-    const imageEntry = files.find(f => f.name.endsWith('/images/shot-01.png'));
+    const imageEntry = files.find(f => f.name.includes('/images/shots/shot-01/'));
     assert.ok(imageEntry, '导出包应包含生成后的分镜');
     const generatedImage = db.prepare('SELECT path FROM image_assets WHERE id=?').get(shot.latestGeneratedImageId) as { path: string };
+    assert.match(imageEntry.name, /\.png$/, '本地版保留历史 PNG 真实扩展名');
     assert.deepEqual(await imageEntry.async('nodebuffer'), fs.readFileSync(generatedImage.path));
     for (const artifact of artifacts) {
       const expected = fs.readFileSync(path.join(storage, artifact.relativePath));

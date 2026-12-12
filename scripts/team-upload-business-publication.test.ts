@@ -280,6 +280,9 @@ try {
   db.exec("INSERT INTO shot_sets (id, projectId, name) VALUES ('export-set', 'project-a', 'test')");
   db.prepare("INSERT INTO shots (id, shotSetId, indexNum, sourceImageId, latestGeneratedImageId) VALUES ('export-shot', 'export-set', 1, ?, ?)")
     .run(image.id, image.id);
+  const exportSet = { resourceType: 'shot_set', resourceId: 'export-set' };
+  registerInheritedScope(db, { ...exportSet, parent: { resourceType: 'project', resourceId: 'project-a' } });
+  registerInheritedScope(db, { resourceType: 'shot', resourceId: 'export-shot', parent: exportSet });
   const archiveResponse = await creativePackage.GET(request('https://studio.example.test/api/projects/project-a/creative-package'), {
     params: Promise.resolve({ id: 'project-a' }),
   });

@@ -48,7 +48,7 @@ Seedream 5.0 Pro 同步生图的应用超时单独沿用项目 `timeoutMs`，默
 
 ## `image-output-normalize.ts` — 原生像素交付
 
-- `image-output-normalize.ts` — 生成图与目标尺寸不一致时用 sharp 居中裁切并记日志。开启 `nativeDelivery` 的公司模型（qiniuyun/* 与 image2-*）只按 `companyImageDeliverySize` 推出的名义格比例居中裁切、绝不缩放：同比例即原样交付（image2 常返回比名义格更大的图，白赚像素），比例略偏的裁齐（image2 1K 3:4 实返 1024x1376 → 1024x1366），排除格 donor 裁回名义格比例；其余模型（seedream 等）仍规整到 `job.size`。normalize 结果带 `format`（原样交付为源格式如 jpeg，重编码后恒为 png），`queue.ts` 按它定落盘扩展名与落库 MIME——原生交付不再把 jpeg 字节写成 .png 文件。
+- `image-output-normalize.ts` — 生成图与目标尺寸不一致时用 sharp 居中裁切并记日志。开启 `nativeDelivery` 的公司模型（qiniuyun/* 与 image2-*）只按 `companyImageDeliverySize` 推出的名义格比例居中裁切、绝不缩放：同比例即原样交付（image2 常返回比名义格更大的图，白赚像素），比例略偏的裁齐（image2 1K 3:4 实返 1024x1376 → 1024x1366），排除格 donor 裁回名义格比例；其余模型（seedream 等）仍规整到 `job.size`。团队普通项目的场景/分镜结果由 `queue.ts` 显式选择 JPG 交付：仅在网关供应商 ID 和模型都与已验证通道一致、无几何变化且完整亮度/色度 DQT 表都等于 libjpeg q95 标准表的真 JPEG 复用原字节；其余不透明图在几何规整链路内一次编码为 q95、4:4:4，透明图按实际位深判断并保留 PNG，七牛仍先取 PNG 回包。normalize 结果带真实 `format`，`queue.ts` 按它定落盘扩展名与落库 MIME——原生交付不再把 jpeg 字节写成 .png 文件。
 
 ## `local-image-url.ts` — 本地图片转 HTTP URL（COS 未配置时的回退）
 

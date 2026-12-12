@@ -457,16 +457,16 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const sceneJobs = useMemo(
     () => (project?.jobs || []).filter((job) => {
       const usage = job.inputImageId ? (imageUsageMap.get(job.inputImageId) || '') : '';
-      return !usage || usage === 'scene_seed';
+      return !usage || usage === 'scene_seed' || (team && usage === 'scene_gen');
     }),
-    [project, imageUsageMap],
+    [project, imageUsageMap, team],
   );
   const shotJobs = useMemo(
     () => (project?.jobs || []).filter((job) => {
       const usage = job.inputImageId ? (imageUsageMap.get(job.inputImageId) || '') : '';
-      return usage === 'shot_source';
+      return usage === 'shot_source' || (team && usage === 'shot_gen');
     }),
-    [project, imageUsageMap],
+    [project, imageUsageMap, team],
   );
 
   const sceneReferenceByImageId = useMemo(() => buildSceneReferenceByImageId(sceneRefs), [sceneRefs]);

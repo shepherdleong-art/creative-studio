@@ -307,6 +307,31 @@ base('workspace-sidebar', '左侧分组侧栏 + 头像菜单', 'ui-05', {
       await page.getByRole('button', { name: '删除', exact: true }).first().waitFor({ timeout: 30_000 });
     },
   }),
+  // 票 01：480 主预览上的按需原图弹窗属于轻量预览改动，单独由 01 owner 守尺寸。
+  base('project-scene-light-preview-dialog', '项目工作台 · 第 1 步 按需放大', '01', {
+    href: ({ project }) => `/projects/${project.id}?tab=scene`,
+    skipUnless: 'workbenchAssets',
+    ready: async (page) => {
+      await page.getByTestId('workbench-scene').waitFor({ timeout: 60_000 });
+      await page.getByRole('button', { name: '放大预览：原始场景图', exact: true }).waitFor({ timeout: 30_000 });
+    },
+    actions: [async (page) => {
+      await page.getByRole('button', { name: '放大预览：原始场景图', exact: true }).click();
+      await page.getByRole('dialog', { name: '原始场景图', exact: true }).waitFor({ timeout: 30_000 });
+    }],
+  }),
+  base('project-storyboard-light-preview-dialog', '项目工作台 · 第 2 步 按需放大', '01', {
+    href: ({ project }) => `/projects/${project.id}?tab=storyboard`,
+    skipUnless: 'workbenchAssets',
+    ready: async (page) => {
+      await page.getByTestId('workbench-storyboard').waitFor({ timeout: 60_000 });
+      await page.getByRole('button', { name: '放大预览：原图', exact: true }).waitFor({ timeout: 30_000 });
+    },
+    actions: [async (page) => {
+      await page.getByRole('button', { name: '放大预览：原图', exact: true }).click();
+      await page.getByRole('dialog', { name: '原图', exact: true }).waitFor({ timeout: 30_000 });
+    }],
+  }),
   // 票 01：多个版本 + 切旧版是这一屏新增的两档状态，各自单独量尺寸并截图。
   // 数据由 `workbenchAssets`（分镜组）+ `storyboardVersions`（3 个历史结果候选）提供。
   base('project-storyboard-grid', '项目工作台 · 第 2 步 全部网格（多版本）', '01', {

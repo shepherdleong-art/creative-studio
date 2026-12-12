@@ -15,7 +15,7 @@ function tableExists(db: Database.Database, table: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
 }
 
-function visibleResource(teamMode: boolean, resourceType: string, idColumn: string): string {
+export function visibleResource(teamMode: boolean, resourceType: string, idColumn: string): string {
   return teamMode ? `AND EXISTS (
     SELECT 1 FROM team_resource_scopes scope
     WHERE scope.resourceType = '${resourceType}' AND scope.resourceId = ${idColumn}
