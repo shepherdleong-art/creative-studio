@@ -19,11 +19,27 @@ export function syncFilmBuilderSources(root, packagingTarget) {
   fs.writeFileSync(path.join(archive, 'manifest.json'), JSON.stringify({ schemaVersion: 1, files }, null, 2) + '\n');
 }
 
+/** 空目录可能来自不完整的离线安装。先检查入口，再替换可用的包装负载。 */
+export function assertPackagingRuntimeFiles(packagingRoot) {
+  const chrome = process.platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell';
+  for (const relative of [
+    'node_modules/hyperframes/package.json',
+    'node_modules/hyperframes/bin/hyperframes.mjs',
+    'runtime/chrome-headless-shell/' + chrome,
+  ]) {
+    const stat = fs.statSync(path.join(packagingRoot, relative), { throwIfNoEntry: false });
+    if (!stat?.isFile() || !stat.size) {
+      throw new Error('包装运行组件缺失：' + relative + '，请先运行 npm run setup:packaging');
+    }
+  }
+}
+
 /** Copy only shipped packaging resources; never copy render scratch or uploaded fonts. */
 export function syncPackagingAssets(root, standaloneDir) {
   const source = path.join(root, 'packaging');
   const target = path.join(standaloneDir, 'packaging');
   if (!path.resolve(target).startsWith(path.resolve(standaloneDir) + path.sep)) throw new Error('Unsafe packaging target');
+  assertPackagingRuntimeFiles(source);
   fs.rmSync(target, { recursive: true, force: true });
   const allowed = ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'win-hide-spawn.cjs', 'templates', 'stickers', 'auto-layout', 'fonts', 'node_modules', 'runtime'];
   for (const entry of allowed) {
@@ -38,6 +54,7 @@ export function syncPackagingAssets(root, standaloneDir) {
         && !rel.split('/').some(part => part === '.cache' || part.startsWith('.env') || part.startsWith('config.yaml'));
     } });
   }
+  assertPackagingRuntimeFiles(target);
   syncFilmBuilderSources(root, target);
   const previewFontManifestPath = path.join(source, 'fonts', 'preview-woff2.json');
   if (fs.existsSync(previewFontManifestPath)) {

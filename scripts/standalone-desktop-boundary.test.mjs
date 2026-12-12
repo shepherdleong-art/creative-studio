@@ -111,7 +111,7 @@ try {
   writeFixture(`node_modules/@ffprobe-installer/${process.platform}-${process.arch}/ffprobe.exe`, 'pinned-probe');
   writeFixture('node_modules/@img/sharp-win32-x64/lib/sharp-win32-x64.node');
   writeFixture('node_modules/@img/sharp-win32-x64/lib/libvips-42.dll');
-  for (const file of ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'auto-layout/runtime.js', 'win-hide-spawn.cjs', 'templates/overlay-poster/index.html', 'stickers/catalog.json', 'stickers/runtime.js', 'stickers/show/recommend.png', 'fonts/default.ttf', 'fonts/default.woff2', 'fonts/preview-woff2.json', 'node_modules/hyperframes/package.json', 'runtime/chrome-headless-shell/chrome-headless-shell.exe']) {
+  for (const file of ['package.json', 'package-lock.json', 'film-runtime.json', 'package-video.mjs', 'layout-service.mjs', 'auto-layout/runtime.js', 'win-hide-spawn.cjs', 'templates/overlay-poster/index.html', 'stickers/catalog.json', 'stickers/runtime.js', 'stickers/show/recommend.png', 'fonts/default.ttf', 'fonts/default.woff2', 'fonts/preview-woff2.json', 'node_modules/hyperframes/package.json', 'node_modules/hyperframes/bin/hyperframes.mjs', 'runtime/chrome-headless-shell/' + (process.platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell')]) {
     writeFixture(`packaging/${file}`);
   }
   writeFixture('packaging/fonts/preview-woff2.json', JSON.stringify({
