@@ -2,6 +2,12 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readRuntimeConfig } from '../config.ts';
 import { getTeamAuthService } from './runtime.ts';
 import {
+  decodeSessionCookieValue,
+  encodeSessionCookieValue,
+  PERSISTENT_SESSION_COOKIE_MAX_AGE_SECONDS,
+  sessionCookieNeedsRefresh,
+} from './session-cookie.ts';
+import {
   assertIdentityOperationAllowed,
   TeamAuthError,
   type AuthPrincipal,
@@ -73,9 +79,29 @@ export function issueCsrfToken(request?: Request): { token: string; cookie: stri
   };
 }
 
+/**
+ * 会话 Cookie。记住登录时按浏览器允许的上限保存 400 天，并由 `refreshedSessionCookie`
+ * 定期续签；否则只保留到关闭浏览器/客户端。值的格式见 session-cookie.ts。
+ */
 export function sessionCookie(token: string, remember = false): string {
-  const persistence = remember ? `; Max-Age=2592000; Expires=${new Date(Date.now() + 2592000 * 1000).toUTCString()}` : '';
-  return `${TEAM_SESSION_COOKIE}=${token}; Path=/; HttpOnly${secureAttribute}; SameSite=Strict${persistence}`;
+  const now = new Date(Date.now());
+  const value = encodeSessionCookieValue(token, remember, now);
+  const persistence = remember
+    ? `; Max-Age=${PERSISTENT_SESSION_COOKIE_MAX_AGE_SECONDS}; Expires=${new Date(now.getTime() + PERSISTENT_SESSION_COOKIE_MAX_AGE_SECONDS * 1000).toUTCString()}`
+    : '';
+  return `${TEAM_SESSION_COOKIE}=${value}; Path=/; HttpOnly${secureAttribute}; SameSite=Strict${persistence}`;
+}
+
+/**
+ * 会话有效时，判断要不要顺手续签记住登录的 Cookie（同一个会话 token，重新计 400 天）：
+ * 旧版本签发的 30 天 Cookie 升级为长期 Cookie；长期 Cookie 签发超过 90 天时续签。
+ * 只保留当前会话的 Cookie 从不续签。续签不写数据库。
+ */
+export function refreshedSessionCookie(request: Request): string | null {
+  const value = parseCookies(request)[TEAM_SESSION_COOKIE];
+  if (!value) return null;
+  const decoded = decodeSessionCookieValue(value);
+  return sessionCookieNeedsRefresh(decoded, new Date(Date.now())) ? sessionCookie(decoded.token, true) : null;
 }
 
 export function clearSessionCookie(): string {

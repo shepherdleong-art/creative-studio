@@ -68,8 +68,13 @@ const { sessionCookie: issueSessionCookie } = await import('../lib/team-service/
 const fixedNow = Date.now;
 try {
   Date.now = () => Date.parse('2026-11-06T08:00:00.000Z');
-  assert.match(issueSessionCookie('opaque-token', true), /Expires=Sun, 06 Dec 2026 08:00:00 GMT/i, '持久 Cookie 必须从本次认证起固定 30 天到期');
-  assert.doesNotMatch(issueSessionCookie('opaque-token', false), /Max-Age|Expires/i);
+  const persistentCookie = issueSessionCookie('opaque-token', true);
+  assert.match(persistentCookie, /^__Host-team_session=opaque-token\.p20261106;/, '记住登录的 Cookie 带签发日标记');
+  assert.match(persistentCookie, /Max-Age=34560000/i);
+  assert.match(persistentCookie, /Expires=Sat, 11 Dec 2027 08:00:00 GMT/i, '记住登录按浏览器上限保存 400 天');
+  const sessionOnlyCookie = issueSessionCookie('opaque-token', false);
+  assert.match(sessionOnlyCookie, /^__Host-team_session=opaque-token\.s;/);
+  assert.doesNotMatch(sessionOnlyCookie, /Max-Age|Expires/i);
 } finally { Date.now = fixedNow; }
 const { GET: csrfGET } = await import('../app/api/team/auth/csrf/route.ts');
 const { POST: loginPOST } = await import('../app/api/team/auth/login/route.ts');
@@ -164,7 +169,7 @@ try {
   assert.equal(JSON.stringify(admin.body).includes(admin.sessionCookie), false);
   const sessionSetCookie = admin.response.headers.get('set-cookie') ?? '';
   assert.match(sessionSetCookie, /__Host-team_session=/);
-  assert.match(sessionSetCookie, /Max-Age=2592000/i);
+  assert.match(sessionSetCookie, /Max-Age=34560000/i);
   assert.match(sessionSetCookie, /HttpOnly/i);
   assert.match(sessionSetCookie, /Secure/i);
   assert.match(sessionSetCookie, /SameSite=Strict/i);
@@ -203,6 +208,39 @@ try {
   admin.csrf = adminAfterPasswordChange.csrf;
   response = await sessionGET(new Request(endpoint('/api/team/auth/session'), { headers: { Cookie: admin.cookie } }));
   assert.equal((await response.json()).authenticated, true);
+  assert.equal(response.headers.get('set-cookie'), null, '刚签发的长期 Cookie 不重复续签');
+
+  // 会话接口顺手续签：旧版本的裸 token（固定 30 天）升级为长期 Cookie，签发超过 90 天的续上；
+  // 只保留当前会话的 Cookie、刚签发的 Cookie 和无效会话都不动。
+  const adminSessionValue = adminAfterPasswordChange.sessionCookie.slice('__Host-team_session='.length);
+  const adminToken = adminSessionValue.split('.', 1)[0];
+  const today = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+  for (const [label, value, refreshed] of [
+    ['旧版本裸 token', adminToken, true],
+    ['签发超过 90 天', `${adminToken}.p20260801`, true],
+    ['今天签发', `${adminToken}.p${today}`, false],
+    ['只保留当前会话', `${adminToken}.s`, false],
+  ] as const) {
+    response = await sessionGET(new Request(endpoint('/api/team/auth/session'), {
+      headers: { Cookie: `${admin.csrf.cookie}; __Host-team_session=${value}` },
+    }));
+    assert.equal((await response.json()).authenticated, true, label);
+    const refreshedCookie = response.headers.get('set-cookie');
+    if (refreshed) {
+      assert.ok(refreshedCookie?.startsWith(`__Host-team_session=${adminToken}.p${today};`), label);
+      assert.match(refreshedCookie ?? '', /Max-Age=34560000/i, label);
+      assert.match(refreshedCookie ?? '', /HttpOnly/i, label);
+      assert.match(refreshedCookie ?? '', /Secure/i, label);
+      assert.match(refreshedCookie ?? '', /SameSite=Strict/i, label);
+    } else {
+      assert.equal(refreshedCookie, null, label);
+    }
+  }
+  response = await sessionGET(new Request(endpoint('/api/team/auth/session'), {
+    headers: { Cookie: `__Host-team_session=${'A'.repeat(43)}` },
+  }));
+  assert.equal((await response.json()).authenticated, false);
+  assert.equal(response.headers.get('set-cookie'), null, '无效会话不续签');
 
   response = await changePasswordPOST(writeRequest('/api/team/auth/change-password', {
     newPassword: 'must-not-change-without-current', mustChangePassword: true,

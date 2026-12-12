@@ -279,10 +279,16 @@ async function shutdown(): Promise<void> {
     service = null;
     if (windowHost?.mode === 'remote') {
       await windowHost.remote.stop();
+      // flushStorageData 只写网页存储；登录 Cookie 要单独 flushStore。Chromium 平时约 30 秒才把
+      // Cookie 写盘一次，刚登录或刚续签就关客户端，下次打开会要求重新登录。两者共用 2 秒上限，失败也照常退出。
+      const remoteSession = windowHost.session;
       await Promise.race([
-        windowHost.session.flushStorageData(),
+        Promise.allSettled([
+          Promise.resolve().then(() => remoteSession.flushStorageData()),
+          Promise.resolve().then(() => remoteSession.cookies.flushStore()),
+        ]),
         new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-      ]).catch(() => undefined);
+      ]);
     }
     await currentService?.stop();
     desktopSecret = null;

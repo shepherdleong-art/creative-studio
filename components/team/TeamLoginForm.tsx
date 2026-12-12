@@ -14,6 +14,33 @@ import styles from './login.module.css';
 
 // 记住登录的浏览器存储键：改名不换键，老用户升级后登录偏好还在。
 const REMEMBER_KEY = 'creative-studio-remember-login';
+const REMEMBER_COOKIE_MAX_AGE_SECONDS = 400 * 24 * 60 * 60;
+
+/**
+ * 读“记住登录”偏好：先读同名普通 Cookie，再读 localStorage 老位置；都没有时默认记住。
+ * 团队客户端换账号时会清空 localStorage（desktop/client/remote-transfer.ts 的
+ * synchronizeIdentity），只存 localStorage 的偏好会悄悄丢掉，之后每次都只登录到关掉客户端为止。
+ */
+function readRememberPreference(): boolean {
+  try {
+    const saved = document.cookie.split('; ').find((part) => part.startsWith(`${REMEMBER_KEY}=`));
+    if (saved) return saved.slice(REMEMBER_KEY.length + 1) !== '0';
+  } catch { /* 读不到 Cookie 时继续看老位置。 */ }
+  try {
+    const legacy = window.localStorage.getItem(REMEMBER_KEY);
+    if (legacy !== null) return legacy === 'true';
+  } catch { /* 无可用偏好存储时按默认记住。 */ }
+  return true;
+}
+
+function saveRememberPreference(remember: boolean): void {
+  try {
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${REMEMBER_KEY}=${remember ? '1' : '0'}; Path=/; Max-Age=${REMEMBER_COOKIE_MAX_AGE_SECONDS}; SameSite=Strict${secure}`;
+  } catch { /* A blocked preference store must not turn login into a password store. */ }
+  try { window.localStorage.setItem(REMEMBER_KEY, String(remember)); }
+  catch { /* 同上。 */ }
+}
 
 export default function TeamLoginForm({ destination = '/' }: { destination?: string }) {
   const searchParams = useSearchParams();
@@ -25,16 +52,14 @@ export default function TeamLoginForm({ destination = '/' }: { destination?: str
   const [busy, setBusy] = useState(false);
   const reason = searchParams.get('reason');
   const [notice, setNotice] = useState(reason === 'password-changed' ? '密码已修改，请使用新密码重新登录。'
-    : reason === 'session-expired' ? '登录状态已到期或失效，请重新登录。' : '');
+    : reason === 'session-expired' ? '登录状态已失效（退出登录、修改密码或管理员重置账号后都会失效），请重新登录。' : '');
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<LoginFieldErrors>({});
   const [showPassword, setShowPassword] = useState(false);
-  const [remember, setRemember] = useState(false);
+  const [remember, setRemember] = useState(true);
   const nextPasswordInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    let saved = false;
-    try { saved = window.localStorage.getItem(REMEMBER_KEY) === 'true'; }
-    catch { /* 无可用偏好存储时只保持当前会话。 */ }
+    const saved = readRememberPreference();
     queueMicrotask(() => setRemember(saved));
   }, []);
   useEffect(() => { if (mode === 'change') nextPasswordInput.current?.focus(); }, [mode]);
@@ -68,10 +93,7 @@ export default function TeamLoginForm({ destination = '/' }: { destination?: str
       });
       if (!response.ok) throw new Error(await teamError(response, changing ? '改密失败' : '登录失败'));
       const result = await response.json() as { mustChangePassword: boolean };
-      if (!changing) {
-        try { window.localStorage.setItem(REMEMBER_KEY, String(remember)); }
-        catch { /* A blocked preference store must not turn login into a password store. */ }
-      }
+      if (!changing) saveRememberPreference(remember);
       if (!changing && result.mustChangePassword) {
         setMode('change');
         setNewPassword('');
@@ -199,7 +221,7 @@ export default function TeamLoginForm({ destination = '/' }: { destination?: str
         <div className={styles.checks}>
           {mode === 'login' && <label className={styles.check}>
             <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
-            记住登录状态（30 天）
+            记住登录状态
           </label>}
           <label className={styles.check}>
             <input type="checkbox" checked={showPassword} onChange={(event) => setShowPassword(event.target.checked)} />

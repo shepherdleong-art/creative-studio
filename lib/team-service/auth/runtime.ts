@@ -1,4 +1,6 @@
 import { getDb } from '../../db.ts';
+import { writeServiceLog } from '../../logger.ts';
+import { describeTeamLoginEvent } from './login-events.ts';
 import { BoundedKdfScheduler } from './passwords.ts';
 import { createTeamAuthService, type TeamAuthService } from './service.ts';
 
@@ -18,7 +20,15 @@ function sharedKdf(): BoundedKdfScheduler {
 export function getTeamAuthService(): TeamAuthService {
   const globals = globalThis as unknown as Record<symbol, unknown>;
   if (!globals[SERVICE_KEY]) {
-    globals[SERVICE_KEY] = createTeamAuthService({ db: getDb(), kdf: sharedKdf() });
+    globals[SERVICE_KEY] = createTeamAuthService({
+      db: getDb(),
+      kdf: sharedKdf(),
+      // 员工反映“登不上”时，到 storage/logs/workbench-*.log 搜 [team-auth] 就能看到原因。
+      onLoginEvent: (event) => {
+        const { level, message } = describeTeamLoginEvent(event);
+        writeServiceLog(level, 'team-auth', message);
+      },
+    });
   }
   return globals[SERVICE_KEY] as TeamAuthService;
 }

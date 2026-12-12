@@ -13,20 +13,33 @@ db.pragma('foreign_keys = ON');
 const { TEAM_SERVICE_MIGRATIONS } = await import('../lib/team-service/schema.ts');
 for (const migration of TEAM_SERVICE_MIGRATIONS) db.exec(migration.sql);
 
-const { BoundedKdfScheduler, createTeamAuthService } = await import('../lib/team-service/auth/service.ts');
+const { BoundedKdfScheduler, createTeamAuthService, SESSION_NO_EXPIRY } = await import('../lib/team-service/auth/service.ts');
+const { describeTeamLoginEvent } = await import('../lib/team-service/auth/login-events.ts');
+type LoginEvent = Parameters<typeof describeTeamLoginEvent>[0];
 const { initializeFirstAdministrator } = await import('../lib/team-service/auth/local-admin.ts');
 const { assertIdentityOperationAllowed, createInternalTaskPrincipal } = await import('../lib/team-service/auth/types.ts');
 
 let clock = new Date('2026-11-02T08:00:00.000Z');
 const now = () => new Date(clock);
 const kdf = new BoundedKdfScheduler({ maxConcurrent: 2, maxQueue: 16 });
+const loginEvents: LoginEvent[] = [];
 const service = createTeamAuthService({
   db,
   now,
   kdf,
   passwordParams: { N: 1024, r: 8, p: 1 },
   loginRateLimit: { maxFailures: 5, windowMs: 15 * 60_000 },
+  onLoginEvent: (event) => loginEvents.push(event),
 });
+
+async function expectMessage(promise: Promise<unknown>, code: string, message: RegExp): Promise<void> {
+  await assert.rejects(promise, (error: unknown) => {
+    const failure = error as { code?: string; message?: string };
+    assert.equal(failure.code, code);
+    assert.match(failure.message ?? '', message);
+    return true;
+  });
+}
 
 async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
   await assert.rejects(promise, (error: unknown) => {
@@ -103,16 +116,26 @@ try {
   const storedSession = db.prepare('SELECT tokenHash, absoluteExpiresAt FROM team_sessions WHERE id = ?').get(employeeLogin.principal.sessionId) as { tokenHash: string; absoluteExpiresAt: string };
   assert.match(storedSession.tokenHash, /^[a-f0-9]{64}$/);
   assert.notEqual(storedSession.tokenHash, employeeLogin.token);
-  assert.equal(storedSession.absoluteExpiresAt, '2026-12-02T08:00:00.000Z');
+  assert.equal(storedSession.absoluteExpiresAt, SESSION_NO_EXPIRY, '新会话写入“不过期”哨兵值');
+  assert.equal(employeeLogin.principal.absoluteExpiresAt, SESSION_NO_EXPIRY);
   assert.equal(JSON.stringify(db.prepare('SELECT * FROM team_users').all()).includes(employeeCredential.credential), false);
   assert.equal(JSON.stringify(db.prepare('SELECT * FROM team_sessions').all()).includes(employeeLogin.token), false);
 
-  clock = new Date('2026-12-01T08:00:00.000Z');
-  const nearExpiry = service.resolveSession(employeeLogin.token);
-  assert.equal(nearExpiry?.absoluteExpiresAt, '2026-12-02T08:00:00.000Z', '会话不滑动续期');
-  clock = new Date('2026-12-02T08:00:00.000Z');
-  assert.equal(service.resolveSession(employeeLogin.token), null, '到期边界立即失效');
-  await expectCode(service.changeOwnPassword(employeeLogin.principal, '', 'expired-session-password'), 'session_invalid');
+  // 会话不按时间过期：一年半以后仍然有效，直到退出、改密或被管理员重置/停用。
+  clock = new Date('2028-05-02T08:00:00.000Z');
+  assert.equal(service.resolveSession(employeeLogin.token)?.userId, employeeCredential.user.id, '登录状态不再 30 天到期');
+  // 升级前建立的会话行里还留着 30 天到期时间：不再读取，对外报告哨兵值。
+  db.prepare('UPDATE team_sessions SET absoluteExpiresAt = ? WHERE id = ?')
+    .run('2026-12-02T08:00:00.000Z', employeeLogin.principal.sessionId);
+  const legacySession = service.resolveSession(employeeLogin.token);
+  assert.equal(legacySession?.userId, employeeCredential.user.id, '旧会话过了原到期时间仍然有效');
+  assert.equal(legacySession?.absoluteExpiresAt, SESSION_NO_EXPIRY, '前端不会在旧到期时间把人送回登录页');
+  // Cookie 值可带记住登录标记；只认得 .s 与 .pYYYYMMDD，其余标记一律无效。
+  assert.equal(service.resolveSession(`${employeeLogin.token}.s`)?.userId, employeeCredential.user.id);
+  assert.equal(service.resolveSession(`${employeeLogin.token}.p20261102`)?.userId, employeeCredential.user.id);
+  for (const forged of [`${employeeLogin.token}.x`, `${employeeLogin.token}.p20261302`, '.s', `${employeeLogin.token}.p2026110`]) {
+    assert.equal(service.resolveSession(forged), null, `无效 Cookie 标记 ${forged.slice(-10)}`);
+  }
   clock = new Date('2026-11-02T08:00:00.000Z');
 
   await expectCode(service.createUser(employeeLogin.principal, {
@@ -167,20 +190,84 @@ try {
   await service.setUserStatus(activeAdmin, secondLogin.principal.userId, 'active');
   await login('00124', 'employee-two-new-password');
 
-  const expiringCredential = await service.createUser(activeAdmin, {
-    employeeId: '00125', displayName: '过期凭据', role: 'employee',
+  // 一次性密码不再 24 小时作废：首次登录前一直有效，仍然只能用一次。
+  const longLivedCredential = await service.createUser(activeAdmin, {
+    employeeId: '00125', displayName: '长期凭据', role: 'employee',
   });
-  clock = new Date('2026-11-03T08:00:00.001Z');
-  await expectCode(login('00125', expiringCredential.credential), 'invalid_credentials');
+  assert.equal(longLivedCredential.user.credentialExpiresAt, null, '新发放的一次性密码不写到期时间');
+  clock = new Date('2027-02-02T08:00:00.000Z');
+  const lateFirstLogin = await login('00125', longLivedCredential.credential);
+  assert.equal(lateFirstLogin.principal.mustChangePassword, true, '三个月后首次登录仍可用并进入改密');
+  await expectCode(login('00125', longLivedCredential.credential), 'credential_consumed');
   clock = new Date('2026-11-02T08:00:00.000Z');
+
+  // 升级前发放、早已过了原 24 小时期限的一次性密码重新可用。
+  const legacyCredential = await service.createUser(activeAdmin, {
+    employeeId: '00140', displayName: '旧凭据', role: 'employee',
+  });
+  db.prepare('UPDATE team_users SET credentialExpiresAt = ? WHERE id = ?')
+    .run('2026-11-01T08:00:00.000Z', legacyCredential.user.id);
+  assert.equal((await login('00140', legacyCredential.credential)).principal.mustChangePassword, true,
+    '旧数据里的到期时间不再阻止首次登录');
 
   const limitedCredential = await service.createUser(activeAdmin, {
     employeeId: '00126', displayName: '限流员工', role: 'employee',
   });
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    await expectCode(login('00126', `wrong-${attempt}`), 'invalid_credentials');
+  loginEvents.length = 0;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await expectMessage(login('00126', `wrong-${attempt}`), 'invalid_credentials', /^工号或凭据无效。$/);
   }
-  await expectCode(login('00126', limitedCredential.credential), 'login_rate_limited');
+  await expectMessage(login('00126', 'wrong-2'), 'invalid_credentials', /再错 2 次将锁定 15 分钟/);
+  await expectMessage(login('00126', 'wrong-3'), 'invalid_credentials', /再错 1 次将锁定 15 分钟/);
+  await expectMessage(login('00126', 'wrong-4'), 'invalid_credentials', /已锁定 15 分钟；也可以请管理员重置密码/);
+  clock = new Date('2026-11-02T08:03:30.000Z');
+  await expectMessage(login('00126', limitedCredential.credential), 'login_rate_limited', /请 12 分钟后再试，或请管理员重置密码/);
+  assert.deepEqual(loginEvents.map((event) => event.type),
+    ['login_failed', 'login_failed', 'login_failed', 'login_failed', 'login_failed', 'login_blocked']);
+  assert.deepEqual(loginEvents[0], {
+    type: 'login_failed', employeeId: '00126', reason: 'wrong_password', failureCount: 1, lockedUntil: null,
+  });
+  assert.equal((loginEvents[4] as { lockedUntil: string | null }).lockedUntil, '2026-11-02T08:15:00.000Z');
+  assert.equal(JSON.stringify(loginEvents).includes('wrong-'), false, '登录事件绝不携带密码');
+  // 管理员重置一次性密码后立即解锁，不用等锁定到期。
+  const unlocked = await service.resetUserCredential(activeAdmin, limitedCredential.user.id);
+  assert.equal((await login('00126', unlocked.credential)).principal.mustChangePassword, true, '重置即解锁');
+  assert.equal(loginEvents.at(-1)?.type, 'lock_released');
+  clock = new Date('2026-11-02T08:00:00.000Z');
+
+  // 停用期间的尝试导致锁定；管理员重新启用账号即解锁。
+  const disabledLock = await service.createUser(activeAdmin, {
+    employeeId: '00141', displayName: '停用后启用', role: 'employee',
+  });
+  await service.setUserStatus(activeAdmin, disabledLock.user.id, 'disabled');
+  loginEvents.length = 0;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await expectCode(login('00141', disabledLock.credential), 'invalid_credentials');
+  }
+  assert.equal((loginEvents[0] as { reason: string }).reason, 'account_disabled');
+  await expectCode(login('00141', disabledLock.credential), 'login_rate_limited');
+  await service.setUserStatus(activeAdmin, disabledLock.user.id, 'active');
+  assert.equal((await login('00141', disabledLock.credential)).principal.mustChangePassword, true, '启用即解锁');
+
+  // 工号不存在时不记录输入内容（员工可能把一次性密码误填进工号栏）。
+  loginEvents.length = 0;
+  await expectCode(login('654321', 'whatever'), 'invalid_credentials');
+  assert.deepEqual(loginEvents, [{
+    type: 'login_failed', employeeId: null, reason: 'unknown_employee', failureCount: 1, lockedUntil: null,
+  }]);
+  assert.equal(describeTeamLoginEvent(loginEvents[0]).message.includes('654321'), false);
+  assert.match(describeTeamLoginEvent({
+    type: 'login_failed', employeeId: '00126', reason: 'wrong_password', failureCount: 3, lockedUntil: null,
+  }).message, /^登录失败 工号=00126 原因=wrong_password（密码不正确） 本轮第 3 次$/);
+
+  // 一次性密码已用过：密码本身是对的，不计入限流。
+  const consumedOnce = await service.createUser(activeAdmin, {
+    employeeId: '00142', displayName: '重复使用凭据', role: 'employee',
+  });
+  await login('00142', consumedOnce.credential);
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    await expectCode(login('00142', consumedOnce.credential), 'credential_consumed');
+  }
 
   const passwordChangeCredential = await service.createUser(activeAdmin, {
     employeeId: '00127', displayName: '双设备改密', role: 'employee',

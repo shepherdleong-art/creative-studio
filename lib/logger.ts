@@ -165,6 +165,21 @@ export function writeLog(params: {
 }
 
 /**
+ * 写一行不属于任何项目的服务日志（例如团队登录失败），只进 storage/logs/ 文件。
+ * 不写 job_logs 表：那张表按项目归档，没有项目归属的事件放进去会混进项目日志。
+ */
+export function writeServiceLog(level: LogLevel, source: string, message: string): void {
+  const sanitized = sanitizeMessage(message);
+  try {
+    const now = new Date();
+    const line = `[${formatLocalTimestamp(now)}] [${level.toUpperCase()}] [${source}] ${sanitized}`;
+    appendBoundedWorkbenchLog(LOG_DIR, line, workbenchLogRetention(), now);
+  } catch {
+    console.error(`[LOGGER FAILED] [${source}] ${sanitized}`);
+  }
+}
+
+/**
  * Get all logs for a project, ordered by time descending.
  */
 export function getProjectLogs(projectId: string, limit = 300): JobLogEntry[] {

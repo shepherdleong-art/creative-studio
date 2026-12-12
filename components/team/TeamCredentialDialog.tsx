@@ -26,7 +26,7 @@ export default function TeamCredentialDialog({ employeeId, credential, onClose }
   return <Dialog
     open={open}
     title="一次性密码已生成"
-    description="请将工号和密码交给成员。密码仅在此显示一次，24 小时内有效；首次登录后会立即进入修改密码页面。"
+    description="请将工号和密码交给成员。密码仅在此显示一次，成员首次登录前一直有效，只能用一次；登录后会立即进入修改密码页面。"
     onClose={close}
     footer={
       <>
