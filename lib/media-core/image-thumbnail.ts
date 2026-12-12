@@ -482,9 +482,17 @@ export async function imageThumbnailResponse(
       } });
     }
   }
-  const bytes = grant
-    ? await teamThumbnail({ storageRoot, absolutePath: file, fingerprint: grant.sha256 }, size)
-    : await localThumbnail(file, size);
+  let bytes: Buffer;
+  try {
+    bytes = grant
+      ? await teamThumbnail({ storageRoot, absolutePath: file, fingerprint: grant.sha256 }, size, request.signal)
+      : await localThumbnail(file, size);
+  } catch (error) {
+    if (grant && request.signal.aborted) {
+      return new Response(null, { status: 499, headers: { 'Cache-Control': 'no-store' } });
+    }
+    throw error;
+  }
   return new Response(new Uint8Array(bytes), { headers: {
     'Content-Type': 'image/webp',
     'Cache-Control': grant ? TEAM_PRIVATE_REVALIDATE : 'private, max-age=3600',

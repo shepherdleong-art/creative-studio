@@ -218,6 +218,27 @@ const reusedJpeg = await normalizeGeneratedImageToSize(
 assert.equal(reusedJpeg.changed, false);
 assert.equal(reusedJpeg.imageBuffer.equals(verifiedJpeg), true, 'verified JPEG bytes must not be re-encoded');
 
+// 保留正确的 0/1 表，但亮度分量实际引用另一个 q65 表。
+const q65 = await sharp(detailPng).jpeg({ quality: 65, chromaSubsampling: '4:4:4' }).toBuffer();
+const dqt = q65.indexOf(Buffer.from([0xff, 0xdb]));
+const sof = verifiedJpeg.indexOf(Buffer.from([0xff, 0xc0]));
+assert.ok(dqt > 0 && sof > 0);
+const extraTable = Buffer.from(q65.subarray(dqt, dqt + 2 + q65.readUInt16BE(dqt + 2)));
+extraTable[4] = 2;
+const alternate = Buffer.concat([verifiedJpeg.subarray(0, sof), extraTable, verifiedJpeg.subarray(sof)]);
+alternate[sof + extraTable.length + 12] = 2;
+await sharp(alternate).raw().toBuffer();
+const alternateResult = await normalizeGeneratedImageToSize(alternate, '720x960', {
+  deliveryFormat: 'jpeg', preserveProviderJpeg: true,
+});
+assert.equal(alternateResult.changed, true, '非 q95 的实际分量表不得复用');
+await assertDeliveryJpeg(alternateResult.imageBuffer);
+const swapped = Buffer.from(verifiedJpeg);
+swapped[sof + 12] = 1;
+assert.equal((await normalizeGeneratedImageToSize(swapped, '720x960', {
+  deliveryFormat: 'jpeg', preserveProviderJpeg: true,
+})).changed, true, '亮度分量误用色度表也必须重编码');
+
 const q93Jpeg = await sharp(detailPng).jpeg({ quality: 93, chromaSubsampling: '4:4:4' }).toBuffer();
 assert.equal((await sharp(q93Jpeg).metadata()).chromaSubsampling, '4:4:4');
 assert.equal(jpegQuantizationTables(q93Jpeg).get(0)?.[0], 2,

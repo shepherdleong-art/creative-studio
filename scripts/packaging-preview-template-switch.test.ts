@@ -193,7 +193,7 @@ const dependencies: Record<string, any> = {
     resolvePackagingDir: () => temp,
     resolvePackagingTemplateDir: () => templateDir,
   },
-  '@/lib/final-edit/packaging-font': { buildConfigFontFacesCss: () => '' },
+  '@/lib/final-edit/packaging-font': { buildConfigFontFacesCss: () => '<style>@font-face{src:url("fonts/user/user-title-test.ttf")}</style>' },
   '@/lib/final-edit/packaging-palette': {
     extractPackagingPalette: async () => null,
     resolveTemplateHueMode: () => 'warm',
@@ -212,6 +212,8 @@ const dependencies: Record<string, any> = {
     rewritePackagingPreviewResources: (html: string) => html,
     sharedPackagingStickerAssets: (assets: unknown) => assets,
     registerPackagingPreviewBundle: () => undefined,
+    optimisticPreviewFontCss: (_config: unknown, scope: string) =>
+      '<style>@font-face{src:url("' + scope + '/current-font/user-title-test.ttf")}</style>',
   },
   '@/lib/final-edit/types': {
     OUTPUT_PRESETS: {
@@ -262,6 +264,8 @@ try {
   assert.doesNotMatch(optimisticHtml, /data-packaging-layout-pending/,
     'optimistic template switch must show the selected template before exact layout is ready');
   assert.match(optimisticHtml, /new-template/);
+  assert.ok(optimisticHtml.includes('/api/final-edit-groups/group-switch/packaging-layout-resources/current-font/user-title-test.ttf'));
+  assert.ok(!optimisticHtml.includes('url("fonts/user/'), '实时模板地址不允许访问用户字体');
   assert.equal(frozenBundleLoads, 1, 'optimistic preview loads the live template resources once');
   assert.equal((lastResourcesConfig as Record<string, any> | null)?.template, 'overlay-journal');
 

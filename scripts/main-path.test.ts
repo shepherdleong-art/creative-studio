@@ -16,7 +16,7 @@ import type { ScriptOutputV3 } from '../lib/script-providers/types.ts';
 if (!process.argv.includes('--isolated-child')) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-main-path-'));
   const env: NodeJS.ProcessEnv = { NODE_ENV: 'test' };
-  for (const name of ['PATH', 'HOME', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR']) {
+  for (const name of ['PATH', 'HOME', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'CREATIVE_STUDIO_FFMPEG', 'CREATIVE_STUDIO_FFPROBE']) {
     if (process.env[name]) env[name] = process.env[name];
   }
   Object.assign(env, { CREATIVE_STUDIO_DATA_ROOT: root, CREATIVE_STUDIO_EXPORT_ENCODER: 'cpu' });

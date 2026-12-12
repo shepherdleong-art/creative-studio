@@ -141,6 +141,12 @@ function backupType(value: string): TeamBackupType {
   return value as TeamBackupType;
 }
 
+function manualDeletionType(value: string): TeamBackupType {
+  const type = backupType(value);
+  if (type === 'pre-upgrade') throw new Error('升级前备份受回滚保留策略保护，请使用升级备份轮换工具。');
+  return type;
+}
+
 function retirementPaths(backupRoot: string, type: TeamBackupType, backupId: string) {
   safeMaintenanceId(backupId, 'backupId');
   const typeRoot = path.join(backupRoot, type);
@@ -204,7 +210,7 @@ async function manifestForExistingDirectory(directory: string, type: TeamBackupT
 }
 
 export async function inspectTeamBackupDeletion(options: InspectTeamBackupDeletionOptions) {
-  const type = backupType(options.type);
+  const type = manualDeletionType(options.type);
   const paths = retirementPaths(options.backupRoot, type, options.backupId);
   const intent = await readIntent(paths.intentFile);
   if (intent) validateIntent(intent, type, options.backupId, options.deploymentId);
@@ -234,7 +240,7 @@ export async function inspectTeamBackupDeletion(options: InspectTeamBackupDeleti
 
 export async function deleteTeamBackupAndReleasePin(options: DeleteTeamBackupOptions): Promise<DeleteTeamBackupResult> {
   if (options.principal.role !== 'admin') throw new Error('仅管理员可删除备份');
-  const type = backupType(options.type);
+  const type = manualDeletionType(options.type);
   const paths = retirementPaths(options.backupRoot, type, options.backupId);
   assertNoSymlinkPath(options.backupRoot);
   let intent = await readIntent(paths.intentFile);

@@ -495,6 +495,28 @@ try {
     get('/api/images/inputs/source.png?thumbnail=1280', cookie, headers),
     { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
   );
+  // 在授权和排队结束、Sharp 真正编码时取消最后一个订阅。
+  const abort = new AbortController();
+  const coldPath = path.join(storageRoot, '.preview-thumbnails', 'v2', '1280', imageFile.sha256 + '.webp');
+  for (const suffix of ['', '.sha256', '.access']) fs.rmSync(coldPath + suffix, { force: true });
+  const originalBuffer = sharp.prototype.toBuffer;
+  sharp.prototype.toBuffer = new Proxy(originalBuffer, {
+    apply(target, receiver, args) {
+      abort.abort();
+      return Reflect.apply(target, receiver, args);
+    },
+  });
+  try {
+    const cancelled = await imagesRoute.GET(
+      new Request(get('/api/images/inputs/source.png?thumbnail=1280', userA.cookie), { signal: abort.signal }),
+      { params: Promise.resolve({ path: ['inputs', 'source.png'] }) },
+    );
+    assert.ok(abort.signal.aborted);
+    assert.equal(cancelled.status, 499);
+    assert.equal(fs.existsSync(coldPath), false, '最后一个 HTTP 订阅取消后不得写入缓存');
+  } finally {
+    sharp.prototype.toBuffer = originalBuffer;
+  }
   const largeThumbnailEtag = await assertConditionalRoute('image 1280 thumbnail', largeThumbnailRead);
   assert.notEqual(largeThumbnailEtag, thumbnailEtag, '480 and 1280 previews must not share an ETag');
 

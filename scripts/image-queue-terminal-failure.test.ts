@@ -242,6 +242,8 @@ try {
     `补下载连续失败必须收敛，实际尝试 ${downloads - downloadsBeforeLoop} 次`,
   );
 
+  await queue.drainImageQueues(); // 清除上一场景的独立唤醒，不能靠启动另一条任务隐式取消。
+
   // 503 是临时网关状态，必须进入自动补下载退避而不是立即永久失败。
   downloadMode = 'status';
   downloadStatus = 503;
@@ -253,6 +255,8 @@ try {
   assert.equal(transient503.downloadRecoveryAttempts, 1);
   assert.ok(transient503.downloadRecoveryNextAt);
   assert.match(transient503.errorMessage, /5 秒后自动重试/);
+
+  await queue.drainImageQueues();
 
   // 网络层失败按 5/15/60 秒退避，计数持久化；三次自动重试后彻底停止。
   downloadMode = 'network';
@@ -371,6 +375,46 @@ try {
   assert.ok(Date.now() - futureStartedAt < 2_000, '未到期补下载不得让队列持续空转');
   assert.equal(downloads, downloadsBeforeFuture, '未到期补下载不得提前发起');
   assert.ok(jobQueries < 50, `未到期等待期间的任务查询次数必须有界，实际 ${jobQueries} 次`);
+  // 耗尽后手动补抓再次遇到临时故障，必须按承诺唤醒一次，且无需外部重启项目队列。
+  seedDownloadRecoveryJob('manual-retry', 'direct-download');
+  db.prepare("UPDATE jobs SET downloadRecoveryAttempts = 4 WHERE id = 'manual-retry'").run();
+  const beforeManual = downloads;
+  await queue.resumeImageJobPolling('manual-retry');
+  assert.equal(readDownloadRecovery('manual-retry').downloadRecoveryAttempts, 1);
+  downloadMode = 'png';
+  const due = Date.now() + 9_000;
+  while (readDownloadRecovery('manual-retry').status !== 'succeeded' && Date.now() < due) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(downloads - beforeManual, 2, '手动补抓失败后必须重新调度');
+  assert.equal(readDownloadRecovery('manual-retry').status, 'succeeded');
+  await queue.drainImageQueues();
+
+  // 旧定时器到期、同时有另一条队列启动，均不能把正在补抓的任务当作崩溃遗留。
+  seedDownloadRecoveryJob('manual-held', 'direct-download');
+  db.prepare("UPDATE jobs SET downloadRecoveryAttempts = 1, downloadRecoveryNextAt = ? WHERE id = 'manual-held'")
+    .run(new Date(Date.now() + 800).toISOString());
+  const heldOptions = { projectId: 'project', jobId: 'manual-held', concurrency: 1, maxAttempts: 5, timeoutMs: 30_000 };
+  await queue.runQueue(heldOptions);
+  const beforeHold = downloads;
+  downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+  const manual = queue.resumeImageJobPolling('manual-held');
+  let concurrent: Promise<void> | undefined;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(readDownloadRecovery('manual-held').status, 'running');
+    concurrent = queue.runQueue(heldOptions);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(readDownloadRecovery('manual-held').status, 'running');
+    assert.equal(downloads - beforeHold, 1);
+  } finally {
+    downloadGate = null;
+    releaseDownload();
+    await manual;
+    await concurrent;
+    await queue.drainImageQueues();
+  }
+  assert.equal(readDownloadRecovery('manual-held').status, 'succeeded');
   console.log('image queue terminal failure tests passed (paid calls: 0)');
 } finally {
   globalThis.fetch = originalFetch;

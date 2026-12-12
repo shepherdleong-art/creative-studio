@@ -715,6 +715,29 @@ try {
     '/api/batch-production/batches/[id]/outputs/[planId]/packaging-preview', 'POST',
     async () => Response.json({ accepted: true }),
   );
+  // 先给测试账号合法的计划归属，确保请求走到版本门禁。
+  db.exec(`
+    INSERT INTO batch_production_versions (id, batchId, versionNumber, copyCount, createdAt)
+      VALUES ('version-a', 'batch-a', 1, 1, datetime('now'));
+    INSERT INTO batch_scripts (id, projectId, sourceKind, sourceId, title, bodyText, sourceVersion, createdAt, updatedAt)
+      VALUES ('edit-script', 'project-a', 'external', 'edit-source', '审片', '口播', '1', datetime('now'), datetime('now'));
+    INSERT INTO batch_script_snapshots (id, batchVersionId, sourceScriptId, title, bodyText, sourceVersion, copyCount, createdAt)
+      VALUES ('edit-snapshot', 'version-a', 'edit-script', '审片', '口播', '1', 1, datetime('now'));
+    INSERT INTO batch_output_plans (id, batchVersionId, scriptSnapshotId, seq, createdAt)
+      VALUES ('plan-a', 'version-a', 'edit-snapshot', 1, datetime('now'));
+  `);
+  registerInheritedScope(db, { resourceType: 'batch_version', resourceId: 'version-a', parent: { resourceType: 'batch', resourceId: 'batch-a' } });
+  registerInheritedScope(db, { resourceType: 'batch_plan', resourceId: 'plan-a', parent: { resourceType: 'batch_version', resourceId: 'version-a' } });
+  const clipsRoute = await import('../app/api/batch-production/batches/[id]/outputs/[planId]/clips/route.ts');
+  const editUrl = 'https://studio.example.test/api/batch-production/batches/batch-a/outputs/plan-a/clips?projectId=project-a';
+  for (const incomplete of [{}, { expectedEditRevision: 0 }, { expectedOutputVersionId: 'version-old' }]) {
+    const stale = await clipsRoute.POST(new NextRequest(write(editUrl, userA.cookie, {
+      type: 'delete', clipId: 'clip-before-refresh', ...incomplete,
+    })), { params: Promise.resolve({ id: 'batch-a', planId: 'plan-a' }) });
+    assert.equal(stale.status, 409, '团队写入必须同时携带成片版本与修订 ' + await stale.clone().text());
+    assert.match((await stale.json()).message, /版本或编辑修订/);
+  }
+
   const packagingPreviewUrl = 'https://studio.example.test/api/batch-production/batches/batch-a/outputs/plan-a/packaging-preview?projectId=project-a';
   const previewBody = (config: unknown) => write(packagingPreviewUrl, userA.cookie, { config });
   assert.equal((await packagingPreview(previewBody({ stickers: [sticker] }), params('batch-a'))).status, 200,

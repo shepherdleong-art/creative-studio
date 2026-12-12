@@ -30,6 +30,7 @@ import { isExecutionControlError } from '@/lib/media-core/execution/waiting';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { resolvePackagingStickerAssets } from '@/lib/media-core/packaging-sticker-assets';
 import {
+  optimisticPreviewFontCss,
   packagingPreviewResources,
   registerPackagingPreviewBundle,
   rewritePackagingPreviewResources,
@@ -188,7 +189,9 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
     const baseHref = resources.baseHref;
     // §10 ②：预览与成片一致——按当前配置三槽注入 @font-face（UserTitle/UserSubtitle/UserPoint；
     // 内容寻址文件名每次选择都变，配合 iframe 重载无缓存问题）
-    const fontFaces = buildConfigFontFacesCss(group.packaging, resources.fontRoot);
+    const fontFaces = useLiveOptimisticResources
+      ? optimisticPreviewFontCss(group.packaging, `/api/final-edit-groups/${encodeURIComponent(groupId)}/packaging-layout-resources`)
+      : buildConfigFontFacesCss(group.packaging, resources.fontRoot);
     // v4 吸色注入：与包装管线 §11 同色的 window.__palette（失败不注入，模板回退兜底色）
     const paletteScript = palette ? `<script>window.__palette=${JSON.stringify(palette)};</script>` : '';
     // 背景：独立预览（无 sync）用深色底+封面帧做底图；§3 叠加模式（sync=1）必须全透明——

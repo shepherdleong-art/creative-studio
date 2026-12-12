@@ -133,7 +133,13 @@ export interface BatchOutputClipEditView {
   sourceConflictGroups?: BatchSourceConflictGroup[];
 }
 
-export type BatchOutputClipEdit =
+// 老调用方可以没有版本信息；统一审片发来的版本和编辑修订在写事务内一起核对。
+export type BatchOutputClipEdit = BatchClipCommand & {
+  expectedOutputVersionId?: string;
+  expectedEditRevision?: number;
+};
+
+type BatchClipCommand =
   | { type: 'set_source_range'; clipId: string; sourceStartUs: number; sourceEndUs: number; expectedEditRevision: number; expectedOutputVersionId: string }
   | { type: 'set_packaging'; config: FinalEditPackagingConfig; expectedEditRevision: number; expectedOutputVersionId: string; layoutResolutionOnly?: boolean }
   | { type: 'move_clip'; clipId: string; startUs: number }
@@ -988,6 +994,12 @@ export function applyBatchOutputClipEdit(
       return record;
     });
     const editRevision = readEditRevision(arrangement);
+    // 带专用提示的命令仍由下面各自的校验处理，保留封面、修剪及撤销的恢复指引。
+    if (edit.type !== 'set_packaging' && edit.type !== 'set_source_range' && edit.type !== 'trim' && edit.type !== 'set_cover'
+      && ((edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)
+        || (edit.type !== 'restore_arrangement' && edit.expectedEditRevision !== undefined && edit.expectedEditRevision !== editRevision))) {
+      throw new BatchDomainError('conflict', '成片已被修改，请刷新后再编辑');
+    }
     // 有效编辑会删除 $.review(B4):记录编辑前是否真的存在审核态,供前端判断
     // 这次是否需要提示"重新审核"。unchanged / 纯结构 split 不删 review。
     const reviewPresentBefore = arrangement.review !== undefined && arrangement.review !== null;

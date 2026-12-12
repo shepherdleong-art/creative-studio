@@ -2,6 +2,8 @@ import type { BatchPackagingStickerSnapshot } from '../../../lib/batch-productio
 
 export interface EditHistoryEntry {
   kind: 'edit';
+  outputVersionId: string;
+  currentEditRevision: number;
   planId: string;
   before: Record<string, unknown>;
   after: Record<string, unknown>;
@@ -28,14 +30,14 @@ export type LocalRevisionChange = {
 
 /** Only advance acknowledged local edits; polling and unmatched revisions never rebase history. */
 export function advanceStickerCopyHistory(stack: ReviewHistoryEntry[], changes: readonly LocalRevisionChange[]): ReviewHistoryEntry[] {
-  return stack.map((entry) => entry.kind !== 'sticker-copy' ? entry : {
-    ...entry,
-    targets: entry.targets.map((target) => {
-      const change = changes.find((item) => item.planId === target.planId
-        && item.outputVersionId === target.outputVersionId
-        && item.beforeEditRevision === target.currentEditRevision
-        && item.afterEditRevision === item.beforeEditRevision + 1);
-      return change ? { ...target, currentEditRevision: change.afterEditRevision } : target;
-    }),
-  });
+  function advance<T extends { planId: string; outputVersionId: string; currentEditRevision: number }>(target: T): T {
+    const change = changes.find((item) => item.planId === target.planId
+      && item.outputVersionId === target.outputVersionId
+      && item.beforeEditRevision === target.currentEditRevision
+      && item.afterEditRevision === item.beforeEditRevision + 1);
+    return change ? { ...target, currentEditRevision: change.afterEditRevision } : target;
+  }
+  return stack.map(entry => entry.kind === 'edit'
+    ? advance(entry)
+    : { ...entry, targets: entry.targets.map(advance) });
 }

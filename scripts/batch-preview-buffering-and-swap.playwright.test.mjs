@@ -184,6 +184,23 @@ async function checkReviewRevisions() {
     await panel.getByRole('button',{name:'脚本与口播',exact:true}).click();
     await panel.getByRole('button',{name:'检查成片',exact:true}).click();
     await panel.waitForFunction(()=>document.querySelector('[data-media-frame] > video')?.readyState>=2);
+    // 在工作区修订改变前选定真实片段，保留该选中态进入加载与错误窗口。
+    const firstClip = panel.locator('[class*="_clipBlock"]').first();
+    await firstClip.click();
+    await panel.waitForFunction(() => document.querySelector('[class*="_clipBlockSelected"]'));
+    const staleWrites = [];
+    const blockStale = async route => {
+      staleWrites.push(route.request().postDataJSON());
+      await route.fulfill({ status: 409, json: { message: '过期编辑' } });
+    };
+    await panel.route('**/outputs/*/clips?*', blockStale);
+    const assertNoStaleEdit = async () => {
+      await panel.keyboard.press('Control+b');
+      await panel.keyboard.press('Delete');
+      await panel.waitForTimeout(100);
+      assert.equal(staleWrites.length, 0, '刷新或失败时不得提交旧安排');
+      assert.equal(await panel.locator('[class*="_clipBlockSelected"]').count(), 1);
+    };
     const playheadBeforeFailure=Number(await playhead.inputValue());
     await panel.evaluate(()=>{window.__revisionVideo=document.querySelector('[data-media-frame] > video');});
     workspace.cards=workspace.cards.map(card=>card.planId==='one'?{...card,arrangementRevision:'r2'}:card);
@@ -194,6 +211,7 @@ async function checkReviewRevisions() {
     await panel.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
     await changedWorkspace;await panel.waitForTimeout(100);
     try {
+      await assertNoStaleEdit();
       assert.equal(await panel.locator('[data-media-frame]').count(),1,'5xx must keep the last usable player');
       assert.equal(await panel.evaluate(()=>window.__revisionVideo===document.querySelector('[data-media-frame] > video')),true,'5xx must not remount the player');
       assert.ok(Math.abs(Number(await playhead.inputValue())-playheadBeforeFailure)<.05,'5xx keeps the playhead');
@@ -201,6 +219,8 @@ async function checkReviewRevisions() {
     await failedResponse;await panel.waitForTimeout(100);
     assert.equal(await panel.locator('[data-media-frame]').count(),1,'failed details keep the last usable frame');
     assert.ok(await panel.getByRole('button',{name:'重试',exact:true}).isVisible(),'failed details expose a retry action');
+    await assertNoStaleEdit();
+    await panel.unroute('**/outputs/*/clips?*', blockStale);
     arrangementStatus=200;
     view.narration.gainDb=4;view.music.gainDb=-26;
     const retried=panel.waitForResponse(r=>r.url().includes('/outputs/one/arrangement')&&r.ok());

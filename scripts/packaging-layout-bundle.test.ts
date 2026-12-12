@@ -26,7 +26,8 @@ const {
   packagingLayoutEngineExecutable,
 } = await import('../lib/media-core/packaging-layout-manifest.ts');
 const { packagingPreviewHtml } = await import('../lib/media-core/packaging-preview.ts');
-const { packagingPreviewAssetResponse, packagingPreviewResources } = await import('../lib/media-core/packaging-preview-resources.ts');
+const { runWithAccessContext, createLocalAccessContext } = await import('../lib/media-core/access-context.ts');
+const { optimisticPreviewFontCss, packagingPreviewAssetResponse, packagingPreviewResources } = await import('../lib/media-core/packaging-preview-resources.ts');
 const config = { enabled: true, template: 'overlay-poster' as const, varsOverrides: {}, layoutRuntimeBundleVersion: 2,
   pointFont: { family: 'Test font', file: 'user-point-test.ttf' } };
 try {
@@ -76,6 +77,24 @@ try {
     vars: { title: '', subtitle: '', point1: '', point2: '', point3: '', accent1: '', accent2: '', accent3: '' }, totalSec: 3, coverSec: 20 / 24 }), /不支持/);
 
   const hash = saved.layoutResolution.geometryManifestHash;
+  const fontScope = '/api/final-edit-groups/authorized/packaging-layout-resources';
+  const pendingFont = { ...config, layoutResolution: undefined };
+  const currentFont = ['current-font', 'user-point-test.ttf'];
+  assert.throws(() => packagingPreviewAssetResponse(pendingFont, currentFont, fontScope), '仅团队版需要临时授权地址');
+  await runWithAccessContext({
+    ...createLocalAccessContext(), kind: 'team', actor: { userId: 'tester', role: 'employee' },
+  }, async () => {
+    assert.ok(optimisticPreviewFontCss(pendingFont, fontScope).includes(fontScope + '/current-font/user-point-test.ttf'));
+    assert.ok(optimisticPreviewFontCss(saved, fontScope).includes(fontScope + '/' + hash + '/fonts/user/user-point-test.ttf'));
+    const current = packagingPreviewAssetResponse(pendingFont, currentFont, fontScope);
+    assert.equal(await current.text(), 'original font');
+    assert.equal(current.headers.get('cache-control'), 'private, no-cache');
+    const conditional = new Request('https://studio.example.test/font', { headers: { 'If-None-Match': current.headers.get('ETag')! } });
+    assert.equal(packagingPreviewAssetResponse(pendingFont, currentFont, fontScope, conditional).status, 304);
+    assert.throws(() => packagingPreviewAssetResponse({ ...pendingFont, pointFont: undefined }, currentFont, fontScope, conditional));
+    assert.throws(() => packagingPreviewAssetResponse(pendingFont, ['current-font', '../user-point-test.ttf'], fontScope));
+    assert.throws(() => packagingPreviewAssetResponse(pendingFont, currentFont, '/another/resources'));
+  });
   // 浏览器运行日志不会改变引擎身份。
   for (const name of ['debug.log', 'chrome_debug.log']) write(path.join(packaging, 'runtime/chrome-headless-shell', name), 'live log');
   const withLogs = await materializePackagingLayoutBundle({ config, outputWidth: 1080, outputHeight: 1440 });

@@ -6,6 +6,7 @@ import type {
   ClientStatus,
   ClientUpdateNotice,
   RemoteUploadTarget,
+  CreateUploadsResult,
   CreateDownloadsOptions,
   CreateDownloadsResult,
 } from '../bridge-types';
@@ -334,47 +335,54 @@ export class RemoteClientController {
     };
   }
 
-  async chooseUploadFiles(window: BrowserWindow, target: RemoteUploadTarget): Promise<{ transferIds: string[] }> {
+  async chooseUploadFiles(window: BrowserWindow, target: RemoteUploadTarget): Promise<CreateUploadsResult> {
     const normalized = normalizeUploadTarget(target);
     const selection = await dialog.showOpenDialog(window, {
       ...uploadDialogOptions(normalized.target),
     });
     if (selection.canceled || selection.filePaths.length === 0) return { transferIds: [] };
-    return { transferIds: await this.requireTransfers().createUploads(
-      await this.validateUploadFilePaths(selection.filePaths, normalized.target),
-      normalized.target,
-    ) };
+    return this.startSelectedUploads(selection.filePaths, normalized.target);
   }
 
   async uploadDroppedFiles(
     _window: BrowserWindow,
     filePaths: string[],
     target: RemoteUploadTarget,
-  ): Promise<{ transferIds: string[] }> {
+  ): Promise<CreateUploadsResult> {
     const normalized = normalizeUploadTarget(target);
-    return { transferIds: await this.requireTransfers().createUploads(
-      await this.validateUploadFilePaths(filePaths, normalized.target),
-      normalized.target,
-    ) };
+    return this.startSelectedUploads(filePaths, normalized.target);
   }
 
-  private async validateUploadFilePaths(filePaths: string[], target: RemoteUploadTarget): Promise<string[]> {
+  private async startSelectedUploads(filePaths: string[], target: RemoteUploadTarget): Promise<CreateUploadsResult> {
     if (!Array.isArray(filePaths) || filePaths.length < 1 || filePaths.length > 100) {
       throw new Error('上传文件数量无效');
     }
-    const resolved = filePaths.map((filePath) => assertUploadFilePath(filePath, target));
-    let stats: Awaited<ReturnType<typeof fs.promises.lstat>>[];
-    try {
-      stats = await Promise.all(resolved.map((filePath) => fs.promises.lstat(filePath)));
-    } catch {
-      // Node's lstat error contains the absolute filesystem path. Never let it
-      // cross IPC or reach the rendered client diagnostics.
-      throw new Error('无法读取所选文件，请重新选择');
-    }
-    if (stats.some((stat) => stat.isSymbolicLink() || !stat.isFile())) {
-      throw new Error('只能上传本机普通文件，不能上传目录或符号链接');
-    }
-    return resolved;
+    const transfers = this.requireTransfers();
+    const checked = await Promise.all(filePaths.map(async (file, index) => {
+      let resolved: string;
+      try {
+        resolved = assertUploadFilePath(file, target);
+      } catch {
+        return { index, reason: '该上传目标不支持此文件' };
+      }
+      try {
+        const stat = await fs.promises.lstat(resolved);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          return { index, reason: '只能上传本机普通文件，不能上传目录或符号链接' };
+        }
+      } catch {
+        return { index, reason: '无法读取所选文件，请重新选择' };
+      }
+      return { index, resolved };
+    }));
+    const accepted = checked.flatMap(item => item.resolved ? [{ path: item.resolved, index: item.index }] : []);
+    const rejected = checked.flatMap(item => item.reason ? [{ index: item.index, reason: item.reason }] : []);
+    if (!accepted.length) throw new Error(rejected[0].reason);
+    const transferIds = await transfers.createUploads(accepted.map(item => item.path), target, index => {
+      rejected.push({ index: accepted[index].index, reason: '无法读取所选文件，请重新选择' });
+    });
+    rejected.sort((a, b) => a.index - b.index);
+    return { transferIds, ...(rejected.length ? { rejected } : {}) };
   }
 
   private requireTransfers(): RemoteTransferController {

@@ -11,6 +11,7 @@ import { resolvePackagingDir } from '@/lib/media-core/packaging-runtime';
 import { FINAL_EDIT_INTRO_DURATION_US } from '@/lib/media-core/render-contract';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
+import { requireAccessContext } from '@/lib/media-core/access-context';
 import { assertBatchApiReady } from '@/lib/batch-production/runtime-readiness';
 import type { BatchOutputClipEdit } from '@/lib/batch-production/output-arrangement';
 import type { CoverFraming, TextStyle } from '@/lib/media-core/cover-types';
@@ -87,6 +88,11 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
     };
     const clipId = typeof body.clipId === 'string' ? body.clipId.trim() : '';
 
+    if (requireAccessContext().kind === 'team'
+      && (body.expectedOutputVersionId === undefined || body.expectedEditRevision === undefined)) {
+      return NextResponse.json({ error: 'conflict', message: '缺少成片版本或编辑修订，请刷新工作台后重试。' },
+        { status: 409, headers: BATCH_NO_STORE_HEADERS });
+    }
     let edit: BatchOutputClipEdit;
     let layoutCandidatePayload: { autoGroupId: string; stickers: PackagingStickerInstance[] } | undefined;
 
@@ -462,6 +468,18 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
     }
 
     const db = getDb();
+    if (body.expectedOutputVersionId !== undefined) {
+      if (typeof body.expectedOutputVersionId !== 'string' || !body.expectedOutputVersionId.trim()) {
+        return NextResponse.json({ error: 'invalid_clip_edit', message: '成片版本无效' }, { status: 400, headers: BATCH_NO_STORE_HEADERS });
+      }
+      edit.expectedOutputVersionId = body.expectedOutputVersionId;
+    }
+    if (body.expectedEditRevision !== undefined) {
+      if (typeof body.expectedEditRevision !== 'number' || !Number.isSafeInteger(body.expectedEditRevision) || body.expectedEditRevision < 0) {
+        return NextResponse.json({ error: 'invalid_clip_edit', message: '成片修订无效' }, { status: 400, headers: BATCH_NO_STORE_HEADERS });
+      }
+      edit.expectedEditRevision = body.expectedEditRevision;
+    }
     const result = await editBatchOutput(db, projectId, id, planId, edit);
     return NextResponse.json({ ...result,
       ...(body.type === 'auto_layout_stickers' || body.type === 'revalidate_packaging_layout' || body.type === 'reextract_points_layout'

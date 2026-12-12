@@ -135,6 +135,7 @@ function hasLibjpegQ95QuantizationTables(bytes: Buffer): boolean {
   const tables = new Map<number, number[]>();
   let offset = 2;
   let sawStartOfScan = false;
+  let baselineFrame = false;
   while (offset + 1 < bytes.length - 2) {
     if (bytes[offset] !== 0xff) {
       return false;
@@ -153,6 +154,17 @@ function hasLibjpegQ95QuantizationTables(bytes: Buffer): boolean {
     if (offset + 2 > bytes.length) return false;
     const segmentLength = bytes.readUInt16BE(offset);
     if (segmentLength < 2 || offset + segmentLength > bytes.length) return false;
+    // 只复用可确认的基线 YCbCr。分量必须实际选择已核对的亮度/色度表。
+    // 渐进式、多帧或不常见的分量布局一律由 sharp 重新编码。
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4) {
+      if (marker !== 0xc0 || baselineFrame || segmentLength !== 17
+        || bytes[offset + 2] !== 8 || bytes[offset + 7] !== 3) return false;
+      for (let channel = 0; channel < 3; channel += 1) {
+        const component = offset + 8 + channel * 3;
+        if (bytes[component] !== channel + 1 || bytes[component + 2] !== (channel === 0 ? 0 : 1)) return false;
+      }
+      baselineFrame = true;
+    }
     if (marker === 0xdb) {
       const segmentEnd = offset + segmentLength;
       let tableOffset = offset + 2;
@@ -170,7 +182,7 @@ function hasLibjpegQ95QuantizationTables(bytes: Buffer): boolean {
     }
     offset += segmentLength;
   }
-  if (!sawStartOfScan) return false;
+  if (!baselineFrame || !sawStartOfScan) return false;
   const luma = tables.get(0);
   const chroma = tables.get(1);
   return luma !== undefined

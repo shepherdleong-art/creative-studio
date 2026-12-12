@@ -20,7 +20,7 @@ import type { StickerAssetChoice } from '@/components/mixcut/StickerPanel';
 import type { BatchStickerPlaybackRequest } from '../BatchPackagingOverlay';
 import BatchStickerCopyDialog, { type BatchStickerCopyDialogTarget } from './BatchStickerCopyDialog';
 import type { BatchStickerMutationResult } from '@/lib/batch-production/sticker-copy';
-import { advanceStickerCopyHistory, type LocalRevisionChange, type ReviewHistoryEntry, type StickerCopyHistoryEntry } from './sticker-copy-history';
+import { advanceStickerCopyHistory, type EditHistoryEntry, type LocalRevisionChange, type ReviewHistoryEntry, type StickerCopyHistoryEntry } from './sticker-copy-history';
 import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult } from '../BatchStickerPanel';
 import {
   MAX_STICKER_INSTANCES,
@@ -307,19 +307,35 @@ export default function BatchUnifiedReviewWorkspace({
   }, []);
 
   // Submit an edit to a film's arrangement via REST API;成功后记录撤销历史
+  const detailStatus = useCallback((planId: string): ArrangementStatus => {
+    if (arrangementStatus[planId] === 'error') return 'error';
+    return arrangementStatus[planId] === 'ready' && arrangementState.revisions[planId] === arrangementRevisions[planId]
+      ? 'ready' : 'loading';
+  }, [arrangementStatus, arrangementState.revisions, arrangementRevisions]);
+
+  // 显示旧画面不代表允许写入。快捷键、弹窗回调、撤销和跨片操作共享同一个门禁。
+  const editableView = useCallback((planId: string) => {
+    const view = arrangements[planId];
+    return detailStatus(planId) === 'ready' && view?.editable && view.outputVersionId ? view : null;
+  }, [arrangements, detailStatus]);
+
   const handleMediaEdit = useCallback(
     async (planId: string, edit: Record<string, unknown>): Promise<boolean> => {
-      if (historyPendingRef.current) return false;
+      const beforeView = editableView(planId);
+      if (!beforeView || historyPendingRef.current) return false;
       historyPendingRef.current = true;
       setHistoryPending(true);
-      const beforeView = arrangements[planId] ?? null;
       try {
         const response = await fetch(
           `/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(planId)}/clips?projectId=${encodeURIComponent(projectId)}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...edit, projectId }),
+            body: JSON.stringify({
+              ...edit, projectId,
+              expectedOutputVersionId: edit.expectedOutputVersionId ?? beforeView.outputVersionId,
+              expectedEditRevision: edit.expectedEditRevision ?? beforeView.editRevision,
+            }),
           }
         );
         const data = await response.json().catch(() => ({}));
@@ -330,12 +346,12 @@ export default function BatchUnifiedReviewWorkspace({
         if (beforeView) advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
           beforeEditRevision: beforeView.editRevision, afterEditRevision: data.editRevision }]);
         const afterView = await refreshFilmArrangement(planId);
-        if (beforeView && afterView) {
+        if (afterView && afterView.outputVersionId === data.outputVersionId && afterView.editRevision === data.editRevision) {
           setUndoStack((stack) => [
             ...stack.slice(-20),
             {
               kind: 'edit',
-              planId,
+              planId, outputVersionId: data.outputVersionId, currentEditRevision: data.editRevision,
               before: buildRestoreSnapshot(beforeView),
               after: buildRestoreSnapshot(afterView),
             },
@@ -351,7 +367,7 @@ export default function BatchUnifiedReviewWorkspace({
         setHistoryPending(false);
       }
     },
-    [arrangements, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]
+    [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]
   );
 
   // 自动布局命令：服务端生成候选并经 CLS 预检后才落库；失败返回同一候选供不重抽重试。
@@ -361,7 +377,7 @@ export default function BatchUnifiedReviewWorkspace({
     candidatePayload?: BatchAutoLayoutCandidatePayload,
   ): Promise<BatchAutoLayoutCommandResult> => {
     if (historyPendingRef.current) throw new Error('正在保存编辑，请稍后重试布局。');
-    const beforeView = arrangements[planId] ?? null;
+    const beforeView = editableView(planId);
     if (!beforeView?.outputVersionId) throw new Error('成片尚未就绪，请刷新后重试');
     historyPendingRef.current = true;
     setHistoryPending(true);
@@ -389,10 +405,11 @@ export default function BatchUnifiedReviewWorkspace({
     advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
       beforeEditRevision: beforeView.editRevision, afterEditRevision: data.editRevision }]);
     const afterView = await refreshFilmArrangement(planId);
-    if (type !== 'revalidate_packaging_layout' && afterView) {
+    if (type !== 'revalidate_packaging_layout' && afterView
+      && afterView.outputVersionId === data.outputVersionId && afterView.editRevision === data.editRevision) {
       setUndoStack((stack) => [...stack.slice(-20), {
         kind: 'edit',
-        planId,
+        planId, outputVersionId: data.outputVersionId, currentEditRevision: data.editRevision,
         before: buildRestoreSnapshot(beforeView),
         after: buildRestoreSnapshot(afterView),
       }]);
@@ -403,12 +420,15 @@ export default function BatchUnifiedReviewWorkspace({
       historyPendingRef.current = false;
       setHistoryPending(false);
     }
-  }, [arrangements, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
+  }, [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
 
   // Replay a restore snapshot to the backend (undo/redo shared path)
   const postRestoreSnapshot = useCallback(
-    async (planId: string, snapshot: Record<string, unknown>): Promise<'ok' | 'conflict' | 'error'> => {
-      const current = arrangements[planId];
+    async (entry: EditHistoryEntry, snapshot: Record<string, unknown>): Promise<EditHistoryEntry | 'conflict' | 'error'> => {
+      const { planId, outputVersionId, currentEditRevision } = entry;
+      const current = editableView(planId);
+      if (!current) return 'error';
+      if (current.outputVersionId !== outputVersionId || current.editRevision !== currentEditRevision) return 'conflict';
       try {
         const response = await fetch(
           `/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(planId)}/clips?projectId=${encodeURIComponent(projectId)}`,
@@ -419,30 +439,34 @@ export default function BatchUnifiedReviewWorkspace({
               projectId,
               type: 'restore_arrangement',
               snapshot,
-              ...(current ? { expectedEditRevision: current.editRevision } : {}),
+              expectedOutputVersionId: outputVersionId,
+              expectedEditRevision: currentEditRevision,
             }),
           }
         );
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
           if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
-          if (data.code === 'conflict') return 'conflict';
+          if (response.status === 409 || data.code === 'conflict') return 'conflict';
           throw new Error(data.message || '撤销/重做失败');
         }
         if (current) advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
           beforeEditRevision: current.editRevision, afterEditRevision: data.editRevision }]);
         await refreshFilmArrangement(planId);
-        return 'ok';
+        return { ...entry, currentEditRevision: data.editRevision };
       } catch (err) {
         alert(err instanceof Error ? err.message : '操作失败');
         return 'error';
       }
     },
-    [arrangements, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]
+    [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]
   );
 
   const handleCopyStickers = useCallback(async (source: BatchStickerCopyDialogTarget, targets: BatchStickerCopyDialogTarget[], requestId: string) => {
     if (historyPendingRef.current) throw new Error('正在保存编辑，请稍后重试复制。');
+    if (![source, ...targets].every(target => editableView(target.planId))) {
+      throw new Error('成片安排正在更新，请在刷新完成后重试。');
+    }
     historyPendingRef.current = true;
     setHistoryPending(true);
     try {
@@ -477,11 +501,12 @@ export default function BatchUnifiedReviewWorkspace({
       historyPendingRef.current = false;
       setHistoryPending(false);
     }
-  }, [batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
+  }, [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
 
   const postRestoreStickerCopy = useCallback(async (entry: StickerCopyHistoryEntry, side: 'before' | 'after'): Promise<
     { status: 'ok'; entry: StickerCopyHistoryEntry } | { status: 'conflict' | 'error' }
   > => {
+    if (entry.targets.some(target => !editableView(target.planId))) return { status: 'error' };
     try {
       const response = await fetch(`/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/sticker-copy?projectId=${encodeURIComponent(projectId)}`, {
         method: 'POST',
@@ -518,7 +543,7 @@ export default function BatchUnifiedReviewWorkspace({
       alert(error instanceof Error ? error.message : '跨片贴纸撤销/重做失败');
       return { status: 'error' };
     }
-  }, [batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
+  }, [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
 
   // Pool assets: aggregate from all loaded arrangements
   const poolAssets = useMemo(() => {
@@ -547,13 +572,7 @@ export default function BatchUnifiedReviewWorkspace({
   // Unified film states
   const films: UnifiedFilmState[] = useMemo(() => {
     return workspace.cards.map((card) => {
-      const status: ArrangementStatus = arrangementStatus[card.planId] === 'error'
-        ? 'error'
-        : arrangementStatus[card.planId] === 'loading'
-          ? 'loading'
-          : arrangementState.revisions[card.planId] === arrangementRevisions[card.planId]
-            ? 'ready'
-            : 'loading';
+      const status = detailStatus(card.planId);
       const cachedArrangement = arrangements[card.planId] ?? null;
       // 新详情到达前保留当前播放器画面；但修订未确认时停止编辑，
       // 避免把旧修订的 expectedEditRevision 提交回服务端。
@@ -589,7 +608,7 @@ export default function BatchUnifiedReviewWorkspace({
         subtitleOverride: card.subtitleOverride,
       };
     });
-  }, [workspace.cards, arrangements, arrangementStatus, arrangementState.revisions, arrangementRevisions, eyeMap]);
+  }, [workspace.cards, arrangements, detailStatus, eyeMap]);
 
   const latestFilmsRef = useRef(films);
   useEffect(() => { latestFilmsRef.current = films; }, [films]);
@@ -811,10 +830,10 @@ export default function BatchUnifiedReviewWorkspace({
         }
         return;
       }
-      const outcome = await postRestoreSnapshot(entry.planId, entry.before);
-      if (outcome === 'ok') {
+      const outcome = await postRestoreSnapshot(entry, entry.before);
+      if (typeof outcome === 'object') {
         setUndoStack((s) => s.slice(0, -1));
-        setRedoStack((s) => [...s, entry]);
+        setRedoStack((s) => [...s, outcome]);
       } else if (outcome === 'conflict') {
         setUndoStack([]);
         setRedoStack([]);
@@ -845,10 +864,10 @@ export default function BatchUnifiedReviewWorkspace({
         }
         return;
       }
-      const outcome = await postRestoreSnapshot(entry.planId, entry.after);
-      if (outcome === 'ok') {
+      const outcome = await postRestoreSnapshot(entry, entry.after);
+      if (typeof outcome === 'object') {
         setRedoStack((s) => s.slice(0, -1));
-        setUndoStack((s) => [...s, entry]);
+        setUndoStack((s) => [...s, outcome]);
       } else if (outcome === 'conflict') {
         setUndoStack([]);
         setRedoStack([]);
@@ -890,6 +909,7 @@ export default function BatchUnifiedReviewWorkspace({
           e.preventDefault();
           if (selectedPlanId) {
             const film = films.find((f) => f.planId === selectedPlanId);
+            if (!film?.arrangement?.editable || selection?.planId !== selectedPlanId) return;
             if (selection?.kind === 'clip' && selection.clipId) {
               const clip = film?.arrangement?.clips.find((c) => c.clipId === selection.clipId);
               if (clip) {
@@ -931,6 +951,7 @@ export default function BatchUnifiedReviewWorkspace({
         setSnapEnabled((s) => !s);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedPlanId && selection?.planId === selectedPlanId) {
+          if (!films.find(f => f.planId === selectedPlanId)?.arrangement?.editable) return;
           if (selection.kind === 'sticker' && selection.stickerId) {
             e.preventDefault();
             void handleDeleteSticker(selectedPlanId, selection.stickerId);

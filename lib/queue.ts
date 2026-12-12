@@ -184,7 +184,9 @@ interface RunningQueueEntry {
 }
 
 const runningQueues = new Map<string, RunningQueueEntry>();
-const scheduledQueueWakes = new Map<string, ReturnType<typeof setTimeout>>();
+// 项目级唤醒和单任务补抓可以共存。新的一轮只接管自身覆盖的范围。
+const scheduledQueueWakes = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+const manualImageRuns = new Map<string, { projectId: string; abort: AbortController; done: Promise<void> }>();
 
 export function getQueueStatus(projectId: string): QueueStatus {
   return runningQueues.get(projectId)?.status ?? 'idle';
@@ -198,23 +200,38 @@ export function pauseQueue(projectId: string) {
   }
 }
 
-function clearScheduledQueueWake(projectId: string): void {
-  const timer = scheduledQueueWakes.get(projectId);
-  if (!timer) return;
-  clearTimeout(timer);
-  scheduledQueueWakes.delete(projectId);
+function clearScheduledQueueWake(projectId: string, jobId?: string): void {
+  const wakes = scheduledQueueWakes.get(projectId);
+  if (!wakes) return;
+  for (const [key, timer] of wakes) {
+    if (jobId && key !== jobId) continue;
+    clearTimeout(timer);
+    wakes.delete(key);
+  }
+  if (!wakes.size) scheduledQueueWakes.delete(projectId);
 }
 
 function scheduleQueueWake(projectId: string, options: QueueOptions, nextAt: string): void {
-  clearScheduledQueueWake(projectId);
+  const key = options.jobId ?? '';
+  clearScheduledQueueWake(projectId, options.jobId);
+  const wakes = scheduledQueueWakes.get(projectId) ?? new Map<string, ReturnType<typeof setTimeout>>();
   const delayMs = Math.max(0, new Date(nextAt).getTime() - Date.now());
-  const timer = setTimeout(() => {
-    scheduledQueueWakes.delete(projectId);
-    if (getQueueStatus(projectId) !== 'idle') return;
+  const timer = setTimeout(function wake() {
+    if (wakes.get(key) !== timer) return;
+    const active = runningQueues.get(projectId);
+    if (active) {
+      // 等本项目的其他定向任务退出，避免丢弃已经到期的唤醒。
+      void active.done.then(wake);
+      return;
+    }
+    wakes.delete(key);
+    if (!wakes.size) scheduledQueueWakes.delete(projectId);
+    if (options.jobId && manualImageRuns.has(options.jobId)) return;
     resumeQueue(projectId, options);
   }, delayMs);
   timer.unref?.();
-  scheduledQueueWakes.set(projectId, timer);
+  wakes.set(key, timer);
+  scheduledQueueWakes.set(projectId, wakes);
 }
 
 function nextPendingDownloadRecoveryAt(projectId: string, jobId?: string): string | null {
@@ -222,7 +239,7 @@ function nextPendingDownloadRecoveryAt(projectId: string, jobId?: string): strin
     SELECT MIN(downloadRecoveryNextAt) AS nextAt
     FROM jobs
     WHERE projectId = ? AND (? IS NULL OR id = ?)
-      AND ${DOWNLOAD_RECOVERY_PENDING}
+      AND status = 'needs_check' AND ${DOWNLOAD_RECOVERY_PENDING}
       AND COALESCE(downloadRecoveryAttempts, 0) < ${DOWNLOAD_RECOVERY_MAX_ATTEMPTS}
       AND downloadRecoveryNextAt IS NOT NULL
   `).get(projectId, jobId || null, jobId || null) as { nextAt: string | null } | undefined;
@@ -251,6 +268,9 @@ export function resumeQueue(projectId: string, options: QueueOptions) {
 
 export function cancelQueue(projectId: string) {
   clearScheduledQueueWake(projectId);
+  for (const run of manualImageRuns.values()) {
+    if (run.projectId === projectId) run.abort.abort();
+  }
   const entry = runningQueues.get(projectId);
   const db = getDb();
   const activeJobs = db.prepare(`SELECT id, unifiedModel, status, providerTaskId FROM jobs
@@ -302,7 +322,7 @@ export async function runQueue(options: QueueOptions): Promise<void> {
   if (existingStatus !== 'idle') {
     throw new Error(`Queue is already ${existingStatus} for project ${projectId}`);
   }
-  clearScheduledQueueWake(projectId);
+  clearScheduledQueueWake(projectId, options.jobId);
 
   const abort = new AbortController();
   let finish!: () => void;
@@ -333,6 +353,7 @@ export async function runQueue(options: QueueOptions): Promise<void> {
       id: string; providerTaskId: string | null; executionRevision: number;
     }>;
     for (const row of interrupted) {
+      if (manualImageRuns.has(row.id)) continue;
       const recovered = recoverLegacyMediaSubmission({
         module: 'image', taskId: row.id,
         inputRevision: legacyMediaExecutionRevision(row.executionRevision),
@@ -425,7 +446,7 @@ export async function runQueue(options: QueueOptions): Promise<void> {
 
 export async function drainImageQueues(): Promise<number> {
   for (const projectId of [...scheduledQueueWakes.keys()]) clearScheduledQueueWake(projectId);
-  const entries = [...runningQueues.values()];
+  const entries = [...runningQueues.values(), ...manualImageRuns.values()];
   for (const entry of entries) entry.abort.abort();
   await Promise.all(entries.map((entry) => entry.done));
   return entries.length;
@@ -457,6 +478,7 @@ export async function resumeImageJobPolling(jobId: string, timeoutMs = 300_000):
   if (!job?.providerTaskId && !(job?.providerStatus === 'download_failed' && job.remoteImageUrl)) {
     throw new Error('No provider task ID or accepted image URL to resume');
   }
+  if (manualImageRuns.has(jobId)) throw new Error('该任务正在补抓结果');
   const claimed = db.prepare(`
     UPDATE jobs SET status = 'running', errorMessage = NULL, finishedAt = NULL,
       downloadRecoveryAttempts = 0, downloadRecoveryNextAt = NULL
@@ -469,10 +491,29 @@ export async function resumeImageJobPolling(jobId: string, timeoutMs = 300_000):
       )
   `).run(jobId);
   if (claimed.changes !== 1) throw new Error('Only accepted jobs waiting for polling or download can be resumed');
-  await runJob(
-    { ...job, status: 'running' },
-    { timeoutMs, maxAttempts: Math.max(1, job.maxAttempts || 2), abort: new AbortController().signal },
-  );
+  const projectId = job.projectId;
+  const maxAttempts = Math.max(1, job.maxAttempts || 2);
+  const abort = new AbortController();
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  const team = isServerMediaExecution();
+  if (team) {
+    clearScheduledQueueWake(projectId, jobId);
+    manualImageRuns.set(jobId, { projectId, abort, done });
+  }
+  try {
+    await runJob(
+      { ...job, status: 'running', downloadRecoveryAttempts: 0, downloadRecoveryNextAt: null },
+      { timeoutMs, maxAttempts, abort: abort.signal },
+    );
+    if (team && !abort.signal.aborted) {
+      const nextAt = nextPendingDownloadRecoveryAt(projectId, jobId);
+      if (nextAt) scheduleQueueWake(projectId, { projectId, jobId, concurrency: 1, maxAttempts, timeoutMs }, nextAt);
+    }
+  } finally {
+    if (team) manualImageRuns.delete(jobId);
+    finish();
+  }
 }
 
 async function downloadedImageProblem(buffer: Buffer): Promise<string | null> {

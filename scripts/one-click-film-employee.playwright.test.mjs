@@ -1264,9 +1264,23 @@ try {
   await expect(playhead).toHaveValue('200');
   await expect(coverPanel.getByRole('button', { name: '取当前播放画面' })).toBeEnabled();
   await expect(coverLayer).toHaveCount(0);
+  // 取帧验证要求落在 6–9 秒这段画面。慢速播放给繁忙机器留出真实点击的时间，
+  // 捕获阶段记录当下帧，另核对保存值，避免只验证区间却漏掉取错帧。
+  const coverVideo = page.getByLabel('F02 编辑预览');
+  const takeFrame = coverPanel.getByRole('button', { name: '取当前播放画面' });
+  await coverVideo.evaluate(video => { video.playbackRate = 0.25; });
+  await takeFrame.evaluate(button => {
+    button.addEventListener('click', () => {
+      const video = document.querySelector('video[aria-label="F02 编辑预览"]');
+      document.documentElement.dataset.capturedFrame = String(Math.floor(video.currentTime * 24 + 1e-6));
+    }, { capture: true, once: true });
+  });
   await page.getByRole('button', { name: '播放', exact: true }).click();
-  await expect.poll(() => page.getByLabel('F02 编辑预览').evaluate(video => video.currentTime)).toBeGreaterThan(7.5);
-  await coverPanel.getByRole('button', { name: '取当前播放画面' }).click();
+  await expect.poll(() => coverVideo.evaluate(video => video.paused ? 0 : video.currentTime)).toBeGreaterThan(7.5);
+  await takeFrame.click();
+  const clickedFrame = await page.evaluate(() => Number(document.documentElement.dataset.capturedFrame));
+  await coverVideo.evaluate(video => { video.playbackRate = 1; });
+  assert.ok(clickedFrame >= 144 && clickedFrame < 216, '实际点击时应位于替换镜头，帧号 ' + clickedFrame);
   await expect(coverLayer).toBeVisible();
   await expect(coverLayer).not.toHaveAttribute('src', firstCover);
   const chosenCover = await coverLayer.getAttribute('src');
@@ -1291,6 +1305,7 @@ try {
   await expect(page.getByText('已自动保存', { exact: true })).toBeVisible();
   const f02Draft = (await readPackaging()).find((item) => item.entryCode === 'F02');
   assert.equal(f02Draft.options.coverMedia.kind, 'video_frame');
+  assert.equal(f02Draft.options.coverMedia.frame, clickedFrame, '保存的封面必须与实际点击帧一致');
   assert.ok(f02Draft.options.coverMedia.frame >= 144 && f02Draft.options.coverMedia.frame < 216);
   await api.json(member, `/api/one-click-film/${projectId}/packaging`, 'POST', {
     action: 'edit', entryCode: 'F02', revision: f02Draft.revision - 1, options: { coverMedia: null },
@@ -1311,7 +1326,7 @@ try {
   await expect(savedCover).toHaveAttribute('src', /\/card-covers\/F02\?/);
   const savedCoverUrl = await savedCover.getAttribute('src');
   await assertCardThumbnail(savedCoverUrl, chosenCover);
-  assert.ok([403, 404].includes((await api.raw(stranger, savedCoverUrl)).status), '成片封面必须拒绝无权限员工');
+  assert.equal((await api.raw(stranger, savedCoverUrl)).status, 404, '跨员工卡片封面必须隐藏');
   stage = 'GPT Image 2.6 候选生成、采用及入账';
   await openPackaging('F01');
   await expect(coverLayer).toBeVisible();

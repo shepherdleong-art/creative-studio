@@ -18,3 +18,10 @@ for (const change of [
 ]) assert.deepEqual(advanceStickerCopyHistory(stack, [change]), stack, '换版本、外部编辑或跨修订都不能升级旧历史');
 assert.deepEqual(stack[0].targets.map((target) => target.before), [snapshot, snapshot]);
 console.log('贴纸历史修订通过：连续本地编辑/撤销推进，版本变化与外部修订保留冲突保护。');
+
+const manual = { kind: 'edit' as const, planId: 'one', outputVersionId: 'one-v1', currentEditRevision: 7, before: {}, after: {} };
+const local = { planId: 'one', outputVersionId: 'one-v1', beforeEditRevision: 7, afterEditRevision: 8 };
+const next = advanceStickerCopyHistory([manual], [local]);
+assert.deepEqual(next[0], { ...manual, currentEditRevision: 8 }, '本窗口的连续编辑推进普通历史的修订');
+assert.deepEqual(advanceStickerCopyHistory([manual], [{ ...local, beforeEditRevision: 9, afterEditRevision: 10 }]), [manual]);
+assert.deepEqual(advanceStickerCopyHistory([manual], [{ ...local, outputVersionId: 'other' }]), [manual]);

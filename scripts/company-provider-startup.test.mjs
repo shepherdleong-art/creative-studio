@@ -147,7 +147,7 @@ test('LiteLLM 子进程启动前剥离六个代理变量，且只影响子进程
 });
 
 test('公司健康 API 从 dataRoot 读取并明确禁止缓存', () => {
-  assert.match(healthRoute, /inspectCompanyProviderRuntime\(\{ root: dataRoot\(\) \}\)/);
+  assert.match(healthRoute, /inspectCompanyProviderRuntimeForManage\(\{ root: dataRoot\(\), fresh \}\)/);
   assert.match(healthRoute, /Cache-Control.*no-store/);
   assert.doesNotMatch(healthRoute, /process\.cwd\(\)/);
 });

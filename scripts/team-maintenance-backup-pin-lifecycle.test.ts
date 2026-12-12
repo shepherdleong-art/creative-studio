@@ -15,6 +15,7 @@ import {
 import { createTeamBackup } from '../lib/team-service/maintenance/backup.ts';
 import {
   deleteTeamBackupAndReleasePin,
+  inspectTeamBackupDeletion,
   inspectBackupPinInventory,
   pruneReleasedBackupPinHistory,
   releaseMissingBackupPins,
@@ -276,6 +277,22 @@ try {
       backupId: 'manual-delete', release: { releaseId: 'release-delete', packageSha256: 'a'.repeat(64) },
       config: { version: 'config-1', filePath: config.filePath }, now: () => now,
     });
+    const upgrade = await createTeamBackup({
+      db: deletion.db, principal: admin, dataRoot: deletion.dataRoot, storageRoot: deletion.storageRoot,
+      backupRoot: deletion.backupRoot, deploymentId: 'deployment-delete', type: 'pre-upgrade',
+      backupId: 'protected-upgrade', release: { releaseId: 'release-delete', packageSha256: 'a'.repeat(64) },
+      config: { version: 'config-1', filePath: config.filePath }, now: () => now,
+    });
+    const protectedBackup = {
+      db: deletion.db, principal: admin, backupRoot: deletion.backupRoot, deploymentId: 'deployment-delete',
+      type: 'pre-upgrade' as const, backupId: upgrade.manifest.backupId, now: () => now,
+    };
+    await assert.rejects(inspectTeamBackupDeletion(protectedBackup), /升级前备份/);
+    await assert.rejects(deleteTeamBackupAndReleasePin(protectedBackup), /升级前备份/);
+    assert.ok(fs.existsSync(upgrade.directory));
+    assert.equal(deletion.db.prepare('SELECT releasedAt FROM team_backup_pins WHERE id = ?')
+      .pluck().get(upgrade.manifest.pin!.id), null);
+
     const deleted = await deleteTeamBackupAndReleasePin({
       db: deletion.db, principal: admin, backupRoot: deletion.backupRoot, deploymentId: 'deployment-delete',
       type: 'manual', backupId: created.manifest.backupId, now: () => now,

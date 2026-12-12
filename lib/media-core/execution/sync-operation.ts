@@ -137,7 +137,7 @@ export async function executeSyncOperation<T>(input: {
     context: hashContext,
   })).digest('hex');
   const businessAttempt = context.businessAttempt ?? { id: `${context.taskId}:${context.step}`, number: 1 };
-  const enqueue = () => runtime.facade.enqueue({
+  const enqueue = (allowRetry = false) => runtime.facade.enqueue({
     operationKey,
     actor: { userId: access.actor.userId },
     scope: context.scope,
@@ -154,9 +154,10 @@ export async function executeSyncOperation<T>(input: {
     credentialVersionRef: input.credentialVersionRef,
     requiredPools: context.requiredPools ?? ['media:remote'],
     quote: input.quote,
-    retryFailed,
+    retryFailed: allowRetry,
   });
-  let operation = enqueue().operation;
+  // 只有调用入口能重开失败操作。异常后的幂等查询不能消费第二次重试。
+  let operation = enqueue(retryFailed).operation;
   for (;;) {
     if (operation.status === 'succeeded') return input.replay(operation.result);
     if (operation.status === 'failed') throw new MediaExecutionFailedError('媒体调用已明确失败', operation.result);

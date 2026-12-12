@@ -5,6 +5,11 @@ import nextTs from "eslint-config-next/typescript";
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
+  // Electron/Node 通过 --require 预加载的 CommonJS 文件只允许引用 Node 内置模块。
+  {
+    files: ["packaging/win-hide-spawn.cjs"],
+    rules: { "@typescript-eslint/no-require-imports": ["error", { allow: ["^node:"] }] },
+  },
   // Override default ignores of eslint-config-next.
   globalIgnores([
     // Default ignores of eslint-config-next:
@@ -24,6 +29,9 @@ const eslintConfig = defineConfig([
     "outputs/**",
     // 本仓库约定 git worktree 放在 .worktrees/ 下（各自带 .next 构建缓存），不参与 lint：
     ".worktrees/**",
+    ".claude/worktrees/**",
+    // 随模板分发的第三方压缩代码，原字节属于冻结模板资源。
+    "packaging/templates/**/gsap.min.js",
   ]),
 ]);
 

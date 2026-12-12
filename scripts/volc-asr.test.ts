@@ -260,6 +260,20 @@ try {
     2,
   );
 
+  // 一次明确重试只许可创建一次新尝试。失败后被动打开编辑器不能重开操作。
+  let failedPosts = 0;
+  globalThis.fetch = async () => {
+    failedPosts += 1;
+    return reply('20000000', { result: { text: '', words: [] } });
+  };
+  await assert.rejects(transcribe('twice-failed'), /没有返回正文和逐字时间/);
+  await assert.rejects(transcribe('twice-failed', true), /没有返回正文和逐字时间/);
+  assert.equal(db.prepare("SELECT status FROM execution_operations WHERE taskId = 'twice-failed'").pluck().get(), 'failed');
+  await assert.rejects(transcribe('twice-failed'));
+  assert.equal(failedPosts, 2, '重开编辑器不得再次付费');
+  await assert.rejects(transcribe('twice-failed', true));
+  assert.equal(failedPosts, 3, '用户仍可再次明确重试');
+
   console.log('豆包 ASR 适配器契约通过');
 } finally {
   clearExecutionModuleRuntime();

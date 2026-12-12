@@ -21,10 +21,7 @@ function bundle(filename) {
   modules.set(filename, entry);
   const raw = fs.readFileSync(filename, 'utf8');
   if (filename.endsWith('.css')) {
-    styles.push(raw.replace(/:global\(([^)]+)\)/g, '$1'));
-    entry.source = 'module.exports = ' + JSON.stringify(Object.fromEntries(
-      [...raw.matchAll(/\.([a-zA-Z_][\w-]*)/g)].map(match => [match[1], match[1]]),
-    ));
+    styles.push({ filename, raw, entry });
     return entry.id;
   }
   entry.source = /\.tsx?$/.test(filename) ? ts.transpileModule(raw, {
@@ -45,6 +42,23 @@ const editorId = bundle(path.join(root, 'components/one-click-film/PackagingDraf
 const require = createRequire(import.meta.url);
 const reactId = bundle(require.resolve('react'));
 const domId = bundle(require.resolve('react-dom/client'));
+// 与生产一致地隔离 CSS Modules。字体按钮和图片放大按钮都叫 trigger。
+const localByDefault = require('next/dist/compiled/postcss-modules-local-by-default');
+const scope = require('next/dist/compiled/postcss-modules-scope');
+const compiledCss = [];
+for (const { filename, raw, entry } of styles) {
+  const result = await postcss([
+    localByDefault({ mode: 'local' }),
+    scope({ generateScopedName: name => 'ocf_' + entry.id + '_' + name }),
+  ]).process(raw, { from: filename });
+  const classes = {};
+  result.root.walkRules(':export', rule => {
+    rule.walkDecls(decl => { classes[decl.prop] = decl.value; });
+    rule.remove();
+  });
+  entry.source = 'module.exports=' + JSON.stringify(classes);
+  compiledCss.push(result.root.toString());
+}
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'one-click-film-timeline-'));
 const media = path.join(tmp, 'source.mp4');
 const generated = spawnSync(require('ffmpeg-static'), [
@@ -98,7 +112,7 @@ load(${domId}).createRoot(document.getElementById('root')).render(React.createEl
 const globalCss = (await postcss([tailwind()]).process(fs.readFileSync(path.join(root, 'app/globals.css'), 'utf8'), {
   from: path.join(root, 'app/globals.css'),
 })).css;
-const css = `${globalCss}*{box-sizing:border-box}body{margin:0;min-width:0}button,input,select,textarea{font:inherit}video{max-width:100%}${styles.join('\n')}`;
+const css = `${globalCss}*{box-sizing:border-box}body{margin:0;min-width:0}button,input,select,textarea{font:inherit}video{max-width:100%}${compiledCss.join('\n')}`;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type {
+  CreateUploadsResult,
   ClientStatus,
   ClientTransferStatus,
   DesktopBridge,
@@ -160,8 +161,11 @@ export function useControlledUploads(options: {
     };
   }, [hasActive, mode, refresh]);
 
-  const registerIds = useCallback((ids: string[]) => {
-    for (const id of ids) tracked.current.add(id);
+  const registerUploads = useCallback(({ transferIds, rejected }: CreateUploadsResult) => {
+    if (rejected?.length) {
+      setError(rejected.map(({ index, reason }) => '第 ' + (index + 1) + ' 个文件：' + reason).join('；'));
+    }
+    for (const id of transferIds) tracked.current.add(id);
     void refresh();
   }, [refresh]);
 
@@ -171,7 +175,7 @@ export function useControlledUploads(options: {
     setError(null);
     try {
       const result = await bridge()!.chooseUploadFiles(target);
-      registerIds(result.transferIds);
+      registerUploads(result);
       return result.transferIds;
     } catch (nextError) {
       setError(errorMessage(nextError));
@@ -179,7 +183,7 @@ export function useControlledUploads(options: {
     } finally {
       setBusy(false);
     }
-  }, [mode, registerIds, target]);
+  }, [mode, registerUploads, target]);
 
   const drop = useCallback(async (files: File[]): Promise<string[]> => {
     if (mode !== 'ready' || !target) return [];
@@ -187,7 +191,7 @@ export function useControlledUploads(options: {
     setError(null);
     try {
       const result = await bridge()!.uploadDroppedFiles(files, target);
-      registerIds(result.transferIds);
+      registerUploads(result);
       return result.transferIds;
     } catch (nextError) {
       setError(errorMessage(nextError));
@@ -195,7 +199,7 @@ export function useControlledUploads(options: {
     } finally {
       setBusy(false);
     }
-  }, [mode, registerIds, target]);
+  }, [mode, registerUploads, target]);
 
   const retry = useCallback(async (transferId: string) => {
     setError(null);

@@ -510,7 +510,7 @@ export class RemoteTransferController {
 
   private pauseForIdentity(): void {
     for (const record of this.account.transfers) {
-      if (record.state === 'ready' || record.state === 'cancelled') continue;
+      if (record.state !== 'queued' && record.state !== 'running') continue;
       record.state = 'paused';
       record.pauseReason = 'identity';
       this.aborts.get(record.id)?.abort();
@@ -557,14 +557,17 @@ export class RemoteTransferController {
       this.currentUserId = userId;
       this.accountKey = nextKey;
       this.account = nextAccount;
-      // 异常退出不会触发 stop()；恢复已持久化但已没有执行器的主动下载。
+      // 异常退出不会触发 stop()。只恢复原本在执行或排队的任务，保留手动暂停和终态。
       for (const record of this.account.transfers) {
-        if (record.customRoot && (record.state === 'running' || record.state === 'queued')) {
+        if ((record.kind === 'upload' || record.customRoot) && (record.state === 'running' || record.state === 'queued')) {
           record.state = 'paused';
           record.pauseReason = this.updateBlocked ? 'update' : 'identity';
         }
       }
-      if (!this.updateBlocked) this.resumeReason('identity');
+      if (!this.updateBlocked) {
+        this.resumeReason('identity');
+        this.resumeReason('update');
+      }
     })();
     try {
       await this.synchronizing;
@@ -691,11 +694,16 @@ export class RemoteTransferController {
     if (this.updateBlocked) throw new Error('客户端更新期间传输已暂停');
   }
 
-  async createUploads(filePaths: string[], target: RemoteUploadTarget): Promise<string[]> {
+  async createUploads(
+    filePaths: string[],
+    target: RemoteUploadTarget,
+    onRejected?: (index: number) => void,
+  ): Promise<string[]> {
     this.requireActive();
     if (!Array.isArray(filePaths) || filePaths.length < 1 || filePaths.length > 100) throw new Error('上传文件数量无效');
     const normalizedTarget = normalizeRemoteUploadTarget(target);
-    const sources = await Promise.all(filePaths.map(async (selected) => {
+    const account = this.account;
+    const sources = await Promise.allSettled(filePaths.map(async (selected) => {
       const sourcePath = path.resolve(selected);
       const stat = await fs.promises.lstat(sourcePath);
       if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('只能上传本机普通文件');
@@ -705,9 +713,17 @@ export class RemoteTransferController {
         fingerprint: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
       };
     }));
+    this.requireActive();
+    if (account !== this.account) throw new Error('账号已切换，请重新选择上传文件');
     const ids: string[] = [];
     const records: TransferRecord[] = [];
-    for (const source of sources) {
+    for (const [index, result] of sources.entries()) {
+      if (result.status === 'rejected') {
+        if (!onRejected) throw new Error('无法读取所选文件，请重新选择');
+        onRejected(index);
+        continue;
+      }
+      const source = result.value;
       const record: TransferRecord = {
         id: randomUUID(), kind: 'upload', state: 'queued', sourcePath: source.sourcePath,
         sourceFingerprint: source.fingerprint,
@@ -716,10 +732,10 @@ export class RemoteTransferController {
         mimeType: 'application/octet-stream', idempotencyKey: randomUUID(), target: normalizedTarget,
         diagnosticActorUserId: this.currentUserId!,
       };
-      this.account.transfers.push(record);
       records.push(record);
       ids.push(record.id);
     }
+    this.account.transfers.push(...records);
     this.save();
     for (const record of records) this.track(record, () => this.runUpload(record));
     return ids;
@@ -740,7 +756,8 @@ export class RemoteTransferController {
   private async runUpload(record: TransferRecord): Promise<void> {
     record.diagnosticPhase = 'registration';
     const abort = this.aborts.get(record.id)!;
-    const stat = await fs.promises.stat(record.sourcePath!);
+    const stat = await fs.promises.lstat(record.sourcePath!);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw sourceChangedError();
     const fingerprint = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     if (fingerprint !== record.sourceFingerprint) throw sourceChangedError();
     record.totalBytes = stat.size;
@@ -757,8 +774,10 @@ export class RemoteTransferController {
       if (`${afterHash.size}:${afterHash.mtimeMs}:${afterHash.ctimeMs}` !== fingerprint) throw sourceChangedError();
       this.save();
     }
-    if (!record.uploadId) {
-      const response = await this.request('/api/team/uploads', {
+    // 进程可能在服务端落盘与本地回执保存之间退出。已登记的传输以服务端缺片清单为准。
+    const response = record.uploadId
+      ? await this.request('/api/team/uploads/' + encodeURIComponent(record.uploadId), { signal: abort.signal })
+      : await this.request('/api/team/uploads', {
         method: 'POST', signal: abort.signal,
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -771,20 +790,38 @@ export class RemoteTransferController {
           sourceFingerprint: record.sourceFingerprint, idempotencyKey: record.idempotencyKey,
         }),
       });
-      const body = await response.json() as { uploadId?: unknown; partSize?: unknown; missingParts?: unknown };
-      if (typeof body.uploadId !== 'string' || typeof body.partSize !== 'number' || !Array.isArray(body.missingParts)) {
-        throw new Error('上传登记响应无效');
-      }
-      record.uploadId = body.uploadId;
-      record.partSize = body.partSize;
-      record.missingParts = body.missingParts.filter((part): part is number => Number.isSafeInteger(part));
-      const missing = new Set(record.missingParts);
-      const totalParts = Math.ceil(record.expectedSize! / record.partSize);
-      record.processedBytes = Array.from({ length: totalParts }, (_, index) => index + 1)
-        .filter((part) => !missing.has(part))
-        .reduce((sum, part) => sum + Math.min(record.partSize!, record.expectedSize! - (part - 1) * record.partSize!), 0);
-      this.save();
+    const body = await response.json() as {
+      id?: string; uploadId?: string; state?: string; partSize?: number; missingParts?: number[];
+    };
+    abort.signal.throwIfAborted();
+    const uploadId = body.uploadId ?? body.id;
+    if (!uploadId || typeof uploadId !== 'string' || (record.uploadId && record.uploadId !== uploadId)) {
+      throw new Error('上传登记响应无效');
     }
+    if (body.state === 'ready') {
+      record.state = 'ready';
+      record.processedBytes = record.expectedSize;
+      return;
+    }
+    if (body.state === 'cancelled') {
+      record.state = 'cancelled';
+      return;
+    }
+    const partSize = body.partSize;
+    if (!partSize || !Number.isSafeInteger(partSize) || partSize < 1 || !Array.isArray(body.missingParts)) {
+      throw new Error('上传分片信息无效');
+    }
+    const totalParts = Math.ceil(stat.size / partSize);
+    if (body.missingParts.some(part => !Number.isSafeInteger(part) || part < 1 || part > totalParts)) {
+      throw new Error('上传分片编号无效');
+    }
+    record.uploadId = uploadId;
+    record.partSize = partSize;
+    record.missingParts = [...new Set(body.missingParts)];
+    record.processedBytes = stat.size - record.missingParts.reduce(
+      (sum, part) => sum + Math.min(partSize, stat.size - (part - 1) * partSize), 0,
+    );
+    this.save();
     const handle = await fs.promises.open(record.sourcePath!, 'r');
     record.phase = 'uploading';
     record.diagnosticPhase = 'parts';
@@ -1144,7 +1181,7 @@ export class RemoteTransferController {
     this.updateBlocked = true;
     this.pendingUploads.clear();
     for (const record of this.account.transfers) {
-      if (record.state === 'ready' || record.state === 'cancelled' || record.pauseReason === 'manual') continue;
+      if (record.state !== 'queued' && record.state !== 'running') continue;
       record.state = 'paused';
       record.pauseReason = 'update';
       this.aborts.get(record.id)?.abort();

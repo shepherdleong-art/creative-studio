@@ -6,6 +6,7 @@ import type {
   ThemePreference,
   ClientDiagnosticInput,
   ClientDownloadManifest,
+  CreateUploadsResult,
   CreateDownloadsOptions,
   CreateDownloadsResult,
 } from './bridge-types';
@@ -60,8 +61,8 @@ export interface DesktopIpcHandlers {
   openFolder(relativePath: string): Promise<OpenFolderResult>;
   revealItem(relativePath: string): Promise<RevealItemResult>;
   setThemePreference(preference: ThemePreference): void;
-  chooseUploadFiles(target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
-  uploadDroppedFiles(filePaths: string[], target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
+  chooseUploadFiles(target: RemoteUploadTarget): Promise<CreateUploadsResult>;
+  uploadDroppedFiles(filePaths: string[], target: RemoteUploadTarget): Promise<CreateUploadsResult>;
   createDownloads(manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): void;
   resumeTransfer(transferId: string): void;

@@ -86,6 +86,9 @@ const session = {
       assert.equal(upload.usage, 'image', '业务发布用途必须匹配 ticket 11 合同');
       return Response.json({ uploadId: `upload-${account}`, partSize: 4, missingParts: [1, 2] });
     }
+    if (pathname === '/api/team/uploads/upload-user-a') {
+      return Response.json({ id: 'upload-user-a', state: 'receiving', partSize: 4, missingParts: [1, 2] });
+    }
     if (pathname === '/api/team/uploads/upload-user-a/parts/1' && firstPart) {
       firstPart = false;
       firstPartStarted.resolve();
@@ -330,6 +333,9 @@ try {
     maxTimerGap = Math.max(maxTimerGap, now - lastTimerTick);
     lastTimerTick = now;
   }, 10);
+  // 模拟异常退出时的磁盘快照：两条传输已有 uploadId，三条还在等并发位。
+  const crashState = path.join(root, 'upload-after-crash');
+  fs.cpSync(uploadStateRoot, crashState, { recursive: true });
   releaseParts.resolve();
   await scheduler.waitForIdle();
   clearInterval(uploadTimer);
@@ -344,6 +350,57 @@ try {
     assert.equal(Object.hasOwn(record, 'localPath'), false);
     assert.equal(Object.hasOwn(record, 'sourcePath'), false);
   }
+  const recoveredParts = [];
+  const checkedUploads = [];
+  const restarted = new RemoteTransferController({
+    origin: 'https://studio.example.test', deploymentId: 'deployment-scheduler',
+    stateRoot: crashState, platform: 'windows', reveal: () => {},
+    session: { ...uploadSession, async fetch(url, options = {}) {
+      const route = new URL(url).pathname;
+      if (/^\/api\/team\/uploads\/scheduled-\d+$/.test(route)) {
+        const id = route.split('/').at(-1);
+        checkedUploads.push(id);
+        // 旧进程未收到第 1 片的回执，但服务端已落盘。只能重发仍缺少的第 3 片。
+        return Response.json({ id, state: 'receiving', partSize: 1024 * 1024, missingParts: [3] });
+      }
+      if (route.includes('/parts/')) recoveredParts.push(route);
+      return uploadSession.fetch(url, options);
+    } },
+  });
+  await restarted.synchronizeIdentity();
+  await restarted.waitForIdle();
+  assert.deepEqual(checkedUploads.sort(), ['scheduled-1', 'scheduled-2']);
+  assert.equal(recoveredParts.filter((route) => route.endsWith('/3')).length, 2);
+  assert.equal(recoveredParts.filter((route) => route.endsWith('/1')).length, 3);
+  assert.equal(restarted.listTransfers().filter((record) => record.state === 'ready').length, 4);
+  assert.equal(restarted.listTransfers().filter((record) => record.state === 'failed').length, 1);
+  await restarted.stop();
+
+  const updateState = path.join(root, 'update-state');
+  const newController = () => new RemoteTransferController({
+    origin: 'https://studio.example.test', deploymentId: 'deployment-scheduler',
+    stateRoot: updateState, session: uploadSession, platform: 'windows', reveal: () => {},
+  });
+  const upgrading = newController();
+  await upgrading.synchronizeIdentity();
+  const target = { resourceType: 'project', resourceId: 'project-scheduler', targetKind: 'batch_asset', role: 'opening' };
+  const [paused, toResume] = await upgrading.createUploads(uploadFiles.slice(1, 3), target);
+  upgrading.pauseTransfer(paused);
+  await upgrading.pauseForUpdate();
+  await upgrading.stop();
+  const updated = newController();
+  await updated.synchronizeIdentity();
+  await updated.waitForIdle();
+  assert.equal(updated.listTransfers().find(t => t.id === toResume).state, 'ready', '更新重启后自动续传');
+  assert.equal(updated.listTransfers().find(t => t.id === paused).pauseReason, 'manual', '不得恢复用户手动暂停的传输');
+  const failed = [];
+  const accepted = await updated.createUploads([path.join(uploadDir, 'gone.mp4'), uploadFiles[3]], target,
+    (index) => failed.push(index));
+  await updated.waitForIdle();
+  assert.deepEqual(failed, [0], '校验后移走的文件单独报错');
+  assert.equal(accepted.length, 1);
+  assert.equal(updated.listTransfers().find(t => t.id === accepted[0]).state, 'ready');
+  await updated.stop();
   const transferSource = fs.readFileSync(path.join(import.meta.dirname, '..', 'desktop', 'client', 'remote-transfer.ts'), 'utf8');
   assert.doesNotMatch(transferSource, /fs\.readSync\b/, '主进程不得同步读取被传输文件');
   assert.doesNotMatch(transferSource, /fs\.copyFileSync\b/, '跨盘存盘必须保持异步复制');

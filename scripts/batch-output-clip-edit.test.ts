@@ -317,6 +317,16 @@ try {
   assert.deepEqual(currentArrangement(plans[0]).cover, { assetId: assetC, timeUs: 6_500_000 });
   const coverView = getBatchOutputArrangementView(db, projectId, batchId, plans[0]);
   assert.equal(coverView.coverAssetId, assetC);
+  const beforeStaleEdit = currentArrangement(plans[0]);
+  for (const stale of [
+    { expectedOutputVersionId: coverEdit.outputVersionId, expectedEditRevision: coverEdit.editRevision - 1 },
+    { expectedOutputVersionId: 'previous-version', expectedEditRevision: coverEdit.editRevision },
+  ]) {
+    assert.throws(() => applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+      type: 'delete', clipId: coverView.clips[0].clipId, ...stale,
+    }), /成片已被修改/);
+    assert.deepEqual(currentArrangement(plans[0]), beforeStaleEdit);
+  }
   assert.equal(coverView.coverTimeUs, 6_500_000);
   assert.deepEqual(coverView.poolAssets.find((asset) => asset.assetId === assetA)?.usedByPlanIds, [plans[0]]);
   assert.deepEqual(coverView.poolAssets.find((asset) => asset.assetId === assetA)?.coverUsedByPlanIds, []);

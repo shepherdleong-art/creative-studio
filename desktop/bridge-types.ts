@@ -1,5 +1,11 @@
 export type ThemePreference = 'light' | 'dark' | 'system';
 
+export interface CreateUploadsResult {
+  transferIds: string[];
+  /** 按用户的选择顺序报告失败项，不暴露本机路径。 */
+  rejected?: Array<{ index: number; reason: string }>;
+}
+
 export interface RemoteUploadTarget {
   resourceType: string;
   resourceId: string;
@@ -98,8 +104,8 @@ export interface DesktopBridge {
   openFolder(relativePath: string): Promise<{ opened: boolean; message?: string }>;
   revealItem(relativePath: string): Promise<{ revealed: boolean; message?: string }>;
   setThemePreference(preference: ThemePreference): Promise<void>;
-  chooseUploadFiles(target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
-  uploadDroppedFiles(files: File[], target: RemoteUploadTarget): Promise<{ transferIds: string[] }>;
+  chooseUploadFiles(target: RemoteUploadTarget): Promise<CreateUploadsResult>;
+  uploadDroppedFiles(files: File[], target: RemoteUploadTarget): Promise<CreateUploadsResult>;
   /** 一键下载全部：把服务器清单交给受管下载，可选由主进程弹框选保存文件夹。 */
   createDownloads(manifests: ClientDownloadManifest[], options?: CreateDownloadsOptions): Promise<CreateDownloadsResult>;
   pauseTransfer(transferId: string): Promise<void>;

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { assertSupportedPackagingConfigLayoutVersions, type FinalEditPackagingConfig } from './packaging-vars.ts';
 import { PackagingError, resolvePackagingDir, resolvePackagingTemplateDir } from './packaging-runtime.ts';
 import { readPackagingLayoutBundle } from './packaging-layout-manifest.ts';
-import { userFontDir } from './packaging-font.ts';
+import { buildConfigFontFacesCss, safeFontFilename, userFontDir } from './packaging-font.ts';
 import { dataRoot } from '../data-root.ts';
 import {
   packagingSharedAssetUrl,
@@ -214,6 +214,38 @@ export function sharedPackagingStickerAssets<T extends { file: string; previewFi
   }));
 }
 
+/** 切换模板时只替换模板和内置资源，用户字体仍由成片的鉴权路由交付。 */
+export function optimisticPreviewFontCss(config: FinalEditPackagingConfig, scope: string): string {
+  if (!currentTeamActorUserId()) return buildConfigFontFacesCss(config);
+  const files = [config.titleFont, config.subtitleFont, config.pointFont]
+    .map(font => safeFontFilename(font?.file)).filter((file): file is string => Boolean(file));
+  if (!files.length) return '';
+  if (config.layoutRuntimeBundleVersion === 2 && config.layoutResolution?.status === 'resolved') {
+    const { bundleDir, manifest } = readPackagingLayoutBundle(config.layoutResolution);
+    if (manifest.template === config.template && files.every(file => manifest.files['user-fonts/' + file])) {
+      registerPackagingPreviewBundle(config, scope);
+      return buildConfigFontFacesCss(config, path.join(bundleDir, 'user-fonts'))
+        .replaceAll('"fonts/user/', '"' + scope + '/' + manifest.geometryManifestHash + '/fonts/user/');
+    }
+  }
+  // 首次布局或尚未冻结的新字体只能读取当前组保存的字体槽。
+  return buildConfigFontFacesCss(config).replaceAll('"fonts/user/', '"' + scope + '/current-font/');
+}
+
+function selectedFontResponse(config: FinalEditPackagingConfig, segments: string[], scope: string, request?: Request) {
+  const file = safeFontFilename(segments[1]);
+  if (segments.length !== 2 || !file || ![config.titleFont, config.subtitleFont, config.pointFont].some(font => font?.file === file)) {
+    throw new PackagingError('layout_resource_missing', '字体不属于当前成片', 404);
+  }
+  const absolute = path.join(userFontDir(), file);
+  if (!fs.lstatSync(absolute, { throwIfNoEntry: false })?.isFile()) {
+    throw new PackagingError('layout_resource_missing', '字体不存在', 404);
+  }
+  const bytes = fs.readFileSync(absolute);
+  return previewAssetBytes(bytes, createHash('sha256').update(bytes).digest('hex'),
+    MIME[path.extname(file).toLowerCase()], 'current-font/' + file, scope, request);
+}
+
 /** 调用方先经过成片归属授权；仅接受当前布局或此前已向同一成片交付文档的冻结资源。 */
 export function packagingPreviewAssetResponse(
   config: FinalEditPackagingConfig,
@@ -221,6 +253,9 @@ export function packagingPreviewAssetResponse(
   scope?: string,
   request?: Request,
 ): Response {
+  if (currentTeamActorUserId() && scope?.startsWith('/api/final-edit-groups/') && segments?.[0] === 'current-font') {
+    return selectedFontResponse(config, segments, scope, request);
+  }
   if (scope && /^[a-f0-9]{64}$/.test(segments?.[0] ?? '')) {
     const file = previewGrantPath(scope, segments[0]);
     if (fs.existsSync(file)) {
@@ -249,7 +284,10 @@ export function packagingPreviewAssetResponse(
     file = `templates/${config.template}/${relative}`;
   }
   const bytes = verifiedBytes(bundleDir, manifest.files, file);
-  const contentHash = manifest.files[file]!;
+  return previewAssetBytes(bytes, manifest.files[file]!, mime, file, scope, request);
+}
+
+function previewAssetBytes(bytes: Buffer, contentHash: string, mime: string, file: string, scope?: string, request?: Request) {
   const actorUserId = currentTeamActorUserId();
   const etag = actorScopedContentEtag(actorUserId, 'packaging-layout-resource', contentHash, [scope ?? '', file]);
   const headers = new Headers({
