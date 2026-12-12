@@ -1251,10 +1251,18 @@ try {
   assert.equal(await subtitleSvg.locator('tspan').count(), 0);
   await page.getByRole('tab', { name: '镜头', exact: true }).click();
   await expect(caption).toBeVisible();
+  // 此处检查同一句在播放和暂停时是否都可见，避免操作延迟跨过这句的出点。
+  const coverVideo = page.getByLabel('F02 编辑预览');
+  const preparedCue = preparedDraft.subtitleCues[0];
+  await coverVideo.evaluate(video => { video.playbackRate = 0.25; });
   await page.getByRole('button', { name: '播放', exact: true }).click();
   await expect(caption).toBeVisible();
-  await expect.poll(() => page.getByLabel('F02 编辑预览').evaluate((video) => video.currentTime)).toBeGreaterThan(0.1);
+  await expect.poll(() => coverVideo.evaluate(video => video.paused ? 0 : video.currentTime))
+    .toBeGreaterThan(preparedCue.startSec + 0.1);
   await page.getByRole('button', { name: '暂停', exact: true }).click();
+  const pausedAt = await coverVideo.evaluate(video => video.currentTime);
+  assert.ok(pausedAt >= preparedCue.startSec && pausedAt < preparedCue.endSec,
+    '暂停时应仍在识别字幕的有效时间内，实际正文秒数 ' + pausedAt);
   await expect(caption).toBeVisible();
   await expect(draftCaptionHint).toHaveCount(0);
   await playhead.fill('200');
@@ -1266,9 +1274,7 @@ try {
   await expect(coverLayer).toHaveCount(0);
   // 取帧验证要求落在 6–9 秒这段画面。慢速播放给繁忙机器留出真实点击的时间，
   // 捕获阶段记录当下帧，另核对保存值，避免只验证区间却漏掉取错帧。
-  const coverVideo = page.getByLabel('F02 编辑预览');
   const takeFrame = coverPanel.getByRole('button', { name: '取当前播放画面' });
-  await coverVideo.evaluate(video => { video.playbackRate = 0.25; });
   await takeFrame.evaluate(button => {
     button.addEventListener('click', () => {
       const video = document.querySelector('video[aria-label="F02 编辑预览"]');
