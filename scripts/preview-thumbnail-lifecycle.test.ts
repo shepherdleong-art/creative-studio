@@ -38,6 +38,44 @@ function reader() {
 }
 
 try {
+  for (const kind of ['frame', 'strip'] as const) {
+    const storageRoot = path.join(root, 'async-remove-' + kind);
+    const sourceFingerprint = digest(video);
+    const entered = Promise.withResolvers<string>();
+    const release = Promise.withResolvers<void>();
+    const originalRm = fs.promises.rm;
+    fs.promises.rm = (async (...args: Parameters<typeof originalRm>) => {
+      const file = String(args[0]);
+      if (file.endsWith('.tmp.jpg')) {
+        entered.resolve(file);
+        await release.promise;
+      }
+      return originalRm(...args);
+    }) as typeof originalRm;
+    module.syncBuiltinESMExports();
+    const options = { storageRoot, sourcePath: video, sourceFingerprint };
+    const work = kind === 'strip'
+      ? shared.materializeVideoScrubStrip({ ...options, durationUs: 2_000_000 })
+      : shared.materializePreviewVideoFrame({ ...options, frameBucket: 2, maxEdge: 480 });
+    try {
+      const temporary = await bounded(Promise.race([entered.promise, work.then(() => '')]));
+      assert.ok(temporary, kind + ' 临时图片应异步移除');
+      assert.ok(fs.existsSync(temporary));
+      let drained = false;
+      const stopping = shared.stopVideoPreviewJobs().then(() => { drained = true; });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(drained, false, '关闭必须等待临时文件确实移除');
+      release.resolve();
+      await bounded(stopping);
+      assert.equal(fs.existsSync(temporary), false);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([work]);
+      fs.promises.rm = originalRm;
+      module.syncBuiltinESMExports();
+    }
+  }
+
   for (const kind of ['video', 'image', 'strip'] as const) {
     for (const stage of ['read', 'encode', 'write'] as const) {
       const storageRoot = path.join(root, `${kind}-${stage}`);

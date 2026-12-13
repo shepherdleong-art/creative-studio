@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { open, readFile } from 'node:fs/promises';
+import { open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { runFfmpeg } from '../ffmpeg.ts';
 import { resolveStoragePath, toStorageRelativePath } from './storage-path.ts';
@@ -383,7 +383,7 @@ export async function materializePreviewVideoFrame(input: {
           }
         } finally {
           try {
-            fs.rmSync(temporaryPath, { force: true });
+            await rm(temporaryPath, { force: true });
           } finally {
             untrack();
           }
@@ -483,7 +483,7 @@ export async function materializeVideoScrubStrip(input: {
             },
           });
         } finally {
-          try { fs.rmSync(temporary, { force: true }); } finally { untrack(); }
+          try { await rm(temporary, { force: true }); } finally { untrack(); }
         }
       })();
       job = { controller, promise, consumers: 0 };
