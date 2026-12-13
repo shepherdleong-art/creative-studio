@@ -5,11 +5,11 @@ import { teamServiceError } from '@/lib/team-service/http-error';
 import {
   applyPoolChanges,
   previewPoolChanges,
-  readPoolAdminState,
   TeamPoolError,
   updateUnifiedImageCongestion,
 } from '@/lib/team-service/pools';
 import { readRuntimeConfig } from '@/lib/team-service/config';
+import { readTeamReport } from '@/lib/team-service/report-reader';
 import type { PoolChange } from '@/lib/team-service/pools';
 
 function viewer() {
@@ -17,10 +17,10 @@ function viewer() {
   return { userId: access.actor.userId, role: access.actor.role };
 }
 
-async function __teamRouteGET() {
+async function __teamRouteGET(request: Request) {
   if (readRuntimeConfig().mode !== 'server') return Response.json({ error: 'not_found' }, { status: 404 });
   try {
-    return Response.json(readPoolAdminState(getDb(), viewer()), {
+    return Response.json(await readTeamReport(getDb(), viewer(), 'pools', undefined, request.signal), {
       headers: { 'Cache-Control': 'private, no-store' },
     });
   } catch (error) {

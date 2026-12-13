@@ -410,6 +410,38 @@ try {
 
   // ── 3. 分页选组：2003 个制作任务 / 2005 条执行记录 ───────────────────────────
   const firstPage = listTeamTasks(db, adminView);
+  // 生产模式必须把整页历史查询交给独立只读连接，调用线程仅验证身份。
+  const { readTeamReport, stopTeamReportWorkers } = await import('../lib/team-service/report-reader.ts');
+  const priorMode = process.env.NODE_ENV;
+  const mainThreadPrepare = db.prepare;
+  try {
+    Object.assign(process.env, { NODE_ENV: 'production' });
+    const alicePage = listTeamTasks(db, aliceView);
+    db.prepare = ((sql: string) => {
+      assert.doesNotMatch(sql, /execution_operations/i, '页面查询阻塞了主线程');
+      return mainThreadPrepare.call(db, sql);
+    }) as typeof db.prepare;
+    const request = { filters: {}, page: parseTeamPage({}) };
+    const [full, own] = await Promise.all([
+      readTeamReport(db, adminView, 'tasks', request),
+      readTeamReport(db, aliceView, 'tasks', request),
+    ]);
+    assert.deepEqual(full, firstPage);
+    assert.deepEqual(own, alicePage);
+    await assert.rejects(readTeamReport(db, aliceView, 'tasks', {
+      ...request, filters: { actorUserId: bobView.userId },
+    }), { status: 403 });
+    await assert.rejects(readTeamReport(db, { ...aliceView, role: 'admin' }, 'tasks', request), { status: 403 });
+    const abort = new AbortController();
+    abort.abort();
+    await assert.rejects(readTeamReport(db, adminView, 'tasks', request, abort.signal), { name: 'AbortError' });
+    assert.deepEqual(await readTeamReport(db, adminView, 'tasks', request), firstPage);
+  } finally {
+    db.prepare = mainThreadPrepare;
+    if (priorMode === undefined) Reflect.deleteProperty(process.env, 'NODE_ENV');
+    else Object.assign(process.env, { NODE_ENV: priorMode });
+    await stopTeamReportWorkers();
+  }
   assert.deepEqual(firstPage.pagination, { page: 1, pageSize: 25, total: TOTAL_TASKS, totalPages: LAST_PAGE_25 });
   assert.equal(firstPage.totalRecords, TOTAL_RECORDS, 'totalRecords 是匹配组内执行记录总数');
   assert.equal(firstPage.items.length, 27, '第 1 页有 24 个单记录组 + 统一任务的 3 条执行记录');

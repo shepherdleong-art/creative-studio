@@ -71,7 +71,7 @@ export const VERSIONED_RESOURCE_TYPES = new Set([
  */
 export async function listPublicResourceCandidates(
   db: Database.Database,
-  principal: AuthPrincipal,
+  principal: Pick<AuthPrincipal, 'userId' | 'role'>,
 ): Promise<PublicResourceCandidate[]> {
   if (principal.role !== 'admin') return [];
   const versioned = listVersionedCandidates(db, principal.userId);

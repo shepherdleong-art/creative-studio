@@ -373,6 +373,15 @@ try {
   }).filter(isProductionSelection);
   assert.equal(viewSwitchSelections.length, 1,
     `一次视角切换只应计算一遍制作任务筛选，实际 ${viewSwitchSelections.length} 遍`);
+  const ownQuery = viewSwitchSelections[0];
+  const ownPlan = db.prepare(`EXPLAIN QUERY PLAN ${ownQuery}`)
+    .all(...Array.from({ length: (ownQuery.match(/\?/g) ?? []).length }, () => 'alice'))
+    .map((row) => String((row as { detail: string }).detail));
+  for (const index of ['idx_execution_media_tasks_actor', 'idx_execution_operations_media_channel', 'idx_execution_attempts_actor_created']) {
+    assert.ok(ownPlan.some(detail => detail.includes(index)), `个人账期查询应走 ${index}，实际 ${ownPlan.join(' | ')}`);
+  }
+  assert.ok(!ownPlan.some(detail => detail.includes('idx_execution_attempts_created') || /^SCAN o\b/.test(detail)),
+    '个人账期不能遍历全队执行记录');
 
   const aliceTasks = listTaskItems(aliceView, range);
   assert.equal(aliceTasks.length, 3, 'two channel attempts remain one work task');

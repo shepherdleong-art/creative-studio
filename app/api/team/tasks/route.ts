@@ -1,7 +1,7 @@
 import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
-import { listTeamTasks } from '@/lib/team-service/tasks';
+import { readTeamReport } from '@/lib/team-service/report-reader';
 import { parseTeamPage } from '@/lib/team-service/pagination';
 import { teamServiceError } from '@/lib/team-service/http-error';
 
@@ -19,14 +19,13 @@ async function __teamRouteGET(request: Request): Promise<Response> {
     const access = requireAccessContext();
     const params = new URL(request.url).searchParams;
     const page = parseTeamPage({ page: params.get('page'), pageSize: params.get('pageSize') });
-    return Response.json(listTeamTasks(getDb(), {
-      userId: access.actor.userId,
-      role: access.actor.role,
-    }, {
+    const filters = {
       actorUserId: params.get('actorUserId')?.trim() || undefined,
       status: params.get('status')?.trim() || undefined,
       q: params.get('q')?.trim() || undefined,
-    }, page), { headers: { 'Cache-Control': 'no-store' } });
+    };
+    const result = await readTeamReport(getDb(), access.actor, 'tasks', { filters, page }, request.signal);
+    return Response.json(result, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     return teamServiceError(error, '团队任务读取失败。');
   }

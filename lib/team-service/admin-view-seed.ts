@@ -2,13 +2,14 @@
 import type { AuthPrincipal } from './auth/types.ts';
 import { getDb } from '../db.ts';
 import { waitForTeamReadTurn } from './read-turn.ts';
-import { readPoolAdminState, type PoolAdminState } from './pools.ts';
+import { readTeamReport } from './report-reader.ts';
+import type { PoolAdminState } from './pools.ts';
 import { readTeamChannelHealth } from './channel-health.ts';
-import { listTeamModelOptions, type TeamModelOption } from './model-permissions.ts';
-import { listTeamMembers, type TeamMemberSummary } from './usage.ts';
+import type { TeamModelOption } from './model-permissions.ts';
+import type { TeamMemberSummary } from './usage.ts';
 import { readTeamConcurrencyPolicy } from '../media-core/execution/team-policy.ts';
-import { listPublicResourceCandidates, type PublicResourceCandidate } from './resource-candidates.ts';
-import { readTeamUsageSummaryResponse, readTeamUsageTasksResponse } from './usage-request.ts';
+import type { PublicResourceCandidate } from './resource-candidates.ts';
+import type { readTeamUsageSummaryResponse, readTeamUsageTasksResponse } from './usage-request.ts';
 import { DEFAULT_TEAM_PAGE_SIZE } from './pagination.ts';
 import { getShanghaiUsagePeriods } from '../usage-query.ts';
 import type { TeamChannelHealthView } from './channel-health.ts';
@@ -31,7 +32,7 @@ export type PoolsAdminSeed = {
 export async function readPoolsAdminSeed(principal: AuthPrincipal): Promise<PoolsAdminSeed> {
   const viewer = { userId: principal.userId, role: principal.role };
   const [pools, channelHealth] = await Promise.all([
-    readAdminSeed((db) => readPoolAdminState(db, viewer)),
+    readAdminSeed((db) => readTeamReport(db, viewer, 'pools', undefined)),
     readAdminSeed((db) => readTeamChannelHealth(db, viewer)),
   ]);
   return { pools, channelHealth };
@@ -46,8 +47,8 @@ export type MembersAdminSeed = {
 export async function readMembersAdminSeed(principal: AuthPrincipal): Promise<MembersAdminSeed> {
   const viewer = { userId: principal.userId, role: principal.role };
   const [members, modelOptions, concurrencyPolicy] = await Promise.all([
-    readAdminSeed((db) => listTeamMembers(db, viewer)),
-    readAdminSeed((db) => listTeamModelOptions(db)),
+    readAdminSeed((db) => readTeamReport(db, viewer, 'members', {})),
+    readAdminSeed((db) => readTeamReport(db, viewer, 'models', undefined)),
     readAdminSeed((db) => readTeamConcurrencyPolicy(db)),
   ]);
   return { members, modelOptions, concurrencyPolicy };
@@ -58,7 +59,7 @@ export type ResourcesAdminSeed = {
 }
 
 export async function readResourcesAdminSeed(principal: AuthPrincipal): Promise<ResourcesAdminSeed> {
-  const candidates = await readAdminSeed(async (db) => listPublicResourceCandidates(db, principal));
+  const candidates = await readAdminSeed((db) => readTeamReport(db, principal, 'resources', undefined));
   return { candidates };
 }
 
@@ -75,9 +76,9 @@ export async function readUsageAdminSeed(principal: AuthPrincipal, now = new Dat
   const filters = { from: range.from, to: range.to, actorUserId: principal.userId };
   const scope = { filters, teamScope: false, memberId: principal.userId };
   const [summary, tasks] = await Promise.all([
-    readAdminSeed((db) => readTeamUsageSummaryResponse(db, viewer, scope, now)),
-    readAdminSeed((db) => readTeamUsageTasksResponse(db, viewer, scope, {
-      page: 1, pageSize: DEFAULT_TEAM_PAGE_SIZE,
+    readAdminSeed((db) => readTeamReport(db, viewer, 'usageSummary', { scope, now })),
+    readAdminSeed((db) => readTeamReport(db, viewer, 'usageTasks', {
+      scope, page: { page: 1, pageSize: DEFAULT_TEAM_PAGE_SIZE },
     })),
   ]);
   return { range, summary, tasks };

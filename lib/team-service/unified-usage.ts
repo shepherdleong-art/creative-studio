@@ -304,16 +304,24 @@ function taskFilter(
       filters.to && `${alias}.createdAt < ?`,
     ].filter(Boolean).join(' AND ');
     const dates = [filters.from, filters.to].filter(Boolean);
-    // Keep both sides of the UNION independently indexable. A CASE expression
-    // here makes SQLite scan the whole media-task index even though every row
-    // carries a usable createdAt value.
-    clauses.push(`t.id IN (
-      SELECT mt.id FROM execution_media_tasks mt WHERE ${dateRange('mt')}
-      UNION ALL
-      SELECT o.mediaTaskId FROM execution_attempts a
-      JOIN execution_operations o ON o.id = a.operationId
-      WHERE o.mediaTaskId IS NOT NULL AND ${dateRange('a')}
-    )`);
+    if (actorUserId) {
+      // 先按人选父任务。只有任务本身不在账期时才查它的尝试，避免为了个人
+      // 首屏把全队当月的尝试逐条关联回执行表。归属仍由父任务裁决。
+      clauses.push(`((${dateRange('t')}) OR EXISTS (
+        SELECT 1 FROM execution_operations o
+        CROSS JOIN execution_attempts a ON a.operationId = o.id
+        WHERE o.mediaTaskId = t.id AND ${dateRange('a')}
+      ))`);
+    } else {
+      // 全队查询分别走两个时间索引，保留跨账期尝试。
+      clauses.push(`t.id IN (
+        SELECT mt.id FROM execution_media_tasks mt WHERE ${dateRange('mt')}
+        UNION ALL
+        SELECT o.mediaTaskId FROM execution_attempts a
+        JOIN execution_operations o ON o.id = a.operationId
+        WHERE o.mediaTaskId IS NOT NULL AND ${dateRange('a')}
+      )`);
+    }
     values.push(...dates, ...dates);
   }
   if (filters.model) {
@@ -370,7 +378,10 @@ function standaloneAttemptSelection(
   filters: TeamUsageFilters,
 ) {
   const actorId = scopedActor(viewer, filters.actorUserId);
-  const sources = attemptSqlSources(db, { parentScopedToAttemptActor: viewer.role !== 'admin', standaloneFirst: true });
+  const sources = attemptSqlSources(db, {
+    parentScopedToAttemptActor: viewer.role !== 'admin',
+    standaloneFirst: !actorId,
+  });
   const clauses = [sources.standalone];
   const values: string[] = [];
   if (actorId) { clauses.push('a.actorId = ?'); values.push(actorId); }

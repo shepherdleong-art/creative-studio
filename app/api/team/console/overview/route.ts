@@ -4,7 +4,7 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { teamServiceError } from '@/lib/team-service/http-error';
 import { readConsoleRuntimeHealth, refreshConsoleRuntimeHealth } from '@/lib/team-service/runtime/console-health';
-import { readConsoleOverview } from '@/lib/team-service/console-overview';
+import { readTeamReport } from '@/lib/team-service/report-reader';
 import { readProductionDefaults } from '@/lib/team-service/console-defaults';
 
 /**
@@ -24,10 +24,10 @@ async function __teamRouteGET(request: Request): Promise<Response> {
     const runtime = new URL(request.url).searchParams.get('refresh') === '1'
       ? await refreshConsoleRuntimeHealth()
       : readConsoleRuntimeHealth();
-    return Response.json(readConsoleOverview(getDb(), viewer, {
+    return Response.json(await readTeamReport(getDb(), viewer, 'overview', {
       runtime,
       productionDefaults: readProductionDefaults(),
-    }), { headers: { 'Cache-Control': 'private, no-store' } });
+    }, request.signal), { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     return teamServiceError(error, '运行总览读取失败。');
   }

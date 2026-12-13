@@ -2,9 +2,8 @@ import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { teamServiceError } from '@/lib/team-service/http-error';
-import { listTeamUsageAttempts } from '@/lib/team-service/usage';
-import { readTeamUsageQuery, readTeamUsageSummaryResponse, readTeamUsageTasksResponse,
-  teamUsageResponseScope } from '@/lib/team-service/usage-request';
+import { readTeamReport } from '@/lib/team-service/report-reader';
+import { readTeamUsageQuery, teamUsageResponseScope } from '@/lib/team-service/usage-request';
 
 /**
  * 团队用量：`section=summary`（默认）只返回完整范围的摘要；`tasks` / `channels` /
@@ -16,15 +15,17 @@ async function __teamRouteGET(request: Request): Promise<Response> {
     const access = requireAccessContext();
     const viewer = { userId: access.actor.userId, role: access.actor.role };
     const query = readTeamUsageQuery(request, viewer);
-    const { filters, section, page } = query;
+    const { section, page } = query;
     const db = getDb();
     if (section === 'summary') {
-      return Response.json(readTeamUsageSummaryResponse(db, viewer, query), { headers: { 'Cache-Control': 'no-store' } });
+      const summary = await readTeamReport(db, viewer, 'usageSummary', { scope: query }, request.signal);
+      return Response.json(summary, { headers: { 'Cache-Control': 'no-store' } });
     }
     if (section === 'tasks') {
-      return Response.json(readTeamUsageTasksResponse(db, viewer, query, page), { headers: { 'Cache-Control': 'no-store' } });
+      const tasks = await readTeamReport(db, viewer, 'usageTasks', { scope: query, page }, request.signal);
+      return Response.json(tasks, { headers: { 'Cache-Control': 'no-store' } });
     }
-    const result = listTeamUsageAttempts(db, viewer, section, filters, page);
+    const result = await readTeamReport(db, viewer, 'usageAttempts', { scope: query, section, page }, request.signal);
     return Response.json({
       section, items: result.items, pagination: result.pagination, ...teamUsageResponseScope(viewer, query),
     }, { headers: { 'Cache-Control': 'no-store' } });

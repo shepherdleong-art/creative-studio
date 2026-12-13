@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
+import { readTeamReport } from '@/lib/team-service/report-reader';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { requirePrincipal } from '@/lib/team-service/auth/request';
 import { publishTeamResource, withdrawTeamResource } from '@/lib/team-service/files/publication';
@@ -16,8 +17,8 @@ const VERSIONED = new Set([
 async function __teamRouteGET(request: Request) {
   if (readRuntimeConfig().mode !== 'server') return NextResponse.json({ error: 'not_found' }, { status: 404 });
   const principal = requirePrincipal(request, { admin: true });
-  const { listPublicResourceCandidates } = await import('@/lib/team-service/resource-candidates');
-  return NextResponse.json({ candidates: await listPublicResourceCandidates(getDb(), principal) }, {
+  const candidates = await readTeamReport(getDb(), principal, 'resources', undefined, request.signal);
+  return NextResponse.json({ candidates }, {
     headers: { 'Cache-Control': 'no-store' },
   });
 }

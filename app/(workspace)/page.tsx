@@ -6,7 +6,7 @@ import { getDb } from '@/lib/db';
 import { readProjectProgress } from '@/lib/project-progress-query';
 import { workbenchTabForStep } from '@/lib/project-progress';
 import { readEmployeeDashboard } from '@/lib/team-service/dashboard';
-import { readConsoleOverview } from '@/lib/team-service/console-overview';
+import { readTeamReport } from '@/lib/team-service/report-reader';
 import { readProductionDefaults } from '@/lib/team-service/console-defaults';
 import { readConsoleRuntimeHealth } from '@/lib/team-service/runtime/console-health';
 import { waitForTeamReadTurn } from '@/lib/team-service/read-turn';
@@ -31,7 +31,7 @@ export default async function HomePage() {
   let initialOverview;
   try {
     if (admin) {
-      initialOverview = readConsoleOverview(getDb(), viewer, {
+      initialOverview = await readTeamReport(getDb(), viewer, 'overview', {
         runtime: readConsoleRuntimeHealth(),
         productionDefaults: readProductionDefaults(),
       });

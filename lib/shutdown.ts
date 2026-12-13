@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { dataRoot } from './data-root.ts';
 import { closeDb } from './db.ts';
+import { stopTeamReportWorkers } from './team-service/report-reader.ts';
 import { getCanvasSchedulerController } from './creative-canvas/bootstrap.ts';
 import type { CanvasSchedulerController } from './creative-canvas/scheduler.ts';
 import {
@@ -299,6 +300,11 @@ async function performGracefulShutdown(
     pendingTasks += Math.max(1, abortedScriptGenerationCount);
   }
 
+  try {
+    await stopTeamReportWorkers();
+  } catch {
+    pendingTasks += 1;
+  }
   try {
     if (dependencies.closeDatabase) dependencies.closeDatabase();
     else closeDb();
