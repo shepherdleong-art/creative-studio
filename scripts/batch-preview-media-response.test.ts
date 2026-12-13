@@ -361,6 +361,28 @@ try {
   // --- 慢消费:读取随消费推进,读盘量始终不超过已消费量 + 固定上界 ---
   const slowPath = path.join(root, 'slow-64.mp4');
   writeSyntheticFile(slowPath, 64);
+  // 首块和预读块都已就绪时，消费首块会安排恢复读取。紧接着取消，
+  // 旧桥接会在下一个 tick 向已关闭的 controller 送数据，抛出未捕获异常。
+  const cancelledReads: Record<string, string>[] = [{}, { Range: 'bytes=1024-' }];
+  for (const headers of cancelledReads) {
+    let cancelledCloses = 0;
+    const capture = responseCapturingSourceStreams(requestFor(headers), slowPath, {
+      onClose: () => { cancelledCloses += 1; },
+    });
+    const source = capture.streams[0];
+    const player = capture.response.body!.getReader();
+    const deadline = Date.now() + 2_000;
+    while (source.bytesRead < 2 * source.readableHighWaterMark && Date.now() < deadline) await delay(5);
+    assert.ok(source.bytesRead >= 2 * source.readableHighWaterMark, '需要真实预读块才能覆盖取消竞态');
+    const firstChunk = await player.read();
+    assert.ok(firstChunk.value?.byteLength);
+    await player.cancel('seek to a different segment');
+    await waitForStreamClose(source);
+    assert.equal(cancelledCloses, 1);
+    assert.equal(source.destroyed, true);
+    assert.equal(source.closed, true);
+    assert.ok(source.bytesRead <= FIXED_PRELOAD_BOUND);
+  }
   let slowCloseCount = 0;
   const { response: slowResponse, streams: slowStreams } = responseCapturingSourceStreams(
     // Range 长度等于整个 64 MiB 文件,预读上界不得随 Range 长度线性增长

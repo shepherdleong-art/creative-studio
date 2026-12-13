@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import { Readable } from 'node:stream';
 import { authorizeManagedFileRead, type ManagedFileGrant } from './access-context.ts';
 import {
   currentTeamActorUserId,
@@ -94,13 +93,7 @@ export function projectAssetMediaResponse(
     if (etag) extra.set('ETag', etag);
     if (varyCookie) extra.set('Vary', mergeVaryCookie(extra.get('Vary')));
     const baseHeaders = Object.fromEntries(extra);
-    /**
-     * onClose 释放语义直接挂在源文件流上,而不是再包一层 pipeTo:Readable.toWeb
-     * 本身是消费者驱动的 pull(客户端不读就不读文件),取消/断流会 destroy 源流,
-     * autoClose 关闭 fd 并触发 'close'。'close' 已覆盖正常结束、错误和取消;
-     * 'error' 兜底,closeOnce 保证租约只释放一次。
-     */
-    const attachOnClose = (stream: Readable): ReadableStream<Uint8Array> => {
+    const attachOnClose = (stream: fs.ReadStream): ReadableStream<Uint8Array> => {
       if (options.onClose) {
         let closed = false;
         const closeOnce = () => {
@@ -111,7 +104,22 @@ export function projectAssetMediaResponse(
         stream.once('close', closeOnce);
         stream.once('error', closeOnce);
       }
-      return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+      // Node 22 的 Readable.toWeb 在恢复预读的同一轮被取消时，仍可能向
+      // 已关闭的控制器写入。逐块拉取并检查取消状态，租约仍由源流释放。
+      const chunks = stream[Symbol.asyncIterator]();
+      let cancelled = false;
+      return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const chunk = await chunks.next();
+          if (cancelled) return;
+          if (chunk.done) controller.close();
+          else controller.enqueue(new Uint8Array(chunk.value));
+        },
+        cancel() {
+          cancelled = true;
+          stream.destroy();
+        },
+      });
     };
 
     if (etag && requestAllowsConditionalRead(request)) {
