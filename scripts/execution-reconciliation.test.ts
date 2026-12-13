@@ -271,6 +271,34 @@ try {
     fixture.runtime.closeNewWork();
   }
 
+  for (const outcome of ['succeeded', 'failed'] as const) {
+    const fixture = await setup('replayed-without-price-' + outcome);
+    const grant = await fixture.grant();
+    const intent = await fixture.execution.markSubmitting({ grant, requestSnapshot: {} });
+    await fixture.execution.transmit(intent, async () => ({
+      remoteId: 'terminal-no-price', terminalState: outcome, actualCost: null,
+    }));
+    await fixture.execution.settle({ attemptId: grant.attempt.id, outcome, actualCost: null, remoteTerminal: true });
+    const attempt = fixture.db.prepare('SELECT * FROM execution_attempts WHERE id = ?').get(grant.attempt.id) as {
+      updatedAt: string; costState: string;
+    };
+    assert.equal(attempt.costState, 'unknown');
+    const costs = () => fixture.db.prepare('SELECT * FROM execution_reservations ORDER BY id').all();
+    const charges = costs();
+    const journalBefore = fixture.journal.scan();
+    const task = () => fixture.db.prepare('SELECT status, updatedAt FROM execution_operations WHERE id = ?').get(grant.operation.id);
+    const restart = () => recoverExecution({ ...fixture.options, now: () => new Date('2032-01-01T00:00:00Z') } as never);
+    fixture.db.prepare('UPDATE execution_operations SET updatedAt=? WHERE id=?').run('2031-01-01T00:00:00Z', grant.operation.id);
+    await restart();
+    assert.deepEqual(task(), { status: outcome, updatedAt: attempt.updatedAt }, '重启时已结束、费用待核的任务应恢复实际执行时间');
+    fixture.db.exec(`CREATE TEMP TRIGGER reject_repeated_touch BEFORE UPDATE OF updatedAt ON execution_operations
+      BEGIN SELECT RAISE(ABORT, 'repeated terminal activity rewrite'); END;`);
+    await restart();
+    assert.deepEqual(fixture.db.prepare('SELECT * FROM execution_attempts WHERE id=?').get(grant.attempt.id), attempt);
+    assert.deepEqual(costs(), charges);
+    assert.deepEqual(fixture.journal.scan(), journalBefore);
+    fixture.runtime.closeNewWork();
+  }
   console.log('execution reconciliation tests passed');
 } finally {
   for (const db of databases) db.close();

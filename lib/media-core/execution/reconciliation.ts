@@ -313,7 +313,7 @@ export async function recoverExecution(options: ExecutionFacadeOptions): Promise
           actualCost,
           remoteTerminal: true,
           errorCode: receipt.errorCode,
-        });
+        }, shouldApply ? undefined : receipt);
         continue;
       }
       if (attempt.submissionState !== 'terminal') {

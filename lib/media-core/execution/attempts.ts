@@ -7,6 +7,7 @@ import {
   type AttemptRecord,
   type CostQuote,
   type ExecutionFacadeOptions,
+  type ExecutionJournalRecord,
   type ExecutionReceipt,
   type MarkSubmittingInput,
   type OperationRecord,
@@ -305,7 +306,11 @@ async function recordFailedAttempt(
   }
 }
 
-export async function settleAttempt(options: ExecutionFacadeOptions, input: SettleInput): Promise<AttemptRecord> {
+export async function settleAttempt(
+  options: ExecutionFacadeOptions,
+  input: SettleInput,
+  replayedReceipt?: ExecutionJournalRecord,
+): Promise<AttemptRecord> {
   const before = readAttempt(options.db, input.attemptId);
   const actualCost = input.actualCost ?? null;
   if (actualCost) assertMoney(actualCost);
@@ -327,12 +332,28 @@ export async function settleAttempt(options: ExecutionFacadeOptions, input: Sett
     }
     if (releaseRemote) {
       const at = (options.now?.() ?? new Date()).toISOString();
+      // 已收终态但费用未知的记录每次开机会再核对。只有同一个已落库的回执
+      // 才能用执行尝试的时间纠正历史排序。释放并发仍按实际操作时刻记账。
+      const sameReceipt = replayedReceipt?.eventType === 'receipt'
+        && replayedReceipt.attemptId === before.id && replayedReceipt.operationId === operation.id
+        && replayedReceipt.permitId === before.permitId && replayedReceipt.seq === before.receiptJournalSeq
+        && replayedReceipt.terminalState === input.outcome && operation.status === input.outcome
+        && before.submissionState === 'terminal' && before.costState === 'unknown'
+        && before.actualMinor === null && actualCost === null && input.result === undefined
+        && Date.parse(before.updatedAt) >= Date.parse(replayedReceipt.at);
       options.db.transaction(() => {
         options.db.prepare(`
           UPDATE execution_reservations SET state = 'released', releasedAt = COALESCE(releasedAt, ?),
             releaseReason = COALESCE(releaseReason, ?)
           WHERE permitId = ? AND kind = 'concurrency' AND state = 'held'
         `).run(at, input.outcome === 'not_created' ? 'confirmed_not_created' : 'remote_terminal', before.permitId);
+        if (sameReceipt) {
+          options.db.prepare(`
+            UPDATE execution_operations SET updatedAt = ?
+            WHERE id = ? AND currentAttemptId = ? AND status = ? AND updatedAt <> ?
+          `).run(before.updatedAt, operation.id, before.id, input.outcome, before.updatedAt);
+          return;
+        }
         options.db.prepare(`
           UPDATE execution_operations SET status = ?, resultJson = COALESCE(?, resultJson), updatedAt = ? WHERE id = ?
         `).run(
