@@ -22,11 +22,18 @@ const releaseRoot = path.join(deploymentRoot, 'releases', 'release-maintenance-b
 const configRoot = path.join(deploymentRoot, 'config');
 const serviceRoot = path.join(deploymentRoot, 'service');
 const deploymentId = 'deployment-maintenance-browser';
+const incremental = process.argv.includes('--incremental');
 const password = `Admin-${randomBytes(12).toString('base64url')}`;
 const children = new Set();
 let browser;
 let serverOutput = '';
 const errors = [];
+async function waitForLoginForm(page) {
+  await page.waitForFunction(() => {
+    const form = document.querySelector('form');
+    return form && Object.keys(form).some(key => key.startsWith('__reactProps$') || key.startsWith('__reactFiber$'));
+  }, null, { timeout: 60_000 });
+}
 function write(relative, content) {
   const target = path.join(releaseRoot, ...relative.split('/'));
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -127,6 +134,7 @@ try {
     }
   });
   await page.goto(`${baseUrl}/team/login`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
+  await waitForLoginForm(page);
   await page.locator('input[autocomplete="username"]').fill('00042');
   await page.locator('input[autocomplete="current-password"]').fill(initializedCredential);
   await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -160,6 +168,8 @@ try {
   const acceptDialog = dialog => void dialog.accept();
   page.on('dialog', acceptDialog);
   await page.goto(`${baseUrl}/team/admin/resources`, { waitUntil: 'domcontentloaded', timeout: 180_000 });
+  // 资源首屏已由服务端注入。显式刷新走本测试拦截的 45 条分页样本。
+  await page.getByRole('button', { name: '刷新资源', exact: true }).click();
   const category = page.getByRole('button', { name: /视频提示词模板.*45 项/ });
   await category.waitFor();
   assert.equal(await page.getByRole('listitem').count(), 0, '大列表默认折叠');
@@ -207,6 +217,17 @@ try {
     return { status: created.status, body: await created.json() };
   });
   assert.equal(employee.status, 201);
+  if (incremental) {
+    const baseId = 'immutable-base';
+    const prepared = spawnSync(process.execPath, ['scripts/team-server/maintenance.mjs', 'backup', '--config', configPath,
+      '--type', 'pre-upgrade', '--backup-id', baseId, '--allow-fixture-release'],
+    { cwd: repoRoot, env, encoding: 'utf8', timeout: 90_000, windowsHide: true });
+    assert.equal(prepared.status, 0, '隔离基线必须写入成功');
+    const receipt = JSON.parse(fs.readFileSync(path.join(backupRoot, 'pre-upgrade', baseId, 'success.json'), 'utf8'));
+    fs.writeFileSync(path.join(backupRoot, 'incremental-base.json'), JSON.stringify({
+      version: 1, deploymentId, backupId: baseId, manifestSha256: receipt.manifestSha256,
+    }), { flag: 'wx' });
+  }
   await page.getByRole('button', { name: '立即备份', exact: true }).click();
   await page.getByRole('region', { name: '立即备份', exact: true }).getByText('发起人：真实网页管理员', { exact: false }).waitFor({ timeout: 30_000 });
   await page.getByText('成功 · 备份完成', { exact: true }).waitFor({ timeout: 120_000 });
@@ -219,16 +240,31 @@ try {
   await reopened.goto(`${baseUrl}/team/admin/operations`, { waitUntil: 'domcontentloaded', timeout: 60_000 });
   await reopened.getByText('成功 · 备份完成', { exact: true }).waitFor({ timeout: 60_000 });
   assert.equal((await reopened.evaluate(async () => (await (await fetch('/api/team/maintenance/jobs')).json()).jobs[0].id)), jobId);
-  const backups = await reopened.evaluate(async () => (await (await fetch('/api/team/maintenance/backups')).json()).backups);
+  if (incremental) {
+    await reopened.getByText('手动增量', { exact: true }).waitFor();
+    await reopened.getByText('数据库与执行记录新增', { exact: false }).waitFor();
+    const summary = await reopened.evaluate(async () => (await (await fetch('/api/team/maintenance/backups')).json()).backups);
+    assert.ok(summary.every(row => row.verification === 'pending' && !row.restorable));
+    await reopened.getByRole('button', { name: '完整复核以便还原' }).click();
+    await reopened.getByText('可用 · 前往还原', { exact: true }).first().waitFor();
+  }
+  const backups = (await reopened.evaluate(async () => (await (await fetch('/api/team/maintenance/backups?verify=1')).json()).backups))
+    .filter(item => item.type === 'manual');
   assert.equal(backups.length, 1);
   assert.equal(backups[0].type, 'manual');
   assert.equal(backups[0].verification, 'verified');
   assert.equal(backups[0].restorable, true);
-  const backupDb = new Database(path.join(backupRoot, 'manual', backups[0].id, 'data', 'workbench.db'), { readonly: true });
-  try {
-    assert.equal(backupDb.pragma('integrity_check', { simple: true }), 'ok');
-    assert.equal(backupDb.prepare("SELECT displayName FROM team_users WHERE employeeId = '00042'").pluck().get(), '真实网页管理员');
-  } finally { backupDb.close(); }
+  const manualRoot = path.join(backupRoot, 'manual', backups[0].id);
+  if (incremental) {
+    assert.equal(backups[0].baseId, 'immutable-base');
+    assert.equal(fs.existsSync(path.join(manualRoot, 'data', 'workbench.db')), false);
+  } else {
+    const backupDb = new Database(path.join(manualRoot, 'data', 'workbench.db'), { readonly: true });
+    try {
+      assert.equal(backupDb.pragma('integrity_check', { simple: true }), 'ok');
+      assert.equal(backupDb.prepare("SELECT displayName FROM team_users WHERE employeeId = '00042'").pluck().get(), '真实网页管理员');
+    } finally { backupDb.close(); }
+  }
   const restorePanel = reopened.getByRole('region', { name: '整套业务还原', exact: true });
   await restorePanel.getByText('当前实际状态：当前业务数据', { exact: true }).waitFor();
   await restorePanel.locator('#restore-backup').selectOption(`manual/${backups[0].id}`);
@@ -252,10 +288,11 @@ try {
   assert.equal(await restorePanel.locator('#restore-backup').isDisabled(), true, '待确认还原期间禁止并行还原');
   // 本脚本不伪造 SCM 控制凭据；完整切换由隔离 restore-flow/cutover 测试覆盖。
   // 本页覆盖隔离准备、篡改拒绝和冲突清理保护；完整切换使用独立 cutover 测试。
-  fs.writeFileSync(path.join(backupRoot, 'manual', backups[0].id, 'evidence', 'execution-journal.jsonl'), 'tampered');
+  fs.writeFileSync(path.join(manualRoot, incremental ? 'manifest.json' : 'evidence/execution-journal.jsonl'), 'tampered');
   await reopened.reload({ waitUntil: 'domcontentloaded' });
+  if (incremental) await reopened.getByRole('button', { name: '完整复核以便还原' }).click();
   await reopened.getByText('未通过，待核查', { exact: true }).waitFor({ timeout: 30_000 });
-  const tampered = await reopened.evaluate(async () => (await (await fetch('/api/team/maintenance/backups')).json()).backups);
+  const tampered = await reopened.evaluate(async () => (await (await fetch('/api/team/maintenance/backups?verify=1')).json()).backups);
   assert.equal(tampered.find((item) => item.type === 'manual' && item.id === backups[0].id)?.restorable, false);
   assert.ok(tampered.some((item) => item.type === 'pre-restore'), '准备还原必须保留当前状态备份');
   assert.deepEqual(errors, []);
@@ -304,6 +341,7 @@ try {
     }
   });
   await employeePage.goto(`${baseUrl}/team/login`, { waitUntil: 'domcontentloaded' });
+  await waitForLoginForm(employeePage);
   await employeePage.locator('input[autocomplete="username"]').fill('00001');
   await employeePage.locator('input[autocomplete="current-password"]').fill(employee.body.credential);
   await employeePage.getByRole('button', { name: '登录', exact: true }).click();

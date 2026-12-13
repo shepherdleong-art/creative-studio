@@ -105,5 +105,9 @@ try {
   const active = new DatabaseSync(path.join(config.backupRoot, 'maintenance-control/jobs.db'));
   active.exec("INSERT INTO maintenance_jobs VALUES('test','awaiting_confirmation')"); active.close();
   await assert.rejects(run(config, work, true), /Maintenance job active/);
+  write(path.join(config.backupRoot, 'incremental-base.json'), { backupId: 'b2' });
+  await assert.rejects(run(config, work, true), /Incremental baseline is protected/);
+  await assert.rejects(run(config, work, false), /Incremental baseline is protected/);
+  assert(fs.existsSync(path.join(home, 'b2')));
   console.log('Upgrade backup retention passed');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

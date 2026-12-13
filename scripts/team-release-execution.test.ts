@@ -75,7 +75,8 @@ try {
     assert.equal(job.status, 'succeeded');
     assert.equal(job.stage, 'completed');
     assert.equal(job.result?.currentStage, 'done');
-    assert.equal(job.result?.preUpgradeBackupId, 'verified-before-switch');
+    assert.equal(job.result?.preUpgradeBackupId, undefined);
+    assert.equal(calls.includes('backup'), false);
     assert.deepEqual(job.result?.unknownAttemptIds, ['attempt-unknown']);
     assert.deepEqual(completedStages, [...TEAM_RELEASE_STAGES]);
     assert.ok(store.audit(job.id).some((event) => event.event === 'migrate'));

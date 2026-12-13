@@ -7,7 +7,7 @@ process.once('message', async (request) => {
   try {
     let result;
     if (request.kind === 'backups') {
-      result = await listTeamBackups(request.backupRoot, request.deploymentId, request.currentRelease);
+      result = await listTeamBackups(request.backupRoot, request.deploymentId, request.currentRelease, request.options);
     } else if (request.kind === 'candidates') {
       result = await listTeamReleaseCandidates(request.candidateRoot, request.current, request.allowFixtureForTests === true);
     } else throw new Error('Unsupported preview');

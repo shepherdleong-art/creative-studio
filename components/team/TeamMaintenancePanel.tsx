@@ -16,7 +16,8 @@ export type Job = RestoreJob & {
     failures?: Array<{ id: string; label?: string; reasonCode: string; reason: string; error?: string }> }) | null;
   integrity?: 'ok' | 'audit_corrupt'; message?: string;
 };
-type Backup = { id: string; type: string; createdAt: string; totalBytes: number; newMediaBytes?: number; verification: string; verifiedAt: string | null; restorable: boolean;
+type Backup = { id: string; type: string; createdAt: string; totalBytes: number; newMediaBytes?: number; newSnapshotBytes?: number; baseId?: string;
+  verification: string; verifiedAt: string | null; restorable: boolean;
   compatible: boolean; releaseId: string | null; scope: string; newerDataPolicy: string };
 const activeStatuses = new Set(['queued', 'running']);
 const stageLabels: Record<string, string> = {
@@ -27,7 +28,8 @@ const stageLabels: Record<string, string> = {
 };
 const statusLabels: Record<Job['status'], string> = { queued: '待执行', running: '运行中', awaiting_confirmation: '待确认', succeeded: '成功', failed: '失败', needs_review: '待核查' };
 const backupTypeLabels: Record<string, string> = { daily: '每日', manual: '手动', 'pre-upgrade': '升级前', 'pre-restore': '还原前' };
-const bytes = (value: number) => value < 1024 * 1024 ? `${Math.ceil(value / 1024)} KB` : `${(value / 1024 / 1024).toFixed(1)} MB`;
+const bytes = (value: number) => value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GiB`
+  : value >= 1024 ** 2 ? `${(value / 1024 ** 2).toFixed(1)} MiB` : `${Math.ceil(value / 1024)} KiB`;
 const time = (value: string | null) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 
 export default function TeamMaintenancePanel() {
@@ -43,12 +45,12 @@ export default function TeamMaintenancePanel() {
   const backupRequest = useRef<Promise<void> | null>(null);
   const jobRequest = useRef<Promise<void> | null>(null);
   const completedBackups = useRef<string | null>(null);
-  const refreshBackups = useCallback((): Promise<void> => {
+  const refreshBackups = useCallback((verify = false): Promise<void> => {
     if (backupRequest.current) return backupRequest.current;
     setBackupLoading(true);
     backupRequest.current = (async () => {
       try {
-        const response = await fetch('/api/team/maintenance/backups', { cache: 'no-store' });
+        const response = await fetch(verify ? '/api/team/maintenance/backups?verify=1' : '/api/team/maintenance/backups', { cache: 'no-store' });
         if (!response.ok) throw new Error(await teamError(response, '无法读取备份列表'));
         setBackups((await response.json() as { backups: Backup[] }).backups);
         setBackupError('');
@@ -84,7 +86,7 @@ export default function TeamMaintenancePanel() {
       await refreshJobs();
       if (!stopped) timer = setTimeout(() => void pollJobs(), 2000);
     }
-    // 完整备份校验只在打开、手动刷新或产生新备份时进行，避免反复扫描媒体。
+    // 已绑定基线的部署默认只读取成功回执，避免管理员打开页面时反复扫描全部媒体。
     queueMicrotask(() => { if (!stopped) { void pollJobs(); void refreshBackups(); } });
     return () => { stopped = true; clearTimeout(timer); };
   }, [refreshJobs, refreshBackups]);
@@ -103,7 +105,8 @@ export default function TeamMaintenancePanel() {
     finally { setBusy(false); }
   }
   const active = jobs.some((job) => activeStatuses.has(job.status));
-  const latestDaily = backups.find(backup => backup.type === 'daily' && backup.verification === 'verified');
+  const latestDaily = backups.find(backup => backup.type === 'daily' && backup.verification !== 'invalid');
+  const needsVerification = backups.some(backup => backup.verification === 'pending');
   return <>
     <section className="card p-5" aria-label="立即备份">
       <div className="flex flex-wrap items-start justify-between gap-5">
@@ -132,21 +135,29 @@ export default function TeamMaintenancePanel() {
     <section className="card p-5" aria-label="备份列表">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-[15px] font-semibold text-ink">备份列表</h2>
-        <button className="cap" disabled={backupLoading} onClick={() => void refreshBackups()}>{backupLoading ? '正在校验备份…' : '刷新备份列表'}</button>
+        <div className="flex flex-wrap gap-2">
+          {needsVerification && <button className="cap" disabled={backupLoading} onClick={() => void refreshBackups(true)}>完整复核以便还原</button>}
+          <button className="cap" disabled={backupLoading} onClick={() => void refreshBackups()}>{backupLoading ? '正在读取备份…' : '刷新备份列表'}</button>
+        </div>
       </div>
       {latestDaily && <p className="mt-3 flex items-center gap-2 text-[13px] text-ok"><StatusDot tone="ok" />最近成功的每日自动备份：{time(latestDaily.createdAt)}</p>}
-      <p className="mt-1.5 text-[13px] text-ink-secondary">只有重新通过数据库、配置、媒体和证据校验的完整备份才标记为可用于还原。</p>
+      <p className="mt-1.5 text-[13px] text-ink-secondary">{needsVerification
+        ? '此处显示写入时的校验结果。还原点大小包含复用的内容。完整复核会读取全部素材，请尽量在空闲时执行。'
+        : '还原前会重新核对数据库、配置、素材和执行记录。增量还原点还需要对应的完整基准。'}</p>
       {backupLoading && <p role="status" className="mt-3 text-[13px] text-ink-secondary">正在读取并校验备份文件，素材较多时可能需要一些时间。</p>}
       {backupError && <p role="alert" className="mt-3 text-[13px] text-fail">{backupError}</p>}
       <div className="mt-4 overflow-x-auto"><table className="data-table min-w-[650px]">
         <thead><tr><th>类型</th><th>备份时间</th><th>还原点大小</th><th>校验状态</th><th>可用于还原</th></tr></thead>
         <tbody>{backups.map((backup) => <tr key={`${backup.type}/${backup.id}`}>
-          <td className="text-ink">{backupTypeLabels[backup.type] ?? backup.type}</td>
+          <td className="text-ink">{backupTypeLabels[backup.type] ?? backup.type}{backup.baseId && '增量'}</td>
           <td className="text-ink-secondary">{time(backup.createdAt)}<div className="mt-1 break-all font-mono text-[11px] text-ink-tertiary">{backup.id}</div></td>
           <td className="tnum text-ink-secondary">{backup.totalBytes > 0 ? bytes(backup.totalBytes) : '—'}
-            {backup.newMediaBytes !== undefined && <div className="text-ink-tertiary">本次新写入媒体 {bytes(backup.newMediaBytes)}</div>}</td>
-          <td><Tag tone={backup.verification === 'verified' ? 'ok' : 'warn'}>{backup.verification === 'verified' ? `已校验 · ${time(backup.verifiedAt)}` : '未通过，待核查'}</Tag></td>
-          <td className="text-ink-secondary">{backup.restorable ? <a className="text-accent underline" href="#team-restore">可用 · 前往还原</a> : backup.verification === 'verified' && !backup.compatible ? `程序版本不匹配（${backup.releaseId}）` : '校验未通过'}</td>
+            {backup.newMediaBytes !== undefined && <div className="text-ink-tertiary">本次新写入媒体 {bytes(backup.newMediaBytes)}</div>}
+            {backup.newSnapshotBytes !== undefined && <div className="text-ink-tertiary">数据库与执行记录新增 {bytes(backup.newSnapshotBytes)}</div>}</td>
+          <td><Tag tone={backup.verification === 'verified' ? 'ok' : 'warn'}>{backup.verification === 'verified' ? `已校验 · ${time(backup.verifiedAt)}`
+            : backup.verification === 'pending' ? `写入时已校验 · ${time(backup.verifiedAt)}` : '未通过，待核查'}</Tag></td>
+          <td className="text-ink-secondary">{backup.restorable ? <a className="text-accent underline" href="#team-restore">可用 · 前往还原</a>
+            : backup.verification === 'invalid' ? '校验未通过' : !backup.compatible ? `需匹配程序版本（${backup.releaseId}）` : '等待完整复核'}</td>
         </tr>)}</tbody>
       </table></div>
       {!backupLoading && !backupError && backups.length === 0 && <p className="mt-4 text-[13px] text-ink-secondary">尚无备份记录。可先点击「立即备份」；自动备份是否启用需由服务器计划任务确认。</p>}

@@ -82,13 +82,13 @@ try {
   assert.equal(state.currentStage, 'switch');
   assert.equal((await readTeamReleasePointer(serviceRoot)).releaseId, 'old');
   assert.equal(context.events.includes('resume'), false);
-  assert.equal(context.backupCalls, 1);
+  assert.equal(context.backupCalls, 0);
 
   context.clearFailures();
   const resumed = await runTeamRelease(context);
   assert.equal(resumed.status, 'completed');
   assert.equal(resumed.maintenance, false);
-  assert.equal(context.backupCalls, 1, '续跑不得重复 pre-upgrade 成功备份');
+  assert.equal(context.backupCalls, 0, '升级及续跑都不再创建完整备份');
   assert.equal(context.events.filter((event) => event === 'switch').length, 2);
   assert.equal(context.events.at(-1), 'resume');
   assert.equal((await readTeamReleasePointer(serviceRoot)).releaseId, 'new');
@@ -109,13 +109,22 @@ try {
   assert.equal(selfCheckFailure.events.includes('resume'), false);
   selfCheckFailure.clearFailures();
   assert.equal((await runTeamRelease(selfCheckFailure)).status, 'completed');
-  assert.equal(selfCheckFailure.backupCalls, 1);
+  assert.equal(selfCheckFailure.backupCalls, 0);
 
-  const backupFailure = operation({ operationId: 'release-operation-backup', stateDirectory: path.join(fixtureRoot, 'backup') });
-  backupFailure.adapters.createPreUpgradeBackup = async () => ({ backupId: 'not-verified', verified: false });
-  await assert.rejects(() => runTeamRelease(backupFailure), (error: unknown) => (error as { stage?: string }).stage === 'backup');
-  assert.equal(backupFailure.events.includes('switch'), false, '备份未验证不得越过切换');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(fixtureRoot, 'backup', 'release-operation-backup.json'), 'utf8')).maintenance, true);
+  assert.equal('preUpgradeBackupId' in resumed, false, '新发布不能伪造备份回执');
+  assert.deepEqual(context.events.slice(0, 6), ['preflight', 'maintenance', 'drain', 'capture', 'stop', 'switch']);
+  const legacyRoot = path.join(fixtureRoot, 'legacy');
+  const legacy = operation({ operationId: 'legacy-release', stateDirectory: legacyRoot });
+  fs.mkdirSync(legacyRoot);
+  fs.writeFileSync(path.join(legacyRoot, 'legacy-release.json'), JSON.stringify({
+    ...state, operationId: 'legacy-release',
+    completedStages: [...state.completedStages, 'backup'], preUpgradeBackupId: 'old-point',
+  }));
+  legacy.adapters.switchRelease = async () => {};
+  const recovered = await runTeamRelease(legacy);
+  assert.equal(recovered.status, 'completed');
+  assert.equal(recovered.preUpgradeBackupId, 'old-point');
+  assert.equal(legacy.backupCalls, 0, '遇到旧发布状态也不重复备份');
 
   const migration = operation({ operationId: 'release-operation-migration', stateDirectory: path.join(fixtureRoot, 'migration') });
   migration.adapters.switchRelease = async () => {};
@@ -129,7 +138,7 @@ try {
   failMigration = false;
   const afterMigration = await runTeamRelease(migration);
   assert.equal(afterMigration.status, 'completed');
-  assert.equal(migration.backupCalls, 1);
+  assert.equal(migration.backupCalls, 0);
 
   const stoppedRoot = path.join(fixtureRoot, 'stopped');
   const stoppedEvents: string[] = [];

@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { incrementalMediaPath } from './incremental.ts';
 import path from 'node:path';
 import { assertNoSymlinkPath, assertSafeRelativePath, safeMaintenanceId, sha256File } from './paths.ts';
 import type { TeamBackupFileEntry, TeamBackupManifest } from './backup.ts';
@@ -16,6 +17,7 @@ function objectPath(backupRoot: string, deploymentId: string, sha256: string): s
 
 export function backupMediaPath(directory: string, manifest: TeamBackupManifest, file: TeamBackupFileEntry): string {
   const relative = assertSafeRelativePath(file.relativePath);
+  if (manifest.schemaVersion === 3) return incrementalMediaPath(directory, manifest, file);
   if (manifest.schemaVersion === 2) {
     if (manifest.type !== 'daily' || path.basename(path.dirname(directory)) !== 'daily') throw new Error('每日还原点目录无效');
     return objectPath(path.dirname(path.dirname(directory)), manifest.deploymentId, file.sha256);

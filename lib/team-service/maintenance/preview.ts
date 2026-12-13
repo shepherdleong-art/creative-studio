@@ -2,10 +2,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import type { TeamReleaseCurrentVersion, TeamReleaseCandidate } from './release-candidates.ts';
 import type { TeamReleaseIdentity } from './release.ts';
-import type { TeamBackupListItem } from './catalog.ts';
+import type { BackupListOptions, TeamBackupListItem } from './catalog.ts';
 
 export type MaintenancePreviewRequest =
-  | { kind: 'backups'; backupRoot: string; deploymentId: string; currentRelease: TeamReleaseIdentity }
+  | { kind: 'backups'; backupRoot: string; deploymentId: string; currentRelease: TeamReleaseIdentity; options?: BackupListOptions }
   | { kind: 'candidates'; candidateRoot: string; current: TeamReleaseCurrentVersion; allowFixtureForTests: boolean };
 type PreviewResult = { backups: TeamBackupListItem[] } | TeamReleaseCandidate[];
 
@@ -30,7 +30,7 @@ export function createMaintenancePreviewReader(options: { scriptPath?: string; t
       const timer = setTimeout(() => {
         failure = new Error('维护列表校验超时，请稍后重试');
         running.kill();
-      }, options.timeoutMs ?? 10 * 60_000);
+      }, options.timeoutMs ?? (request.kind === 'backups' && !request.options?.summary ? 3 * 60 * 60_000 : 10 * 60_000));
       running.on('message', (message: { ok?: boolean; result?: PreviewResult }) => {
         if (message?.ok === true && message.result) result = message.result;
         else failure = new Error('维护列表校验失败，请核查维护存储');

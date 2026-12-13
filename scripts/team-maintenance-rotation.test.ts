@@ -280,6 +280,102 @@ try {
   assert.equal(recoveredStaging.success.status, 'success');
   assert.equal(fs.existsSync(crashStaging), false);
 
+
+  // 指定不可变基线后的日备不复制旧媒体，不依赖上一个增量点。
+  const incrementalRoot = path.join(fixtureRoot, 'incremental');
+  const make = (id: string, type: 'daily' | 'manual' | 'pre-upgrade' | 'pre-restore' = 'daily') =>
+    createTeamBackup({ ...input(type, id), backupRoot: incrementalRoot });
+  db.exec('CREATE TABLE block_payload(payload BLOB); INSERT INTO block_payload VALUES (randomblob(4194304))');
+  const full = await make('base', 'pre-upgrade');
+  const baselineDb = path.join(full.directory, 'data/workbench.db');
+  const before = createHash('sha256').update(fs.readFileSync(baselineDb)).digest('hex');
+  const marker = path.join(incrementalRoot, 'incremental-base.json');
+  const binding = { version: 1, backupId: 'base', deploymentId: 'deployment-rotation', manifestSha256: full.success.manifestSha256 };
+  fs.writeFileSync(marker, JSON.stringify(binding));
+  db.prepare('UPDATE daily_value SET day = 20').run();
+  const day1 = await make('day1');
+  assert.equal(day1.manifest.schemaVersion, 3);
+  assert.equal(day1.success.newMediaBytes, 0);
+  assert.equal(fs.existsSync(path.join(day1.directory, 'data/workbench.db')), false);
+  assert.ok(day1.success.newSnapshotBytes! < day1.manifest.database.byteSize);
+  assert.equal((await verifyTeamBackup(day1.directory)).verified, true);
+  const priorFiles = day1.manifest.files.length;
+  addFile('after-base.bin', 'new-immutable-content');
+  db.prepare('UPDATE daily_value SET day = 21').run();
+  const day2 = await make('day2');
+  assert.equal(day2.success.newMediaBytes, Buffer.byteLength('new-immutable-content'));
+  assert.equal(day2.manifest.files.length, priorFiles + 1);
+  db.prepare('UPDATE daily_value SET day = 22').run();
+  const day3 = await make('day3');
+  assert.equal(day3.success.newMediaBytes, 0);
+  const { listTeamBackups } = await import('../lib/team-service/maintenance/catalog.ts');
+  const catalog = await listTeamBackups(incrementalRoot, binding.deploymentId, release);
+  assert.ok(catalog.backups.some(row => row.id === 'day3' && row.restorable && row.verifiedAt));
+  const quick = await listTeamBackups(incrementalRoot, binding.deploymentId, release, { summary: true });
+  const item = quick.backups.find(row => row.id === 'day3')!;
+  assert.equal(item.verification, 'pending', '回执仅供展示，不等同于还原前复核');
+  assert.equal(item.restorable, false);
+  assert.equal(item.baseId, 'base');
+  assert.equal(item.newSnapshotBytes, day3.success.newSnapshotBytes);
+  const selected = await listTeamBackups(incrementalRoot, binding.deploymentId, release, { only: { type: 'daily', id: 'day3' } });
+  assert.deepEqual(selected.backups.map(row => [row.id, row.restorable]), [['day3', true]]);
+  const manualDelta = await make('manual-delta', 'manual');
+  assert.equal(manualDelta.manifest.schemaVersion, 3);
+  assert.equal(manualDelta.success.newMediaBytes, 0);
+  const safetyDelta = await make('restore-delta', 'pre-restore');
+  assert.equal(safetyDelta.manifest.schemaVersion, 3);
+  assert.equal(safetyDelta.success.newMediaBytes, 0);
+  await assert.rejects(make('no-duplicate-full', 'pre-upgrade'), /升级前完整备份/);
+  assert.deepEqual(fs.readdirSync(path.join(incrementalRoot, 'pre-upgrade')), ['base']);
+  const movedDay = path.join(incrementalRoot, 'detached-day2');
+  fs.renameSync(day2.directory, movedDay);
+  for (const [snapshot, expected] of [[day1, 20], [day3, 22], [manualDelta, 22], [safetyDelta, 22]] as const) {
+    const restoreRoot = path.join(fixtureRoot, 'restore-delta-' + snapshot.manifest.backupId);
+    await restoreTeamBackup({
+      backupDirectory: snapshot.directory, restoreRoot,
+      deploymentId: binding.deploymentId, expectedReleaseId: release.releaseId,
+    });
+    const readBack = new Database(path.join(restoreRoot, 'data/workbench.db'), { readonly: true, fileMustExist: true });
+    try {
+      assert.equal(readBack.pragma('integrity_check', { simple: true }), 'ok');
+      assert.equal(readBack.prepare('SELECT day FROM daily_value').pluck().get(), expected);
+    } finally { readBack.close(); }
+    assert.equal(fs.existsSync(path.join(restoreRoot, 'storage/media/after-base.bin')), expected !== 20);
+  }
+  assert.equal(before, createHash('sha256').update(fs.readFileSync(baselineDb)).digest('hex'));
+  fs.renameSync(movedDay, day2.directory);
+  const hash = day3.manifest.incremental!.database.blocks.find(b => typeof b === 'string') as string;
+  const chunk = path.join(day3.directory, 'blocks', hash.slice(0, 2), hash);
+  const keepChunk = fs.readFileSync(chunk);
+  fs.writeFileSync(chunk, 'corrupted');
+  assert.equal((await verifyTeamBackup(day3.directory)).verified, false);
+  await assert.rejects(restoreTeamBackup({ backupDirectory: day3.directory, restoreRoot: path.join(fixtureRoot, 'corrupt'),
+    deploymentId: binding.deploymentId, expectedReleaseId: release.releaseId }));
+  fs.writeFileSync(chunk, keepChunk);
+  fs.writeFileSync(marker, JSON.stringify({ ...binding, manifestSha256: 'c'.repeat(64) }));
+  await assert.rejects(make('wrong-binding'));
+  fs.writeFileSync(marker, 'null');
+  await assert.rejects(make('invalid-marker'), /基线/);
+  fs.unlinkSync(marker);
+  await assert.rejects(make('missing-marker'), /基线/);
+  fs.writeFileSync(marker, JSON.stringify(binding));
+  const hiddenBase = path.join(incrementalRoot, 'hidden-base');
+  fs.renameSync(full.directory, hiddenBase);
+  assert.equal((await verifyTeamBackup(day3.directory)).verified, false);
+  await assert.rejects(make('missing-base'));
+  assert.equal(db.prepare('SELECT COUNT(*) FROM team_lifecycle_barriers WHERE releasedAt IS NULL').pluck().get(), 0);
+  fs.renameSync(hiddenBase, full.directory);
+  assert.equal((await verifyTeamBackup(day3.directory)).verified, true);
+  const damagedSource = path.join(storageRoot, 'media', 'after-base.bin');
+  const originalSource = fs.readFileSync(damagedSource);
+  fs.writeFileSync(damagedSource, Buffer.alloc(originalSource.length));
+  await assert.rejects(make('bad-source'), /源媒体/);
+  fs.writeFileSync(damagedSource, originalSource);
+  assert.equal((await verifyTeamBackup(day3.directory)).verified, true, '失败不能破坏上一份可还原的日备');
+  const update = await make('after-repair');
+  assert.equal(update.success.newMediaBytes, 0);
+  assert.equal(update.manifest.incremental?.base.backupId, 'base');
+
   console.log('team maintenance daily rotation tests passed');
 } finally {
   db.close();

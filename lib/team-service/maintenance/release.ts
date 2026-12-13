@@ -14,10 +14,13 @@ export interface TeamReleasePointer extends TeamReleaseIdentity {
 }
 
 export const TEAM_RELEASE_STAGES = [
-  'preflight', 'maintenance', 'drain', 'capture', 'stop', 'backup',
+  'preflight', 'maintenance', 'drain', 'capture', 'stop',
   'switch', 'start_maintenance', 'migrate', 'self_check', 'resume',
 ] as const;
-export type TeamReleaseStage = typeof TEAM_RELEASE_STAGES[number];
+// 旧发布中途断开时仍要能读取已经完成的 backup 阶段。新发布只执行上面的阶段。
+export type TeamReleaseStage = typeof TEAM_RELEASE_STAGES[number] | 'backup';
+const KNOWN_STAGE_ORDER: TeamReleaseStage[] = [...TEAM_RELEASE_STAGES];
+KNOWN_STAGE_ORDER.splice(KNOWN_STAGE_ORDER.indexOf('switch'), 0, 'backup');
 
 export interface TeamReleaseState {
   schemaVersion: 1;
@@ -51,7 +54,6 @@ export interface TeamReleaseAdapters {
   stopOldInstance(): Promise<{
     deploymentId: string; instanceId: string; stopped: boolean; residualPids: number[];
   }>;
-  createPreUpgradeBackup(): Promise<{ backupId: string; verified: boolean }>;
   switchRelease(input: { fromRelease: TeamReleaseIdentity; toRelease: TeamReleaseIdentity }): Promise<void>;
   startMaintenance(): Promise<void>;
   migrate(): Promise<void>;
@@ -158,11 +160,11 @@ export async function runTeamRelease(options: RunTeamReleaseOptions): Promise<Te
       throw new Error('发布续跑身份或输入哈希不匹配');
     }
     if (state.status === 'completed') return state;
-    if (!Array.isArray(state.completedStages) || state.completedStages.some((stage) => !TEAM_RELEASE_STAGES.includes(stage))
+    if (!Array.isArray(state.completedStages) || state.completedStages.some((stage) => !KNOWN_STAGE_ORDER.includes(stage))
       || !Array.isArray(state.unknownAttemptIds) || state.unknownAttemptIds.some((id) => typeof id !== 'string' || !id)) {
       throw new Error('发布续跑状态损坏，拒绝继续');
     }
-    const stageOrder = state.completedStages.map((stage) => TEAM_RELEASE_STAGES.indexOf(stage));
+    const stageOrder = state.completedStages.map((stage) => KNOWN_STAGE_ORDER.indexOf(stage));
     if (new Set(state.completedStages).size !== state.completedStages.length
       || stageOrder.some((position, index) => index > 0 && position <= stageOrder[index - 1])
       || JSON.stringify(state.fromRelease) !== JSON.stringify(options.fromRelease)
@@ -258,11 +260,6 @@ export async function runTeamRelease(options: RunTeamReleaseOptions): Promise<Te
     if (result.deploymentId !== options.deploymentId || !result.instanceId || !result.stopped || result.residualPids.length > 0) {
       throw new Error('旧实例或写入子进程尚未全部退出');
     }
-  });
-  await execute('backup', async () => {
-    const result = await options.adapters.createPreUpgradeBackup();
-    if (!result.verified) throw new Error('pre-upgrade 完整备份未验证');
-    state.preUpgradeBackupId = safeMaintenanceId(result.backupId, 'backupId');
   });
   await execute('switch', async () => {
     await options.adapters.switchRelease({

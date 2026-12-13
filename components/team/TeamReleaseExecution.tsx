@@ -29,7 +29,7 @@ type Job = {
 const stageNames: Record<string, string> = {
   queued: '等待独立维护执行器', starting: '准备升级', preflight: '复核候选和当前版本',
   maintenance: '进入维护，停止新阶段', drain: '排空在途工作并保留未知占额', capture: '保存执行与费用证据',
-  stop: '受控停止已核验实例', backup: '创建并校验升级前备份', switch: '切换到不可变发布',
+  stop: '受控停止已核验实例', backup: '旧版升级备份', switch: '切换到不可变发布',
   start_maintenance: '在维护模式启动新版本', migrate: '执行受保护的追加迁移', self_check: '核验服务和数据健康',
   resume: '恢复生产', completed: '升级完成', failed: '升级未完成，保持维护',
 };
@@ -107,7 +107,7 @@ export default function TeamReleaseExecution() {
       {candidates.map((candidate) => <option key={candidate.candidateId} value={candidate.candidateId}>{candidate.release.releaseId} · {candidate.target.appVersion} · {candidate.originalName}</option>)}
     </select>
     <div className="mt-3 rounded-[11px] border border-hairline bg-group p-4 text-[12px] leading-6 text-ink-secondary">
-      <p>升级影响：暂停新生产，排空并保存在途及受理不明请求的证据和占额；只停止核验归属的工作台实例；创建经验证升级前备份；执行受保护的追加迁移与维护态自检。</p>
+      <p>升级时暂停新生产，排空在途任务并保留受理不明请求的证据和占额。核验旧实例后停机切换，完成必要的结构迁移与自检。升级不额外创建完整备份。</p>
       <p className="mt-1">数据、外部密钥和部署配置不由升级包覆盖。迁移或自检失败时保持维护；只有代码／数据兼容条件明确满足才可回退。</p>
     </div>
     <label className="mt-3 flex items-start gap-2 text-[13px] text-ink-secondary"><input type="checkbox" className="mt-1" checked={acknowledged} disabled={jobs.some(active) || busy} onChange={(event) => setAcknowledged(event.target.checked)} />我已核对当前／目标版本，并确认上述停服、备份、证据保留和失败恢复影响。</label>
@@ -119,7 +119,7 @@ export default function TeamReleaseExecution() {
         <div className="flex flex-wrap justify-between gap-2"><h3 className="flex items-center gap-2 text-[13px] font-medium text-ink"><StatusDot tone={job.status === 'succeeded' ? 'ok' : job.status === 'failed' ? 'warn' : job.status === 'needs_review' ? 'warn' : 'run'} />{stageNames[job.stage] ?? job.stage}</h3><Tag tone={job.status === 'succeeded' ? 'ok' : job.status === 'failed' ? 'warn' : job.status === 'needs_review' ? 'warn' : 'run'}>{job.status === 'succeeded' ? '已完成' : job.status === 'failed' ? '未完成 · 保持维护' : job.status === 'needs_review' ? '待核查' : '进行中'}</Tag></div>
         <p className="tnum mt-2 text-[12px] text-ink-secondary">发起人：{job.requestedBy.displayName} · {new Date(job.createdAt).toLocaleString('zh-CN')}</p>
         <p className="mt-1.5 text-[12px] leading-5 text-ink-secondary">实际版本：{job.result?.actualRelease?.releaseId ?? job.result?.toRelease?.releaseId ?? job.result?.fromRelease?.releaseId ?? '等待服务端复核'}</p>
-        {job.result?.preUpgradeBackupId && <p className="mt-1 break-all text-[12px] text-ink-secondary">升级前备份：{job.result.preUpgradeBackupId}</p>}
+        {job.result?.preUpgradeBackupId && <p className="mt-1 break-all text-[12px] text-ink-secondary">历史升级备份 {job.result.preUpgradeBackupId}</p>}
         {job.error && <p className="mt-2 text-[13px] text-fail">{job.error.message}</p>}
         {job.result?.recovery && <p className="mt-2 flex items-start gap-1.5 text-[13px] leading-6 text-warn"><StatusDot tone="warn" /><span>{job.result.recovery.reason}</span></p>}
         {job.reviewReason && <p className="mt-2 text-[13px] text-warn">{job.reviewReason}</p>}

@@ -232,6 +232,9 @@ async function finish(config, work, record) {
 }
 
 export async function run(config, work, apply) {
+  // This is the legacy full-backup rotator. A bound baseline is never age-eligible.
+  assert(!fs.existsSync(path.join(config.backupRoot, 'incremental-base.json')),
+    'Incremental baseline is protected; disable the legacy upgrade retention task');
   const locks = [];
   try {
     if (apply) {

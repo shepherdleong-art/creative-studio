@@ -14,6 +14,21 @@ import { schemaUpgradeRuntimePaths } from '../lib/schema-upgrade/runtime.ts';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'schema-backup-test-'));
 const originalRename = fsPromises.rename;
 try {
+  const teamBackup = path.join(root, 'separate-backup-volume');
+  const teamEnv = {
+    CREATIVE_STUDIO_DEPLOYMENT_MODE: 'server',
+    CREATIVE_STUDIO_DATA_ROOT: root,
+    CREATIVE_STUDIO_MAINTENANCE_BACKUP_ROOT: teamBackup,
+  };
+  const managed = schemaUpgradeRuntimePaths(root, teamEnv);
+  assert.equal(managed.backupRoot, path.join(teamBackup, 'schema-upgrades', createHash('sha256').update(path.resolve(root)).digest('hex')));
+  assert.equal(managed.lockDatabasePath, path.join(root, 'data', 'schema-upgrade.lock.db'));
+  assert.equal(managed.auditFilePath, path.join(root, 'storage', 'logs', 'schema-upgrades.jsonl'));
+  const offline = path.join(root, 'offline');
+  assert.equal(schemaUpgradeRuntimePaths(offline, teamEnv).backupRoot, path.join(offline, 'data', 'backups', 'schema-upgrades'));
+  assert.equal(schemaUpgradeRuntimePaths(root, { ...teamEnv, CREATIVE_STUDIO_DEPLOYMENT_MODE: 'local' }).backupRoot,
+    path.join(root, 'data', 'backups', 'schema-upgrades'));
+  assert.throws(() => schemaUpgradeRuntimePaths(root, { ...teamEnv, CREATIVE_STUDIO_MAINTENANCE_BACKUP_ROOT: '../other' }), /绝对/);
   const caseRoot = path.join(root, 'temporary-rename-denial');
   fs.mkdirSync(caseRoot);
   const db = new Database(path.join(caseRoot, 'workbench.db'));

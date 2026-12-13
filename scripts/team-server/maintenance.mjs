@@ -14,7 +14,7 @@ import { acquireSchemaUpgradeLock, SchemaUpgradeLockTimeoutError } from '../../l
 import { restoreTeamBackup } from '../../lib/team-service/maintenance/restore.ts';
 import { runTeamRelease, rollbackTeamRelease, readTeamReleasePointer, switchTeamReleasePointerIdempotent } from '../../lib/team-service/maintenance/release.ts';
 import { acquireLifecycleBarrier, releaseLifecycleBarrier } from '../../lib/team-service/lifecycle/index.ts';
-import { createExecutionJournal } from '../../lib/media-core/execution/journal.ts';
+import { captureReleaseEvidence, readReleaseDrain } from '../../lib/team-service/maintenance/execution-evidence.ts';
 import { getTeamReleaseCandidateForExecution } from '../../lib/team-service/maintenance/release-candidates.ts';
 import { materializeTeamReleaseCandidate } from '../../lib/team-service/maintenance/release-install.ts';
 import { teamMaintenanceStateDirectory } from '../../lib/team-service/maintenance/state.ts';
@@ -251,47 +251,15 @@ function setMaintenance(db, maintenance, reason) {
   db.prepare('UPDATE team_service_state SET maintenance = ?, reason = ?, updatedAt = ? WHERE id = 1')
     .run(maintenance ? 1 : 0, reason, new Date().toISOString());
 }
-function captureExecution(config, db, operationId) {
-  const journal = createExecutionJournal({
-    deploymentId: config.deploymentId,
-    directory: path.join(config.dataRoot, 'storage', 'execution-journal', config.deploymentId),
-  });
-  const records = journal.scan();
-  const evidence = {
-    schemaVersion: 1,
-    operationId,
-    capturedAt: new Date().toISOString(),
-    operations: db.prepare('SELECT * FROM execution_operations').all(),
-    attempts: db.prepare('SELECT * FROM execution_attempts').all(),
-    reservations: db.prepare('SELECT * FROM execution_reservations').all(),
-    journalRecords: records,
-  };
-  const directory = path.join(config.deploymentRoot, 'service', 'maintenance-evidence');
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const file = path.join(directory, `${safeId(operationId)}.json`);
-  if (fs.existsSync(file)) {
-    const existing = readJson(file);
-    if (existing.operationId !== operationId || !Array.isArray(existing.operations)) throw new Error('既有执行证据身份不符');
-    return { evidenceSha256: sha256File(file), operationCount: existing.operations.length };
-  }
-  fs.writeFileSync(file, `${JSON.stringify(evidence, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-  fs.chmodSync(file, 0o600);
-  return { evidenceSha256: sha256File(file), operationCount: evidence.operations.length };
-}
-async function drain(db) {
+async function drain(config, db) {
   for (let attempt = 0; attempt < 480; attempt += 1) {
-    // 只等待尚未提交或提交结果不明的请求；accepted 的已受理任务继续执行并保留占额，不阻塞升级。
-    const pendingTasks = db.prepare("SELECT COUNT(*) AS count FROM execution_attempts WHERE submissionState IN ('not_sent', 'maybe_sent')").pluck().get();
-    if (pendingTasks === 0) {
-      const unknownAttemptIds = db.prepare("SELECT currentAttemptId AS id FROM execution_operations WHERE status = 'unknown' AND currentAttemptId IS NOT NULL")
-        .all().map((row) => row.id);
-      return { pendingTasks: 0, unknownAttemptIds };
-    }
+    const result = readReleaseDrain(config, db);
+    if (!result.pendingTasks) return result;
     await delay(250);
   }
   return { pendingTasks: 1, unknownAttemptIds: [] };
 }
-async function activateRestoredService(config, restoredDataRoot, jobId) {
+async function activateRestoredService(config, restoredDataRoot) {
   const { generateDeploymentConfiguration } = await import('./generate-config.mjs');
   const current = readJson(configPathForMaintenance(config));
   const resolvedPath = path.join(config.serviceRoot, 'resolved-services.json');
@@ -322,26 +290,10 @@ async function activateRestoredService(config, restoredDataRoot, jobId) {
 function configPathForMaintenance(config) {
   return path.join(config.configRoot, 'maintenance-deployment.json');
 }
-async function makeBackup(config, db, principal, type, backupId, configPath, reuseExisting = false, lockAlreadyHeld = false, onStage) {
+async function makeBackup(config, db, principal, type, backupId, configPath, lockAlreadyHeld = false, onStage) {
   const lock = lockAlreadyHeld ? null : await acquireSchemaUpgradeLock({ lockDatabasePath: maintenanceGlobalLockPath(config.backupRoot), timeoutMs: 100 });
   try {
   const release = await currentReleaseIdentity(config);
-  if (backupId && reuseExisting) {
-    const directory = backupDirectory(config, type, backupId);
-    if (fs.existsSync(directory)) {
-      const verification = await verifyTeamBackup(directory);
-      if (!verification.verified || verification.manifest.deploymentId !== config.deploymentId
-        || verification.manifest.release.releaseId !== release.releaseId
-        || verification.manifest.release.packageSha256 !== release.packageSha256) {
-        throw new Error('既有 pre-upgrade 备份身份或完整性不符，拒绝复用');
-      }
-      return {
-        directory,
-        manifest: verification.manifest,
-        success: readJson(path.join(directory, 'success.json')),
-      };
-    }
-  }
   return await createTeamBackup({
     db, principal, dataRoot: config.dataRoot, storageRoot: path.join(config.dataRoot, 'storage'),
     backupRoot: config.backupRoot, deploymentId: config.deploymentId, type,
@@ -434,7 +386,7 @@ try {
           }
           writeDailyJob(activeConfig, { status: 'success', backupId: state.backupId, startedAt: state.startedAt,
             finishedAt: success.verifiedAt, durationMs: success.durationMs, totalBytes: success.totalBytes,
-            ...(success.newMediaBytes !== undefined ? { newMediaBytes: success.newMediaBytes } : {}) });
+            newMediaBytes: success.newMediaBytes, newSnapshotBytes: success.newSnapshotBytes });
         } finally {
           db.close();
         }
@@ -474,8 +426,8 @@ try {
               });
             },
             async enterMaintenance() { setMaintenance(workerDb, true, `maintenance:${operationId}`); },
-            async drainInflight() { return drain(workerDb); },
-            async captureExecution() { return captureExecution(config, workerDb, operationId); },
+            async drainInflight() { return drain(config, workerDb); },
+            async captureExecution() { return captureReleaseEvidence(config, workerDb, operationId); },
             async stopOldInstance() {
               const state = fs.existsSync(persistedPath) ? readJson(persistedPath) : null;
               const releaseId = state?.completedStages?.includes('switch') ? target.releaseId : current.releaseId;
@@ -487,16 +439,10 @@ try {
                 if (!state?.completedStages?.includes('stop')) throw error;
               }
               if (state?.completedStages?.includes('stop')) {
-                // The previous stop was durable, so a later backup failure must not require the
-                // old instance to exist again. Ownership was verified before its first stop.
+                // Ownership was verified before the previous durable stop.
                 return { deploymentId: config.deploymentId, instanceId: 'verified-stopped-instance', stopped: true, residualPids: [] };
               }
               throw new Error('受控停机未确认全部退出，禁止继续切换');
-            },
-            async createPreUpgradeBackup() {
-              const backup = await makeBackup(config, workerDb, principal, 'pre-upgrade', `${operationId}-pre-upgrade`, configPath, true, true);
-              const verification = await verifyTeamBackup(backup.directory);
-              return { backupId: backup.manifest.backupId, verified: verification.verified };
             },
             async switchRelease() {
               const barrier = acquireLifecycleBarrier(workerDb, principal, 'release', { operationId, releaseId: target.releaseId });
@@ -554,7 +500,7 @@ try {
           if (job.target.kind !== 'backup') throw new Error('维护作业目标不是备份');
           const principal = job.requestedBy;
           const backupType = job.target.backupType;
-          const result = await makeBackup(activeConfig, workerDb, principal, backupType, backupId, configPath, false, true, onStage);
+          const result = await makeBackup(activeConfig, workerDb, principal, backupType, backupId, configPath, true, onStage);
           const verified = await verifyTeamBackup(result.directory);
           if (!verified.verified || verified.manifest.backupId !== result.manifest.backupId) throw new Error('备份作业结果复核失败');
           onStage('verifying');
@@ -592,7 +538,7 @@ try {
           const temporary = `${configPath}.${process.pid}.tmp`;
           fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
           fs.renameSync(temporary, configPath);
-        } : (restoredRoot) => activateRestoredService(activeConfig, restoredRoot, job.id),
+        } : (restoredRoot) => activateRestoredService(activeConfig, restoredRoot),
         });
       },
     });
@@ -686,13 +632,15 @@ try {
             writeDailyJob(config, {
               status: 'success', backupId: result.manifest.backupId, startedAt,
               finishedAt: result.success.verifiedAt, durationMs: result.success.durationMs,
-              totalBytes: result.success.totalBytes, newMediaBytes: result.success.newMediaBytes, availableBytes: space.bavail * space.bsize,
+              totalBytes: result.success.totalBytes, newMediaBytes: result.success.newMediaBytes,
+              newSnapshotBytes: result.success.newSnapshotBytes, availableBytes: space.bavail * space.bsize,
               rotation: result.rotation,
             });
           }
           process.stdout.write(`${JSON.stringify({
             status: 'success', backupId: result.manifest.backupId, backupType: type,
             durationMs: result.success.durationMs, totalBytes: result.success.totalBytes, newMediaBytes: result.success.newMediaBytes,
+            newSnapshotBytes: result.success.newSnapshotBytes,
             rotation: result.rotation ?? null,
           })}\n`);
         } catch (error) {
@@ -729,13 +677,9 @@ try {
       const releaseAdapters = {
         async preflight() { releaseIdentity(config, toRelease.releaseId, args.includes('--allow-fixture-release')); },
         async enterMaintenance() { setMaintenance(db, true, `maintenance:${operationId}`); },
-        async drainInflight() { return drain(db); },
-        async captureExecution() { return captureExecution(config, db, operationId); },
+        async drainInflight() { return drain(config, db); },
+        async captureExecution() { return captureReleaseEvidence(config, db, operationId); },
         async stopOldInstance() { return controlled('stop', config, fromRelease.releaseId); },
-        async createPreUpgradeBackup() {
-          const backup = await makeBackup(config, db, principal, 'pre-upgrade', `${operationId}-pre-upgrade`, configPath, true);
-          return { backupId: backup.manifest.backupId, verified: true };
-        },
         async switchRelease() {
           const barrier = acquireLifecycleBarrier(db, principal, 'release', { operationId, releaseId: toRelease.releaseId });
           try {

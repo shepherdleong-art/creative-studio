@@ -70,7 +70,7 @@ db.prepare(`INSERT INTO team_resource_scopes (
 
 const { registerReadyTeamFile, teamFileResponse } = await import('../lib/team-service/files/index.ts');
 const { acquireLifecycleBarrier, releaseLifecycleBarrier } = await import('../lib/team-service/lifecycle/index.ts');
-const { createTeamBackup, TeamBackupSnapshotTimeoutError, verifyTeamBackup } = await import('../lib/team-service/maintenance/backup.ts');
+const { createTeamBackup, TeamBackupSnapshotTimeoutError, verifyTeamBackup, createTeamSnapshotProgressCheck } = await import('../lib/team-service/maintenance/backup.ts');
 const admin = { userId: 'admin', role: 'admin' as const };
 
 function media(name: string, contents: string): string {
@@ -81,6 +81,53 @@ function media(name: string, contents: string): string {
 }
 
 try {
+  // 使用可控的单调时钟覆盖 4.60 GiB 的每日快照、无进展和累计期限。
+  {
+    const sourceBytes = 4_935_651_328;
+    let clock = 0;
+    const check = (kind: 'daily' | 'manual' | 'pre-upgrade' | 'pre-restore', bytes = sourceBytes, ms?: number) =>
+      createTeamSnapshotProgressCheck(kind, bytes, ms, () => clock);
+    const progressing = check('daily');
+    clock = 65_000; progressing(300_000);
+    clock = 122_000; progressing(1_000_000);
+    clock = 153_000; progressing();
+    clock = 0;
+    const stalled = check('daily');
+    clock = 10_000; stalled(200);
+    clock = 90_000; stalled(200);
+    clock = 125_000; stalled(100);
+    clock = 130_000;
+    assert.throws(() => stalled(200), TeamBackupSnapshotTimeoutError);
+    clock = 0;
+    const neverStarted = check('daily');
+    clock = 90_000; neverStarted(0);
+    clock = 120_000; assert.throws(() => neverStarted(0), TeamBackupSnapshotTimeoutError);
+    for (const type of ['manual', 'pre-upgrade', 'pre-restore', 'daily'] as const) {
+      clock = 0;
+      const ordinary = check(type, type === 'daily' ? 512 * 1024 ** 2 : sourceBytes);
+      clock = 100_000; ordinary(20);
+      clock = 120_000; assert.throws(() => ordinary(1), TeamBackupSnapshotTimeoutError);
+    }
+    clock = 0;
+    const limit = check('daily');
+    clock = 100_000; limit(20);
+    clock = 200_000; limit(25);
+    clock = 294_999; limit(80);
+    clock = 295_000; assert.throws(() => limit(), TeamBackupSnapshotTimeoutError);
+    clock = 0;
+    const hardCap = check('daily', 500 * 1024 ** 3);
+    for (let t = 1; t < 6; t++) {
+      clock = t * 100_000; hardCap(t);
+    }
+    clock = 600_000; assert.throws(() => hardCap(), TeamBackupSnapshotTimeoutError);
+    clock = 0;
+    const explicit = check('daily', sourceBytes, 15_000);
+    clock = 15_000; assert.throws(() => explicit(50), TeamBackupSnapshotTimeoutError);
+    assert.throws(() => check('daily', sourceBytes, -1), RangeError);
+    assert.throws(() => check('daily', sourceBytes, Number.NaN), RangeError);
+    assert.throws(() => check('daily', Number.NaN), RangeError);
+  }
+
   const sourceA = media('media/a.bin', 'immutable-A');
   const fileA = registerReadyTeamFile(db, {
     storageRoot, absolutePath: sourceA, mimeType: 'application/octet-stream', ownerUserId: 'admin',

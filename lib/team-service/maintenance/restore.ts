@@ -6,6 +6,8 @@ import Database from 'better-sqlite3';
 import { createExecutionJournal } from '../../media-core/execution/journal.ts';
 import { recoverExecution, reconcileAttempt } from '../../media-core/execution/reconciliation.ts';
 import type { ReconcileEvidence } from '../../media-core/execution/context.ts';
+import { restoreIncrementalDatabase } from './incremental.ts';
+import { captureRestoreEvidence } from './execution-evidence.ts';
 import { backupMediaPath } from './daily-media.ts';
 import { publishBackupDirectory } from '../../schema-upgrade/backup.ts';
 import { lockDailyMedia, verifyTeamBackup } from './backup.ts';
@@ -79,17 +81,6 @@ function readReconciliationState(db: Database.Database): { unknownAttemptIds: st
   };
 }
 
-function captureExecution(currentDb: Database.Database | undefined): unknown {
-  if (!currentDb) throw new Error('当前执行表不可读');
-  return {
-    schemaVersion: 1,
-    capturedAt: new Date().toISOString(),
-    operations: currentDb.prepare('SELECT * FROM execution_operations').all(),
-    attempts: currentDb.prepare('SELECT * FROM execution_attempts').all(),
-    reservations: currentDb.prepare('SELECT * FROM execution_reservations').all(),
-  };
-}
-
 function copyJournalEvidence(source: string | undefined, destination: string, deploymentId: string): {
   evidenceStatus: 'complete' | 'unavailable';
   records: ReturnType<ReturnType<typeof createExecutionJournal>['scan']>;
@@ -113,7 +104,7 @@ export async function restoreTeamBackup(options: RestoreTeamBackupOptions) {
   const directory = path.resolve(options.backupDirectory);
   assertNoSymlinkPath(directory);
   // 同日重跑和过期轮换都可能删除所选清单，复制到隔离根之前须与写入方互斥。
-  const lock = path.basename(path.dirname(directory)) === 'daily' && fs.existsSync(directory)
+  const lock = ['daily', 'manual', 'pre-restore'].includes(path.basename(path.dirname(directory))) && fs.existsSync(directory)
     ? await lockDailyMedia(backupRootFor(directory)) : null;
   try { return await restoreSnapshot(options); }
   finally { lock?.release(); }
@@ -150,16 +141,11 @@ async function restoreSnapshot(options: RestoreTeamBackupOptions) {
   });
   const staging = path.join(path.dirname(restoreRoot), `.${path.basename(restoreRoot)}.${operationId}.staging`);
   assertPathInside(path.dirname(restoreRoot), staging);
-  let currentExecution: unknown;
-  let executionEvidenceStatus: 'complete' | 'unavailable' = 'complete';
-  try {
-    currentExecution = captureExecution(options.currentDb);
-  } catch {
-    executionEvidenceStatus = 'unavailable';
-  }
-
   try {
     await fsPromises.mkdir(staging, { recursive: false, mode: 0o700 });
+    const executionEvidenceStatus = await captureRestoreEvidence(
+      path.join(staging, 'storage', 'maintenance', 'pre-restore-execution.json'), options.currentDb,
+    );
     const restoredJournalDirectory = path.join(staging, 'storage', 'execution-journal', options.deploymentId);
     let journalEvidence: ReturnType<typeof copyJournalEvidence>;
     try {
@@ -170,17 +156,19 @@ async function restoreSnapshot(options: RestoreTeamBackupOptions) {
     }
     const evidenceStatus = executionEvidenceStatus === 'complete' && journalEvidence.evidenceStatus === 'complete'
       ? 'complete' : 'unavailable';
-    await writeJsonAtomic(path.join(staging, 'storage', 'maintenance', 'pre-restore-execution.json'), {
-      schemaVersion: 1,
-      evidenceStatus: executionEvidenceStatus,
-      snapshot: currentExecution ?? null,
-    });
 
-    await copyVerified(
-      path.join(backupDirectory, 'data', 'workbench.db'),
-      path.join(staging, 'data', 'workbench.db'),
-      manifest.database.sha256,
-    );
+    const databaseTarget = path.join(staging, 'data', 'workbench.db');
+    if (manifest.schemaVersion === 3) {
+      await restoreIncrementalDatabase(backupDirectory, manifest, databaseTarget);
+      const snapshot = new Database(databaseTarget, { readonly: true, fileMustExist: true });
+      try {
+        if (snapshot.pragma('integrity_check', { simple: true }) !== 'ok' || (snapshot.pragma('foreign_key_check') as unknown[]).length) {
+          throw new Error('增量数据库完整性或外键检查失败');
+        }
+      } finally { snapshot.close(); }
+    } else {
+      await copyVerified(path.join(backupDirectory, 'data', 'workbench.db'), databaseTarget, manifest.database.sha256);
+    }
     for (const file of manifest.files) {
       await copyVerified(
         backupMediaPath(backupDirectory, manifest, file),

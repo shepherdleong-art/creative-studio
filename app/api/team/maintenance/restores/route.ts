@@ -1,7 +1,7 @@
 import { requirePrincipal } from '@/lib/team-service/auth/request';
 import { holdProductionForRestore, submitMaintenanceJob } from '@/lib/team-service/maintenance/control';
 import { MaintenanceControlError, type MaintenanceTarget } from '@/lib/team-service/maintenance/jobs';
-import { listTeamBackups } from '@/lib/team-service/maintenance/catalog';
+import { readBackupPreview } from '@/lib/team-service/maintenance/preview';
 import { readMaintenanceExecutionConfig } from '@/lib/team-service/maintenance/worker';
 import { readTeamReleasePointer } from '@/lib/team-service/maintenance/release';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
@@ -27,7 +27,8 @@ async function __teamRoutePOST(request: Request) {
     const config = readMaintenanceExecutionConfig();
     const raw = JSON.parse(fs.readFileSync(config.configPath, 'utf8').replace(/^\uFEFF/, '')) as { deploymentRoot: string };
     const release = await readTeamReleasePointer(path.join(raw.deploymentRoot, 'service'));
-    const listed = await listTeamBackups(config.backupRoot, config.deploymentId, release);
+    const listed = await readBackupPreview({ backupRoot: config.backupRoot, deploymentId: config.deploymentId,
+      currentRelease: release, options: { only: { type: String(target.backupType), id: target.backupId } } });
     const selected = listed.backups.find((backup) => backup.id === target.backupId && backup.type === target.backupType);
     if (!selected?.restorable) {
       return Response.json({ error: 'backup_not_restorable', message: '备份未通过完整性或当前版本兼容校验，不能用于还原。' }, { status: 409 });

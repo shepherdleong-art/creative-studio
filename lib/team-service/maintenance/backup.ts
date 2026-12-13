@@ -13,6 +13,7 @@ import {
   releaseBackupPin,
   releaseLifecycleBarrier,
 } from '../lifecycle/index.ts';
+import { openIncrementalStore, verifyIncrementalPayloads, type IncrementalSnapshot } from './incremental.ts';
 import { backupMediaPath, pruneDailyMedia, storeDailyMedia } from './daily-media.ts';
 import { resumeDailyRetirements, retireVerifiedDaily } from './daily-retirement.ts';
 import { appendMaintenanceReceipt } from './receipts.ts';
@@ -45,6 +46,8 @@ export class TeamBackupSnapshotTimeoutError extends Error {
 }
 
 export interface TeamBackupFileEntry {
+  /** v3 只从已绑定的不可变基线提取匹配内容。 */
+  baselinePath?: string;
   fileId: string;
   seriesId: string;
   version: number;
@@ -61,8 +64,9 @@ export interface TeamBackupFileEntry {
 }
 
 export interface TeamBackupManifest {
-  schemaVersion: 1 | 2;
-  kind: 'team-full-backup' | 'team-daily-snapshot';
+  schemaVersion: 1 | 2 | 3;
+  kind: 'team-full-backup' | 'team-daily-snapshot' | 'team-incremental';
+  incremental?: IncrementalSnapshot;
   backupId: string;
   type: TeamBackupType;
   createdAt: string;
@@ -105,6 +109,8 @@ export interface TeamBackupSuccess {
   durationMs: number;
   totalBytes: number;
   newMediaBytes?: number;
+  newSnapshotBytes?: number;
+  summary?: Pick<TeamBackupManifest, 'deploymentId' | 'createdAt' | 'release'> & { baseId?: string };
   manifestSha256: string;
 }
 
@@ -293,12 +299,43 @@ export function createTeamBackupId(now = new Date()): string {
   return `${now.toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
 }
 
-async function copyTeamDatabase(db: Database.Database, destination: string, timeoutMs: number): Promise<void> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new RangeError('SQLite 快照期限无效');
-  const started = performance.now();
-  const checkTimeout = () => {
-    if (performance.now() - started >= timeoutMs) throw new TeamBackupSnapshotTimeoutError();
+// 只给持续推进的每日快照随库大小增加时间。总时限始终有界，回退或重复页不算进展。
+const DAILY_SNAPSHOT_BYTES_PER_SECOND = 16 * 1024 * 1024;
+const DAILY_SNAPSHOT_MAX_MS = 10 * 60_000;
+
+export function createTeamSnapshotProgressCheck(
+  type: TeamBackupType,
+  databaseBytes: number,
+  timeoutMs?: number,
+  now: () => number = () => performance.now(),
+): (copiedPages?: number) => void {
+  if (!Number.isFinite(databaseBytes) || databaseBytes < 0) throw new RangeError('SQLite 快照大小无效');
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+    throw new RangeError('SQLite 快照期限无效');
+  }
+  const scaledMs = Math.ceil(databaseBytes / DAILY_SNAPSHOT_BYTES_PER_SECOND) * 1000;
+  const totalMs = timeoutMs ?? (type === 'daily'
+    ? Math.min(DAILY_SNAPSHOT_MAX_MS, Math.max(SNAPSHOT_TIMEOUT_MS, scaledMs))
+    : SNAPSHOT_TIMEOUT_MS);
+  const idleMs = timeoutMs ?? SNAPSHOT_TIMEOUT_MS;
+  const started = now();
+  let lastProgress = started;
+  let mostCopied = 0;
+  return (copiedPages) => {
+    const at = now();
+    if (at - started >= totalMs || at - lastProgress >= idleMs) throw new TeamBackupSnapshotTimeoutError();
+    if (copiedPages !== undefined && copiedPages > mostCopied) {
+      mostCopied = copiedPages;
+      lastProgress = at;
+    }
   };
+}
+
+async function copyTeamDatabase(
+  db: Database.Database,
+  destination: string,
+  checkTimeout: (copiedPages?: number) => void,
+): Promise<void> {
   const reader = db.memory ? db : new Database(db.name, { readonly: true, fileMustExist: true, timeout: 1000 });
   try {
     if (reader !== db) {
@@ -306,7 +343,7 @@ async function copyTeamDatabase(db: Database.Database, destination: string, time
       // Establish the WAL read view before the first backup step. Other writers can still commit.
       reader.prepare('SELECT 1 FROM sqlite_schema LIMIT 1').get();
     }
-    await reader.backup(destination, { progress() { checkTimeout(); return 100; } });
+    await reader.backup(destination, { progress({ totalPages, remainingPages }) { checkTimeout(totalPages - remainingPages); return 100; } });
     checkTimeout();
   } finally {
     if (reader !== db) reader.close();
@@ -324,7 +361,7 @@ export async function createTeamBackup(options: CreateTeamBackupOptions): Promis
   const lock = await acquireBackupLock(options.dataRoot);
   try {
     await recoverBackupUnderLock(options);
-    const mediaLock = options.type === 'daily' ? await lockDailyMedia(options.backupRoot) : null;
+    const mediaLock = await lockDailyMedia(options.backupRoot);
     try { return await runTeamBackup(options); }
     finally { mediaLock?.release(); }
   } finally {
@@ -391,9 +428,10 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
   let pinId: string | null = null;
   let newMediaBytes = 0;
   try {
-    const requiredBytes = (options.db.pragma('page_count', { simple: true }) as number)
-      * (options.db.pragma('page_size', { simple: true }) as number)
-      + Math.max(16 * 1024 * 1024, fs.statSync(options.config.filePath).size);
+    const deltas = await openIncrementalStore(options.backupRoot, options.deploymentId, dataRootIdentity(options.dataRoot), paths.staging);
+    const databaseBytes = (options.db.pragma('page_count', { simple: true }) as number)
+      * (options.db.pragma('page_size', { simple: true }) as number);
+    const requiredBytes = databaseBytes + Math.max(16 * 1024 * 1024, fs.statSync(options.config.filePath).size);
     const available = await (options.diskSpaceProbe ?? availableBytes)(paths.typeRoot);
     if (available < requiredBytes) throw new Error('备份空间不足');
 
@@ -426,8 +464,8 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
       if (!/^[0-9a-f]{64}$/.test(release.packageSha256)) throw new Error('release 包哈希无效');
       const databasePath = path.join(paths.staging, 'data', 'workbench.db');
       snapshotAt = now().toISOString();
-      await copyTeamDatabase(options.db, databasePath, options.snapshotTimeoutMs ?? SNAPSHOT_TIMEOUT_MS);
-      validateDatabase(databasePath);
+      const checkTimeout = createTeamSnapshotProgressCheck(deltas ? 'daily' : options.type, databaseBytes, options.snapshotTimeoutMs);
+      await copyTeamDatabase(options.db, databasePath, checkTimeout);
       const backupDb = new Database(databasePath, { readonly: true, fileMustExist: true });
       try {
         files = readManifestFiles(backupDb);
@@ -485,6 +523,11 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
       barrierId = null;
     }
 
+    // 快照和素材引用已固定，在释放屏障后、媒体读盘挤出 SQLite 文件缓存前检查。
+    // 发布时还会重新计算最终存储内容的摘要，增量按实际重组后的字节校验。
+    const databasePath = path.join(paths.staging, 'data', 'workbench.db');
+    validateDatabase(databasePath);
+    const databaseHash = await sha256File(databasePath);
     const copy = options.copyFile ?? (async (source: string, destination: string) => {
       await fsPromises.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
       await fsPromises.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
@@ -496,6 +539,10 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
         throw new Error('媒体来源越出 storage 根');
       }
       assertNoSymlinkPath(source);
+      if (deltas) {
+        newMediaBytes += await deltas.storeMedia(file, source, copy);
+        continue;
+      }
       if (options.type === 'daily') {
         newMediaBytes += await storeDailyMedia({ backupRoot: options.backupRoot, deploymentId: options.deploymentId,
           staging: paths.staging, source, file, copy });
@@ -510,11 +557,9 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
     }
 
     options.onStage?.('verifying');
-    const databasePath = path.join(paths.staging, 'data', 'workbench.db');
-    validateDatabase(databasePath);
     const manifest: TeamBackupManifest = {
-      schemaVersion: options.type === 'daily' ? 2 : 1,
-      kind: options.type === 'daily' ? 'team-daily-snapshot' : 'team-full-backup',
+      schemaVersion: deltas ? 3 : options.type === 'daily' ? 2 : 1,
+      kind: deltas ? 'team-incremental' : options.type === 'daily' ? 'team-daily-snapshot' : 'team-full-backup',
       backupId,
       type: options.type,
       createdAt: snapshotAt,
@@ -531,7 +576,7 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
       database: {
         relativePath: 'data/workbench.db',
         byteSize: (await fsPromises.stat(databasePath)).size,
-        sha256: await sha256File(databasePath),
+        sha256: databaseHash,
         integrityCheck: 'ok',
         foreignKeyViolations: 0,
       },
@@ -539,8 +584,17 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
       files,
       pin: pinId ? { id: pinId, releaseId: release.releaseId, configVersion } : null,
     };
+    const stored = await deltas?.finish();
+    if (stored) manifest.incremental = stored.incremental;
     await writeJsonAtomic(path.join(paths.staging, 'manifest.json'), manifest);
     const stagingMarker = path.join(paths.staging, 'maintenance-staging.json');
+    // 暂存区通过分块重组与媒体复核以后才允许写成功回执。轮换复用本轮的文件校验。
+    const verify = createTeamBackupVerifier();
+    const manifestPath = path.join(paths.staging, 'manifest.json');
+    const manifestSha256 = await sha256File(manifestPath);
+    const stagingVerification = await verify(paths.staging, { requireSuccess: false });
+    if (!stagingVerification.verified) throw new Error(`备份发布前校验失败：${stagingVerification.code}`);
+    if (await sha256File(manifestPath) !== manifestSha256) throw new Error('备份清单在校验期间发生变化');
     const success: TeamBackupSuccess = {
       schemaVersion: 1,
       status: 'success',
@@ -548,14 +602,18 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
       type: options.type,
       verifiedAt: now().toISOString(),
       durationMs: Date.now() - started,
-      totalBytes: await directoryBytes(paths.staging) - (await fsPromises.stat(stagingMarker)).size
-        + (options.type === 'daily' ? files.reduce((sum, file) => sum + file.byteSize, 0) : 0),
-      ...(options.type === 'daily' ? { newMediaBytes } : {}),
-      manifestSha256: sha256Text(await fsPromises.readFile(path.join(paths.staging, 'manifest.json'), 'utf8')),
+      totalBytes: stored
+        ? manifest.database.byteSize + stored.incremental.journal.byteSize + manifest.config.byteSize
+          + (await fsPromises.stat(path.join(paths.staging, 'manifest.json'))).size + files.reduce((sum, file) => sum + file.byteSize, 0)
+        : await directoryBytes(paths.staging) - (await fsPromises.stat(stagingMarker)).size
+          + (options.type === 'daily' ? files.reduce((sum, file) => sum + file.byteSize, 0) : 0),
+      ...(options.type === 'daily' || stored ? { newMediaBytes } : {}),
+      ...(stored ? { newSnapshotBytes: stored.newSnapshotBytes } : {}),
+      summary: { deploymentId: manifest.deploymentId, createdAt: manifest.createdAt, release: manifest.release,
+        ...(stored ? { baseId: stored.incremental.base.backupId } : {}) },
+      manifestSha256,
     };
     await writeJsonAtomic(path.join(paths.staging, 'success.json'), success);
-    const stagingVerification = await verifyTeamBackup(paths.staging);
-    if (!stagingVerification.verified) throw new Error(`完整备份发布前校验失败：${stagingVerification.code}`);
     await publishBackupDirectory(paths.staging, paths.published);
     pinId = null; // 从此由已发布的还原点持有，清理出错也必须保留。
     clearPendingPublication(options.db, publicationBarrierId);
@@ -564,7 +622,8 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
     appendMaintenanceReceipt({
       backupRoot: options.backupRoot, deploymentId: options.deploymentId, kind: 'backup', operationId: backupId,
       phase: 'finished', at: now().toISOString(),
-      details: { backupId, backupType: options.type, durationMs: success.durationMs, totalBytes: success.totalBytes },
+      details: { backupId, backupType: options.type, durationMs: success.durationMs, totalBytes: success.totalBytes,
+        ...(stored ? { newMediaBytes, newSnapshotBytes: stored.newSnapshotBytes } : {}) },
     });
     const rotation = options.type === 'daily'
       ? await rotateLockedDailyTeamBackups({
@@ -574,7 +633,7 @@ async function runTeamBackup(options: CreateTeamBackupOptions): Promise<TeamBack
         removeDirectory: options.removeDirectory,
         db: options.db,
         principal: options.principal,
-      }).catch(() => ({ retainedBackupIds: [backupId], deletedBackupIds: [], retainedInvalid: [],
+      }, true, verify).catch(() => ({ retainedBackupIds: [backupId], deletedBackupIds: [], retainedInvalid: [],
         errors: [{ backupId, code: 'rotation_failed' }] }))
       : undefined;
     return { directory: paths.published, manifest, success, ...(rotation ? { rotation } : {}) };
@@ -622,39 +681,52 @@ async function verifyDirectory(directory: string, options: VerifyOptions, checke
   try {
     assertNoSymlinkPath(directory);
     const manifestPath = path.join(directory, 'manifest.json');
-    const manifest = await readJsonFile<TeamBackupManifest>(manifestPath);
-    const supported = (manifest.schemaVersion === 1 && manifest.kind === 'team-full-backup')
+    assertNoSymlinkPath(manifestPath);
+    const content = await fsPromises.readFile(manifestPath, 'utf8');
+    const manifest = JSON.parse(content) as TeamBackupManifest;
+    const supported = (manifest.schemaVersion === 3 && manifest.kind === 'team-incremental' && manifest.incremental?.base?.version === 1)
+      || (manifest.schemaVersion === 1 && manifest.kind === 'team-full-backup')
       || (manifest.schemaVersion === 2 && manifest.kind === 'team-daily-snapshot' && manifest.type === 'daily'
         && path.basename(path.dirname(directory)) === 'daily');
     if (!supported || !Number.isFinite(Date.parse(manifest.createdAt)) || !TEAM_BACKUP_TYPES.includes(manifest.type) || manifest.backupId !== path.basename(directory).replace(/^\.|\.staging$/g, '')) {
       return { verified: false, code: 'manifest_invalid' };
     }
     if (options.requireSuccess !== false) {
-      const success = await readJsonFile<TeamBackupSuccess>(path.join(directory, 'success.json'));
-      if (success.status !== 'success' || success.backupId !== manifest.backupId
-        || success.manifestSha256 !== sha256Text(await fsPromises.readFile(manifestPath, 'utf8'))) {
+      const successFile = path.join(directory, 'success.json');
+      assertNoSymlinkPath(successFile);
+      const success = await readJsonFile<TeamBackupSuccess>(successFile);
+      if (success.status !== 'success' || success.backupId !== manifest.backupId || success.type !== manifest.type
+        || success.manifestSha256 !== sha256Text(content)) {
         return { verified: false, code: 'success_invalid' };
       }
     }
-    const databasePath = path.join(directory, 'data', 'workbench.db');
-    const databaseStat = await fsPromises.stat(databasePath);
-    if (databaseStat.size !== manifest.database.byteSize || await sha256File(databasePath) !== manifest.database.sha256) {
-      return { verified: false, code: 'database_hash_mismatch' };
+    if (manifest.schemaVersion === 3) {
+      if (manifest.database.integrityCheck !== 'ok' || manifest.database.foreignKeyViolations !== 0) return { verified: false, code: 'database_invalid' };
+      await verifyIncrementalPayloads(directory, manifest);
+    } else {
+      const databasePath = path.join(directory, 'data', 'workbench.db');
+      assertNoSymlinkPath(databasePath);
+      const databaseStat = await fsPromises.stat(databasePath);
+      if (databaseStat.size !== manifest.database.byteSize || await sha256File(databasePath) !== manifest.database.sha256) {
+        return { verified: false, code: 'database_hash_mismatch' };
+      }
+      validateDatabase(databasePath);
     }
-    validateDatabase(databasePath);
     const configPath = path.join(directory, 'config', 'deployment.json');
+    assertNoSymlinkPath(configPath);
     if ((await fsPromises.stat(configPath)).size !== manifest.config.byteSize
       || await sha256File(configPath) !== manifest.config.sha256) return { verified: false, code: 'config_hash_mismatch' };
     const evidencePath = path.join(directory, 'evidence', 'execution-journal.jsonl');
-    if (await sha256File(evidencePath) !== manifest.journal.sha256) return { verified: false, code: 'journal_hash_mismatch' };
+    assertNoSymlinkPath(evidencePath);
+    if (manifest.schemaVersion !== 3 && await sha256File(evidencePath) !== manifest.journal.sha256) return { verified: false, code: 'journal_hash_mismatch' };
     for (const file of manifest.files) {
       const filePath = backupMediaPath(directory, manifest, file);
       const stat = await fsPromises.lstat(filePath, { bigint: true });
       if (!stat.isFile() || Number(stat.size) !== file.byteSize) return { verified: false, code: 'file_hash_mismatch' };
-      const identity = `${stat.dev}/${stat.ino}/${stat.size}/${stat.ctimeNs}/${stat.mtimeNs}`;
-      if (manifest.schemaVersion === 2 && checkedObjects.get(filePath) === identity) continue;
+      const identity = `${file.sha256}/${stat.dev}/${stat.ino}/${stat.size}/${stat.ctimeNs}/${stat.mtimeNs}`;
+      if (checkedObjects.get(filePath) === identity) continue;
       if (await sha256File(filePath) !== file.sha256) return { verified: false, code: 'file_hash_mismatch' };
-      if (manifest.schemaVersion === 2) checkedObjects.set(filePath, identity);
+      checkedObjects.set(filePath, identity);
     }
     return { verified: true, manifest };
   } catch (error) {
@@ -677,7 +749,11 @@ export async function rotateDailyTeamBackups(options: RotateDailyOptions): Promi
   finally { lock.release(); }
 }
 
-async function rotateLockedDailyTeamBackups(options: RotateDailyOptions & { latestBackupId?: string }, expireSnapshots = true): Promise<TeamBackupRotationReport> {
+async function rotateLockedDailyTeamBackups(
+  options: RotateDailyOptions & { latestBackupId?: string },
+  expireSnapshots = true,
+  verify = createTeamBackupVerifier(),
+): Promise<TeamBackupRotationReport> {
   const dailyRoot = path.join(options.backupRoot, 'daily');
   const report: TeamBackupRotationReport = {
     deletedBackupIds: [], retainedBackupIds: [], retainedInvalid: [], errors: [],
@@ -685,7 +761,6 @@ async function rotateLockedDailyTeamBackups(options: RotateDailyOptions & { late
   if (!fs.existsSync(dailyRoot)) return report;
   const entries = await fsPromises.readdir(dailyRoot, { withFileTypes: true });
   const valid: Array<{ directory: string; manifest: TeamBackupManifest }> = [];
-  const verify = createTeamBackupVerifier();
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) {
       if (entry.name.startsWith('.') || entry.isSymbolicLink()) report.retainedInvalid.push(entry.name);

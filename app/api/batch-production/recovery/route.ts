@@ -1,6 +1,6 @@
-import path from 'node:path';
 import { NextResponse } from 'next/server';
 import { dataRoot } from '@/lib/data-root';
+import { schemaUpgradeRuntimePaths } from '@/lib/schema-upgrade/runtime';
 import { listSchemaUpgradeRecoveryCandidates } from '@/lib/schema-upgrade/recovery';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
@@ -11,7 +11,7 @@ export const dynamic = 'force-dynamic';
 async function __teamRouteGET() {
   try {
     const candidates = await listSchemaUpgradeRecoveryCandidates({
-      backupRoot: path.join(dataRoot(), 'data', 'backups', 'schema-upgrades'),
+      backupRoot: schemaUpgradeRuntimePaths(dataRoot()).backupRoot,
       scope: 'batch-production',
     });
     return NextResponse.json({
