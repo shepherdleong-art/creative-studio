@@ -67,6 +67,7 @@ export interface SchedulerRunOptions {
   concurrency?: number;
   /** 大于 0 时独立运行素材分析，通用执行位不再领取 asset_prepare。 */
   analysisConcurrency?: number;
+  analysisTurns?: Set<string>;
   leaseDurationMs?: number;
   /** 执行期间独立心跳与批次控制检查间隔 */
   heartbeatMs?: number;
@@ -273,6 +274,7 @@ async function runSlot(
         leaseDurationMs,
         lane,
         excludeTaskIds: slot.backoff?.excludedIds(),
+        analysisTurns: options.analysisTurns,
       });
     } catch (error) {
       if (!slot.continuous) throw error;

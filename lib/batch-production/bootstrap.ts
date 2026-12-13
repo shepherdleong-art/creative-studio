@@ -44,6 +44,7 @@ export function ensureBatchSchedulerStarted(
     executors: [analyzeAssetExecutor, proxyGenerateExecutor, batchNarrationExecutor, semanticScoreExecutor, batchRenderExecutor],
     intervalMs: 2_000,
     analysisConcurrency: MATERIAL_ANALYSIS_CONCURRENCY,
+    analysisTurns: process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server' ? new Set<string>() : undefined,
   });
 }
 

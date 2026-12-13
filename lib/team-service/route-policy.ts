@@ -56,11 +56,13 @@ export interface TeamRoutePolicy {
   allowMustChangePassword?: boolean;
 }
 
-// These paths only project a badge, serve an already-derived preview or stream a
-// managed file. They may jump ahead of an older aggregate read, but the bounded
-// heavy-read promotion in read-turn.ts prevents starvation.
+// Small readiness checks, single-plan preview reads, badges and managed files
+// can pass older aggregate reads. The promotion limit still bounds starvation.
 const LIGHTWEIGHT_READ_ROUTES = new Set([
   '/api/team/workspace-counts GET',
+  '/api/batch-production/readiness GET',
+  '/api/final-edit/capabilities GET',
+  '/api/batch-production/batches/[id]/outputs/[planId]/arrangement GET',
   '/api/images/[...path] GET',
   '/api/videos/[...path] GET',
   '/api/team/files/[id] GET',

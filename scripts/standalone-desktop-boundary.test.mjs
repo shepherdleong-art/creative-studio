@@ -105,6 +105,7 @@ try {
   writeFixture('public/asset.txt');
   writeFixture('runtime/server-entry.js', 'module.exports = "fixture-runtime";\n');
   writeFixture('runtime/team-server-entry.cjs', 'module.exports = "fixture-team-runtime";\n');
+  writeFixture('runtime/media-spawn-worker.cjs', readFileSync(path.join(repositoryRoot, 'runtime', 'media-spawn-worker.cjs'), 'utf8'));
   writeFixture('node_modules/ffmpeg-static/package.json', '{}\n');
   writeFixture('node_modules/ffprobe-static/package.json', '{}\n');
   writeFixture('node_modules/@ffprobe-installer/ffprobe/package.json', '{}\n');
@@ -195,6 +196,11 @@ try {
     readFileSync(teamRuntimeCopy, 'utf8'),
     readFileSync(teamRuntimeSource, 'utf8'),
     'standalone 必须显式携带固定回环端口的 server 入口',
+  );
+  assert.equal(
+    readFileSync(path.join(standalone, 'runtime', 'media-spawn-worker.cjs'), 'utf8'),
+    readFileSync(path.join(repositoryRoot, 'runtime', 'media-spawn-worker.cjs'), 'utf8'),
+    'standalone 必须携带用于启动媒体进程的工作线程',
   );
   assert.ok(
     existsSync(path.join(standalone, 'node_modules', 'exceljs', 'lib', 'exceljs.nodejs.js')),

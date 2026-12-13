@@ -707,6 +707,35 @@ try {
     now: () => new Date('2026-08-02T18:31:00.000Z'),
   });
 
+  // 先入队的一人有 24 条，后面还有 11 人。轮转只改变团队素材分析的跨人顺序。
+  db.exec(`CREATE TABLE team_task_principals (
+    module TEXT, taskId TEXT, actorUserId TEXT NOT NULL, PRIMARY KEY(module,taskId)
+  )`);
+  const queueAnalysis = db.prepare(`
+    INSERT INTO batch_tasks (id, projectId, batchId, workType, targetKind, targetId,
+      status, expectedState, progressJson, attemptCount, createdAt, updatedAt)
+    VALUES (?, 'project-1', ?, 'asset_prepare', 'asset', ?, 'queued', 'running', '{}', 0, ?, ?)
+  `);
+  const ownership = db.prepare("INSERT INTO team_task_principals VALUES ('batch', ?, ?)");
+  for (let person = 0; person < 12; person++) {
+    for (let i = 0; i < 24; i++) {
+      const id = `analysis-${person}-${i}`;
+      const timestamp = new Date(Date.parse('2026-08-03T10:00:00Z') + person * 1000 + i).toISOString();
+      queueAnalysis.run(id, batch8, id, timestamp, timestamp);
+      ownership.run(id, 'person-' + person);
+    }
+  }
+  const analysisTurns = new Set<string>();
+  for (let i = 0; i < 24; i++) {
+    const claim = claimNextTask(db, { workerId: 'round-' + (i % 4), lane: 'analysis', analysisTurns });
+    assert.equal(claim?.task.id, `analysis-${i % 12}-${Math.floor(i / 12)}`, '跨执行位按发起人轮转，同一人内部保持 FIFO');
+  }
+  const backoff = Array.from({ length: 24 }, (_, i) => 'analysis-0-' + i);
+  const skipped = claimNextTask(db, { workerId: 'fair-skip', lane: 'analysis', analysisTurns, excludeTaskIds: backoff });
+  assert.equal(skipped?.task.id, 'analysis-1-2', '轮转不能领取退避任务');
+  assert.equal(claimNextTask(db, { workerId: 'fair-next', lane: 'analysis', analysisTurns })?.task.id, 'analysis-0-2');
+  assert.equal(claimNextTask(db, { workerId: 'fifo', lane: 'analysis' })?.task.id, 'analysis-0-3', '未启用团队轮转时保持原顺序');
+
   db.close();
   console.log('batch scheduler tests passed');
 } finally {

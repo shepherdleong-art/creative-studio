@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -401,6 +402,52 @@ try {
   assert.equal(accepted.length, 1);
   assert.equal(updated.listTransfers().find(t => t.id === accepted[0]).state, 'ready');
   await updated.stop();
+  // 同一上传复用一个 signal。已结束的请求不能等到整项取消时才释放分片监听。
+  const signals = new Set();
+  let putCount = 0;
+  let failPart = false;
+  const multiPart = new RemoteTransferController({
+    origin: 'https://studio.example.test', deploymentId: 'upload-listener-test',
+    stateRoot: path.join(root, 'upload-listener-state'), platform: 'windows', reveal: () => {},
+    session: { ...uploadSession, async fetch(url, options = {}) {
+      const route = new URL(url).pathname;
+      if (options.signal && route.startsWith('/api/team/uploads')) signals.add(options.signal);
+      if (route === '/api/team/uploads') {
+        const partSize = 64 * 1024;
+        const parts = Math.ceil(JSON.parse(options.body).expectedSize / partSize);
+        return Response.json({
+          uploadId: failPart ? 'interrupted' : 'many-parts', partSize,
+          missingParts: Array.from({ length: parts }, (_, index) => index + 1),
+        });
+      }
+      if (route.includes('/parts/')) {
+        putCount++;
+        if (failPart) throw new TypeError('fetch failed');
+        return Response.json({ replayed: false });
+      }
+      if (route.endsWith('/complete')) return Response.json({ state: 'ready' });
+      return uploadSession.fetch(url, options);
+    } },
+  });
+  try {
+    await multiPart.synchronizeIdentity();
+    for (const interrupt of [false, true]) {
+      failPart = interrupt;
+      putCount = 0;
+      signals.clear();
+      const [id] = await multiPart.createUploads([uploadFiles[interrupt ? 4 : 3]], target);
+      await multiPart.waitForIdle();
+      assert.equal(multiPart.listTransfers().find(t => t.id === id).state, interrupt ? 'failed' : 'ready');
+      assert.equal(putCount, interrupt ? 1 : 64);
+      assert.ok(signals.size > 0);
+      for (const signal of signals) {
+        assert.equal(getEventListeners(signal, 'abort').length, 0, '分片请求结束后应释放取消监听');
+      }
+    }
+  } finally {
+    await multiPart.stop();
+  }
+
   const transferSource = fs.readFileSync(path.join(import.meta.dirname, '..', 'desktop', 'client', 'remote-transfer.ts'), 'utf8');
   assert.doesNotMatch(transferSource, /fs\.readSync\b/, '主进程不得同步读取被传输文件');
   assert.doesNotMatch(transferSource, /fs\.copyFileSync\b/, '跨盘存盘必须保持异步复制');

@@ -101,6 +101,14 @@ try {
   // Isolate the priority assertions from the busy-reader measurements above.
   flushTeamReadTurnDiagnostics();
   const priorityOrder: string[] = [];
+  for (const route of ['/api/batch-production/readiness', '/api/final-edit/capabilities',
+    '/api/batch-production/batches/[id]/outputs/[planId]/arrangement']) {
+    assert.equal(teamRoutePolicy(route, 'GET').readPriority, 'lightweight',
+      '检查成片的就绪标记、能力和单张成片时间线不应排在大范围统计之后');
+  }
+  for (const route of ['/api/team/tasks', '/api/team/console/overview', '/api/batch-production/batches/[id]/workspace']) {
+    assert.equal(teamRoutePolicy(route, 'GET').readPriority, 'heavy', '聚合读取仍应排队');
+  }
   const heavy = [0, 1, 2].map(index => waitForTeamReadTurn({
     category: 'resource',
     priority: 'heavy',

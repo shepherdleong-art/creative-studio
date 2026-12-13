@@ -22,6 +22,8 @@ export interface ClaimTaskOptions {
   lane?: 'analysis' | 'general';
   /** 已确认延期、仍在退避期内的任务先跳过,避免同一任务被立即重复领取。 */
   excludeTaskIds?: readonly string[];
+  /** 团队分析位共享的最近领取顺序。身份只用于排序，执行前仍独立重验权限。 */
+  analysisTurns?: Set<string>;
 }
 
 export interface CompleteTaskAttemptInput {
@@ -67,8 +69,11 @@ export function claimNextTask(
     : '';
   const bindings: unknown[] = [];
   if (excludedTaskIds.length > 0) bindings.push(JSON.stringify(excludedTaskIds));
+  const turns = options.lane === 'analysis' ? options.analysisTurns : undefined;
+  if (turns) bindings.push(JSON.stringify([...turns]));
   bindings.push(options.lane ?? null, options.lane ?? null, options.lane ?? null);
-  return db.transaction(() => {
+  let grantedActor: string | undefined;
+  const result = db.transaction(() => {
     // 素材级 proxy_generate 任务没有所属批次(batchId 为 NULL),不受批次
     // 控制态约束,只要期望运行即可领取;其余任务仍必须挂到运行中的批次。
     const candidate = db.prepare(`
@@ -103,14 +108,20 @@ export function claimNextTask(
         )
       )
       SELECT t.id, t.batchId, t.projectId, t.workType, t.targetKind, t.targetId, t.attemptCount
+        ${turns ? ", COALESCE(actor.actorUserId, '') AS analysisActor" : ''}
       FROM eligible t
+      ${turns ? `
+        LEFT JOIN team_task_principals actor ON actor.module = 'batch' AND actor.taskId = t.id
+        LEFT JOIN json_each(?) recent ON recent.value = COALESCE(actor.actorUserId, '')
+      ` : ''}
       WHERE (? IS NULL OR (? = 'analysis' AND t.workType = 'asset_prepare') OR (? = 'general' AND t.workType <> 'asset_prepare'))
         -- 先在所有 lane 计算可领取主生产，再过滤本执行位；暂停、退避和
         -- 口播闸门已由 eligible 排除，不能让它们永久饿死代理。
         AND (t.workType <> 'proxy_generate' OR NOT EXISTS (
           SELECT 1 FROM eligible main WHERE main.workType <> 'proxy_generate'
         ))
-      ORDER BY CASE WHEN t.workType = 'proxy_generate' THEN 1 ELSE 0 END, t.createdAt, t.id
+      ORDER BY CASE WHEN t.workType = 'proxy_generate' THEN 1 ELSE 0 END,
+        ${turns ? 'COALESCE(recent.key, -1),' : ''} t.createdAt, t.id
       LIMIT 1
     `).get(...bindings) as {
       id: string;
@@ -120,6 +131,7 @@ export function claimNextTask(
       targetKind: BatchTaskTargetKind;
       targetId: string;
       attemptCount: number;
+      analysisActor?: string;
     } | undefined;
     if (!candidate) {
       return null;
@@ -132,6 +144,7 @@ export function claimNextTask(
     if (claimed.changes === 0) {
       return null;
     }
+    grantedActor = candidate.analysisActor;
     const leaseExpiresAt = new Date(new Date(startedAt).getTime() + leaseDurationMs).toISOString();
     const deferred = db.prepare(`
       SELECT id, attemptNumber FROM batch_task_attempts
@@ -182,6 +195,11 @@ export function claimNextTask(
       businessAttempt: { id: business.id, number: business.attemptNumber },
     };
   })();
+  if (result && turns && grantedActor !== undefined) {
+    turns.delete(grantedActor);
+    turns.add(grantedActor);
+  }
+  return result;
 }
 
 /**

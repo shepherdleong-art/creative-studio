@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawnMediaProcess as spawn } from './media-process.ts';
 import { resolveFfmpegPath } from '../ffmpeg.ts';
 
 export interface DetectedSceneRange { startUs: number; endUs: number }

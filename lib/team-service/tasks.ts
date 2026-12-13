@@ -216,6 +216,10 @@ function taskQueryShape(db: Database.Database): TaskQueryShape {
 }
 
 const OWNED_TASKS = 'execution_operations o JOIN team_users u ON u.id = o.actorId';
+// 只有图像和视频任务有业务状态。其他模块直接得到 NULL 外键，避免两次无效的任务号索引查找。
+const BUSINESS_TASKS = `
+    LEFT JOIN jobs j ON j.id = CASE WHEN o.module = 'image' THEN o.taskId END
+    LEFT JOIN video_jobs v ON v.id = CASE WHEN o.module = 'video' THEN o.taskId END`;
 
 function computeTaskSource(db: Database.Database): TaskQuerySource {
   const hasImageUnified = tableHasColumn(db, 'jobs', 'unifiedModel');
@@ -274,9 +278,7 @@ function computeTaskSource(db: Database.Database): TaskQuerySource {
         AND successor.actorId = o.actorId AND successor.scopeType = o.scopeType AND successor.scopeId = o.scopeId
         AND successor.readySeq > o.readySeq
     )`;
-  const joins = `${OWNED_TASKS}
-    LEFT JOIN jobs j ON o.module = 'image' AND j.id = o.taskId
-    LEFT JOIN video_jobs v ON o.module = 'video' AND v.id = o.taskId
+  const joins = `${OWNED_TASKS}${BUSINESS_TASKS}
     ${hasResourceScopes ? 'LEFT JOIN team_resource_scopes task_scope ON task_scope.resourceType = o.scopeType AND task_scope.resourceId = o.scopeId' : ''}
     LEFT JOIN projects p ON (${rootScopeType}) = 'project' AND p.id = (${rootScopeId})
     ${hasCanvasTable ? `LEFT JOIN creative_canvases cv ON (${rootScopeType}) = 'canvas' AND cv.id = (${rootScopeId})` : ''}
@@ -284,9 +286,7 @@ function computeTaskSource(db: Database.Database): TaskQuerySource {
     LEFT JOIN execution_actor_policies policy ON policy.actorId = o.actorId`;
   // 聚合/选组只需要分组身份与有效状态：项目、画布、输入素材、并发策略都不参与。
   // 保留 team_users 内连接以维持「成员已失效的任务不可见」这一既有可见范围语义。
-  const groupJoins = `${OWNED_TASKS}
-    LEFT JOIN jobs j ON o.module = 'image' AND j.id = o.taskId
-    LEFT JOIN video_jobs v ON o.module = 'video' AND v.id = o.taskId`;
+  const groupJoins = OWNED_TASKS + BUSINESS_TASKS;
   return {
     joins,
     groupJoins,
@@ -588,6 +588,11 @@ function selectTaskRowsByIds(scope: ResolvedTaskScope, operationIds: readonly st
 
 function selectPageRecords(scope: ResolvedTaskScope, groupIds: readonly string[]): TaskRow[] {
   if (groupIds.length === 0) return [];
+  // 单记录组在同一读事务里已经给出了唯一执行 ID 和顺序，完整投影仍会重查成员权限。
+  const prefix = 'operation:';
+  if (groupIds.every(id => id.startsWith(prefix))) {
+    return selectTaskRowsByIds(scope, groupIds.map(id => id.slice(prefix.length)));
+  }
   // 先用轻量列选出本页各组的执行记录 ID，再按 ID 读取完整投影（快照、错误、统一费用）。
   // 分组身份与有效状态需要的列由覆盖索引提供，不必为整个历史连接项目/画布/素材/策略。
   const selected = scope.db.prepare(`
@@ -913,19 +918,20 @@ export function readTeamTaskActivity(
   now: Date = new Date(),
 ): { counts: TeamTaskActivityCounts; members: TeamTaskActivityMember[] } {
   const scope = resolveTaskScope(db, viewer, {});
-  const bucketCase = `CASE ${scope.effectiveStatus} ${Object.entries(CONSOLE_STATUS_BUCKETS)
+  const bucketCase = `CASE totals.effectiveStatus ${Object.entries(CONSOLE_STATUS_BUCKETS)
     .map(([status, bucket]) => `WHEN '${status}' THEN '${bucket}'`).join(' ')} ELSE 'queued' END`;
   const rows = scope.db.prepare(`
-    WITH scoped AS (
-      SELECT o.actorId AS actorUserId, u.employeeId AS employeeId, u.displayName AS displayName,
-        ${bucketCase} AS bucket, o.updatedAt AS updatedAt
-      FROM ${scope.source.groupJoins}${scope.authWhere ? ` WHERE ${scope.authWhere}` : ''}
+    WITH totals AS (
+      SELECT o.actorId AS actorUserId, ${scope.effectiveStatus} AS effectiveStatus,
+        COUNT(*) AS records,
+        SUM(CASE WHEN date(o.updatedAt, '+8 hours') = ? THEN 1 ELSE 0 END) AS completedToday
+      FROM execution_operations o ${BUSINESS_TASKS}${scope.authWhere ? ` WHERE ${scope.authWhere}` : ''}
+      GROUP BY o.actorId, effectiveStatus
     )
-    SELECT actorUserId, employeeId, displayName, bucket, COUNT(*) AS records,
-      SUM(CASE WHEN date(updatedAt, '+8 hours') = ? THEN 1 ELSE 0 END) AS completedToday
-    FROM scoped
-    GROUP BY actorUserId, employeeId, displayName, bucket
-  `).all(...scope.authValues, shanghaiDateKey(now)) as Array<{
+    SELECT totals.actorUserId, u.employeeId, u.displayName, ${bucketCase} AS bucket,
+      totals.records, totals.completedToday
+    FROM totals JOIN team_users u ON u.id = totals.actorUserId
+  `).all(shanghaiDateKey(now), ...scope.authValues) as Array<{
     actorUserId: string; employeeId: string; displayName: string; bucket: string;
     records: number; completedToday: number;
   }>;

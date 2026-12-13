@@ -38,7 +38,7 @@ copyDirectory(join(root, 'public'), join(standaloneDir, 'public'));
 // dependency boundary cannot transitively include the business/native graph.
 rmSync(join(standaloneDir, 'runtime'), { recursive: true, force: true });
 mkdirSync(join(standaloneDir, 'runtime'), { recursive: true });
-for (const entryName of ['server-entry.js', 'team-server-entry.cjs']) {
+for (const entryName of ['server-entry.js', 'team-server-entry.cjs', 'media-spawn-worker.cjs']) {
   const source = join(root, 'runtime', entryName);
   if (!existsSync(source)) {
     throw new Error(`Missing required runtime server entry: ${source}`);

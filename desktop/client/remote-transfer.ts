@@ -474,15 +474,24 @@ export class RemoteTransferController {
       redirect: 'error',
       credentials: 'include',
     });
-    const response = options.signal
-      ? await Promise.race([
-        fetchPromise,
-        new Promise<never>((_, reject) => {
-          if (options.signal!.aborted) reject(new DOMException('Aborted', 'AbortError'));
-          else options.signal!.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
-        }),
-      ])
-      : await fetchPromise;
+    // 每个分片都复用传输的信号。仅用 once 会把已完成请求的闭包留到整项取消。
+    const { signal } = options;
+    let onAbort: (() => void) | undefined;
+    let response: Response;
+    try {
+      response = signal
+        ? await Promise.race([
+          fetchPromise,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+            if (signal.aborted) onAbort();
+            else signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        ])
+        : await fetchPromise;
+    } finally {
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
     if (!response.ok) {
       const failure = new Error('transfer_failed') as NodeJS.ErrnoException & { statusCode?: number };
       let serverCode: string | undefined;

@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import { spawnMediaProcess as spawn } from './media-core/media-process.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';

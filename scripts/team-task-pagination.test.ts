@@ -197,6 +197,11 @@ const activityPlans = capturePrepared(() => readTeamTaskActivity(db, adminView, 
   .map((sql) => explainPlan(sql));
 assert.ok(activityPlans.some((plan) => plan.some((detail) => detail.includes('COVERING INDEX idx_execution_operations_activity'))),
   '活动统计应走覆盖索引，不搬运历史输入快照');
+assert.ok(activityPlans.some((plan) => {
+  const group = plan.findIndex(row => row.includes('GROUP BY'));
+  const users = plan.findIndex(row => row.startsWith('SEARCH u '));
+  return group >= 0 && users > group;
+}), '总览先汇总每位员工各状态计数，不能为一万条历史逐条查询员工姓名');
 console.log('PASS: first page and activity plans avoid full execution_operations scans');
 
 function request(url: string, cookie: string): Request {
@@ -399,6 +404,9 @@ try {
     }
   }
   console.log('PASS: admin and employee page/recent projections use operation ID lookups');
+  const ordinaryPage = capturePrepared(() => listTeamTasks(db, adminView, {}, { page: 2, pageSize: 25 }));
+  assert.ok(!ordinaryPage.some(sql => sql.includes('AS operationId, o.updatedAt AS updatedAt') && sql.includes(' AS groupId')),
+    '不含统一制作任务的页面已经有每条执行 ID，不应重新扫描全量任务找组内记录');
 
   // ── 3. 分页选组：2003 个制作任务 / 2005 条执行记录 ───────────────────────────
   const firstPage = listTeamTasks(db, adminView);
