@@ -552,6 +552,7 @@ export default function BatchTimelinePreview({
     let videoFrameHandle = 0;
     let videoFrameActive = false;
     let readyFrame = 0;
+    let pausedRedraw: ReturnType<typeof setTimeout> | undefined;
     let slowFrames = 0;
     let lastPaintAt = 0;
     const restoreLastGoodFrame = () => {
@@ -624,6 +625,20 @@ export default function BatchTimelinePreview({
       });
     };
     const onFrameReady = () => {
+      // 没有视频帧回调的 WebKit 可能在 seeked 后仍给出黑色占位帧。
+      // 暂停换源时先保留旧画面，给解码器三个绘制帧，再做一次有界补画。
+      if (!playing && activeClip && video && typeof video.requestVideoFrameCallback !== 'function') {
+        cancelAnimationFrame(readyFrame);
+        clearTimeout(pausedRedraw);
+        let remaining = 3;
+        const present = () => {
+          if (--remaining > 0) readyFrame = requestAnimationFrame(present);
+          else paint();
+        };
+        readyFrame = requestAnimationFrame(present);
+        pausedRedraw = setTimeout(paint, 160);
+        return;
+      }
       paint();
       // seeked 可能先于合成器提交目标帧；暂停态也要补画，并重新等待解码帧。
       cancelAnimationFrame(readyFrame);
@@ -642,6 +657,7 @@ export default function BatchTimelinePreview({
       cancelAnimationFrame(frame);
       if (videoFrameActive) video?.cancelVideoFrameCallback(videoFrameHandle);
       cancelAnimationFrame(readyFrame);
+      clearTimeout(pausedRedraw);
       video?.removeEventListener('loadeddata', onFrameReady);
       video?.removeEventListener('seeked', onFrameReady);
     };

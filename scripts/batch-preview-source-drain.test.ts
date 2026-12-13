@@ -67,7 +67,7 @@ try {
   const stage = process.argv[3] ?? 'first-stat';
   const source = path.join(root, kind === 'image' ? 'source.png' : 'source.mp4');
   fs.writeFileSync(source, bytes);
-  const relative = kind === 'image' ? `480/${fingerprint}.webp` : kind === 'video'
+  const relative = kind === 'image' ? `${image.PREVIEW_THUMBNAIL_CACHE_VERSION}/480/${fingerprint}.webp` : kind === 'video'
     ? `video-frames/${fingerprint.slice(0, 40)}-unmanaged-v2-2-480.webp`
     : `video-strips/${fingerprint.slice(0, 40)}-unmanaged-strip-v1-10-240x180.webp`;
   const cache = path.join(storageRoot, '.preview-thumbnails', relative);
