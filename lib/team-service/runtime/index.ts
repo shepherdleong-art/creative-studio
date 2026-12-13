@@ -21,6 +21,7 @@ import { backfillLegacyUsage, bindUsageInstanceOwner, recoverInterruptedUsageCal
 import { hasTeamRestoreHold } from '../maintenance/hold.ts';
 import { startConsoleRuntimeHealth, stopConsoleRuntimeHealth } from './console-health.ts';
 import { startTeamUsageSweep, stopTeamUsageSweep } from './usage-sweep.ts';
+import { startTeamCheckpoints, stopTeamCheckpoints } from './checkpoint.ts';
 import { seedProviders } from '../../seed.ts';
 import {
   getTeamRuntimeState,
@@ -114,6 +115,7 @@ export async function startTeamServiceRuntime(): Promise<TeamRuntimeState> {
       });
       await bootstrap.start();
       if (!draining && getTeamRuntimeState().ready) {
+        startTeamCheckpoints(db);
         startTeamUsageSweep(db);
         startConsoleRuntimeHealth();
       }
@@ -133,7 +135,7 @@ export async function drainTeamRuntime(timeoutMs: number): Promise<number> {
   if (process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE !== 'server') return 0;
   draining = true;
   setTeamRuntimePhase('draining', { ready: false, maintenance: true });
-  await Promise.all([stopTeamUsageSweep(), stopConsoleRuntimeHealth()]);
+  await Promise.all([stopTeamUsageSweep(), stopConsoleRuntimeHealth(), stopTeamCheckpoints()]);
   if (starting) await starting.catch(() => getTeamRuntimeState());
   if (!bootstrap) {
     setTeamRuntimePhase('stopped', { ready: false, maintenance: true });
@@ -154,6 +156,7 @@ export function releaseTeamRuntimeOwner(): void {
   draining = true;
   const server = process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE === 'server';
   if (server) {
+    void stopTeamCheckpoints();
     void stopTeamUsageSweep();
     void stopConsoleRuntimeHealth();
   }

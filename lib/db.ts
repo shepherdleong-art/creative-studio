@@ -7,6 +7,7 @@ import { initFinalEditSchema } from './final-edit/schema.ts';
 import { initUsageSchema, markUsageSchemaUnavailable } from './usage-schema.ts';
 import { seedBundledMotionPresets } from './bundled-motion-presets.ts';
 import { assertDeploymentDataRootAccess, readRuntimeConfig } from './team-service/config.ts';
+import { trackCheckpointWriter, untrackCheckpointWriter } from './team-service/runtime/checkpoint.ts';
 import { migrateLegacyUnifiedImageProjects } from './media-core/unified-media/project-migration.ts';
 
 const DB_PATH = path.join(dataRoot(), 'data', 'workbench.db');
@@ -46,6 +47,7 @@ export function getDb(): Database.Database {
     ensureCompanyQiniuImage26Providers(db);
     seedAllVideo();
     seedBundledMotionPresets(db);
+    if (runtime.mode === 'server') trackCheckpointWriter(db);
   }
   return db;
 }
@@ -438,6 +440,7 @@ function initTables(db: Database.Database) {
 
 export function closeDb() {
   if (db) {
+    untrackCheckpointWriter(db);
     db.close();
     db = null;
   }
