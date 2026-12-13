@@ -77,6 +77,25 @@ try {
   assert.equal(await waitForTeamReadTurn(canceled.signal), false);
   console.log('PASS: queued cancellation, FIFO order and independent employee contexts');
 
+  // 异步读取已交给后台线程时，多个轻量入口可以共享一轮。
+  // 真正的同步重活仍必须尽快让出事件循环，不能让静态文件和 Range 饿死。
+  async function admittedBeforeIo(costMs: number) {
+    let admitted = 0;
+    const requests = Array.from({ length: 12 }, async () => {
+      if (!await waitForTeamReadTurn()) return;
+      admitted++;
+      const until = performance.now() + costMs;
+      while (performance.now() < until) { /* simulated foreground work */ }
+    });
+    const firstTurn = await new Promise<number>(resolve => setImmediate(() => resolve(admitted)));
+    await Promise.all(requests);
+    assert.equal(admitted, 12);
+    return firstTurn;
+  }
+  const cheap = await admittedBeforeIo(0);
+  assert.ok(cheap > 1 && cheap <= 4, `最先一轮放行了 ${cheap} 个快速请求`);
+  assert.equal(await admittedBeforeIo(10), 1);
+
   assert.equal(
     teamRoutePolicy('/api/team/workspace-counts', 'GET').readPriority,
     'lightweight',

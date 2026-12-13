@@ -1,6 +1,6 @@
 import type { TeamRouteCategory } from './route-policy.ts';
 
-// Admit one read continuation per event-loop turn. A burst of synchronous SQLite
+// Limit foreground work per event-loop turn. A burst of synchronous SQLite
 // projections must leave poll/check turns for static assets and video streams.
 // Only continuations are queued: authorization/results are never cached, and an
 // admitted request does not hold a slot while awaiting external or filesystem I/O.
@@ -30,6 +30,8 @@ interface ResolvedTeamReadTurnOptions {
 /** A heavy read can be skipped at most this many times before it must run. */
 export const TEAM_READ_TURN_STARVATION_LIMIT = 8;
 const DIAGNOSTIC_INTERVAL_MS = 30_000;
+const FOREGROUND_BUDGET_MS = 5;
+const MAX_READS_PER_TURN = 4;
 const LATENCY_BUCKETS_MS = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, Infinity] as const;
 
 interface Entry {
@@ -169,10 +171,23 @@ function schedule(turns: ReadTurns): void {
   if (turns.waiting.lightweight.length === 0 && turns.waiting.heavy.length === 0) return;
   turns.scheduled = true;
   setImmediate(() => {
-    turns.scheduled = false;
-    const entry = nextEntry(turns);
-    if (entry) settle(turns, entry, true);
-    schedule(turns);
+    const deadline = performance.now() + FOREGROUND_BUDGET_MS;
+    let admitted = 0;
+    const step = () => {
+      if (admitted < MAX_READS_PER_TURN && (admitted === 0 || performance.now() < deadline)) {
+        const entry = nextEntry(turns);
+        if (entry) {
+          settle(turns, entry, true);
+          admitted++;
+          // 先让刚唤醒的请求做同步部分，再决定是否还有时间接下一项。
+          queueMicrotask(step);
+          return;
+        }
+      }
+      turns.scheduled = false;
+      schedule(turns);
+    };
+    step();
   });
 }
 
