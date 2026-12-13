@@ -152,6 +152,22 @@ function save(
   }).tasks[0].id;
   const adapter = createCanvasFixtureAdapter({ defaultScript: { pollsBeforeSuccess: 3 } });
   const scheduler = createCanvasScheduler({ db, workerId: 'poll-worker', adapter, storageRoot });
+  // 临时写锁不能让后台扫描卡住同进程的 HTTP 响应，下一轮仍只提交一次。
+  const timeout = db.pragma('busy_timeout', { simple: true });
+  env.db2.exec('BEGIN IMMEDIATE');
+  try {
+    const started = performance.now();
+    const busy = await scheduler.tick();
+    const ms = performance.now() - started;
+    assert.ok(ms < 500, `画布调度阻塞 ${ms} ms`);
+    assert.deepEqual(busy, { promoted: [], blocked: [], claimed: [], running: 0 });
+    assert.equal(db.pragma('busy_timeout', { simple: true }), timeout);
+    assert.equal(db.inTransaction, false);
+    assert.equal(getCanvasTask(db, taskId)?.phase, 'queued');
+    assert.equal(adapter.submitCountForNode('poll-node'), 0);
+  } finally {
+    env.db2.exec('ROLLBACK');
+  }
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
     await scheduler.tick();

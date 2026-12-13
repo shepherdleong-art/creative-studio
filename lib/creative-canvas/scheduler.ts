@@ -9,6 +9,7 @@
 
 import type Database from 'better-sqlite3';
 import { createLocalAccessContext, runWithAccessContext } from '../media-core/access-context.ts';
+import { trySchedulerClaim } from '../media-core/scheduler-claim.ts';
 import type { ExecutionFacade, InstanceFence } from '../media-core/execution/context.ts';
 import { dataRoot } from '../data-root.ts';
 import { canvasStorageRoot } from './assets.ts';
@@ -86,9 +87,10 @@ export function createCanvasScheduler(options: CanvasSchedulerOptions): CanvasSc
 
   async function tick(): Promise<CanvasTickResult> {
     // 调度扫描是内部维护动作；真正执行时 runCanvasTask 会按持久 principal 重建用户上下文。
-    const { resolved, claimed } = runWithAccessContext(createLocalAccessContext(), () => ({
-      resolved: resolveCanvasTaskInputs(db, now),
-      claimed: claimCanvasTasks({
+    const { resolved, claimed } = runWithAccessContext(createLocalAccessContext(), () => {
+      const resolved = trySchedulerClaim(db, () => resolveCanvasTaskInputs(db, now));
+      if (!resolved) return { resolved: { promoted: [], blocked: [] }, claimed: [] };
+      const claimed = trySchedulerClaim(db, () => claimCanvasTasks({
         db,
         workerId,
         globalLimit,
@@ -96,8 +98,9 @@ export function createCanvasScheduler(options: CanvasSchedulerOptions): CanvasSc
         now,
         skipTaskIds: new Set(inFlight.keys()),
         ...(quotaLimits ? { quotaLimits } : {}),
-      }),
-    }));
+      }));
+      return { resolved, claimed: claimed ?? [] };
+    });
 
     for (const { task, fence } of claimed) {
       if (inFlight.has(task.id)) continue;

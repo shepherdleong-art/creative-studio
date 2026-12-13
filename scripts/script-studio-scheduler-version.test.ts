@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { register } from 'node:module';
+import Database from 'better-sqlite3';
 import type { ScriptStudioSchedulerController } from '../lib/script-studio/scheduler.ts';
 
 // lib/script-providers/index.ts 里有不带 .ts 后缀的相对导入，先注册补后缀的解析器，再动态导入业务模块。
@@ -84,6 +85,24 @@ try {
       },
     },
   });
+  // 另一个进程短暂维护时，主线程不能按并发路数逐个等待 5 秒的 SQLite 写锁。
+  const writer = new Database(db.name, { fileMustExist: true });
+  const timeout = db.pragma('busy_timeout', { simple: true });
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    const started = performance.now();
+    const claimed = await ticking.runPendingOnce();
+    const ms = performance.now() - started;
+    assert.ok(ms < 500, `脚本调度阻塞 ${ms} ms`);
+    assert.equal(claimed, 0);
+    assert.equal(active, 0);
+    assert.equal(db.inTransaction, false);
+    assert.equal(db.pragma('busy_timeout', { simple: true }), timeout);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM script_studio_tasks WHERE status = 'queued' AND attemptCount = 0").pluck().get(), 4);
+  } finally {
+    if (writer.inTransaction) writer.exec('ROLLBACK');
+    writer.close();
+  }
   const firstRound = ticking.runPendingOnce();
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(active, 2);

@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import { runWithTaskAccessContext } from '../media-core/access-context.ts';
+import { trySchedulerClaim } from '../media-core/scheduler-claim.ts';
 import {
   recoverInterruptedTasks,
   updateTask,
@@ -145,10 +146,10 @@ export function startScriptStudioScheduler(options: {
     let handled = 0;
     const slot = async (): Promise<void> => {
       while (!stopped && !draining) {
-        const claim = claimNextScriptStudioTask(db, {
+        const claim = trySchedulerClaim(db, () => claimNextScriptStudioTask(db, {
           workerId,
           leaseDurationMs: options.leaseDurationMs,
-        });
+        }));
         if (!claim) return;
         const controller = new AbortController();
         activeControllers.add(controller);
