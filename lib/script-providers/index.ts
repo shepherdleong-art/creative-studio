@@ -35,7 +35,7 @@ import { createHash } from 'node:crypto';
 import { requireAccessContext } from '../media-core/access-context.ts';
 import { getExecutionModuleRuntime } from '../media-core/execution/module-runtime.ts';
 import { executeExecutionContinuation, registerExecutionContinuation } from '../media-core/execution/module-adapters.ts';
-import { transportFailureHint } from '../media-core/execution/transport-failure.ts';
+import { ExecutionTransportFailure, transportFailureHint } from '../media-core/execution/transport-failure.ts';
 import { restoreStoredSnapshot } from '../media-core/execution/payloads.ts';
 import type { ExecutionGrant, OperationRecord } from '../media-core/execution/context.ts';
 import type { LlmExecutionTransport } from './transport-execution.ts';
@@ -170,11 +170,15 @@ export interface CompleteJsonInput {
 
 export class LlmExecutionUnknownError extends Error {
   readonly code = 'llm_execution_unknown';
+  readonly failureCode?: string | null;
+  readonly attemptId?: string | null;
 
-  constructor(failureCode?: string | null) {
+  constructor(failureCode?: string | null, attemptId?: string | null) {
     const hint = transportFailureHint(failureCode);
     super(`LLM 调用结果尚未核清，未自动重提${hint ? `（${hint}）` : ''}`);
     this.name = 'LlmExecutionUnknownError';
+    this.failureCode = failureCode;
+    this.attemptId = attemptId;
   }
 }
 
@@ -186,7 +190,7 @@ function llmOperationFailureCode(operation: OperationRecord): string | null {
 }
 
 function unknownLlmOperation(operation: OperationRecord): LlmExecutionUnknownError {
-  return new LlmExecutionUnknownError(llmOperationFailureCode(operation));
+  return new LlmExecutionUnknownError(llmOperationFailureCode(operation), operation.currentAttemptId);
 }
 
 export class LlmExecutionDeferredError extends Error {
@@ -484,6 +488,9 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
     }
     if (operation.status === 'failed') {
       const cause = llmOperationFailureCode(operation);
+      if (cause === 'llm_analysis_empty_stop' || cause === 'llm_analysis_empty_length') {
+        throw new ExecutionTransportFailure(cause);
+      }
       const message = cause === LLM_REGIONAL_ENDPOINT_REQUIRED
         ? PROVIDER_REGIONAL_ENDPOINT_HINT : 'LLM 调用失败，请查看执行台账';
       throw new Error(message, { cause });

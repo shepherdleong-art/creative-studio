@@ -1158,7 +1158,7 @@ export default function ShotSetStep({
                       onClick={() => setShotIndex(index)}
                     >
                       {url
-                        ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(url) : url} zoomSrc={url} alt={`分镜 ${shot.indexNum}`} className={s.thumbImage} />
+                        ? <img src={toPreviewThumbnailUrl(url, 480)} alt={`分镜 ${shot.indexNum}`} className={s.thumbImage} />
                         : <span className={s.thumbBox} />}
                       <figcaption>
                         <b>{shot.indexNum}</b>
@@ -1256,7 +1256,7 @@ export default function ShotSetStep({
               <div className={s.settingsBody}>
                 <div className={s.contextRow}>
                   <figure>
-                    {currentShot.sourceImageUrl ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(currentShot.sourceImageUrl) : currentShot.sourceImageUrl} zoomSrc={currentShot.sourceImageUrl} alt="图1 底图" className={s.contextImage} /> : null}
+                    {currentShot.sourceImageUrl ? <HoverZoomImage active={active} src={toPreviewThumbnailUrl(currentShot.sourceImageUrl, 480)} alt="图1 底图" className={s.contextImage} /> : null}
                     <figcaption>图1 底图</figcaption>
                   </figure>
                   {selectedReferenceIds.map((id, index) => {
@@ -1264,7 +1264,7 @@ export default function ShotSetStep({
                     const label = `图${index + 2} ${reference?.label || '参考图'}`;
                     return <figure key={id}>
                       {reference?.imageUrl
-                        ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(reference.imageUrl) : reference.imageUrl} zoomSrc={reference.imageUrl} alt={label} className={s.contextImage} />
+                        ? <HoverZoomImage active={active} src={toPreviewThumbnailUrl(reference.imageUrl, 480)} alt={label} className={s.contextImage} />
                         : <span className={s.contextImageEmpty}>暂无预览</span>}
                       <figcaption title={label}>{label}</figcaption>
                     </figure>;

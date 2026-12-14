@@ -1738,7 +1738,7 @@ export function PreviewStep({ group, active, onGroupChange, onExport, onRepColla
                     </span>
                     <span className={styles.repInfo}>
                       <span className={styles.repN}>{materialName(asset)}</span>
-                      <span className={styles.repM}>{(asset.durationUs / 1_000_000).toFixed(1)}s · {asset.source === 'external' ? '外部导入' : '第 4 步视频'} · {asset.analysisStatus === 'succeeded' ? '已分析' : asset.analysisStatus === 'failed' ? '分析失败' : '待分析'}{!canUseMaterial ? '（素材文件或时长未就绪）' : asset.analysisStatus !== 'succeeded' ? '（可直接使用）' : ''}</span>
+                      <span className={styles.repM}>{(asset.durationUs / 1_000_000).toFixed(1)}s · {asset.source === 'external' ? '外部导入' : '第 4 步视频'} · {asset.analysisStatus === 'local' ? '本地切镜' : asset.analysisStatus === 'succeeded' ? '已分析' : asset.analysisStatus === 'failed' ? '分析失败' : '待分析'}{!canUseMaterial ? '（素材文件或时长未就绪）' : asset.analysisStatus !== 'succeeded' ? '（可直接使用）' : ''}</span>
                     </span>
                     {materialSelected
                       ? <span className={`${styles.chip} ${styles.chipBlue}`}><Icon name="check" size={10} />已选</span>

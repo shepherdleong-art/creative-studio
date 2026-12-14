@@ -7,7 +7,7 @@ import { probeVideoMedia } from '../ffmpeg';
 import { completeJson, estimateVisionAnalysisCost, getAvailableProviders } from '../script-providers/index.ts';
 import { fitNarrationTextToDuration } from '../script-generation-v3';
 import { createFinalEditWorkspace, type FinalEditWorkspaceRuntime } from './workspace';
-import { analyzeVideoWithVision } from './adapters/video-analysis';
+import { analyzeVideoWithVision, singleVideoAnalysisOptions } from './adapters/video-analysis';
 import { createOpenAiAlignmentAdapter, type AlignmentAdapter } from './adapters/alignment';
 import { getFinalEditTtsAdapter, listFinalEditTtsAdapters } from './adapters/tts-registry';
 import { warmPreparePreview } from './prepare-preview';
@@ -64,6 +64,7 @@ export function getFinalEditWorkspace(): FinalEditWorkspaceRuntime {
       try {
         return await analyzeVideoWithVision({
           filePath, videoJobId, providerId: provider.id,
+          ...singleVideoAnalysisOptions(db, provider, shotSetId, videoJobId, Boolean(refreshAttemptId)),
           signal, waitForExecution: true,
           cacheDir,
           executionScope: { resourceType: 'shot_set', resourceId: shotSetId },

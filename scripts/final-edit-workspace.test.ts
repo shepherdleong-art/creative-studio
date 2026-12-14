@@ -153,6 +153,8 @@ let synthesizedDurationUs = 18_500_000;
 const warmedPreviewPaths: string[] = [];
 let semanticScoreCalls = 0;
 const analysisFailures = new Set<string>();
+let unresolvedAnalysis = false;
+let localScenesOnly = false;
 let degradeAlignment = false;
 let analyzeVideoCalls = 0;
 let activeAnalyses = 0;
@@ -182,6 +184,16 @@ const workspace = createFinalEditWorkspace({
     analysisPeak = Math.max(analysisPeak, ++activeAnalyses);
     await new Promise(resolve => setTimeout(resolve, videoJobId === 'v1' ? 15 : 1));
     activeAnalyses--;
+    if (unresolvedAnalysis && videoJobId === 'v1') {
+      throw Object.assign(new Error('不应透传的原始信息'), { code: 'llm_execution_unknown', failureCode: 'llm_response_empty' });
+    }
+    if (localScenesOnly && videoJobId === 'v1') {
+      return {
+        localSceneReason: 'llm_analysis_empty_stop', summary: '', sellingPoints: [], semanticTags: [],
+        usableRanges: [{ startUs: 0, endUs: 12_000_000, qualityScore: 0.3 }],
+        qualityIssues: [], coverFrameTimesUs: [],
+      };
+    }
     if (analysisFailures.has(videoJobId)) throw new Error('模拟素材分析失败');
     return {
       summary: videoJobId === 'v1' ? '沙发全景' : '面料细节',
@@ -342,6 +354,76 @@ await workspace.start({
   providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
 });
 assert.equal(semanticScoreCalls, 2, '损坏的矩阵缓存必须视为 miss 并重新评分');
+// 多条并行分析时，错误要指出具体素材，保留未知状态，不能把上游原文写入任务。
+unresolvedAnalysis = true;
+db.prepare("UPDATE video_jobs SET displayName='手放家居-V02.mp4' WHERE id='v1'").run();
+db.prepare("UPDATE final_edit_asset_analysis SET analyzerVersion='stale' WHERE videoJobId='v1'").run();
+await assert.rejects(workspace.start({
+  projectId: 'p1', scriptDraftId: 'script-1', count: 1, outputPreset: '3x4',
+  providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
+}), { code: 'llm_execution_unknown' });
+const failedAnalysis = db.prepare("SELECT errorCode, errorMessage FROM final_edit_jobs WHERE kind='prepare' ORDER BY rowid DESC LIMIT 1")
+  .get() as { errorCode: string; errorMessage: string };
+assert.equal(failedAnalysis.errorCode, 'llm_execution_unknown');
+assert.match(failedAnalysis.errorMessage, /手放家居-V02\.mp4.*模型服务返回了空内容.*导入素材.*排除/);
+assert.doesNotMatch(failedAnalysis.errorMessage, /不应透传/);
+assert.equal(db.prepare("SELECT status FROM final_edit_asset_analysis WHERE videoJobId='v1'").pluck().get(), 'succeeded');
+unresolvedAnalysis = false;
+db.prepare("UPDATE video_jobs SET displayName=NULL WHERE id='v1'").run();
+// 无 AI 正文时仍保留真实素材并完成混剪。只有本地切镜时不能向语义评分器发送空描述。
+db.prepare("DELETE FROM final_edit_asset_analysis WHERE videoJobId='v1'").run();
+localScenesOnly = true;
+const beforeLocalScore = semanticScoreCalls;
+const localJob = await workspace.start({
+  projectId: 'p1', scriptDraftId: 'script-1', count: 1, selectedMaterialKeys: ['module4:v1'], outputPreset: '3x4',
+  providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
+});
+assert.equal(localJob.status, 'succeeded');
+const localGroup = workspace.load(localJob.groupId);
+assert.equal(localGroup.assets.find(asset => asset.videoJobId === 'v1')?.analysisStatus, 'local');
+assert.equal(semanticScoreCalls, beforeLocalScore);
+assert.ok(localGroup.variants[0].timeline.clips.some(clip => clip.videoJobId === 'v1'));
+assert.ok(localGroup.variants[0].issues.some(issue => issue.code === 'asset_local_scenes' && issue.severity === 'warning'));
+assert.ok(!localGroup.variants[0].issues.some(issue => issue.code === 'asset_analysis_failed'));
+const mixedJob = await workspace.start({
+  projectId: 'p1', scriptDraftId: 'script-1', count: 1, outputPreset: '3x4',
+  providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
+});
+assert.equal(mixedJob.status, 'succeeded');
+assert.equal(workspace.load(mixedJob.groupId).assets.find(asset => asset.videoJobId === 'v2')?.analysisStatus, 'succeeded');
+// 创作时未选的同组素材仍在「素材调整」中，可以手动放入缺口并裁剪，不触发模型。
+{
+  const manualJob = await workspace.start({
+    projectId: 'p1', scriptDraftId: 'script-1', count: 1, selectedMaterialKeys: ['module4:v2'], outputPreset: '3x4',
+    providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
+  });
+  const draft = workspace.load(manualJob.groupId);
+  const video = draft.assets.find(asset => asset.videoJobId === 'v1')!;
+  assert.equal(video.analysisStatus, 'local');
+  assert.ok(video.fingerprint && video.durationUs > 0);
+  const variant = draft.variants[0];
+  assert.ok(variant.timeline.clips.every(clip => clip.videoJobId !== video.videoJobId));
+  const target = variant.timeline.clips.find(clip => clip.timelineOutFrame - clip.timelineInFrame >= 24)!;
+  const callsBeforeEdit = analyzeVideoCalls;
+  const gap = workspace.apply({
+    scope: 'variant', variantId: variant.id, expectedRevision: variant.revision, type: 'delete_clip', clipId: target.id,
+  }).view as FinalEditVariantView;
+  const added = workspace.apply({
+    scope: 'variant', variantId: variant.id, expectedRevision: gap.revision, type: 'insert_clip',
+    videoJobId: video.videoJobId, sourceFingerprint: video.fingerprint, sourceInFrame: 0, sourceOutFrame: 24,
+    timelineInFrame: target.timelineInFrame, timelineOutFrame: target.timelineInFrame + 24,
+  }).view as FinalEditVariantView;
+  const clip = added.timeline.clips.find(item => item.videoJobId === video.videoJobId)!;
+  workspace.apply({
+    scope: 'variant', variantId: variant.id, expectedRevision: added.revision, type: 'trim_clip', clipId: clip.id,
+    sourceInFrame: 6, sourceOutFrame: 24, timelineInFrame: target.timelineInFrame + 6, timelineOutFrame: target.timelineInFrame + 24,
+  });
+  const saved = workspace.load(draft.id).variants[0].timeline.clips.find(item => item.id === clip.id)!;
+  assert.equal(saved.videoJobId, video.videoJobId);
+  assert.deepEqual([saved.sourceInFrame, saved.sourceOutFrame, saved.timelineInFrame], [6, 24, target.timelineInFrame + 6]);
+  assert.equal(analyzeVideoCalls, callsBeforeEdit);
+}
+localScenesOnly = false;
 analysisFailures.add('v1');
 db.prepare(`UPDATE final_edit_asset_analysis SET analyzerVersion='stale' WHERE videoJobId='v1'`).run();
 const previewsBeforeDegradedPrepare = warmedPreviewPaths.length;

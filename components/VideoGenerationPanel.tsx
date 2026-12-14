@@ -1583,7 +1583,18 @@ export default function VideoGenerationPanel({
                       disabled={creating}
                       className={`shot-tab-item ${selectedShot === shot.id ? 'active' : ''}`}
                     >
-                      {shot.imageUrl && <HoverZoomImage active={active} useThumbnail src={shot.imageUrl} alt={`${label} 图片`} className="video-shot-thumb" zoomMaxWidth={520} zoomMaxHeight={520} />}
+                      {shot.imageUrl && (
+                        <HoverZoomImage
+                          active={active}
+                          useThumbnail
+                          src={shot.imageUrl}
+                          zoomSrc={toPreviewThumbnailUrl(shot.imageUrl, 480)}
+                          alt={`${label} 图片`}
+                          className="video-shot-thumb"
+                          zoomMaxWidth={520}
+                          zoomMaxHeight={520}
+                        />
+                      )}
                       <span className="min-w-0">
                         {label}
                         <small id={statusId} className="tnum whitespace-normal">

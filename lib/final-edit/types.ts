@@ -84,7 +84,7 @@ export interface FinalEditAssetView {
   thumbnailUrl: string;
   durationUs: number;
   fingerprint: string;
-  analysisStatus: 'pending' | 'succeeded' | 'failed';
+  analysisStatus: 'pending' | 'succeeded' | 'failed' | 'local';
   summary: string;
   autoUseDisabled: boolean;
   usageCount: number;

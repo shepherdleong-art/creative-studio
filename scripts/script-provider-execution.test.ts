@@ -429,6 +429,41 @@ try {
   assert.deepEqual(getSnapshot.get(currentTask), currentSnapshot);
   assert.equal(replayBodies.length, 2);
 
+  // 单条混剪的公司 DeepSeek 请求关闭推理。完整空回执结算一次，不能反复占用名额。
+  const { singleVideoAnalysisOptions } = await import('../lib/final-edit/adapters/video-analysis.ts');
+  const model = { executionScope: 'company', apiStyle: 'openai-compatible', model: 'DeepSeek-V4-1-Flash-OpenAi' } as const;
+  const options = singleVideoAnalysisOptions(db, model, 'shots', 'clip', false);
+  assert.equal(options.thinking, 'disabled');
+  assert.equal(singleVideoAnalysisOptions(db, model, 'shots', 'clip', true).localSceneReason, undefined);
+  assert.deepEqual(singleVideoAnalysisOptions(db, { ...model, executionScope: 'external' }, 'shots', 'clip', false), {});
+  assert.deepEqual(singleVideoAnalysisOptions(db, { ...model, model: 'other' }, 'shots', 'clip', false), {});
+  const analyze = (id: string, legacy = false) => call(replayActor, id, {
+    thinking: legacy ? undefined : options.thinking,
+    usageContext: { refType: 'video-analysis', refId: id },
+    executionContext: { taskId: `video-analysis:${id}`, step: 'analyze:1', scope: { resourceType: 'shot_set', resourceId: 'shots' } },
+  });
+  const usage = { prompt_tokens: 3330, completion_tokens: 357, completion_tokens_details: { reasoning_tokens: 357 } };
+  for (const reason of ['stop', 'length']) {
+    let posts = 0;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+      posts++;
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.extra_body, { thinking: { type: 'disabled' } });
+      assert.deepEqual(body.response_format, { type: 'json_object' });
+      return Response.json({ choices: [{ finish_reason: reason, message: { content: '', reasoning_content: 'private' } }], usage });
+    };
+    const code = `llm_analysis_empty_${reason}`;
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(analyze(reason), (error: unknown) => options.localSceneReason?.(error) === code);
+    }
+    assert.equal(posts, 1);
+    assert.deepEqual(db.prepare(`SELECT a.errorCode, a.costState, a.terminalState, o.status,
+      (SELECT COUNT(*) FROM llm_execution_checkpoints WHERE operationId=o.id) checkpoints
+      FROM execution_attempts a JOIN execution_operations o ON o.id=a.operationId WHERE o.taskId=?`).get(`video-analysis:${reason}`),
+    { errorCode: code, costState: 'settled', terminalState: 'failed', status: 'failed', checkpoints: 0 });
+  }
+
   let deepSeekEmptyPosts = 0;
   globalThis.fetch = async (url, init) => {
     if (String(url).endsWith('/health/liveliness')) return new Response('ok');
@@ -451,6 +486,36 @@ try {
     });
   }
   assert.equal(deepSeekEmptyPosts, 1);
+
+  // 旧版本用了 357 个推理 token、没有正文且丢了异常分类。禁止重发和改写旧账。
+  let legacyPosts = 0;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+    legacyPosts++;
+    assert.equal(JSON.parse(String(init?.body)).extra_body, undefined);
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '' } }], usage });
+  };
+  await assert.rejects(analyze('clip', true), { code: 'llm_execution_unknown' });
+  const oldId = (deepSeekAttempt.get('video-analysis:clip') as { id: string }).id;
+  // 夹具不上传图片。把这条已结算用量标成视觉调用，复原旧服务丢失分类的记录。
+  db.prepare("UPDATE usage_ledger SET category='llm_vision' WHERE executionAttemptId=?").run(oldId);
+  db.prepare("UPDATE execution_attempts SET errorCode='transport_unknown' WHERE id=?").run(oldId);
+  const oldState = () => db.prepare('SELECT * FROM execution_attempts WHERE id=?').get(oldId);
+  const beforeRecovery = oldState();
+  await assert.rejects(analyze('clip'), (error: unknown) => {
+    assert.equal(options.localSceneReason?.(error), 'llm_response_empty');
+    assert.equal(singleVideoAnalysisOptions(db, model, 'other', 'clip', false).localSceneReason?.(error), undefined);
+    assert.equal(singleVideoAnalysisOptions(db, model, 'shots', 'other', false).localSceneReason?.(error), undefined);
+    return true;
+  });
+  assert.deepEqual(oldState(), beforeRecovery);
+  db.prepare("UPDATE usage_ledger SET detailJson=json_set(detailJson,'$.rawUsage.completion_tokens_details.reasoning_tokens',356) WHERE executionAttemptId=?").run(oldId);
+  await assert.rejects(analyze('clip'), (error: unknown) => {
+    assert.equal((error as { code: string }).code, 'llm_execution_unknown');
+    assert.equal(options.localSceneReason?.(error), undefined, '不能把普通提交未知当成空正文');
+    return true;
+  });
+  assert.equal(legacyPosts, 1);
 
   console.log('script provider execution tests passed');
 } finally {

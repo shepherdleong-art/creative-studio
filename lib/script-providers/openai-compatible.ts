@@ -183,7 +183,7 @@ export async function chatCompletion(
       }
       const rawResponse = await response.text();
       let data: {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{ finish_reason?: string; message?: { content?: unknown; refusal?: unknown; tool_calls?: unknown } }>;
         usage?: unknown;
       };
       try {
@@ -199,16 +199,28 @@ export async function chatCompletion(
         });
         throw new ExecutionTransportFailure('llm_response_invalid_json');
       }
-      const rawText = typeof data.choices?.[0]?.message?.content === 'string'
-        ? data.choices[0].message.content
-        : '';
+      const choice = data.choices?.[0];
+      const content = choice?.message?.content;
+      const rawText = typeof content === 'string' ? content : '';
       finishLlmUsageCall(usageAttempt, {
         usage: data.usage,
         serializedPrompt,
         rawOutput: rawText,
         hasImages: Boolean(options.images?.length),
       });
-      if (!rawText.trim()) throw new ExecutionTransportFailure('llm_response_empty');
+      if (!rawText.trim()) {
+        // 只有完整、明确结束的分析响应才可结算。拒答、工具调用和响应中断仍走原保护。
+        if (options.thinking === 'disabled' && options.usageContext?.refType === 'video-analysis'
+          && runtime?.executionScope === 'company' && model === 'DeepSeek-V4-1-Flash-OpenAi'
+          && choice?.message && typeof choice.message === 'object' && !Array.isArray(choice.message)
+          && !choice.message.refusal && !choice.message.tool_calls
+          && (content == null || typeof content === 'string')
+          && (choice.finish_reason === 'stop' || choice.finish_reason === 'length')) {
+          const emptyAnalysis = `llm_analysis_empty_${choice.finish_reason}` as const;
+          return { response, errText: '', rawText: '', usage: data.usage, emptyAnalysis };
+        }
+        throw new ExecutionTransportFailure('llm_response_empty');
+      }
       return { response, errText: '', rawText, usage: data.usage };
     };
     const temperatureRejected = (requestBody: Record<string, unknown>, status: number, errText: string) => status === 400
@@ -226,7 +238,7 @@ export async function chatCompletion(
           const performed = await perform(requestBody, attemptId);
           const rejected = !performed.response.ok
             && temperatureRejected(requestBody, performed.response.status, performed.errText);
-          let errorCode: string | undefined;
+          let errorCode: string | undefined = performed.emptyAnalysis;
           if (!performed.response.ok) {
             errorCode = `http_${performed.response.status}`;
             if (rejected) {
@@ -237,8 +249,8 @@ export async function chatCompletion(
           }
           return {
             value: performed,
-            terminalState: performed.response.ok ? 'succeeded' : 'failed',
-            result: performed.response.ok ? performed.rawText : undefined,
+            terminalState: performed.response.ok && !performed.emptyAnalysis ? 'succeeded' : 'failed',
+            result: performed.response.ok && !performed.emptyAnalysis ? performed.rawText : undefined,
             actualCost: performed.response.ok
               ? runtime ? llmTransportActualCost(runtime, String(requestBody.model || model), performed.usage, transport.quote) : null
               : rejected ? { currency: 'CNY', minor: 0 } : null,
@@ -260,6 +272,7 @@ export async function chatCompletion(
         throw new Error(`${config.name} (openai-compatible) 请求失败（HTTP ${performed.response.status}）：${safeProviderErrorHint(performed.errText)}`);
       }
     }
+    if (performed.emptyAnalysis) throw new ExecutionTransportFailure(performed.emptyAnalysis);
     return performed.rawText;
   } catch (error) {
     return requestControl.rethrow(error);

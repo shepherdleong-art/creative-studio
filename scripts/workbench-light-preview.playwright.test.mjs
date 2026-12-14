@@ -294,6 +294,7 @@ try {
           latestGeneratedImageId: shot1Current,
           generatedImageUrl: shot1Current === 'shot-1-v2' ? shot1V2.imageUrl : shot1V1.imageUrl,
           latestJobId: 'job-shot-light-1', jobStatus: 'succeeded', jobPrompt: '主镜头',
+          referenceImageIds: JSON.stringify([sceneV1.id]),
           resultCandidates: [
             candidate(shot1V1, '2026-12-11T00:00:01Z'),
             candidate(shot1V2, '2026-12-11T00:00:02Z'),
@@ -599,6 +600,7 @@ try {
   await currentDialog.waitFor({ state: 'detached' });
 
   // 分镜：原图与结果的两侧都固定 480，历史版本、分镜组和预取也不越档。
+  const beforeStoryboard = imageRequests.length;
   await page.getByRole('tab', { name: '分镜', exact: true }).click();
   const storyboard = page.getByTestId('workbench-storyboard');
   await storyboard.waitFor({ timeout: 60_000 });
@@ -611,6 +613,29 @@ try {
   await expect.poll(() => imageRequests.some(
     (item) => item.pathname === IMAGE_PATHS.shot2Source && item.tier === '480',
   )).toBe(true);
+
+  // 底栏只导航，右侧重做仍能悬停查看底图和参考图，三处均不取原图。
+  const strip = storyboard.locator('[aria-label="分镜缩略图"]');
+  const secondThumb = strip.getByAltText('分镜 2', { exact: true });
+  const popover = page.locator('.theme-preview-popover');
+  await expect(secondThumb).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.shot2V1));
+  await secondThumb.hover();
+  await expect(popover).toHaveCount(0);
+  await secondThumb.click();
+  await expect(shotResultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.shot2V1));
+  await strip.getByAltText('分镜 1', { exact: true }).click();
+  await expect(shotResultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.shot1V2));
+  for (const [label, url] of [['图1 底图', IMAGE_PATHS.shot1Source], [`图2 ${sceneV1.filename}`, IMAGE_PATHS.sceneV1]]) {
+    const tile = storyboard.getByAltText(label, { exact: true });
+    await expect(tile).toHaveAttribute('src', sceneThumb(url));
+    await tile.hover();
+    await expect(popover.locator('img')).toHaveAttribute('src', sceneThumb(url));
+    await popover.locator('img').evaluate((image) => image.decode());
+    await page.mouse.move(0, 0);
+    await expect(popover).toHaveCount(0);
+  }
+  assert.ok(imageRequests.slice(beforeStoryboard).every(({ tier }) => tier === '480'),
+    '点击放大前，分镜切换与右侧悬停只允许请求 480 预览');
 
   // 旧 PNG 原图放大仍读取实际 PNG。
   await sourceTrigger.click();

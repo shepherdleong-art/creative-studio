@@ -23,6 +23,14 @@ export interface ReservedProjectExportTarget {
   displayDirectory: string;
 }
 
+/** 单条下载与整组 ZIP 共用发布时的文件名。旧任务没有文件名时仍按任务 ID 区分。 */
+export function finalEditDownloadFilename(kind: 'video' | 'cover', jobId: string, filename?: string): string {
+  if (typeof filename === 'string' && filename.trim() && path.win32.basename(filename) === filename && filename !== '.' && filename !== '..') {
+    return filename;
+  }
+  return kind === 'video' ? `final-edit-${jobId}.mp4` : `final-edit-cover-${jobId}.jpg`;
+}
+
 function assertSafeProjectId(projectId: string): void {
   if (!projectId || !/^[A-Za-z0-9._-]+$/.test(projectId) || projectId === '.' || projectId === '..') {
     throw new FinalEditError('unsafe_path', '项目标识不能用于导出路径');

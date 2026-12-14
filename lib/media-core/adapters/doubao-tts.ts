@@ -34,19 +34,20 @@ import type { TtsVoice } from '../tts-voice.ts';
 
 export const DOUBAO_PREVIEW_TEXT = '你好，我是豆包语音助手，这是当前音色和语速的试听效果。';
 
-export const DOUBAO_VOICES: readonly TtsVoice[] = [
+// 团队版不开放动态试听接口，全部豆包音色随应用提供标准语速样音。
+export const DOUBAO_VOICES: readonly (TtsVoice & { previewUrl: string })[] = [
   { id: 'zh_female_tianmeiyueyue_uranus_bigtts', label: '甜美悦悦 2.0', previewUrl: '/voice-previews/tianmeiyueyue-2.mp3' },
   { id: 'zh_female_qingchezizi_uranus_bigtts', label: '清澈梓梓 2.0', previewUrl: '/voice-previews/qingchezizi-2.mp3' },
   { id: 'zh_male_liufei_uranus_bigtts', label: '刘飞 2.0', previewUrl: '/voice-previews/liufei-2.mp3' },
   { id: 'ICL_uranus_zh_male_qinglangwenrun_tob', label: '清朗温润 2.0', previewUrl: '/voice-previews/qinglangwenrun-2.mp3' },
-  { id: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0' },
-  { id: 'zh_male_dayi_saturn_bigtts', label: '大壹' },
-  { id: 'zh_female_mizai_saturn_bigtts', label: '黑猫侦探社咪仔' },
-  { id: 'zh_female_jitangnv_saturn_bigtts', label: '鸡汤女' },
-  { id: 'zh_female_meilinvyou_saturn_bigtts', label: '魅力女友' },
-  { id: 'zh_female_santongyongns_saturn_bigtts', label: '流畅女声' },
-  { id: 'zh_male_ruyayichen_saturn_bigtts', label: '儒雅逸辰' },
-  { id: 'zh_female_xueayi_saturn_bigtts', label: '儿童绘本' },
+  { id: 'zh_female_vv_uranus_bigtts', label: 'Vivi 2.0', previewUrl: '/voice-previews/vivi-2.mp3' },
+  { id: 'zh_male_dayi_saturn_bigtts', label: '大壹', previewUrl: '/voice-previews/dayi.mp3' },
+  { id: 'zh_female_mizai_saturn_bigtts', label: '黑猫侦探社咪仔', previewUrl: '/voice-previews/mizai.mp3' },
+  { id: 'zh_female_jitangnv_saturn_bigtts', label: '鸡汤女', previewUrl: '/voice-previews/jitangnv.mp3' },
+  { id: 'zh_female_meilinvyou_saturn_bigtts', label: '魅力女友', previewUrl: '/voice-previews/meilinvyou.mp3' },
+  { id: 'zh_female_santongyongns_saturn_bigtts', label: '流畅女声', previewUrl: '/voice-previews/santongyongns.mp3' },
+  { id: 'zh_male_ruyayichen_saturn_bigtts', label: '儒雅逸辰', previewUrl: '/voice-previews/ruyayichen.mp3' },
+  { id: 'zh_female_xueayi_saturn_bigtts', label: '儿童绘本', previewUrl: '/voice-previews/xueayi.mp3' },
 ] as const;
 
 export interface DoubaoProviderConfig {

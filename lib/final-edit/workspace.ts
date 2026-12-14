@@ -63,6 +63,7 @@ import { assertNarrationPlaybackRate, assertTtsSpeed } from './tts-speed.ts';
 import { buildPackagingVars, DEFAULT_PACKAGING_TEMPLATE, loadProjectPackagingData, mergePackagingLayouts, PACKAGING_TEMPLATE_IDS, parsePackagingConfig, sanitizePackagingVarsOverrides, sanitizePointCues, type PackagingLayouts, type PackagingLayoutsPatch, type PackagingPointLayout, type PackagingTemplateId } from './packaging-vars.ts';
 import { assertPackagingLayoutExportReady } from '../media-core/packaging-layout-manifest.ts';
 import { isExecutionControlError } from '../media-core/execution/waiting.ts';
+import { transportFailureHint } from '../media-core/execution/transport-failure.ts';
 import { packagingAutoLayoutInputHash, resolveInitialPackagingStickers, resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
 import { assertPackagingStickerFrames, PackagingStickerError, STICKER_AUTO_MIN_BODY_FRAMES, validatePackagingStickerDefaults, validatePackagingStickers, type PackagingStickerDefaults, type PackagingStickerInstance } from '../media-core/packaging-stickers.ts';
 import { buildPointCues, computePointCuesKey, ensurePackagingPointCues, extractSellingPointsWithLLM, loadProjectSellingPoints, mergePointCuesIntoPackagingJson, type PointCue } from './packaging-cues.ts';
@@ -427,7 +428,7 @@ interface PreparedAsset extends AssetRow {
   analysis: VideoAnalysisResult;
   autoUseDisabled: boolean;
   existingUsageCount: number;
-  analysisSucceeded?: boolean;
+  analysisStatus?: FinalEditAssetView['analysisStatus'];
 }
 
 function flattenPreparedSemanticScenes(assets: PreparedAsset[]): SemanticScene[] {
@@ -1549,12 +1550,20 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         const result = await analyzeFinalEditAsset(deps, {
           filePath: row.localVideoPath, videoJobId: row.videoJobId, shotSetId: row.shotSetId,
           providerId: input.analysisProviderId || '', mode: 'prepare', signal: analysisSignal,
+        }).catch((error: unknown) => {
+          const failure = error as { code?: string; failureCode?: unknown } | null;
+          if (failure?.code !== 'llm_execution_unknown') throw error;
+          const reason = transportFailureHint(failure.failureCode) || '模型调用结果尚未确认';
+          const action = rows.length > 1 ? '排除这条素材' : '改选其他素材';
+          throw new FinalEditError(failure.code,
+            `素材「${assetName}」分析未完成，${reason}。为避免重复计费，未自动重试。可在「导入素材」${action}后重新创作，或联系管理员核对。`);
         });
         assertNotAborted(analysisSignal);
         const { fingerprint, media, analysis } = result;
-        const analysisSucceeded = result.status === 'succeeded';
-        const analysisNote = analysisSucceeded ? (result.cacheHit ? '缓存命中' : '分析成功') : '分析失败，已降级';
-        if (analysisSucceeded) {
+        const analysisNote = result.status === 'local'
+          ? `${transportFailureHint(analysis.localSceneReason)}，已按本地切镜继续`
+          : result.status === 'succeeded' ? (result.cacheHit ? '缓存命中' : '分析成功') : '分析失败，已降级';
+        if (result.status === 'succeeded') {
           for (const frameUs of (analysis.coverFrameTimesUs || []).slice(0, 3)) {
             assertNotAborted(analysisSignal);
             const lastSafeFrameUs = Math.max(0, media.durationUs - Math.max(50_000, Math.ceil(1_000_000 / Math.max(1, media.fps))));
@@ -1576,7 +1585,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
           analysis: { ...analysis, ...manual },
           autoUseDisabled: Boolean(analysisState?.autoUseDisabled),
           existingUsageCount: 0,
-          analysisSucceeded,
+          analysisStatus: result.status,
         };
         completed += 1;
         pushDetail(`素材分析 ${completed}/${rows.length}：${assetName}（${analysisNote}）`);
@@ -1648,8 +1657,16 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const bgmTracks = bgmPool ? readAcceptedBgmTracks(db, bgmPool) : await scanFinalEditBgm(db, storageRoot);
       const settings = db.prepare(`SELECT autoUseLimit FROM final_edit_project_settings WHERE projectId=?`).get(input.projectId) as { autoUseLimit: number } | undefined;
       const autoUseLimit = Math.max(1, Math.min(10, Number(settings?.autoUseLimit || 2)));
-      const matchingAssets = prepared.filter((asset) => asset.analysisSucceeded !== false && !asset.autoUseDisabled);
+      const matchingAssets = prepared.filter((asset) => asset.analysisStatus !== 'failed' && !asset.autoUseDisabled);
       const semanticScenes = flattenPreparedSemanticScenes(matchingAssets);
+      // 本地切镜能参与时长匹配，但没有描述时不能请模型猜语义。保留原列位置供匹配器使用。
+      const localAssets = new Set(matchingAssets.filter(asset => asset.analysisStatus === 'local').map(asset => asset.assetKey));
+      const scorableScenes: SemanticScene[] = [];
+      const scoreColumns = semanticScenes.map(scene => {
+        if (localAssets.has(scene.assetKey) && !scene.description && !scene.labels.length) return -1;
+        return scorableScenes.push(scene) - 1;
+      });
+      const restoreColumns = (scores: number[]) => scoreColumns.map(column => column < 0 ? 0 : scores[column]);
       const matcherAssets = matchingAssets.map((asset) => ({
         assetKey: asset.assetKey!,
         role: asset.role,
@@ -1716,7 +1733,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const semanticResult = await resolveFinalEditSemanticScores({
         db,
         sentences: semanticSentences,
-        scenes: semanticScenes,
+        scenes: scorableScenes,
         providerId: input.analysisProviderId || '',
         executionContext: {
           taskId: jobId,
@@ -1753,8 +1770,8 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       const matchResult = matchAudioFirst({
         sentences: matcherSentences,
         assets: matcherAssets,
-        semanticScores: semanticResult.semanticScores,
-        hookScores: semanticResult.hookScores,
+        semanticScores: semanticResult.semanticScores.map(restoreColumns),
+        hookScores: restoreColumns(semanticResult.hookScores),
         beatPoints: beatResult.fallback ? [] : beatResult.pointsUs,
         manualLocks: [],
         maxReuse: autoUseLimit,
@@ -1802,7 +1819,11 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         const issues = [
           ...issueList(timeline, cover.coverKey, true),
           ...converted.issues,
-          ...prepared.filter((asset) => asset.analysisSucceeded === false).map((asset) => ({ code: 'asset_analysis_failed', severity: 'warning' as const, message: `素材 ${asset.filename || asset.videoJobId} 分析失败，已从自动匹配池排除`, targetId: asset.assetKey })),
+          ...prepared.filter((asset) => asset.analysisStatus === 'failed').map((asset) => ({ code: 'asset_analysis_failed', severity: 'warning' as const, message: `素材 ${asset.filename || asset.videoJobId} 分析失败，已从自动匹配池排除`, targetId: asset.assetKey })),
+          ...prepared.filter((asset) => asset.analysisStatus === 'local').map((asset) => ({
+            code: 'asset_local_scenes', severity: 'warning' as const, targetId: asset.assetKey,
+            message: `素材「${asset.displayName || asset.filename || asset.videoJobId}」没有 AI 分析正文，已按本地切镜和时长参与匹配，请核对画面。`,
+          })),
           ...(narration.alignmentDegradedSegmentIds || []).map((segmentId) => ({ code: 'alignment_degraded', severity: 'warning' as const, message: `句段 ${segmentId} 的字幕对齐已按真实音频时长降级`, targetId: segmentId })),
           ...(semanticResult.semanticFallback ? [{ code: 'semantic_fallback', severity: 'warning' as const, message: '语义评分不可用，本次已使用确定性关键词降级匹配' }] : []),
           ...(beatResult.fallback ? [{ code: 'beat_detection_fallback', severity: 'warning' as const, message: '未检测到可靠口播气口，本次未吸附切点' }] : []),

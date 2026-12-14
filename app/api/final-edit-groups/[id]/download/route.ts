@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { dataRoot } from '@/lib/data-root';
 import { buildGenericZipStream, type ZipImageEntry } from '@/lib/zip-download';
+import { finalEditDownloadFilename } from '@/lib/final-edit/export-naming';
 import { ensurePackagedArtifactRegistered } from '@/lib/final-edit/project-artifacts';
 import { assertNoStorageSymlink } from '@/lib/final-edit/storage-path';
 import { getCurrentExportIdentity, listExportIdentities } from '@/lib/project-export-identity';
@@ -11,18 +12,18 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 
 export const runtime = 'nodejs';
 
-interface RenderJobOutput {
-  videoRelativePath?: string;
-  coverRelativePath?: string;
+interface PublishedJobOutput {
   publishedVideoRelativePath?: string;
   publishedCoverRelativePath?: string;
-  packagingDeferred?: boolean;
-  packagingJobId?: string;
+  videoFilename?: string;
+  coverFilename?: string;
 }
 
-interface PackagingJobOutput {
-  publishedVideoRelativePath?: string;
-  publishedCoverRelativePath?: string;
+interface RenderJobOutput extends PublishedJobOutput {
+  videoRelativePath?: string;
+  coverRelativePath?: string;
+  packagingDeferred?: boolean;
+  packagingJobId?: string;
 }
 
 function jsonError(payload: Record<string, unknown>, status: number): NextResponse {
@@ -41,7 +42,7 @@ async function __teamRouteGET(_request: Request, { params }: { params: Promise<{
     const db = getDb();
     const group = db.prepare(`SELECT id, projectId FROM final_edit_groups WHERE id=?`).get(id) as { id: string; projectId: string } | undefined;
     if (!group) return jsonError({ error: 'group_not_found', message: '成片组不存在' }, 404);
-    const variants = db.prepare(`SELECT id, indexNum FROM final_edit_variants WHERE groupId=? ORDER BY indexNum`).all(id) as Array<{ id: string; indexNum: number }>;
+    const variants = db.prepare(`SELECT id FROM final_edit_variants WHERE groupId=? ORDER BY indexNum`).all(id) as Array<{ id: string }>;
     const entries: ZipImageEntry[] = [];
     // 成片组 ZIP 使用该组产物实际所在导出身份的基础名：切换到新身份后，
     // 旧成片组仍在旧身份目录里，不得用当前身份改名重命名（历史产物可读性）。
@@ -64,7 +65,7 @@ async function __teamRouteGET(_request: Request, { params }: { params: Promise<{
         ORDER BY finishedAt DESC, rowid DESC LIMIT 1
       `).get({ variantId: variant.id, packagingId: output.packagingJobId || null, renderId: renderRow.id }) as
         { id: string; outputJson: string } | undefined;
-      const packaged = packagingRow ? JSON.parse(packagingRow.outputJson) as PackagingJobOutput : undefined;
+      const packaged = packagingRow ? JSON.parse(packagingRow.outputJson) as PublishedJobOutput : undefined;
       const publishedVideo = packaged?.publishedVideoRelativePath || output.publishedVideoRelativePath;
       if (output.packagingDeferred && !publishedVideo) {
         return jsonError({
@@ -89,10 +90,15 @@ async function __teamRouteGET(_request: Request, { params }: { params: Promise<{
           ?? getCurrentExportIdentity(db, group.projectId)?.baseName
           ?? path.basename(videoRelativePath).replace(/\.mp4$/i, '');
       }
-      const prefix = `${baseName}-${String(variant.indexNum).padStart(2, '0')}`;
-      entries.push({ filePath: assertNoStorageSymlink(storageRoot, videoRelativePath), filename: `${prefix}/${prefix}.mp4` });
+      // 包装版视频从包装任务下载，封面沿用渲染任务上的发布名。组内序号只用于排序。
+      const videoName = packagingRow && packaged?.publishedVideoRelativePath
+        ? finalEditDownloadFilename('video', packagingRow.id, packaged.videoFilename)
+        : finalEditDownloadFilename('video', renderRow.id, output.videoFilename);
+      const folder = path.parse(videoName).name;
+      entries.push({ filePath: assertNoStorageSymlink(storageRoot, videoRelativePath), filename: `${folder}/${videoName}` });
       if (resolvedCoverRelativePath) {
-        entries.push({ filePath: assertNoStorageSymlink(storageRoot, resolvedCoverRelativePath), filename: `${prefix}/${prefix}-封面.jpg` });
+        const coverName = finalEditDownloadFilename('cover', renderRow.id, output.coverFilename || packaged?.coverFilename);
+        entries.push({ filePath: assertNoStorageSymlink(storageRoot, resolvedCoverRelativePath), filename: `${folder}/${coverName}` });
       }
     }
     if (!entries.length) {

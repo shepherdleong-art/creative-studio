@@ -25,6 +25,8 @@ interface VideoAnalysisInput {
   videoJobId: string;
   providerId: string;
   model?: string;
+  thinking?: 'disabled';
+  localSceneReason?: (error: unknown) => string | undefined;
   cacheDir: string;
   signal?: AbortSignal;
   waitForExecution?: boolean;
@@ -123,6 +125,7 @@ export async function analyzeVideoWithVision(input: VideoAnalysisInput) {
   const { completeJson } = await import('../../script-providers/index.ts');
   const request = (signal = input.signal) => completeJson<RawAnalysis>({
     providerId: input.providerId,
+    thinking: input.thinking,
     ...(input.model ? { model: input.model } : {}),
     systemPrompt: '你是视频素材分析器。只描述视频本身，严格返回 JSON，不推断脚本文案。',
     userPrompt: buildVideoAnalysisPrompt(detectedScenes, durationSec, frames),
@@ -142,10 +145,15 @@ export async function analyzeVideoWithVision(input: VideoAnalysisInput) {
     },
   });
   let result: RawAnalysis;
+  let localSceneReason: string | undefined;
   try { result = await (input.waitForExecution ? waitForAnalysisAdmission(request, input.signal, input.refreshAdmission) : request()); }
   catch (error) {
     if (!isExecutionDeferredError(error)) forgetPreparation(cacheKey, prepared);
-    throw error;
+    input.signal?.throwIfAborted();
+    localSceneReason = input.localSceneReason?.(error);
+    if (!localSceneReason || !detectedScenes.length) throw error;
+    // 仅保留实际切镜边界，不把推理文本或文件名当作画面描述。
+    result = {};
   }
   forgetPreparation(cacheKey, prepared);
   const rawScenes = Array.isArray(result.scenes) ? result.scenes : [];
@@ -168,6 +176,7 @@ export async function analyzeVideoWithVision(input: VideoAnalysisInput) {
     };
   }).filter((range) => range.endUs > range.startUs);
   return {
+    ...(localSceneReason ? { localSceneReason } : {}),
     summary: typeof result.summary === 'string' ? result.summary.trim() : '',
     sellingPoints: strings(result.sellingPoints),
     semanticTags: strings(result.semanticTags),

@@ -89,12 +89,21 @@ const originalFetch = globalThis.fetch;
 
 try {
   configureProvider('openai-compatible');
+  // 生产构建中，应用路由和执行台账可能分别加载同一模块的两个实例。
+  const secondCopy = new URL('../lib/media-core/execution/transport-failure.ts?provider', import.meta.url);
+  const { ExecutionTransportFailure: ProviderFailure } = await import(secondCopy.href);
+  const { transportFailureCode } = await import('../lib/media-core/execution/transport-failure.ts');
+  assert.equal(transportFailureCode({ name: 'ExecutionTransportFailure', code: 'llm_response_empty' }), 'transport_unknown');
   let posts = 0;
   const secretMarker = 'PRIVATE_PROVIDER_BODY_token=secret-example';
   const cases = [
     { id: 'connection', code: 'transport_connection_reset', fetch: async () => { throw new TypeError(secretMarker, { cause: { code: 'ECONNRESET', message: secretMarker } }); } },
     { id: 'invalid-json', code: 'llm_response_invalid_json', fetch: async () => new Response(secretMarker) },
-    { id: 'empty', code: 'llm_response_empty', fetch: async () => Response.json({ choices: [{ message: { content: '' } }] }) },
+    { id: 'empty', code: 'llm_response_empty', fetch: async () => Response.json({
+      choices: [{ message: { content: '', reasoning_content: secretMarker } }],
+      usage: { prompt_tokens: 3330, completion_tokens: 357, completion_tokens_details: { reasoning_tokens: 357 } },
+    }) },
+    { id: 'empty-other-module', code: 'llm_response_empty', fetch: async () => { throw new ProviderFailure('llm_response_empty'); } },
     { id: 'timeout', code: 'transport_timeout', fetch: async (_: unknown, init?: RequestInit) => new Promise<Response>((_, reject) => {
       init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
     }) },
@@ -110,8 +119,11 @@ try {
     globalThis.fetch = async (url, init) => { posts++; return c.fetch(url, init); };
     const input = c.id === 'cancel' ? { signal: external.signal } : { timeoutMs: c.id === 'timeout' ? 15 : 1_000 };
     await assert.rejects(call('user-a', c.id, input), (error: unknown) => {
-      assert.equal((error as { code?: string }).code, 'llm_execution_unknown');
+      // 发起人取消时先收到自己的中止原因，下面仍核对台账的 unknown 和再次进入时禁止重提。
+      if (c.id === 'cancel') assert.equal(error, external.signal.reason);
+      else assert.equal((error as { code?: string }).code, 'llm_execution_unknown');
       assert.equal((error as Error).message.includes(secretMarker), false);
+      if (c.code === 'llm_response_empty') assert.match((error as Error).message, /模型服务返回了空内容/);
       return true;
     });
     const attempt = db.prepare(`SELECT a.errorCode,a.submissionState,a.terminalState,o.status

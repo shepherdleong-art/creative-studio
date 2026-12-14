@@ -10,12 +10,18 @@ const FAILURE_HINTS = {
   transport_canceled: '请求被取消，结果待核查',
   llm_response_invalid_json: '模型服务返回了无效 JSON',
   llm_response_empty: '模型服务返回了空内容',
+  llm_analysis_empty_stop: '模型已结束生成，但没有返回分析正文',
+  llm_analysis_empty_length: '模型达到输出上限，未返回分析正文',
   llm_checkpoint_write_failed: '模型已返回，但结果保存失败',
 } as const;
 
 export type TransportFailureCode = keyof typeof FAILURE_HINTS;
 
+// 服务端路由和执行台账可能各自打包此类，跨模块实例不能只靠 instanceof。
+const TRANSPORT_FAILURE = Symbol.for('creative-studio.execution.transport-failure');
+
 export class ExecutionTransportFailure extends Error {
+  readonly [TRANSPORT_FAILURE] = true;
   readonly code: TransportFailureCode;
   constructor(code: TransportFailureCode, options?: ErrorOptions) {
     super(FAILURE_HINTS[code] || '调用结果未知', options);
@@ -32,8 +38,10 @@ export function transportFailureHint(code: unknown): string {
 export function transportFailureCode(error: unknown): TransportFailureCode {
   let cause = error;
   for (let depth = 0; depth < 4 && cause && typeof cause === 'object'; depth++) {
-    if (cause instanceof ExecutionTransportFailure) return cause.code;
-    const current = cause as { code?: unknown; name?: unknown; cause?: unknown };
+    const current = cause as { [TRANSPORT_FAILURE]?: boolean; code?: unknown; name?: unknown; cause?: unknown };
+    if (current[TRANSPORT_FAILURE] === true && typeof current.code === 'string' && Object.hasOwn(FAILURE_HINTS, current.code)) {
+      return current.code as TransportFailureCode;
+    }
     switch (current.code) {
       case 'ECONNRESET': case 'EPIPE': return 'transport_connection_reset';
       case 'ECONNREFUSED': return 'transport_connection_refused';

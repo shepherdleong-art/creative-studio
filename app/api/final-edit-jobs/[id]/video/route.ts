@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
+import { finalEditDownloadFilename } from '@/lib/final-edit/export-naming';
 import { mediaResponse } from '@/lib/final-edit/media-response';
 import { ensurePackagedArtifactRegistered } from '@/lib/final-edit/project-artifacts';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
@@ -14,6 +15,6 @@ async function __teamRouteGET(request: Request, { params }: { params: Promise<{ 
   const relativePath = output.publishedVideoRelativePath || output.videoRelativePath;
   if (row.kind === 'packaging') ensurePackagedArtifactRegistered(db, { projectId: row.projectId, sourceJobId: id, relativePath });
   const download = new URL(request.url).searchParams.get('download') === '1';
-  return mediaResponse(request, relativePath, 'video/mp4', download ? output.videoFilename || `final-edit-${id}.mp4` : undefined);
+  return mediaResponse(request, relativePath, 'video/mp4', download ? finalEditDownloadFilename('video', id, output.videoFilename) : undefined);
 }
 export const GET = withTeamRoute('/api/final-edit-jobs/[id]/video', 'GET', __teamRouteGET);

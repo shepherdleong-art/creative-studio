@@ -82,9 +82,13 @@ try {
   assert.deepEqual(featuredVoices.map(({ label }) => label), [
     '甜美悦悦 2.0', '清澈梓梓 2.0', '刘飞 2.0', '清朗温润 2.0',
   ]);
-  for (const voice of featuredVoices) {
+  // 团队版关闭了动态合成试听入口。展开全部音色后，每一张卡片也必须能直接播放。
+  const previewUrls = new Set<string>();
+  for (const voice of adapter.voices) {
     const url = voice.previewUrl;
-    assert.ok(url && url.startsWith('/voice-previews/'));
+    assert.ok(url && /^\/voice-previews\/[a-z0-9-]+\.mp3$/.test(url), `Missing local preview URL for ${voice.label}`);
+    assert.ok(!previewUrls.has(url), `Duplicate preview URL for ${voice.label}`);
+    previewUrls.add(url);
     const fixture = path.join(process.cwd(), 'public', url);
     assert.ok(fs.statSync(fixture).size > 0, `Missing bundled preview for ${voice.label}`);
   }

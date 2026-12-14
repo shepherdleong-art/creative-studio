@@ -119,6 +119,26 @@ async function main() {
       assert.equal(f.row(), undefined);
     });
   }
+  await check('local scene boundaries cannot stand in for a successful vision cache or a manual refresh', async f => {
+    const ai = f.deps.analyzeVideo;
+    const local = async () => ({
+      localSceneReason: 'llm_analysis_empty_stop', summary: '', sellingPoints: [], semanticTags: [],
+      usableRanges: [{ startUs: 0, endUs: media.durationUs, qualityScore: 0.5 }], qualityIssues: [], coverFrameTimesUs: [],
+    });
+    f.deps.analyzeVideo = local;
+    assert.equal((await f.run()).status, 'local');
+    assert.equal(f.row()?.status, 'local');
+    f.deps.analyzeVideo = ai;
+    assert.equal((await f.run()).cacheHit, false);
+    assertStored(f);
+    f.protect();
+    const previous = f.row();
+    f.deps.analyzeVideo = local;
+    await assert.rejects(f.run({ mode: 'refresh' }), { code: 'analysis_failed' });
+    assert.deepEqual(f.row(), previous);
+    assert.equal((await f.run({ model: 'second-model' })).status, 'local');
+    assert.deepEqual(f.row(), previous, '本地切镜不能覆盖同一文件已有的 AI 结果和人工标注');
+  });
   await check('prepare persists complete metadata and probes again on cache hit', async f => {
     const first = await f.run();
     assert.deepEqual(first, { fingerprint: f.row()!.fileFingerprint, media, analysis, status: 'succeeded', cacheHit: false });

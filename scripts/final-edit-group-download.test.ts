@@ -55,6 +55,8 @@ const { createTeamAccessContext } = await import('../lib/team-service/resource-s
 const { runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const { registerSingleArtifact } = await import('../lib/final-edit/project-artifacts.ts');
 const downloadRoute = await import('../app/api/final-edit-groups/[id]/download/route.ts');
+const videoRoute = await import('../app/api/final-edit-jobs/[id]/video/route.ts');
+const coverRoute = await import('../app/api/final-edit-jobs/[id]/cover/route.ts');
 
 ensureServerDeploymentMarker({
   mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3300,
@@ -120,21 +122,23 @@ runWithAccessContext(access, () => {
   });
 });
 
-db.prepare(`
+const insertGroup = db.prepare(`
   INSERT INTO final_edit_groups (
     id, projectId, scriptDraftId, shotSetId, scriptSnapshotJson, narrationHash,
     narrationConfigJson, coverTitleJson, textStylesJson, status, phase, revision, createdAt, updatedAt
   )
-  VALUES ('group-1', 'proj-1', 'script-1', 'shotset-1', '{}', 'hash-1', '{}', '{}', '{}', 'ready', 'ready', 1, ?, ?)
-`).run(now, now);
+  VALUES (?, 'proj-1', 'script-1', 'shotset-1', '{}', ?, '{}', '{}', '{}', 'ready', 'ready', 1, ?, ?)
+`);
 
-runWithAccessContext(access, () => {
-  access.registerInheritedScope({
+function createGroup(groupId: string) {
+  insertGroup.run(groupId, `hash-${groupId}`, now, now);
+  runWithAccessContext(access, () => access.registerInheritedScope({
     resourceType: 'final_group',
-    resourceId: 'group-1',
+    resourceId: groupId,
     parent: { resourceType: 'shot_set', resourceId: 'shotset-1' },
-  });
-});
+  }));
+}
+createGroup('group-1');
 
 db.prepare(`
   INSERT INTO final_edit_variants (id, groupId, indexNum, outputPreset, timelineJson, bgmJson, coverJson, revision, createdAt, updatedAt)
@@ -155,8 +159,19 @@ db.prepare(`
   packagingJobId: 'job-pkg-1',
 }), now, now);
 
-function downloadGroup() {
-  return downloadRoute.GET(makeRequest('group-1'), { params: Promise.resolve({ id: 'group-1' }) });
+function downloadGroup(id = 'group-1') {
+  return downloadRoute.GET(makeRequest(id), { params: Promise.resolve({ id }) });
+}
+
+async function singleDownloadName(id: string, kind: 'video' | 'cover') {
+  const route = kind === 'video' ? videoRoute : coverRoute;
+  const request = new Request(`https://studio.example.test/api/final-edit-jobs/${id}/${kind}?download=1`, { headers: { cookie } });
+  const response = await route.GET(request, { params: Promise.resolve({ id }) });
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  const disposition = response.headers.get('content-disposition') || '';
+  assert.match(disposition, /^attachment; filename\*=UTF-8''/);
+  return decodeURIComponent(disposition.split("''")[1]);
 }
 
 async function assertWaitingForPackaging(scenario: string) {
@@ -171,6 +186,7 @@ async function assertWaitingForPackaging(scenario: string) {
 await assertWaitingForPackaging('首次渲染正在等待包装');
 
 // Case 2: Packaging job succeeded and published packaged video + cover -> 200 application/zip containing packaged files
+const publishedStem = '20261203-X店-XQ22A-AI种草-测试-j272k1f1';
 const publishedVideoRel = 'projects/20261203-XQ22A/成片/20261203-XQ22A-01.mp4';
 const publishedCoverRel = 'projects/20261203-XQ22A/成片/20261203-XQ22A-01-封面.jpg';
 writeStorageFile(publishedVideoRel, Buffer.from('packaged-final-video-bytes'));
@@ -203,6 +219,7 @@ db.prepare(`UPDATE final_edit_jobs SET outputJson=? WHERE id='job-render-1'`).ru
   videoRelativePath: 'final-edits/group-1/job-render-1/final.mp4',
   coverRelativePath: 'final-edits/group-1/job-render-1/cover.jpg',
   publishedCoverRelativePath: publishedCoverRel,
+  coverFilename: `${publishedStem}-封面.jpg`,
   packagingDeferred: true,
   packagingJobId: 'job-pkg-1',
 }));
@@ -217,10 +234,16 @@ await assertWaitingForPackaging('同一包装任务正在重试');
 db.prepare("UPDATE final_edit_jobs SET status='succeeded', phase='succeeded', progress=1, outputJson=?, finishedAt=? WHERE id='job-pkg-1'").run(JSON.stringify({
   videoRelativePath: 'final-edits/group-1/job-pkg-1/final-packaged.mp4',
   publishedVideoRelativePath: publishedVideoRel,
+  videoFilename: `${publishedStem}.mp4`,
   publishedCoverRelativePath: publishedCoverRel,
   sourceRenderJobId: 'job-render-1',
 }), now);
 
+for (const id of ['job-pkg-1', 'job-render-1']) {
+  runWithAccessContext(access, () => access.registerInheritedScope({
+    resourceType: 'final_job', resourceId: id, parent: { resourceType: 'project', resourceId: 'proj-1' },
+  }));
+}
 const zipRes = await downloadGroup();
 assert.equal(zipRes.status, 200);
 assert.equal(zipRes.headers.get('content-type'), 'application/zip');
@@ -230,6 +253,8 @@ const names = Object.keys(zip.files).filter((name) => !zip.files[name].dir).sort
 assert.equal(names.length, 2);
 const mp4Name = names.find((name) => name.endsWith('.mp4'))!;
 const jpgName = names.find((name) => name.endsWith('.jpg'))!;
+assert.equal(mp4Name, `${publishedStem}/${await singleDownloadName('job-pkg-1', 'video')}`);
+assert.equal(jpgName, `${publishedStem}/${await singleDownloadName('job-render-1', 'cover')}`);
 assert.equal(await zip.file(mp4Name)!.async('string'), 'packaged-final-video-bytes');
 assert.equal(await zip.file(jpgName)!.async('string'), 'packaged-final-cover-bytes');
 
@@ -280,6 +305,11 @@ async function assertBothVariants() {
   const response = await downloadGroup();
   assert.equal(response.status, 200);
   const archive = await JSZip.loadAsync(Buffer.from(await response.arrayBuffer()));
+  assert.deepEqual(Object.keys(archive.files).filter(name => !archive.files[name].dir).sort(), [
+    mp4Name, jpgName,
+    'final-edit-job-render-2/final-edit-job-render-2.mp4',
+    'final-edit-job-render-2/final-edit-cover-job-render-2.jpg',
+  ].sort(), '同组多条分别使用自己的下载名，旧记录缺名时沿用单条下载的任务 ID 兜底');
   const contents = await Promise.all(Object.values(archive.files).filter(file => !file.dir).map(file => file.async('string')));
   assert.deepEqual(contents.sort(), ['packaged-final-cover-bytes', 'packaged-final-video-bytes', 'published-original', 'published-original-cover']);
 }
@@ -289,6 +319,28 @@ await assertBothVariants();
 // 旧渲染记录只有 videoRelativePath / coverRelativePath，仍和已包装变体一起导出。
 updateRender.run(JSON.stringify({ videoRelativePath: originalVideo, coverRelativePath: originalCover }));
 await assertBothVariants();
+
+// 同一项目的第二组也从第 1 条开始，保留实际发布时消解重名得到的 -02。
+createGroup('group-2');
+db.prepare("UPDATE final_edit_variants SET groupId='group-2', indexNum=1 WHERE id='var-2'").run();
+db.prepare("UPDATE final_edit_jobs SET groupId='group-2' WHERE id='job-render-2'").run();
+runWithAccessContext(access, () => access.registerInheritedScope({
+  resourceType: 'final_job', resourceId: 'job-render-2', parent: { resourceType: 'project', resourceId: 'proj-1' },
+}));
+const secondStem = `${publishedStem}-02`;
+updateRender.run(JSON.stringify({
+  ...deferred, publishedVideoRelativePath: originalVideo, publishedCoverRelativePath: originalCover,
+  videoFilename: `${secondStem}.mp4`, coverFilename: `${secondStem}-封面.jpg`,
+}));
+const secondResponse = await downloadGroup('group-2');
+assert.equal(secondResponse.status, 200);
+const secondZip = await JSZip.loadAsync(Buffer.from(await secondResponse.arrayBuffer()));
+const secondVideo = await singleDownloadName('job-render-2', 'video');
+const secondCover = await singleDownloadName('job-render-2', 'cover');
+assert.equal(secondVideo, `${secondStem}.mp4`);
+assert.equal(secondCover, `${secondStem}-封面.jpg`);
+assert.equal(await secondZip.file(`${secondStem}/${secondVideo}`)!.async('string'), 'published-original');
+assert.equal(await secondZip.file(`${secondStem}/${secondCover}`)!.async('string'), 'published-original-cover');
 
 closeDb();
 fs.rmSync(root, { recursive: true, force: true });

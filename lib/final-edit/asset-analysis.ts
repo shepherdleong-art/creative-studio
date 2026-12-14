@@ -7,6 +7,8 @@ import { fileIdentityJson, inspectFileContent } from '../media-core/file-identit
 export const FINAL_EDIT_ANALYZER_VERSION = '2';
 
 export interface VideoAnalysisResult {
+  /** 只含本机检测到的切点，无模型语义。 */
+  localSceneReason?: string;
   summary: string;
   sellingPoints: string[];
   semanticTags: string[];
@@ -102,17 +104,23 @@ export async function analyzeFinalEditAsset(deps: AssetAnalysisDependencies, inp
         });
     input.signal?.throwIfAborted();
     if (!isVideoAnalysisResult(analysis)) throw new FinalEditError('analysis_failed', '视频分析结果结构无效');
+    if (analysis.localSceneReason && input.mode === 'refresh') {
+      throw new FinalEditError('analysis_failed', '未获得新的模型分析，已保留原记录');
+    }
+    const status: 'local' | 'succeeded' = analysis.localSceneReason ? 'local' : 'succeeded';
     const timestamp = new Date().toISOString();
     db.prepare(`
       INSERT INTO final_edit_asset_analysis
         (videoJobId, shotSetId, fileFingerprint, providerId, model, analyzerVersion, status, mediaJson, generatedJson, sourceIdentityJson, updatedAt, analyzedAt)
-      VALUES (?, ?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(videoJobId) DO UPDATE SET shotSetId=excluded.shotSetId, fileFingerprint=excluded.fileFingerprint,
-        providerId=excluded.providerId, model=excluded.model, analyzerVersion=excluded.analyzerVersion, status='succeeded',
+        providerId=excluded.providerId, model=excluded.model, analyzerVersion=excluded.analyzerVersion, status=excluded.status,
         mediaJson=excluded.mediaJson, generatedJson=excluded.generatedJson, sourceIdentityJson=excluded.sourceIdentityJson,
         errorCode=NULL, errorMessage=NULL, analyzedAt=excluded.analyzedAt, updatedAt=excluded.updatedAt
-    `).run(videoJobId, shotSetId, fingerprint, providerId, model, FINAL_EDIT_ANALYZER_VERSION, JSON.stringify(media), JSON.stringify(analysis), sourceIdentityJson, timestamp, timestamp);
-    return { fingerprint, media, analysis, status: 'succeeded' as const, cacheHit };
+      WHERE excluded.status != 'local' OR final_edit_asset_analysis.status != 'succeeded'
+        OR final_edit_asset_analysis.fileFingerprint != excluded.fileFingerprint
+    `).run(videoJobId, shotSetId, fingerprint, providerId, model, FINAL_EDIT_ANALYZER_VERSION, status, JSON.stringify(media), JSON.stringify(analysis), sourceIdentityJson, timestamp, timestamp);
+    return { fingerprint, media, analysis, status, cacheHit };
   } catch (error) {
     input.signal?.throwIfAborted();
     if (isExecutionControlError(error) || (error instanceof Error && error.name === 'AbortError')) throw error;

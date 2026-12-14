@@ -95,6 +95,34 @@ try {
   const normal = await check(normalPath, 'normal');
   assert.deepEqual(normal.frames, buildVideoFrameSamples(normal.result.scenes), 'ordinary clips keep their original samples');
 
+  // 模型无正文时复用真实切镜，不重新抽帧或虚构卖点、标签和画面描述。
+  const cutPath = path.join(root, 'two-shots.mp4');
+  await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=black:s=96x128:r=24:d=1',
+    '-f', 'lavfi', '-i', 'color=c=white:s=96x128:r=24:d=1',
+    '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0', '-c:v', 'libx264', '-y', cutPath], { timeoutMs: 20_000 });
+  const empty = new Error('no content');
+  let calls = 0;
+  testGlobals.__holdAnalysisModel = async () => { calls++; throw empty; };
+  try {
+    const local = await analyzeVideoWithVision({
+      filePath: cutPath, videoJobId: 'local', providerId: 'offline-fixture', cacheDir: path.join(root, 'local'),
+      localSceneReason: error => error === empty ? 'llm_analysis_empty_stop' : undefined,
+    });
+    assert.equal(calls, 1);
+    assert.equal(local.localSceneReason, 'llm_analysis_empty_stop');
+    assert.deepEqual(local.usableRanges.map(({ startUs, endUs }) => [startUs, endUs]),
+      [[0, 1_000_000], [1_000_000, 2_000_000]]);
+    assert.ok(local.scenes.every(scene => !scene.description && !scene.labels.length));
+    assert.deepEqual(local.sellingPoints, []);
+    assert.deepEqual(local.semanticTags, []);
+    assert.equal(local.summary, '');
+    await assert.rejects(analyzeVideoWithVision({
+      filePath: normalPath, videoJobId: 'strict', providerId: 'offline-fixture', cacheDir: path.join(root, 'strict'),
+    }), error => error === empty);
+  } finally {
+    delete testGlobals.__holdAnalysisModel;
+  }
+
   const audioPath = path.join(root, 'no-video.mp4');
   await runFfmpeg(['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono', '-t', '1',
     '-c:a', 'aac', '-y', audioPath], { timeoutMs: 20_000 });

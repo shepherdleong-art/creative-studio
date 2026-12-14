@@ -401,16 +401,18 @@ try {
   await expect(page.getByRole('option', { name: '未配置测试供应商（未配置）', exact: true })).toBeDisabled();
   await expect(page.getByText('并发', { exact: false })).toHaveCount(0);
 
-  // 左栏缩略图悬浮显示可辨认的完整大图，并在小窗口内保持可见。
+  // 左栏小图保持 240，悬停复用 480 预览，并在小窗口内保持可见。
   for (const width of [1536, 1024]) {
     await page.setViewportSize({ width, height: 900 });
     const thumbnail = page.locator('.video-shot-thumb').first();
     await expect(thumbnail).toHaveAttribute('src', shots[0].sourceImageUrl + '?thumbnail=1');
+    const beforeHover = imageRequests.length;
     await thumbnail.hover();
     const preview = page.locator('.theme-preview-popover');
     await expect(preview).toBeVisible();
-    await expect(preview.locator('img')).toHaveAttribute('src', shots[0].sourceImageUrl);
+    await expect(preview.locator('img')).toHaveAttribute('src', shots[0].sourceImageUrl + '?thumbnail=480');
     await preview.locator('img').evaluate((img) => img.decode());
+    assert.ok(!imageRequests.slice(beforeHover).includes(shots[0].sourceImageUrl), '悬停左栏不得请求分镜原图');
     const box = await preview.boundingBox();
     assert.ok(box.width >= 250 && box.height >= 300, '悬浮图应明显大于缩略图');
     await page.screenshot({ path: path.resolve(`outputs/video-hover-${width}.png`) });
