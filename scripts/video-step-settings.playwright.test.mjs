@@ -27,7 +27,7 @@ import sharp from 'sharp';
 import ffmpeg from 'ffmpeg-static';
 
 const imageFixture = await sharp({ create: { width: 480, height: 640, channels: 3, background: '#b7a68e' } }).png().toBuffer();
-const posterFixture = await sharp(imageFixture).resize({ height: 480 }).png().toBuffer();
+const posterFixture = await sharp(imageFixture).webp().toBuffer();
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'video-step-settings-'));
 const clipPath = path.join(root, 'preview.mp4');
@@ -294,8 +294,9 @@ try {
   await page.route('**/api/images/**', (route) => {
     const url = new URL(route.request().url());
     imageRequests.push(url.pathname + url.search);
-    const body = url.searchParams.get('thumbnail') === '480' ? posterFixture : imageFixture;
-    return route.fulfill({ status: 200, contentType: 'image/png', body });
+    return url.searchParams.get('thumbnail') === '480'
+      ? route.fulfill({ status: 200, contentType: 'image/webp', body: posterFixture })
+      : route.fulfill({ status: 200, contentType: 'image/png', body: imageFixture });
   });
 
   await page.goto(`${baseUrl}/projects/p1?tab=video&filmGroup=stale-group`);
@@ -421,6 +422,20 @@ try {
     await expect(preview).toHaveCount(0);
   }
   await page.setViewportSize({ width: 1536, height: 900 });
+
+  async function expectFrameHover(tile, originalUrl) {
+    const before = imageRequests.length;
+    await tile.hover();
+    const preview = page.locator('.theme-preview-popover img');
+    await expect(preview).toHaveAttribute('src', `${originalUrl}?thumbnail=480`);
+    await preview.evaluate((image) => image.decode());
+    assert.ok(!imageRequests.slice(before).includes(originalUrl), '视频帧悬停不得请求原图');
+    await page.mouse.move(0, 0);
+    await expect(preview).toHaveCount(0);
+  }
+  const firstFrame = page.locator('.video-frame-source img').first();
+  await expect(firstFrame).toHaveAttribute('src', shots[0].sourceImageUrl + '?thumbnail=1');
+  await expectFrameHover(firstFrame, shots[0].sourceImageUrl);
 
   // ── 1. 点不同视频 → 右栏换成各自保存的设置 ─────────────────────────
   const cards = page.getByTestId('video-result-card');
@@ -574,11 +589,11 @@ try {
         .toBeGreaterThan(tailPreviewRequestsBefore);
       assert.equal(imageRequests.filter((url) => url === tailOriginalUrl).length, tailOriginalRequestsBefore,
         'tail-frame small tile must not request the full-resolution original');
-      await tailTile.hover();
-      await expect.poll(() => imageRequests.filter((url) => url === tailOriginalUrl).length)
-        .toBe(tailOriginalRequestsBefore + 1);
-      await expect(page.locator('.theme-preview-popover img')).toHaveAttribute('src', tailOriginalUrl);
-      await page.mouse.move(0, 0);
+      await expectFrameHover(tailTile, tailOriginalUrl);
+      await bulkButton.click();
+      await expectFrameHover(dialog.getByAltText('分镜 2 缩略图', { exact: true }), shots[1].sourceImageUrl);
+      await expectFrameHover(dialog.getByAltText('分镜 2 尾帧', { exact: true }), tailOriginalUrl);
+      await dialog.getByRole('button', { name: '关闭批量配置', exact: true }).click();
     }
     await expect(motionCard.getByTestId('video-generation-mode')).toHaveText('首尾帧生成');
     await promptInput.fill('从首帧平滑过渡到尾帧');
