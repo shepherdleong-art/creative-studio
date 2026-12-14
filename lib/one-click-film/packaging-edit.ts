@@ -43,10 +43,62 @@ export function splitSubtitleCues(cues: readonly TextCue[]): TextCue[] {
   return cues.flatMap((cue) => splitTimedSubtitle(cue));
 }
 
-/** When word timing is available, split at its actual boundaries. */
-export function splitTimedSubtitle(cue: TextCue, timestamps?: Array<{ at: number; sec: number }>): TextCue[] {
-  const needsSplit = Array.from(cue.text).length > 16 || /[，、；。！？]/u.test(cue.text.slice(0, -1));
-  const parts = needsSplit ? splitNarrationForDisplay(cue.text, { maxContentCharacters: 16 }) : [];
+type WordEnd = { at: number; sec: number; pauseSec?: number };
+const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+
+// 在整句上选择总成本最低的切法，避免前一句占满、末尾只剩一两个字。
+function phraseParts(source: string, maxChars: number, timings: Map<number, WordEnd>, offset: number) {
+  const text = source.trim();
+  if (Array.from(text).length <= maxChars) return [text];
+  const boundaries = new Set(Array.from(segmenter.segment(text), word => word.index));
+  // 型号、比例和数值单位视为整体。长度超过字幕框的单个型号交给审片页提示。
+  const units = Array.from(text.matchAll(/[a-zA-Z0-9]+(?:[.:-][a-zA-Z0-9]+)*(?:[%°℃]|厘米|毫米|公斤|米)?|./gu));
+  const costs = new Array<number>(units.length + 1).fill(Infinity);
+  const next = new Array<number>(units.length);
+  costs[units.length] = 0;
+  for (let i = units.length - 1; i >= 0; i--) {
+    let width = 0;
+    for (let j = i + 1; j <= units.length; j++) {
+      const unit = units[j - 1]!;
+      width += Array.from(unit[0]).length;
+      if (width > maxChars && j > i + 1) break;
+      const end = unit.index! + unit[0].length;
+      let cost = costs[j]! + 12 + (width - Math.min(9, maxChars)) ** 2;
+      if (width <= 2) cost += 80;
+      if (j < units.length) {
+        const timing = timings.get(offset + end);
+        const right = text.slice(end, end + 5);
+        if (!boundaries.has(end)) cost += 25;
+        if (/[一第把往在和的就很更]/u.test(unit[0].slice(-1)) || /^[了的着过里]/u.test(right)) cost += 30;
+        if (/^(就是|但是|所以|而且|然后|因为|还能|可以|不用|让你)/u.test(right)) cost -= 10;
+        if (timing) cost -= 3 + Math.min(18, (timing.pauseSec ?? 0) * 60);
+      }
+      if (cost < costs[i]!) {
+        costs[i] = cost;
+        next[i] = j;
+      }
+    }
+  }
+  const parts: string[] = [];
+  for (let i = 0; i < units.length; i = next[i]!) {
+    parts.push(text.slice(units[i]!.index, units[next[i]!]?.index).trim());
+  }
+  return parts;
+}
+
+export function splitTimedSubtitle(cue: TextCue, timestamps?: WordEnd[], style?: TextStyle): TextCue[] {
+  const maxChars = style ? Math.max(1, Math.min(12, Math.floor(style.boxWidthPx / style.fontSizePx))) : 12;
+  const timings = new Map(timestamps?.map(time => [time.at, time]));
+  let offset = 0;
+  const parts = splitNarrationForDisplay(cue.text, { maxContentCharacters: Infinity }).flatMap(part => {
+    const start = cue.text.indexOf(part.sourceText, offset);
+    offset = start + part.sourceText.length;
+    const clean = part.sourceText.replace(/[，、；。！？,.!?;：:…]+$/u, "");
+    if (part.displayText.length <= maxChars) return [part];
+    return phraseParts(clean, maxChars, timings, start).map(sourceText => ({
+      sourceText, displayText: normalizeAutomaticSubtitleText(sourceText),
+    })).filter(item => item.displayText);
+  });
   if (parts.length < 2) {
     const text = normalizeAutomaticSubtitleText(cue.text);
     return text ? [{ ...cue, text }] : [];
@@ -59,7 +111,7 @@ export function splitTimedSubtitle(cue: TextCue, timestamps?: Array<{ at: number
     consumed += Array.from(part.sourceText).length;
     const found = cue.text.indexOf(part.sourceText, textCursor);
     if (found >= 0) textCursor = found + part.sourceText.length;
-    const wordEnd = found < 0 ? undefined : timestamps?.find((time) => time.at === textCursor)?.sec;
+    const wordEnd = found < 0 ? undefined : timings.get(textCursor)?.sec;
     const proportional = cue.startSec + (cue.endSec - cue.startSec) * consumed / total;
     const slice = (cue.endSec - cue.startSec) / (total * 2);
     const limit = cue.endSec - (parts.length - index - 1) * slice;

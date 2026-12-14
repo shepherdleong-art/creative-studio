@@ -56,6 +56,33 @@ const savedCue = { id: 'edited', text: '靠久了脖子累。', startSec: 1.25, 
 assert.deepEqual(splitSubtitleCues([savedCue]), [{ ...savedCue, text: '靠久了脖子累' }]);
 assert.deepEqual(splitSubtitleCues([{ ...savedCue, text: '，。' }]), []);
 const style = resolveFilmSubtitleStyle();
+const { subtitleCues } = await import('../lib/one-click-film/packaging-render.ts');
+const opening = '下班回家我第一件事就是往沙发里一坐';
+const expected = ['下班回家我第一件事', '就是往沙发里一坐'];
+assert.deepEqual(splitSubtitleCues([{ ...savedCue, text: opening }]).map(c => c.text), expected);
+function timedCharacters(text: string, pauseAfter = 0) {
+  return Array.from(text, (char, i) => {
+    const startUs = i * 100_000 + (i >= pauseAfter && pauseAfter ? 300_000 : 0);
+    return { text: char, startUs, endUs: startUs + 100_000 };
+  });
+}
+const spoken = subtitleCues(timedCharacters(opening + '靠背厚靠着不空', 9), 3);
+assert.deepEqual(spoken.map(c => c.text), [...expected, '靠背厚靠着不空']);
+assert.equal(spoken[0]!.endSec, 0.9);
+assert.equal(spoken[1]!.startSec, 0.9);
+assert.equal(spoken[2]!.endSec, 2.7);
+const flexible = '沙发柔软舒服坐着看书特别放松自在';
+for (const pause of [6, 8]) {
+  const cues = subtitleCues(timedCharacters(flexible, pause), 3);
+  assert.equal(cues[0]!.text, flexible.slice(0, pause));
+  assert.equal(cues[0]!.endSec, pause / 10);
+}
+const narrow = subtitleCues(timedCharacters(opening), 3, { ...style, boxWidthPx: style.fontSizePx * 7 });
+assert.equal(narrow.map(c => c.text).join(''), opening);
+assert.ok(narrow.every(c => c.text.length >= 3 && c.text.length <= 7));
+const product = subtitleCues(timedCharacters('这款BS722沙发坐深有65厘米很舒服'), 3);
+assert.ok(product.some(c => c.text.includes('BS722')));
+assert.ok(product.some(c => c.text.includes('65厘米')));
 assert.equal(filmCaptionSvg(style, '厚3.5cm，够软。', 720, 960), filmCaptionSvg(style, '厚3.5cm 够软', 720, 960));
 assert.deepEqual(splitSubtitleCues([{ ...savedCue, text: '厚3.5cm,' }]), [{ ...savedCue, text: '厚3.5cm' }]);
 assert.equal(nativeCues[0]!.startSec, 0);

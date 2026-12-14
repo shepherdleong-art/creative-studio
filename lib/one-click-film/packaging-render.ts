@@ -36,27 +36,29 @@ export async function listFilmBgm(db: Database.Database) {
   }));
 }
 
-function subtitleCues(words: AlignmentWordTiming[], duration: number): TextCue[] {
+export function subtitleCues(words: AlignmentWordTiming[], duration: number, style = resolveFilmSubtitleStyle()): TextCue[] {
   const cues: TextCue[] = [];
   let group: AlignmentWordTiming[] = [];
   const flush = () => {
     if (!group.length) return;
     let text = '';
-    const timestamps = group.map((word) => {
+    const timestamps = group.map((word, index) => {
       const value = word.text.trim();
-      if (text && !(/\p{Script=Han}$/u.test(text) && /^[\p{Script=Han}，。！？；、]/u.test(value))) text += ' ';
+      // 中文逐字识别也可能逐个返回型号字符和数字，只在完整英文单词间补空格。
+      if (/[a-zA-Z]{2,}$/.test(text) && /^[a-zA-Z]{2,}/.test(value)) text += ' ';
       text += value;
-      return { at: text.length, sec: word.endUs / 1e6 };
+      const gap = (group[index + 1]?.startUs ?? word.endUs) - word.endUs;
+      return { at: text.length, sec: word.endUs / 1e6, pauseSec: Math.max(0, gap / 1e6) };
     });
     const startSec = Math.max(cues.at(-1)?.endSec ?? 0, group[0]!.startUs / 1e6);
     const endSec = Math.min(duration, group.at(-1)!.endUs / 1e6);
-    if (text && endSec > startSec) cues.push(...splitTimedSubtitle({ id: `sub-${cues.length}`, text, startSec, endSec }, timestamps));
+    if (text && endSec > startSec) cues.push(...splitTimedSubtitle({ id: `sub-${cues.length}`, text, startSec, endSec }, timestamps, style));
     group = [];
   };
   for (const word of words) {
     if (group.length && word.startUs - group.at(-1)!.endUs > 450_000) flush();
     group.push(word);
-    if (group.map((item) => item.text).join('').length >= 18 || /[。！？.!?]$/.test(word.text)) flush();
+    if (/[。！？!?]$/.test(word.text)) flush();
   }
   flush();
   return cues;
@@ -68,6 +70,7 @@ async function timedSubtitles(
   body: FilmBody,
   workDir: string,
   retryFailed: boolean,
+  style: ReturnType<typeof resolveFilmSubtitleStyle>,
 ) {
   if (body.snapshot.soundMode === 'none') return { cues: [], words: [] };
   const whole = body.edits.find((edit) => edit.whole);
@@ -101,7 +104,7 @@ async function timedSubtitles(
   });
   const words = result.words.filter(word => Number.isFinite(word.startUs) && Number.isFinite(word.endUs) && word.endUs > word.startUs && word.text.trim())
     .sort((a, b) => a.startUs - b.startUs || a.endUs - b.endUs);
-  const cues = subtitleCues(words, duration);
+  const cues = subtitleCues(words, duration, style);
   if (body.snapshot.soundMode === 'tts' && body.snapshot.narration?.trim() && !cues.length) {
     throw new Error('未能从当前旁白取得有效时间戳，请重新识别。');
   }
@@ -137,7 +140,7 @@ async function recognizeRevisionSubtitles(db: Database.Database, run: OneClickFi
   const work = await fs.mkdtemp(path.join(directory, 'subtitle-'));
   try {
     const playable = await playableFilmBody(body);
-    const { cues, words } = await timedSubtitles(db, run, playable, work, !whenOpening);
+    const { cues, words } = await timedSubtitles(db, run, playable, work, !whenOpening, resolveFilmSubtitleStyle(record.options.subtitleStyle));
     db.transaction(() => {
       if (readFilmBody(db, run, code)?.signature !== body.signature) throw new OneClickFilmError('conflict', '成片已更新，请重新识别字幕', 409);
       const latest = whenOpening ? listPackaging(db, run).find(item => item.entryCode === code) : record;
@@ -292,7 +295,7 @@ async function renderPackagingRevision(
     const totalFrames = body.frames + introFrames;
     const totalSec = totalFrames / FINAL_EDIT_FPS;
     const subtitle = useSubtitles
-      ? refreshSubtitles ? (await timedSubtitles(db, run, body, work, true)).cues : record.subtitleCues : [];
+      ? refreshSubtitles ? (await timedSubtitles(db, run, body, work, true, resolveFilmSubtitleStyle(record.options.subtitleStyle))).cues : record.subtitleCues : [];
     const bgm = record.options.bgm ? (await listFilmBgm(db)).find((track) => !record.options.bgmId || track.id === record.options.bgmId) : undefined;
     if (record.options.bgm && !bgm) throw new Error('曲库还没有可用的配乐，请选用已有配乐或关闭 BGM。');
     const overlay = packagingOverlayConfig(record);
