@@ -814,7 +814,7 @@ export default function ShotSetStep({
                     {shotSourceImages.map((asset) => (
                       <div key={asset.id} className={s.onboardingAssetTile}>
                         {asset.imageUrl
-                          ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
+                          ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} alt={asset.filename} className={s.onboardingAssetImg} />
                           : <span className={s.pickEmpty}><Icon name="image" size={14} /></span>}
                         <button
                           type="button"
@@ -929,7 +929,7 @@ export default function ShotSetStep({
           {activeSet?.sceneReferenceId ? (
             <div className={s.referenceCard}>
               {currentDetail?.sceneRefImageUrl
-                ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(currentDetail.sceneRefImageUrl) : currentDetail.sceneRefImageUrl} zoomSrc={currentDetail.sceneRefImageUrl} alt={currentDetail.sceneRefName || '参考场景'} className={s.referenceThumb} />
+                ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(currentDetail.sceneRefImageUrl) : currentDetail.sceneRefImageUrl} alt={currentDetail.sceneRefName || '参考场景'} className={s.referenceThumb} />
                 : <span className={s.itemThumb}><Icon name="image" size={15} /></span>}
               <div>
                 <b>{currentDetail?.sceneRefName || '场景参考图'}</b>
@@ -1602,7 +1602,7 @@ function CreateShotSetDialog({
                     onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
                   >
                     {asset.imageUrl
-                      ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      ? <HoverZoomImage src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} alt={asset.filename} className={s.pickImage} />
                       : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
                     {selected ? <span className={s.pickNumber}>{index + 1}</span> : null}
                     {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}
@@ -1790,7 +1790,7 @@ function InlineCreateShotSet({
                     onClick={() => updatePicks((current) => togglePickedId(current, asset.id, MAX_SHOTS_PER_SET))}
                   >
                     {asset.imageUrl
-                      ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} zoomSrc={asset.imageUrl} alt={asset.filename} className={s.pickImage} />
+                      ? <HoverZoomImage active={active} src={team ? toPreviewThumbnailUrl(asset.imageUrl) : asset.imageUrl} alt={asset.filename} className={s.pickImage} />
                       : <span className={s.pickEmpty}><Icon name="image" size={16} /></span>}
                     {selected ? <span className={`${s.pickNumber} tnum`}>{index + 1}</span> : null}
                     {isOpeningShot(effectivePicks, asset.id) ? <span className={s.openingBadge}>开场图</span> : null}

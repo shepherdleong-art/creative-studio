@@ -222,6 +222,7 @@ try {
   const set2Source = asset('shot-source-3', 'shot-source-3.png', IMAGE_PATHS.set2Source, 'input', 'shot_source');
 
   let shot1Current = 'shot-1-v2';
+  const sceneRef = { id: 'light-ref', name: '参考客厅', imageAssetId: sceneV2.id, imageFilename: sceneV2.filename };
   const projectFixture = {
     id: project.id,
     name: '轻量预览验收项目',
@@ -240,8 +241,8 @@ try {
     maxAttempts: 2,
     workflowType: 'standard',
     queueStatus: 'idle',
-    workbenchProgress: { sceneRefs: 0, shotSets: 2, scripts: 0, videos: 0, mixcuts: 0 },
-    sceneReferences: [],
+    workbenchProgress: { sceneRefs: 1, shotSets: 2, scripts: 0, videos: 0, mixcuts: 0 },
+    sceneReferences: [sceneRef],
     images: [sceneSeed, sceneV1, sceneV2, shot1Source, shot1V1, shot1V2, shot2Source, shot2V1, set2Source],
     jobs: [
       {
@@ -261,6 +262,7 @@ try {
   const sets = [
     {
       id: 'set-light-1', name: '主分镜组', shotCount: 2, generatedCount: 2, approvedCount: 0,
+      sceneReferenceId: sceneRef.id,
       status: 'draft', createdAt: '2026-12-11T00:00:00Z',
     },
     {
@@ -286,6 +288,7 @@ try {
     }
     return {
       id: 'set-light-1',
+      sceneRefName: sceneRef.name, sceneRefImageUrl: sceneV2.imageUrl,
       status: 'draft',
       shots: [
         {
@@ -404,7 +407,7 @@ try {
     if (pathname === `/api/projects/${project.id}`) return json(projectFixture);
     if (pathname === `/api/projects/${project.id}/run`) return json({ queueStatus: 'idle' });
     if (pathname === `/api/projects/${project.id}/workbench-progress`) return json(projectFixture.workbenchProgress);
-    if (pathname === `/api/projects/${project.id}/scene-references`) return json([]);
+    if (pathname === `/api/projects/${project.id}/scene-references`) return json(projectFixture.sceneReferences);
     if (pathname === '/api/team/models') {
       return json([{
         id: provider.id, name: provider.name, model: 'gpt-image-2', type: 'openai-compatible',
@@ -417,6 +420,7 @@ try {
     if (pathname === '/api/team/workspace-counts') return json({ tasks: 0, errors: 0 });
     if (pathname === `/api/projects/${project.id}/shot-sets`) {
       if (url.searchParams.get('include') === 'first-detail') {
+        if (!sets.length) return json({ sets, initialSetId: null, initialDetail: null });
         return json({ sets, initialSetId: sets[0].id, initialDetail: shotDetail(sets[0].id) });
       }
       return json(sets);
@@ -625,8 +629,7 @@ try {
   await expect(shotResultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.shot2V1));
   await strip.getByAltText('分镜 1', { exact: true }).click();
   await expect(shotResultTrigger.locator('img')).toHaveAttribute('src', sceneThumb(IMAGE_PATHS.shot1V2));
-  for (const [label, url] of [['图1 底图', IMAGE_PATHS.shot1Source], [`图2 ${sceneV1.filename}`, IMAGE_PATHS.sceneV1]]) {
-    const tile = storyboard.getByAltText(label, { exact: true });
+  async function expectHover480(tile, url) {
     await expect(tile).toHaveAttribute('src', sceneThumb(url));
     await tile.hover();
     await expect(popover.locator('img')).toHaveAttribute('src', sceneThumb(url));
@@ -634,8 +637,21 @@ try {
     await page.mouse.move(0, 0);
     await expect(popover).toHaveCount(0);
   }
+  await expectHover480(storyboard.getByAltText('图1 底图', { exact: true }), IMAGE_PATHS.shot1Source);
+  await expectHover480(storyboard.getByAltText(`图2 ${sceneV1.filename}`, { exact: true }), IMAGE_PATHS.sceneV1);
+  await expectHover480(storyboard.getByAltText(sceneRef.name, { exact: true }), sceneV2.imageUrl);
+
+  async function checkShotPicker(container) {
+    await expectHover480(container.getByTestId('shot-pick').first().locator('img'), shot1Source.imageUrl);
+    await expectHover480(container.getByAltText(sceneRef.name, { exact: true }), sceneV2.imageUrl);
+  }
+  await storyboard.getByRole('button', { name: '新建分镜组', exact: true }).click();
+  const createDialog = page.getByRole('dialog', { name: '新建分镜组' });
+  await checkShotPicker(createDialog);
+  await createDialog.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(createDialog).toHaveCount(0);
   assert.ok(imageRequests.slice(beforeStoryboard).every(({ tier }) => tier === '480'),
-    '点击放大前，分镜切换与右侧悬停只允许请求 480 预览');
+    '点击放大前，分镜切换、重做区及新建分镜组悬停只允许请求 480 预览');
 
   // 旧 PNG 原图放大仍读取实际 PNG。
   await sourceTrigger.click();
@@ -688,6 +704,18 @@ try {
   await jpgDialog.locator('img').evaluate((image) => image.decode());
   await page.keyboard.press('Escape');
   await jpgDialog.waitFor({ state: 'detached' });
+
+  // 首次建组与已有分镜组的弹窗使用不同的选图入口。
+  sets.length = 0;
+  projectFixture.workbenchProgress.shotSets = 0;
+  const beforeOnboarding = imageRequests.length;
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const builder = storyboard.getByTestId('storyboard-inline-builder');
+  await builder.waitFor();
+  await expectHover480(storyboard.getByAltText(shot1Source.filename, { exact: true }).first(), shot1Source.imageUrl);
+  await checkShotPicker(builder);
+  assert.ok(imageRequests.slice(beforeOnboarding).every(({ tier }) => tier === '480'),
+    '首次建组的原始分镜、镜头排序和场景参考图悬停只允许请求 480 预览');
 
   assert.equal(
     imageRequests.filter((item) => item.tier === '1280').length,

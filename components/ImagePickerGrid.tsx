@@ -25,6 +25,7 @@ interface Props {
 export default function ImagePickerGrid({ items, team = false, selectedId, selectedIds, onSelect, emptyText }: Props) {
   const [preview, setPreview] = useState<{ item: ImagePickerItem; x: number; y: number } | null>(null);
   const multiSelect = Array.isArray(selectedIds);
+  const previewSrc = (url: string) => team ? toPreviewThumbnailUrl(url) : url;
 
   if (items.length === 0) {
     return <p className="text-sm text-ink-tertiary">{emptyText}</p>;
@@ -57,7 +58,7 @@ export default function ImagePickerGrid({ items, team = false, selectedId, selec
             >
               <div className="relative aspect-square bg-surface-subtle">
                 {item.imageUrl ? (
-                  <img src={team ? toPreviewThumbnailUrl(item.imageUrl) : item.imageUrl} alt={item.label} className="w-full h-full object-cover" />
+                  <img src={previewSrc(item.imageUrl)} alt={item.label} className="w-full h-full object-cover" />
                 ) : (
                   <div className="flex h-full w-full items-center justify-center text-xs text-ink-tertiary">
                     无预览
@@ -87,7 +88,7 @@ export default function ImagePickerGrid({ items, team = false, selectedId, selec
           style={{ left, top, width: 320 }}
         >
           <img
-            src={preview.item.imageUrl}
+            src={previewSrc(preview.item.imageUrl)}
             alt={preview.item.label}
             className="max-h-[260px] w-full object-contain rounded"
           />

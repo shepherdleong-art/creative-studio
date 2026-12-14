@@ -1797,6 +1797,7 @@ export default function VideoGenerationPanel({
                             active={active}
                             useThumbnail
                             src={selectedShotData.imageUrl}
+                            zoomSrc={toPreviewThumbnailUrl(selectedShotData.imageUrl, 480)}
                             alt={`分镜 ${selectedShotData.indexNum} ${generationMode === 'reference-to-video' ? '参考图' : '首帧'}`}
                             className="video-frame-image"
                             zoomMaxWidth={520}
@@ -1825,7 +1826,6 @@ export default function VideoGenerationPanel({
                             <HoverZoomImage
                               active={active}
                               src={toPreviewThumbnailUrl(row.tailImageUrl, 480)}
-                              zoomSrc={row.tailImageUrl}
                               alt="尾帧预览"
                               className="video-frame-image"
                               zoomMaxWidth={520}
@@ -2150,6 +2150,7 @@ export default function VideoGenerationPanel({
                             <HoverZoomImage
                               useThumbnail
                               src={shot.imageUrl}
+                              zoomSrc={toPreviewThumbnailUrl(shot.imageUrl, 480)}
                               alt={`分镜 ${shot.indexNum} 缩略图`}
                               className="video-bulk-shot-thumb"
                               zoomMaxWidth={520}
@@ -2163,7 +2164,6 @@ export default function VideoGenerationPanel({
                             {tailPreviewRow.tailImageUrl ? (
                               <HoverZoomImage
                                 src={toPreviewThumbnailUrl(tailPreviewRow.tailImageUrl, 480)}
-                                zoomSrc={tailPreviewRow.tailImageUrl}
                                 alt={`分镜 ${shot.indexNum} 尾帧`}
                                 className="video-bulk-shot-thumb"
                                 zoomMaxWidth={520}
