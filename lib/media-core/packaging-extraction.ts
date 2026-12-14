@@ -19,7 +19,6 @@ export async function extractSellingPointsWithLLM(
     systemPrompt: string;
     userPrompt: string;
     temperature?: number;
-    maxTokens?: number;
     timeoutMs?: number;
     signal?: AbortSignal;
     usageContext?: { projectId?: string; refType: string; refId: string };
@@ -46,7 +45,6 @@ export async function extractSellingPointsWithLLM(
       systemPrompt: '你是短视频口播文案的卖点提炼助手。请从用户提供的口播脚本中，提取适合在画面上用「花字气泡/贴纸」随口播弹出的卖点短语。要求：每条 4-14 个汉字；口语化、突出具体卖点（数字、材质、功效、规格）；不提取寒暄、人物反应或泛泛推荐；尽量使用口播中连续出现的短语以便精确对时；严格按口播中出现顺序；最多 6 条。只输出 JSON：{"points":["…","…"]}，不要解释。',
       userPrompt: text.slice(0, 4000),
       temperature: 0.2,
-      maxTokens: 1200,
       timeoutMs: 30_000,
       signal,
       usageContext: execution ? {

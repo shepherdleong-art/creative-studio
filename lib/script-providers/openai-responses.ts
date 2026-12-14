@@ -8,6 +8,7 @@ import type { ChatOptions } from './openai-compatible.ts';
 import { parseJsonResponse, resolveImageUrl } from './openai-compatible.ts';
 import { createScriptProviderRequestControl } from './request-control.ts';
 import { readSseStream } from './sse.ts';
+import { generationDefaults, supportsHighEffort } from './text-defaults.ts';
 import type { ApiStyle, ProviderConfig } from './types.ts';
 import { beginLlmUsageCall, finishLlmUsageCall, llmTransportActualCost } from '../usage-llm.ts';
 import { safeProviderErrorHint } from './error-diagnostics.ts';
@@ -121,6 +122,7 @@ export async function chatCompletion(
       image_url: resolveImageUrl(image),
     })),
   ];
+  const defaults = generationDefaults(options, runtime?.maxTokens ?? config.maxTokens);
   const body: Record<string, unknown> = {
     model,
     stream: true,
@@ -128,8 +130,8 @@ export async function chatCompletion(
       { role: 'system', content: options.systemPrompt },
       { role: 'user', content: userContent },
     ],
-    max_output_tokens: options.maxTokens ?? runtime?.maxTokens ?? config.maxTokens,
-    reasoning: { summary: 'auto' },
+    ...(defaults.maxTokens !== undefined ? { max_output_tokens: defaults.maxTokens } : {}),
+    reasoning: { summary: 'auto', ...(defaults.reasoning && supportsHighEffort(model) ? { effort: 'high' } : {}) },
   };
 
   const requestControl = createScriptProviderRequestControl({

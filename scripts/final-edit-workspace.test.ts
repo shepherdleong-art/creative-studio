@@ -168,6 +168,7 @@ let activePrepareController: AbortController | null = null;
 let holdPrepareSynthesis = false;
 let releaseHeldPrepareSynthesis: (() => void) | null = null;
 const semanticLogs: Array<{ level: string; message: string; attempt: number }> = [];
+let checkpointSeen = false;
 const prewarmObservations: Array<{
   groupStatus: string;
   jobStatus: string;
@@ -207,6 +208,15 @@ const workspace = createFinalEditWorkspace({
     return { score_matrix: [[0.95, 0.4], [0.4, 0.95]], hook_scores: [0.8, 0.2] };
   },
   semanticRetrySleep: async () => undefined,
+  extractPackagingPoints: async (_text, _provider, signal, execution) => {
+    const row = db.prepare(`
+      SELECT g.narrationAudioPath, g.narrationDurationUs, g.wordTimingsJson, g.subtitleStateJson
+      FROM final_edit_groups g JOIN final_edit_jobs j ON j.groupId=g.id WHERE j.id=? AND j.status='running'
+    `).get(execution?.taskId) as { narrationAudioPath: string; narrationDurationUs: number; wordTimingsJson: string; subtitleStateJson: string };
+    checkpointSeen = Boolean(signal && row?.narrationAudioPath && row.narrationDurationUs > 0
+      && JSON.parse(row.wordTimingsJson).words.length && JSON.parse(row.subtitleStateJson).length);
+    throw Object.assign(new Error('测试卖点返回空内容'), { code: 'llm_execution_unknown' });
+  },
   log: ({ level, message, attempt }) => semanticLogs.push({ level, message, attempt }),
   materializeCoverFrame: async ({ cacheKey }) => {
     if (cacheKey.includes('v2')) throw new Error('模拟末帧封面抽取失败');
@@ -304,6 +314,7 @@ const job = await workspace.start({
   providerId: 'vapi-qwen3-tts', voice: 'Cherry', speed: 1, analysisProviderId: 'vision',
 });
 assert.equal(job.status, 'succeeded');
+assert.ok(checkpointSeen, '提炼卖点前应保留口播、字幕和原始逐词时间戳，并传入停机信号');
 assert.equal(analysisPeak, 2, '两个选中素材必须实际并行分析');
 assert.equal(lastSynthesisProjectId, 'p1', '成片 TTS usage 必须沿 seam 传递 projectId');
 assert.equal((db.prepare(`SELECT estimatedCost FROM final_edit_jobs WHERE id=?`).get(job.id) as { estimatedCost: number }).estimatedCost, 0.2);

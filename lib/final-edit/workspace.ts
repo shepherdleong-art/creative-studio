@@ -215,6 +215,7 @@ export interface FinalEditWorkspaceDependencies {
       scope: { resourceType: string; resourceId: string };
     };
   }): Promise<{ editedNarrationText: string }>;
+  extractPackagingPoints?: typeof extractSellingPointsWithLLM;
   warmPreview?(input: {
     jobId: string;
     groupId: string;
@@ -1877,6 +1878,23 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
         }
         updateJob('previewing', 0.82 + ((index + 1) / variants.length) * 0.17);
       }
+      // 先登记口播和原始对齐。即便提炼期间停机，恢复也能直接复用，成片组仍待收尾。
+      assertNotAborted(signal);
+      db.transaction(() => {
+        const saved = db.prepare(`
+          UPDATE final_edit_groups SET narrationAudioPath=?, narrationDurationUs=?, wordTimingsJson=?, subtitleStateJson=?
+          WHERE id=? AND narrationHash=? AND EXISTS (
+            SELECT 1 FROM final_edit_jobs WHERE id=? AND groupId=? AND status='running'
+          )
+        `).run(narration.relativePath, narration.durationUs, serializeNarrationTimings(narration),
+          JSON.stringify(cues), groupId, narrationHash, jobId, groupId);
+        if (!saved.changes) throw new FinalEditError('revision_conflict', '口播任务已变化，请刷新后重试', 409);
+        registerManagedFile({
+          absolutePath: narrationAbsolutePath,
+          mimeType: 'audio/wav',
+          references: [{ resourceType: 'final_group', resourceId: groupId, role: 'output' }],
+        });
+      }).immediate();
       // 生成收尾即备好对时卖点：与 ensurePackagingPointCues 同规则（口播哈希一致复用 / §7 编辑保护跳过），
       // 但直接用内存中的词级时间戳一次算清并随收尾事务原子落库——用户进入预览时时间轴即有卖点，
       // 不再依赖预览端点事后静默补提取（前端组视图感知不到，曾导致屏幕有卖点、时间轴空）。
@@ -1901,7 +1919,7 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
               totalSec: coverSec + narration.durationUs / 1e6 / playbackRate,
               coverSec,
               narrationPlaybackRate: playbackRate,
-              extractPoints: (text) => extractSellingPointsWithLLM(text, input.analysisProviderId || undefined, undefined, {
+              extractPoints: (text) => (deps.extractPackagingPoints ?? extractSellingPointsWithLLM)(text, input.analysisProviderId || undefined, signal, {
                 taskId: jobId,
                 scope: { resourceType: 'project', resourceId: input.projectId },
               }),
@@ -1909,7 +1927,10 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
             pushDetail(`卖点提取完成：${preparedPoints.pointCues.length} 条`);
           }
         }
-      } catch { /* 卖点预提取失败不阻塞生成：预览/导出端点会按需重提取 */ }
+      } catch {
+        assertNotAborted(signal);
+        pushDetail('暂未取得包装卖点，已保留配音和字幕对齐');
+      }
       const bodyFrames = converted.timeline.bodyFrames;
       const readPackaging = db.prepare('SELECT packagingJson, revision FROM final_edit_groups WHERE id=?');
       type PackagingState = { packagingJson: string | null; revision: number };
@@ -1951,18 +1972,13 @@ export function createFinalEditWorkspace(deps: FinalEditWorkspaceDependencies): 
       }
       assertNotAborted(signal);
       const transaction = db.transaction(() => {
-        if (requireAccessContext().kind === 'team') {
-          registerManagedFile({
-            absolutePath: path.join(storageRoot, narration.relativePath),
-            mimeType: 'audio/wav',
-            references: [{ resourceType: 'final_group', resourceId: groupId, role: 'output' }],
-          });
-        }
         const currentPackaging = readPackaging.get(groupId) as PackagingState;
         const nextPackagingJson = resolvedPackagingJson && currentPackaging.revision === initialPackaging.revision
           && currentPackaging.packagingJson === initialPackaging.packagingJson
           ? resolvedPackagingJson : withPreparedPoints(currentPackaging.packagingJson);
-        db.prepare(`UPDATE final_edit_groups SET narrationAudioPath=?, narrationDurationUs=?, wordTimingsJson=?, subtitleStateJson=?, durationGateJson=?, packagingJson=?, status=?, phase='ready', revision=revision+1, updatedAt=? WHERE id=?`).run(narration.relativePath, narration.durationUs, serializeNarrationTimings(narration), JSON.stringify(cues), JSON.stringify(durationGateForRun), nextPackagingJson, variants.some((variant) => variant.issues.some((issue) => issue.severity === 'blocking')) ? 'partial' : 'ready', now(), groupId);
+        const finalized = db.prepare(`UPDATE final_edit_groups SET durationGateJson=?, packagingJson=?, status=?, phase='ready', revision=revision+1, updatedAt=? WHERE id=? AND narrationHash=?`)
+          .run(JSON.stringify(durationGateForRun), nextPackagingJson, variants.some((variant) => variant.issues.some((issue) => issue.severity === 'blocking')) ? 'partial' : 'ready', now(), groupId, narrationHash);
+        if (!finalized.changes) throw new FinalEditError('revision_conflict', '口播已变化，请刷新后重试', 409);
         for (let index = 0; index < variants.length; index += 1) {
           const variant = variants[index];
           db.prepare(`INSERT INTO final_edit_variants (id, groupId, indexNum, outputPreset, timelineJson, bgmJson, coverJson, issuesJson, matchDiagnosticsJson, overlapJson, revision, previewRelativePath, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, ?, ?, ?)`).run(variant.id, groupId, variant.indexNum, variant.outputPreset, JSON.stringify(variant.timeline), JSON.stringify(variant.bgm), JSON.stringify(variant.cover), JSON.stringify(variant.issues), JSON.stringify(variant.matchDiagnostics || {}), previewPaths.get(variant.id) || null, now(), now());

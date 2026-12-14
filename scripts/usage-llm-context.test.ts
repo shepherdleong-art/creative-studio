@@ -16,7 +16,7 @@ assert.match(indexSource, /usageContext\??\s*:/, 'completeJson must expose optio
 assert.match(indexSource, /enabled:\s*true/, 'completeJson/analyzeSellingPoints must force usage accounting on');
 assert.match(indexSource, /export async function analyzeSellingPoints[\s\S]*usageContext/, 'analyzeSellingPoints must expose usageContext');
 assert.match(generationRouteSource, /usageContext\s*:\s*\{[\s\S]*projectId[\s\S]*refType\s*:\s*['"]script-generation['"][\s\S]*refId/, 'script generation must pass stable project usage context');
-assert.match(analysisRouteSource, /usageContext\s*:\s*\{[\s\S]*projectId[\s\S]*refType\s*:\s*['"]script-analysis['"][\s\S]*refId\s*:\s*projectId/, 'script analysis must pass stable project usage context');
+assert.match(analysisRouteSource, /usageContext\s*:\s*\{\s*projectId,\s*refType\s*:\s*['"]script-analysis['"],\s*refId\s*:\s*analysisTaskId,\s*\},\s*executionContext\s*:\s*\{\s*taskId\s*:\s*analysisTaskId/, '脚本分析的用量应关联项目，并使用与执行记录一致的任务编号');
 
 let closeDb: (() => void) | undefined;
 try {

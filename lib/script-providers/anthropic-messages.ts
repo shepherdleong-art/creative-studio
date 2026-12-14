@@ -9,6 +9,7 @@ import type { ChatOptions } from './openai-compatible.ts';
 import { parseJsonResponse } from './openai-compatible.ts';
 import { createScriptProviderRequestControl } from './request-control.ts';
 import { readSseStream } from './sse.ts';
+import { generationDefaults } from './text-defaults.ts';
 import type { ApiStyle, ProviderConfig } from './types.ts';
 import { beginLlmUsageCall, finishLlmUsageCall, llmTransportActualCost } from '../usage-llm.ts';
 import { safeProviderErrorHint } from './error-diagnostics.ts';
@@ -56,16 +57,26 @@ export async function chatCompletion(
       ]
     : options.userPrompt;
 
+  // Messages 必须显式给出 max_tokens。
+  const maxTokens = options.maxTokens ?? runtime?.maxTokens ?? config.maxTokens;
+  const { reasoning } = generationDefaults(options, maxTokens);
   const body: Record<string, unknown> = {
     model,
     system: options.systemPrompt,
     messages: [{ role: 'user', content: userContent }],
-    max_tokens: options.maxTokens ?? runtime?.maxTokens ?? config.maxTokens,
+    max_tokens: maxTokens,
   };
   if (options.temperature !== undefined) body.temperature = options.temperature;
   const streaming = Boolean(options.stream || options.onTextDelta || options.onReasoningDelta);
-  if (streaming) {
-    body.stream = true;
+  if (streaming) body.stream = true;
+  if (reasoning && /^claude-(opus|sonnet)-(4-[6-9]|5)(?:-|$)/i.test(model)) {
+    body.thinking = { type: 'adaptive' };
+    body.output_config = { effort: 'high' };
+    delete body.temperature;
+  } else if (reasoning && /^(?:kimi-k2[.][56]|claude-(?:opus|sonnet|haiku)-4(?:-|$))/i.test(model) && maxTokens > 1024) {
+    body.thinking = { type: 'enabled', budget_tokens: Math.min(2048, maxTokens - 1) };
+    delete body.temperature;
+  } else if (streaming && options.thinking !== 'disabled') {
     body.thinking = { type: 'enabled', budget_tokens: 2048 };
   }
 

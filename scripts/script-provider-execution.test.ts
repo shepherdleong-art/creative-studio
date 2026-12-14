@@ -161,7 +161,7 @@ try {
   ]);
 
   db.prepare("UPDATE script_providers SET maxTokens=8192 WHERE id='qwen'").run();
-  const jsonRetryLimits: number[] = [];
+  const jsonRetryLimits: Array<number | undefined> = [];
   globalThis.fetch = async (_url, init) => {
     jsonRetryLimits.push(JSON.parse(String(init?.body)).max_tokens);
     const content = jsonRetryLimits.length < 3 ? '{"draft":"unfinished' : '{"draft":"complete"}';
@@ -174,10 +174,10 @@ try {
   await assert.rejects(call('user-a', 'truncated-script', { ...retryInvalid, userPrompt: 'changed' }), { code: 'idempotency_conflict' });
   assert.deepEqual(jsonRetryLimits, [3600], '未请求重试或输入发生变化时不能重提已有任务');
   await assert.rejects(call('user-a', 'truncated-script', retryInvalid), /返回了无效 JSON/);
-  assert.deepEqual(jsonRetryLimits, [3600, 8192], '一次显式重试只提交一轮，采用当前供应商上限');
+  assert.deepEqual(jsonRetryLimits, [3600, undefined], '一次显式重试只提交一轮，新请求未指定上限时交给模型');
   assert.deepEqual(await call('user-a', 'truncated-script', retryInvalid), { draft: 'complete' });
   assert.deepEqual(await call('user-a', 'truncated-script', retryInvalid), { draft: 'complete' });
-  assert.deepEqual(jsonRetryLimits, [3600, 8192, 8192], '有效回复复用，避免重复提交');
+  assert.deepEqual(jsonRetryLimits, [3600, undefined, undefined], '有效回复复用，避免重复提交');
 
   configureProvider('openai-responses');
   globalThis.fetch = async () => sse([
@@ -186,17 +186,28 @@ try {
   ]);
   assert.deepEqual(await call('user-a', 'responses'), { protocol: 'responses' });
 
-  configureProvider('anthropic-messages');
-  globalThis.fetch = async () => Response.json({
-    content: [{ type: 'text', text: '{"protocol":"anthropic"}' }], usage: { input_tokens: 2, output_tokens: 1 },
-  });
+  configureProvider('anthropic-messages', 'claude-sonnet-4-6');
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.max_tokens, 8192, 'Messages 协议的必填参数不可省略');
+    assert.deepEqual(body.thinking, { type: 'adaptive' });
+    assert.equal(body.temperature, undefined);
+    return Response.json({
+      content: [{ type: 'text', text: '{"protocol":"anthropic"}' }], usage: { input_tokens: 2, output_tokens: 1 },
+    });
+  };
   assert.deepEqual(await call('user-a', 'anthropic'), { protocol: 'anthropic' });
 
-  configureProvider('native-gemini');
-  globalThis.fetch = async () => Response.json({
-    candidates: [{ content: { parts: [{ text: '{"protocol":"gemini"}' }] } }],
-    usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1 },
-  });
+  configureProvider('native-gemini', 'gemini-3.5-flash');
+  globalThis.fetch = async (_url, init) => {
+    const generation = JSON.parse(String(init?.body)).generationConfig;
+    assert.equal(Object.hasOwn(generation, 'maxOutputTokens'), false);
+    assert.equal(generation.thinkingConfig.thinkingLevel, 'HIGH');
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: '{"protocol":"gemini"}' }] } }],
+      usageMetadata: { promptTokenCount: 2, candidatesTokenCount: 1 },
+    });
+  };
   assert.deepEqual(await call('user-a', 'gemini'), { protocol: 'gemini' });
   assert.equal(db.prepare(`
     SELECT COUNT(*) FROM execution_attempts a JOIN execution_operations o ON o.id = a.operationId
@@ -224,18 +235,27 @@ try {
     WHERE o.taskId = 'waiting'
   `).pluck().get(), 0, 'deferred 不得消耗提交预算或创建 transport');
   assert.equal(db.prepare("SELECT status FROM execution_operations WHERE taskId = 'waiting'").pluck().get(), 'deferred');
+  // 模拟升级前未显式指定 maxTokens 的任务，原来由适配器填入供应商上限。
+  await assert.rejects(call('user-b', 'legacy-default'), LlmExecutionDeferredError);
+  const { snapshotSha256 } = await import('../lib/media-core/execution/payloads.ts');
+  const legacy = JSON.parse(db.prepare("SELECT inputSnapshotJson FROM execution_operations WHERE taskId='legacy-default'").pluck().get() as string);
+  delete legacy.textDefaults;
+  legacy.provider.maxTokens = 5300;
+  db.prepare("UPDATE execution_operations SET inputSnapshotJson=?, inputSnapshotSha256=? WHERE taskId='legacy-default'")
+    .run(JSON.stringify(legacy), snapshotSha256(legacy));
   releaseHold();
   assert.deepEqual(await holding, { held: true });
 
   db.prepare("UPDATE script_providers SET maxTokens=8192 WHERE id='qwen'").run();
-  const sentTokenLimits: number[] = [];
+  const sentTokenLimits: Array<number | undefined> = [];
   globalThis.fetch = async (_url, init) => {
     sentTokenLimits.push(JSON.parse(String(init?.body)).max_tokens);
     return Response.json({ choices: [{ message: { content: '{"resumed":true}' } }] });
   };
   assert.deepEqual(await call('user-b', 'waiting'), { resumed: true });
+  assert.deepEqual(await call('user-b', 'legacy-default'), { resumed: true });
   assert.deepEqual(await call('user-b', 'new-configured-limit'), { resumed: true });
-  assert.deepEqual(sentTokenLimits, [4000, 8192], '续跑保留已冻结的上限，新任务采用供应商配置');
+  assert.deepEqual(sentTokenLimits, [4000, 5300, undefined], '续跑保留已冻结的显式或隐式上限，新文本任务不透传供应商预估值');
   assert.equal(db.prepare(`
     SELECT COUNT(*) FROM execution_attempts a JOIN execution_operations o ON o.id = a.operationId
     WHERE o.taskId = 'waiting'
@@ -363,6 +383,25 @@ try {
   }
   configureProvider('openai-compatible', 'DeepSeek-V4-1-Flash-OpenAi');
   db.prepare("UPDATE script_providers SET executionScope='company', baseUrl='http://127.0.0.1:4000/v1' WHERE id='qwen'").run();
+  const { extractSellingPointsWithLLM } = await import('../lib/media-core/packaging-extraction.ts');
+  const packagingBodies: Record<string, unknown>[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+    packagingBodies.push(JSON.parse(String(init?.body)));
+    return Response.json({
+      choices: [{ message: { content: '{"points":["坐深有65厘米"]}' } }],
+      usage: { prompt_tokens: 250, completion_tokens: 1845, completion_tokens_details: { reasoning_tokens: 1804 } },
+    });
+  };
+  const extract = () => runWithAccessContext(access('user-b'), () => extractSellingPointsWithLLM(
+    '这款沙发坐深有65厘米', 'qwen', undefined, { taskId: 'packaging-default', scope: { resourceType: 'project', resourceId: 'user-b-project' } },
+  ));
+  assert.deepEqual(await extract(), ['坐深有65厘米']);
+  assert.deepEqual(await extract(), ['坐深有65厘米']);
+  assert.equal(packagingBodies.length, 1);
+  assert.equal(Object.hasOwn(packagingBodies[0], 'max_tokens'), false);
+  assert.equal(packagingBodies[0].extra_body, undefined, 'B 组沿用公司 DeepSeek 默认推理');
+  assert.equal((deepSeekAttempt.get('packaging-default') as {costState: string}).costState, 'settled');
   globalThis.fetch = async (url) => String(url).endsWith('/health/liveliness')
     ? new Response('ok') : Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
   assert.deepEqual(await call('user-b', 'deepseek-missing-usage'), { ok: true });

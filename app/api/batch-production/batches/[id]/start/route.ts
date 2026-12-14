@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { startOrResumePhaseE } from '@/lib/batch-production/phase-e';
+import { waitForBatchPoints } from '@/lib/batch-production/packaging-preparation';
 import { ensureBatchSchedulerStarted } from '@/lib/batch-production/bootstrap';
 import { assertBatchApiReady } from '@/lib/batch-production/runtime-readiness';
 import { prepareBatchSemanticScoreBeforeStart } from '@/lib/batch-production/semantic-match';
@@ -50,6 +51,15 @@ async function __teamRoutePUT(request: NextRequest, context: { params: Promise<{
           semanticScorePending: prep.pending,
         }, { headers: BATCH_NO_STORE_HEADERS });
       }
+    }
+    if (lineage?.inputState === 'frozen' && lineage.versionId) {
+      await waitForBatchPoints(db, lineage.versionId);
+      const stillRunning = db.prepare(`
+        SELECT 1 FROM batch_productions WHERE id=? AND projectId=? AND currentVersionId=?
+          AND deletedAt IS NULL AND controlState='running'
+      `).get(id, projectId, lineage.versionId);
+      if (!stillRunning) return NextResponse.json({ error: 'conflict', message: '批次已更改或暂停，请刷新后重试' },
+        { status: 409, headers: BATCH_NO_STORE_HEADERS });
     }
     const result = startOrResumePhaseE(db, projectId, id);
     ensureBatchSchedulerStarted();

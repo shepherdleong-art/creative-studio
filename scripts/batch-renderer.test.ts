@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import Database from 'better-sqlite3';
 
 import { ensureBatchSchemaReady } from '../lib/batch-production/schema.ts';
+import { resolveCoverContractHash } from '../lib/batch-production/cover-contract.ts';
 import { computeFingerprintFromFile } from '../lib/batch-production/fingerprint.ts';
 import { resolveFfmpegPath, probeVideoMedia, runFfmpeg } from '../lib/ffmpeg.ts';
 import { defaultTextStyle } from '../lib/media-core/cover-domain.ts';
@@ -90,7 +91,7 @@ async function setupDatabase(videoPath: string, arrangement: unknown): Promise<{
 async function run(): Promise<void> {
   assert.ok(resolveFfmpegPath(), 'ffmpeg must be available for this behavior test');
   const videoPath = path.join(root, 'source.mp4');
-  await makeVideo(videoPath);
+  await makeVideo(videoPath, 5.1);
   const fingerprint = await computeFingerprintFromFile(videoPath);
   const arrangement = {
     preset: '3:4',
@@ -139,6 +140,46 @@ async function run(): Promise<void> {
   db.prepare(`INSERT INTO batch_asset_pool_items (id, batchVersionId, assetId, analysisId, selectionState, colorJson, createdAt) VALUES ('pool-1', ?, ?, 'analysis-1', 'selected', '{"lutId":null}', ?)`).run(ids.batchVersionId, ids.assetId, new Date().toISOString());
 
   const renderRoot = path.join(storageRoot, 'renders');
+  // 旧版 15 秒 / 7 句自动编排。重试时不能改写已保存的时间线或封面任务身份。
+  {
+    const legacy = {
+      schemaVersion: 'batch-arrangement-v1', preset: '3:4', fps: 24, targetDurationUs: 15_000_000,
+      clips: Array.from({ length: 7 }, (_, i) => ({
+        clipId: 'legacy-' + i, assetId: ids.assetId, contentFingerprint: fingerprint,
+        sourceStartUs: 5_041_667 - 15_000_000 / 7, sourceEndUs: 5_041_667,
+        timelineStartUs: 15_000_000 * i / 7, timelineEndUs: 15_000_000 * (i + 1) / 7,
+      })),
+      cover: { assetId: ids.assetId, timeUs: 750_000 },
+    };
+    const save = (value: unknown) => db.prepare('UPDATE batch_output_versions SET arrangementJson=? WHERE id=?')
+      .run(JSON.stringify(value), ids.outputVersionId);
+    const input = {
+      db, projectId: 'project-1', batchId: ids.batchId, batchVersionId: ids.batchVersionId,
+      planId: ids.planId, outputVersionId: ids.outputVersionId, storageRoot, dataRootPath: dataRoot, renderRoot,
+      outputSize: { width: 240, height: 320 },
+    };
+    save(legacy);
+    const hash = resolveCoverContractHash(db, ids.outputVersionId);
+    const cover = await renderBatchOutputCover(input);
+    assert.equal(cover.coverContractHash, hash);
+    assert.equal((await sharp(cover.coverAbsolutePath).metadata()).width, 240);
+    await discardBatchCoverRenderResult(cover);
+    const film = await renderBatchOutputVersion(input);
+    assert.equal(film.clips[0].sourceStartUs, 2_898_810);
+    assert.equal(film.clips.at(-1)?.timelineEndUs, 15_000_000);
+    assert.equal(film.productionReady, false, '静音预览仍不可正式发布');
+    assert.equal(db.prepare('SELECT arrangementJson FROM batch_output_versions WHERE id=?').pluck().get(ids.outputVersionId), JSON.stringify(legacy));
+    for (const invalid of [
+      { sourceStartUs: -0.1 }, { sourceStartUs: '3.5' }, { sourceEndUs: Number.MAX_SAFE_INTEGER + 1 },
+      { sourceStartUs: 5_041_666.9 }, { timelineStartUs: 10 },
+    ]) {
+      save({ ...legacy, clips: [{ ...legacy.clips[0], ...invalid }, ...legacy.clips.slice(1)] });
+      await assert.rejects(renderBatchOutputCover(input), /安全整数|原片区间无效|timeline/);
+    }
+    save({ ...legacy, fps: 23.99 });
+    await assert.rejects(renderBatchOutputCover(input), /fps 必须是安全整数/);
+    save(arrangement);
+  }
   const progress: number[] = [];
   const result = await renderBatchOutputVersion({
     db,

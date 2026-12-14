@@ -1,4 +1,5 @@
 import { ExecutionTransportFailure } from '../media-core/execution/transport-failure.ts';
+import { generationDefaults, supportsHighEffort } from './text-defaults.ts';
 /**
  * Generic OpenAI-compatible chat completions adapter.
  *
@@ -61,6 +62,7 @@ export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
   thinking?: 'disabled';
+  legacyDefaults?: boolean;
   responseFormat?: 'json_object' | 'text';
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -113,17 +115,19 @@ export async function chatCompletion(
     : options.userPrompt;
 
   const modelKey = `${baseUrl}|${model}`;
+  const defaults = generationDefaults(options, runtime?.maxTokens ?? config.maxTokens);
   const body: Record<string, unknown> = {
     model,
     messages: [
       { role: 'system', content: options.systemPrompt },
       { role: 'user', content: userContent },
     ],
-    max_tokens: options.maxTokens ?? runtime?.maxTokens ?? config.maxTokens,
+    ...(defaults.maxTokens !== undefined ? { max_tokens: defaults.maxTokens } : {}),
   };
+  if (defaults.reasoning && supportsHighEffort(model)) body.reasoning_effort = 'high';
   if (isDefaultTemperatureOnlyModel(model) || defaultTemperatureOnlyModels.has(modelKey)) {
     body.temperature = 1;
-  } else {
+  } else if (!body.reasoning_effort) {
     body.temperature = options.temperature ?? 0.7;
   }
 

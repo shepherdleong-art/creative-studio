@@ -559,6 +559,8 @@ async function executeOne(
       });
     }).immediate();
     discardUnacceptedResult = undefined;
+    // 成功事务已结束租约。后置动作仍受停机信号控制，不能续租已完成的尝试。
+    clearInterval(heartbeat);
     if (execution.afterSucceeded) {
       try {
         await execution.afterSucceeded();

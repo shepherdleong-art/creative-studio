@@ -22,6 +22,7 @@ import {
 } from './narration.ts';
 import type { BatchTaskExecutor } from './executors.ts';
 import { resolveBatchLlmAttempt } from './execution-intent.ts';
+import { prepareBatchPoints } from './packaging-preparation.ts';
 
 export const BATCH_NARRATION_ADAPTER_VERSION = 'batch-narration-v1';
 
@@ -334,29 +335,12 @@ export function createBatchNarrationExecutor(options: BatchNarrationExecutorOpti
         },
         timingSource,
       });
-      context.reportProgress({ phase: 'content_analyzing', description: '提炼包装卖点', percent: null });
       const previousNarration = db.prepare('SELECT narrationJson FROM batch_script_narrations WHERE scriptSnapshotId=?').get(snapshot.id) as { narrationJson: string } | undefined;
-      let cachedPoints: string[] | undefined;
       try {
         const saved = JSON.parse(previousNarration?.narrationJson ?? '{}').packagingPoints;
-        if (Array.isArray(saved) && saved.every(point => typeof point === 'string')) cachedPoints = saved;
+        if (Array.isArray(saved) && saved.every(point => typeof point === 'string')) narrationSnapshot.packagingPoints = saved;
       } catch { /* Old narration snapshots are re-extracted once. */ }
-      const businessAttempt = !cachedPoints && !options.extractPackagingPoints
-        ? resolveBatchLlmAttempt(db, claim) : undefined;
-      const points = await buildPointCandidates({
-        narrationText: snapshot.bodyText,
-        sellingPoints: loadProjectPackagingData(db, claim.task.projectId).sellingPoints ?? [],
-        extractPoints: text => cachedPoints ? Promise.resolve(cachedPoints) : options.extractPackagingPoints
-          ? options.extractPackagingPoints(text, signal)
-          : extractSellingPointsWithLLM(text, undefined, signal, {
-            taskId: claim.task.id,
-            scope: { resourceType: 'project', resourceId: claim.task.projectId },
-            inputRevision: businessAttempt?.id,
-            businessAttempt,
-          }),
-      });
       if (signal.aborted) throw new Error('任务已中止');
-      narrationSnapshot.packagingPoints = points.candidates;
       const snapshotJson = JSON.stringify(narrationSnapshot);
       context.reportProgress({ phase: 'verified', description: '口播核验完成，正在发布', percent: null });
       return {
@@ -367,6 +351,43 @@ export function createBatchNarrationExecutor(options: BatchNarrationExecutorOpti
           durationUs: narrationSnapshot.durationUs,
           segmentCount: narrationSnapshot.segments.length,
         },
+        // commit 和任务成功在同一事务。其后只补充卖点，不能改动语音、对齐或已编辑的成片。
+        afterSucceeded: narrationSnapshot.packagingPoints ? undefined : () => prepareBatchPoints(db, snapshot.batchVersionId, async () => {
+          if (signal.aborted) return;
+          try {
+            const businessAttempt = options.extractPackagingPoints ? undefined : resolveBatchLlmAttempt(db, claim);
+            const points = await buildPointCandidates({
+              narrationText: snapshot.bodyText,
+              sellingPoints: loadProjectPackagingData(db, claim.task.projectId).sellingPoints ?? [],
+              extractPoints: text => {
+                if (options.extractPackagingPoints) return options.extractPackagingPoints(text, signal);
+                return extractSellingPointsWithLLM(text, undefined, signal, {
+                  taskId: claim.task.id,
+                  scope: { resourceType: 'project', resourceId: claim.task.projectId },
+                  inputRevision: businessAttempt?.id,
+                  businessAttempt,
+                });
+              },
+            });
+            if (signal.aborted) return;
+            db.prepare(`
+              UPDATE batch_script_narrations
+              SET narrationJson = json_set(narrationJson, '$.packagingPoints', json(?)), updatedAt = ?
+              WHERE scriptSnapshotId = ? AND batchVersionId = ? AND narrationJson = ?
+                AND EXISTS (SELECT 1 FROM batch_productions b WHERE b.id = ? AND b.projectId = ?
+                  AND b.currentVersionId = batch_script_narrations.batchVersionId
+                  AND b.deletedAt IS NULL AND b.controlState = 'running')
+            `).run(JSON.stringify(points.candidates), new Date().toISOString(), snapshot.id,
+              snapshot.batchVersionId, snapshotJson, claim.task.batchId, claim.task.projectId);
+          } catch {
+            // unknown/deferred 原样留在执行台账，不改变已成功的任务，不另发付费请求。
+            if (!signal.aborted) writeLog({
+              jobId: claim.task.id, projectId: claim.task.projectId, level: 'warn',
+              attempt: claim.attempt.attemptNumber,
+              message: '[批量生产] 暂未取得包装卖点，口播和字幕对齐已保存，分配时可使用本地候选。',
+            });
+          }
+        }),
         commit: () => {
           if (signal.aborted) throw new Error('任务已中止');
           const now = new Date().toISOString();
