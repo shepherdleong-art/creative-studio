@@ -210,6 +210,7 @@ async function completeJsonDirect<T>(
   input: CompleteJsonInput,
   executionTransport?: LlmExecutionTransport,
   frozenRuntime?: Partial<ReturnType<typeof resolveStoredScriptProvider>>,
+  legacyDefaults = false,
 ): Promise<T> {
   checkConfigured(input.providerId);
   const storedRuntime = resolveStoredScriptProvider(input.providerId);
@@ -243,6 +244,7 @@ async function completeJsonDirect<T>(
   };
   const options = {
     ...defaultOptions,
+    legacyDefaults,
     systemPrompt: input.systemPrompt,
     userPrompt: input.userPrompt,
     temperature: input.temperature,
@@ -279,6 +281,8 @@ async function completeJsonDirect<T>(
 type LlmOperationSnapshot = {
   request: CompleteJsonInput;
   provider: ReturnType<typeof providerExecutionSnapshot>;
+  /** 旧快照没有此字段，未指定上限时仍使用冻结的供应商值。 */
+  textDefaults?: 'model';
 };
 
 function providerExecutionSnapshot(runtime: ReturnType<typeof resolveStoredScriptProvider>) {
@@ -338,7 +342,7 @@ async function executeLlmGrant(
       if (!llmRequestBudgetReserver) throw new Error('server LLM 请求预算尚未注册，拒绝继续执行');
       llmRequestBudgetReserver(getDb(), requestBudget);
     }
-    await completeJsonDirect(input, transport, snapshot.provider);
+    await completeJsonDirect(input, transport, snapshot.provider, snapshot.textDefaults !== 'model');
   } catch (error) {
     if (!transport.submittingStarted) {
       await facade.settle({
@@ -387,11 +391,15 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
   }
   input.signal?.throwIfAborted();
   const provider = providerExecutionSnapshot(runtime);
-  let snapshot: LlmOperationSnapshot = { request: persistentRequest(input), provider };
+  let snapshot: LlmOperationSnapshot = {
+    request: persistentRequest(input), provider,
+    ...(!input.images?.length ? { textDefaults: 'model' as const } : {}),
+  };
   const revision = context.inputRevision ?? 'r1';
   let inputRevision = revision;
   let operationKey = `llm/${context.taskId}/${context.step}/${inputRevision}`;
   const requiredPools = context.requiredPools ?? ['llm:remote'];
+  // 准入预估与实际请求分开，结算仍按供应商回执。
   const quote = llmExecutionQuote(runtime, runtime.model, {
     systemPrompt: input.systemPrompt,
     userPrompt: input.userPrompt,
@@ -533,7 +541,6 @@ export async function analyzeSellingPoints(
   usageContext?: LlmUsageContextInput,
   executionContext?: LlmExecutionContext,
 ): Promise<AnalysisResult> {
-  const runtime = resolveStoredScriptProvider(providerId);
   const defaultCompletionOptions = {
     usageContext: { enabled: true } satisfies LlmUsageContext,
   };
@@ -542,7 +549,6 @@ export async function analyzeSellingPoints(
     systemPrompt: 'You are a professional e-commerce content strategist. Always respond with valid JSON only, no markdown fences.',
     userPrompt: buildAnalysisPrompt(input),
     temperature: 0.7,
-    maxTokens: runtime.maxTokens,
     usageContext: { ...defaultCompletionOptions.usageContext, ...(usageContext ?? {}) },
     executionContext,
   });

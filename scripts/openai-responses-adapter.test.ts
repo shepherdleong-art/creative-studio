@@ -79,6 +79,9 @@ try {
     { type: 'input_image', image_url: 'data:image/jpeg;base64,abc123' },
   ]);
 
+  await chatCompletion(config, { systemPrompt: 's', userPrompt: 'u' }, runtime);
+  assert.equal(Object.hasOwn(requestedBody, 'max_output_tokens'), false);
+  assert.deepEqual(requestedBody.reasoning, { summary: 'auto', effort: 'high' });
   globalThis.fetch = async () => streamResponse(['data: {"type":"response.completed"}\n\n']);
   await assert.rejects(
     chatCompletion(config, { systemPrompt: 'system', userPrompt: 'user' }, runtime),

@@ -8,7 +8,7 @@ import { createAsset, createAnalysisVersion } from '../lib/batch-production/asse
 import { createBatchProduction, createBatchProductionVersion, addAssetToPool } from '../lib/batch-production/versions.ts';
 import { createProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
 import { createOutputPlansForSnapshot } from '../lib/batch-production/plans.ts';
-import { allocateBatch, type FrozenBatchInput } from '../lib/batch-production/allocator.ts';
+import { allocateBatch, reallocateOutput, type FrozenBatchInput } from '../lib/batch-production/allocator.ts';
 import { buildFrozenBatchInput, persistBatchAllocation } from '../lib/batch-production/allocation-store.ts';
 import { buildBatchNarrationSegments, createLocalNarrationSnapshot } from '../lib/batch-production/narration.ts';
 
@@ -111,6 +111,32 @@ try {
     [[0, 5_000_000], [5_000_000, 10_000_000], [10_000_000, 15_000_000]],
     '无口播时仍按目标时长等分',
   );
+
+  // 15 秒均分 7 句，场景末端减去句长也曾产生小数原片起点。
+  for (const count of [7, 11, 13]) {
+    const estimated = {
+      preset: '3:4', targetDurationUs: 15_000_000,
+      plans: [{ planId: 'case7', segments: Array.from({ length: count }, (_, i) => ({ text: 'unit' + i })) }],
+      assets: Array.from({ length: 8 }, (_, i) => ({ assetId: 'asset' + i, durationUs: 5_041_667 })),
+    };
+    const first = allocateBatch(estimated);
+    if (count === 7) assert.equal(first.inputFingerprint,
+      'sha256:23a2d7bf221366c3907bda27c4e58ffffdf3c302752d60ed0d2dc7f625f32a5b',
+      '修复精度不能让已冻结输入被识别为新一轮分配');
+    for (const result of [first, reallocateOutput(estimated, first, 'case7')]) {
+      const { clips, subtitle } = result.outputs[0]!.arrangement;
+      assert.equal(clips.length, count);
+      for (const [i, clip] of clips.entries()) {
+        const from = Math.round(i * estimated.targetDurationUs / count);
+        const to = Math.round((i + 1) * estimated.targetDurationUs / count);
+        assert.deepEqual([clip.timelineStartUs, clip.timelineEndUs], [from, to]);
+        assert.deepEqual([subtitle.cues[i]?.startUs, subtitle.cues[i]?.endUs], [from, to]);
+        assert.ok(Number.isSafeInteger(clip.sourceStartUs) && Number.isSafeInteger(clip.sourceEndUs));
+        assert.ok(clip.sourceStartUs >= 0 && clip.sourceEndUs <= 5_041_667);
+        assert.equal(clip.sourceEndUs - clip.sourceStartUs, to - from);
+      }
+    }
+  }
 
   // 指纹:同音色重跑指纹一致,换音色(指纹不同)产生新输入身份
   const sameVoice = allocateBatch(makeInput({ narration: narrationA }));

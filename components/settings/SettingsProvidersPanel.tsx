@@ -705,7 +705,13 @@ function ProviderForm({
       )}
 
       {category === 'script' && (
-        <><Field label="最大输出 Token"><input type="number" min="512" step="512" value={form.maxTokens} onChange={(e) => onChange({ ...form, maxTokens: Number(e.target.value) || 8192 })} className="input-field" /></Field>{fixedCompanyScript ? <p className="rounded-[11px] bg-group px-3 py-2.5 text-[13px] text-ink-secondary">固定单价由后台计算</p> : <Field label="视觉分析成本（元 / 次）"><input type="number" min="0" step="0.0001" value={form.visionCostPerRequest} onChange={(e) => onChange({ ...form, visionCostPerRequest: Math.max(0, Number(e.target.value) || 0) })} className="input-field" /></Field>}</>
+        <>
+          <Field label="预估输出 Token">
+            <input type="number" min="512" step="512" value={form.maxTokens} onChange={(e) => onChange({ ...form, maxTokens: Number(e.target.value) || 8192 })} className="input-field"
+              title="纯文本默认由模型决定输出长度。此值用于费用预估，并作为视觉任务和必填协议的默认输出上限。" />
+          </Field>
+          {fixedCompanyScript ? <p className="rounded-[11px] bg-group px-3 py-2.5 text-[13px] text-ink-secondary">固定单价由后台计算</p> : <Field label="视觉分析成本（元 / 次）"><input type="number" min="0" step="0.0001" value={form.visionCostPerRequest} onChange={(e) => onChange({ ...form, visionCostPerRequest: Math.max(0, Number(e.target.value) || 0) })} className="input-field" /></Field>}
+        </>
       )}
 
       {category === 'video' && (

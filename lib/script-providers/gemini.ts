@@ -27,15 +27,15 @@ import {
   type ChatImagePart,
 } from './openai-compatible';
 import { createScriptProviderRequestControl } from './request-control.ts';
+import { generationDefaults, type GenerationOptions } from './text-defaults.ts';
 import { beginLlmUsageCall, finishLlmUsageCall, llmTransportActualCost, type LlmUsageContext } from '../usage-llm.ts';
 import { safeProviderErrorHint } from './error-diagnostics.ts';
 import { runLlmTransport, type LlmExecutionTransport } from './transport-execution.ts';
 
 const DEFAULT_GEMINI_TIMEOUT_MS = 120_000;
 
-interface GeminiCallOptions {
+interface GeminiCallOptions extends GenerationOptions {
   temperature?: number;
-  maxTokens?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   images?: ChatImagePart[];
@@ -124,11 +124,14 @@ async function geminiNativeCall(
     timeoutMessage: (timeoutMs) => `Gemini (native) 请求超时（${timeoutMs}ms）`,
   });
   try {
+    const defaults = generationDefaults(options ?? {}, runtime?.maxTokens ?? geminiConfig.maxTokens);
     const body = {
       contents: [{ parts }],
       generationConfig: {
         temperature: options?.temperature ?? 0.7,
-        maxOutputTokens: options?.maxTokens ?? runtime?.maxTokens ?? geminiConfig.maxTokens,
+        ...(defaults.maxTokens !== undefined ? { maxOutputTokens: defaults.maxTokens } : {}),
+        ...(defaults.reasoning && /^gemini-[34][.-]/i.test(model)
+          ? { thinkingConfig: { thinkingLevel: 'HIGH' } } : {}),
       },
     };
     const perform = async () => {
@@ -200,7 +203,9 @@ async function geminiCall(
       systemPrompt,
       userPrompt,
       temperature: options?.temperature ?? 0.7,
-      maxTokens: options?.maxTokens ?? runtime?.maxTokens ?? geminiConfig.maxTokens,
+      maxTokens: options?.maxTokens,
+      thinking: options?.thinking,
+      legacyDefaults: options?.legacyDefaults,
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
       responseFormat,
@@ -225,31 +230,16 @@ export async function geminiAnalyzeSellingPoints(input: AnalysisInput, runtime?:
   return parseJsonResponse<AnalysisResult>(rawText, 'Gemini');
 }
 
-export async function geminiCompleteJson<T>(input: {
+export async function geminiCompleteJson<T>(input: GeminiCallOptions & {
   systemPrompt: string;
   userPrompt: string;
-  temperature?: number;
-  maxTokens?: number;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-  images?: ChatImagePart[];
-  usageContext?: LlmUsageContext;
-  executionTransport?: LlmExecutionTransport;
 }, runtime?: ScriptProviderRuntimeConfig): Promise<T> {
   const rawText = await geminiCall(
     input.systemPrompt,
     input.userPrompt,
     'json_object',
     runtime,
-    {
-      temperature: input.temperature,
-      maxTokens: input.maxTokens,
-      timeoutMs: input.timeoutMs,
-      signal: input.signal,
-      images: input.images,
-      usageContext: input.usageContext,
-      executionTransport: input.executionTransport,
-    },
+    input,
   );
   return parseJsonResponse<T>(rawText, 'Gemini');
 }

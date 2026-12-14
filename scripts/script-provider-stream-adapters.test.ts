@@ -268,7 +268,8 @@ try {
     onReasoningDelta: (accumulated) => responsesReasoningDeltas.push(accumulated),
   }, responsesRuntime);
   assert.equal(responsesBody.stream, true);
-  assert.deepEqual(responsesBody.reasoning, { summary: 'auto' });
+  assert.deepEqual(responsesBody.reasoning, { summary: 'auto', effort: 'high' });
+  assert.equal(Object.hasOwn(responsesBody, 'max_output_tokens'), false);
   assert.equal(responsesTextDeltas[responsesTextDeltas.length - 1], '{"ok":true}');
   assert.equal(responsesReasoningDeltas[responsesReasoningDeltas.length - 1], 'think');
 } finally {

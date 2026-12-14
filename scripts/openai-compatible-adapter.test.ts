@@ -83,6 +83,8 @@ try {
   }, lunaRuntime);
   assert.equal(lunaBodies.length, 1, 'Luna 模型不应触发 400 重试');
   assert.equal(lunaBodies[0].temperature, 1, 'Luna 模型必须固定 temperature=1');
+  assert.equal(Object.hasOwn(lunaBodies[0], 'max_tokens'), false);
+  assert.equal(lunaBodies[0].reasoning_effort, 'high');
 
   // 普通模型：调用方温度原样透传。
   const plainBodies: Array<Record<string, unknown>> = [];
@@ -95,6 +97,11 @@ try {
   }, runtime);
   assert.equal(plainBodies.length, 1);
   assert.equal(plainBodies[0].temperature, 0.5, '普通模型必须透传调用方温度');
+  assert.equal(Object.hasOwn(plainBodies[0], 'max_tokens'), false);
+  await chatCompletion(config, { systemPrompt: 's', userPrompt: 'u', maxTokens: 3700 }, runtime);
+  await chatCompletion(config, { systemPrompt: 's', userPrompt: 'u', images: [{ mimeType: 'image/jpeg', imageBase64: 'abc' }] }, runtime);
+  assert.equal(plainBodies[1].max_tokens, 3700);
+  assert.equal(plainBodies[2].max_tokens, runtime.maxTokens);
 
   // 其他只接受默认 temperature 的模型：首次 400 后改传 temperature=1 重试，
   // 并记入进程内名单，后续调用直接固定 temperature=1。

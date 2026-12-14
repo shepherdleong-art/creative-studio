@@ -35,6 +35,25 @@ const stitchInput: FrozenBatchInput = {
 };
 
 const stitched = allocateBatch(stitchInput);
+// 有小数的场景边界只能向可用窗口内收，短场景拼接后仍须精确覆盖 15 秒。
+const fractional = allocateBatch({
+  ...stitchInput,
+  plans: [{ planId: 'short-scenes', segments: Array.from({ length: 7 }, () => ({ text: '抽屉收纳' })) }],
+  assets: Array.from({ length: 3 }, (_, i) => ({
+    assetId: 'short-' + i, durationUs: 2_000_000, scenes: [{ startUs: 100.2, endUs: 1_500_000.8 }],
+  })),
+}).outputs[0]!;
+assert.equal(fractional.status, 'available');
+let cursorUs = 0;
+for (const clip of fractional.arrangement.clips) {
+  assert.equal(clip.timelineStartUs, cursorUs);
+  assert.ok([clip.sourceStartUs, clip.sourceEndUs, clip.timelineEndUs].every(Number.isSafeInteger));
+  assert.ok(clip.sourceStartUs >= 101 && clip.sourceEndUs <= 1_500_000);
+  assert.equal(clip.sourceEndUs - clip.sourceStartUs, clip.timelineEndUs - cursorUs);
+  cursorUs = clip.timelineEndUs;
+}
+assert.equal(cursorUs, 15_000_000);
+
 const stitchedOutput = stitched.outputs.find((output) => output.planId === 'plan-stitch-1');
 assert.ok(stitchedOutput, '拼接用例必须产出 plan-stitch-1');
 assert.equal(stitchedOutput.status, 'available', '单场景装不下句段时必须用多镜头拼接兜底,不得 no-legal-media');

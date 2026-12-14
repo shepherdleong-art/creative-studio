@@ -8,7 +8,7 @@ import { ensureBatchSchemaReady } from '../lib/batch-production/schema.ts';
 import { createBatchProduction, createBatchProductionVersion } from '../lib/batch-production/versions.ts';
 import { createProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
 import { createOutputPlansForSnapshot } from '../lib/batch-production/plans.ts';
-import { createBatchNarrationExecutor, type BatchNarrationSynthesisResult } from '../lib/batch-production/narration-executor.ts';
+import type { BatchNarrationSynthesisResult } from '../lib/batch-production/narration-executor.ts';
 import { buildBatchNarrationSegments } from '../lib/batch-production/narration.ts';
 import { createLocalNarrationSnapshot, BATCH_NARRATION_SCHEMA_VERSION } from '../lib/batch-production/narration.ts';
 
@@ -17,6 +17,8 @@ const storageRoot = path.join(root, 'storage');
 fs.mkdirSync(storageRoot, { recursive: true });
 const previousDataRoot = process.env.CREATIVE_STUDIO_DATA_ROOT;
 process.env.CREATIVE_STUDIO_DATA_ROOT = root;
+const { createBatchNarrationExecutor } = await import('../lib/batch-production/narration-executor.ts');
+const { closeDb } = await import('../lib/db.ts');
 
 /** 生成合法静音 PCM WAV(48kHz 16bit mono,指定秒数),供 ffprobe 探测时长。 */
 function silentWavBytes(durationSec: number): Buffer {
@@ -53,8 +55,8 @@ const SEGMENT_TIMINGS = [
   { segmentId: 's2', startUs: 4_060_000, endUs: 8_310_000 },
 ];
 
+const db = new Database(path.join(root, 'workbench.db'));
 try {
-  const db = new Database(path.join(root, 'workbench.db'));
   db.pragma('foreign_keys = ON');
   db.exec(`
     CREATE TABLE projects (id TEXT PRIMARY KEY, productName TEXT, sellingPointsJson TEXT, name TEXT NOT NULL, productCode TEXT DEFAULT '');
@@ -132,7 +134,12 @@ try {
 
   // 1. wordTimings 随快照往返落库,且 schemaVersion 升级到 v2
   const first = await executor.execute({ db, claim, signal, reportProgress: () => undefined });
+  assert.equal(extractionCount, 0, '卖点不得在口播落账之前发起');
   first.commit?.();
+  const beforePoints = JSON.parse(db.prepare('SELECT narrationJson FROM batch_script_narrations WHERE scriptSnapshotId=?').pluck().get(snapshotId) as string);
+  assert.equal(beforePoints.productionReady, true);
+  assert.deepEqual(beforePoints.wordTimings, WORD_TIMINGS);
+  await first.afterSucceeded?.();
   assert.equal(synthesizeCount, 1);
   assert.equal(lastProviderIdentity.providerId, 'vapi-qwen3-tts', '批量 TTS 必须透传数据库 provider id');
   assert.equal(lastProviderIdentity.providerType, 'vapi-qwen-json-url', '批量 TTS 必须透传数据库 provider type');
@@ -148,6 +155,7 @@ try {
   // 2. 缓存复用:第二次执行不再调用 TTS,且复用真实对齐而非平均切回去
   const second = await executor.execute({ db, claim, signal, reportProgress: () => undefined });
   second.commit?.();
+  await second.afterSucceeded?.();
   assert.equal(synthesizeCount, 1, '命中音频缓存时不得重复调用 TTS');
   assert.equal(extractionCount, 1, '已有提炼结果时重试不重复调用 AI');
   assert.deepEqual(storedSnap.packagingPoints, ['贵妃位放腿'], '口播保存共享 AI 提炼结果，供所有成片复用');
@@ -186,6 +194,73 @@ try {
     assert.equal(legacySnapshot.productionReady, true);
   }
 
+  // 卖点的异常不应导致已完成的口播重进付费链路，也不能覆盖对齐。
+  for (const code of ['llm_execution_unknown', 'llm_execution_deferred', 'timeout']) {
+    db.prepare("UPDATE batch_script_narrations SET narrationJson=json_remove(narrationJson, '$.packagingPoints') WHERE scriptSnapshotId=?").run(snapshotId);
+    let calls = 0;
+    const isolated = createBatchNarrationExecutor({
+      storageRoot,
+      synthesize: async () => assert.fail('不得为提炼卖点重做配音'),
+      extractPackagingPoints: async () => {
+        calls++;
+        throw Object.assign(new Error('上游失败'), { code });
+      },
+    });
+    const result = await isolated.execute({ db, claim, signal, reportProgress: () => undefined });
+    assert.equal(calls, 0);
+    result.commit?.();
+    await result.afterSucceeded?.();
+    assert.equal(calls, 1);
+    const saved = JSON.parse(db.prepare('SELECT narrationJson FROM batch_script_narrations WHERE scriptSnapshotId=?').pluck().get(snapshotId) as string);
+    assert.equal(saved.productionReady, true);
+    assert.deepEqual(saved.wordTimings, WORD_TIMINGS);
+    assert.equal(saved.audioFingerprint, beforePoints.audioFingerprint);
+  }
+
+  // 真实 runner 先提交成功，再独立提炼；心跳不应把后置请求当成丢失租约。
+  const { runPendingOnce } = await import('../lib/batch-production/runner.ts');
+  const { createBatchTask } = await import('../lib/batch-production/tasks.ts');
+  const { waitForBatchPoints } = await import('../lib/batch-production/packaging-preparation.ts');
+  db.prepare("UPDATE batch_script_narrations SET narrationJson=json_remove(narrationJson, '$.packagingPoints') WHERE scriptSnapshotId=?").run(snapshotId);
+  const taskId = createBatchTask(db, 'project-1', {
+    batchId, workType: 'narration', targetKind: 'script_snapshot', targetId: snapshotId, requestKey: 'narration-test',
+  });
+  let unblock!: () => void;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  let started!: () => void;
+  const extracting = new Promise<void>(resolve => { started = resolve; });
+  let interrupted = false;
+  const running = runPendingOnce({
+    db, workerId: 'points-worker', concurrency: 1, heartbeatMs: 10,
+    executors: [createBatchNarrationExecutor({
+      storageRoot,
+      synthesize: async () => assert.fail('已核验音频不可重复合成'),
+      extractPackagingPoints: async (_, taskSignal) => {
+        started();
+        await blocked;
+        interrupted = taskSignal.aborted;
+        return ['坐着看书'];
+      },
+    })],
+  });
+  const readStatus = () => db.prepare('SELECT status FROM batch_tasks WHERE id=?').pluck().get(taskId);
+  await Promise.race([extracting, running.then(() => assert.fail('提炼未执行'))]);
+  assert.equal(readStatus(), 'succeeded');
+  let allocated = false;
+  const reader = new Database(db.name, { readonly: true });
+  const waiting = waitForBatchPoints(reader, versionId).then(() => { allocated = true; });
+  reader.close();
+  await waitForBatchPoints(db, 'other-version');
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.equal(allocated, false);
+  unblock();
+  await Promise.all([running, waiting]);
+  assert.equal(interrupted, false);
+  assert.equal(readStatus(), 'succeeded');
+  const enriched = JSON.parse(db.prepare('SELECT narrationJson FROM batch_script_narrations WHERE scriptSnapshotId=?').pluck().get(snapshotId) as string);
+  assert.deepEqual(enriched.packagingPoints, ['坐着看书']);
+  assert.deepEqual(enriched.wordTimings, WORD_TIMINGS);
+
   // 4. 权威表拿不到对齐(跨批次复用同一音频文件)时回落等分并标 estimated
   db.prepare(`DELETE FROM batch_script_narrations WHERE scriptSnapshotId = ?`).run(snapshotId);
   const third = await executor.execute({ db, claim, signal, reportProgress: () => undefined });
@@ -213,9 +288,10 @@ try {
   await (await executor.execute({ db, claim, signal, reportProgress: () => undefined })).commit?.();
   assert.equal(synthesizeCount, 4, '修改 provider type 后不得复用旧口播缓存');
 
-  db.close();
   console.log('batch narration word-timings tests passed');
 } finally {
+  db.close();
+  closeDb();
   if (previousDataRoot === undefined) delete process.env.CREATIVE_STUDIO_DATA_ROOT;
   else process.env.CREATIVE_STUDIO_DATA_ROOT = previousDataRoot;
   fs.rmSync(root, { recursive: true, force: true });

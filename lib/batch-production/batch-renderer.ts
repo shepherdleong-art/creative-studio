@@ -388,13 +388,19 @@ function normalizePreset(value: unknown): BatchOutputPreset {
   return candidate as BatchOutputPreset;
 }
 
-function normalizeRange(raw: BatchRenderClipInput): { startUs: number; endUs: number } {
+// v1 自动编排曾直接写入均分得到的小数微秒。仅在读取片段端点时兼容，
+// 不改写冻结 JSON，也不放宽帧率、修订、字幕和时间区间的校验。
+function allocatedClipTime(value: unknown, label: string): number {
+  return finiteInteger(typeof value === 'number' && value >= 0 ? Math.round(value) : value, label);
+}
+
+function normalizeRange(raw: BatchRenderClipInput, readTime: typeof finiteInteger): { startUs: number; endUs: number } {
   const timeline = raw.timeline ?? {};
   const start = raw.timelineStartUs ?? raw.timelineInUs ?? timeline.startUs ?? timeline.inUs;
   const end = raw.timelineEndUs ?? raw.timelineOutUs ?? timeline.endUs ?? timeline.outUs;
   if (start == null || end == null) throw error('clip 缺少 timeline range');
-  const startUs = finiteInteger(start, 'timeline startUs');
-  const endUs = finiteInteger(end, 'timeline endUs');
+  const startUs = readTime(start, 'timeline startUs');
+  const endUs = readTime(end, 'timeline endUs');
   if (startUs < 0 || endUs <= startUs) throw error('timeline range 必须非空且非负');
   return { startUs, endUs };
 }
@@ -413,6 +419,7 @@ function normalizeArrangement(raw: unknown): { arrangement: BatchRenderArrangeme
   const editRevision = obj.editRevision == null ? 0 : finiteInteger(obj.editRevision, 'editRevision');
   if (editRevision < 0) throw error('editRevision 不能为负数');
   const clipIds = new Set<string>();
+  const readTime = obj.schemaVersion === 'batch-arrangement-v1' ? allocatedClipTime : finiteInteger;
   const clips: NormalizedClip[] = obj.clips.map((rawClip, index) => {
     if (!rawClip || typeof rawClip !== 'object' || Array.isArray(rawClip)) throw error(`clip[${index}] 无效`);
     const clip = rawClip as BatchRenderClipInput;
@@ -421,10 +428,10 @@ function normalizeArrangement(raw: unknown): { arrangement: BatchRenderArrangeme
     if (clipIds.has(clipId.trim())) throw error(`clip[${index}] 的稳定 clip/segment id 重复`);
     clipIds.add(clipId.trim());
     if (typeof clip.assetId !== 'string' || !clip.assetId) throw error(`clip[${index}] 缺少 assetId`);
-    const sourceStartUs = finiteInteger(clip.sourceStartUs, 'sourceStartUs');
-    const sourceEndUs = finiteInteger(clip.sourceEndUs, 'sourceEndUs');
+    const sourceStartUs = readTime(clip.sourceStartUs, 'sourceStartUs');
+    const sourceEndUs = readTime(clip.sourceEndUs, 'sourceEndUs');
     if (sourceStartUs < 0 || sourceEndUs <= sourceStartUs) throw error(`clip[${index}] 原片区间无效`);
-    const timeline = normalizeRange(clip);
+    const timeline = normalizeRange(clip, readTime);
     const preset = normalizePreset(clip.preset ?? rootPreset ?? undefined);
     if (rootPreset && preset !== rootPreset) throw error('所有 clip 必须使用同一输出比例');
     const fps = clip.fps == null ? 24 : finiteInteger(clip.fps, 'clip fps');

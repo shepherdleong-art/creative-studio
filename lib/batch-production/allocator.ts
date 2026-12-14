@@ -785,7 +785,9 @@ function freeSubIntervals(scene: NormalizedScene, used: UsedInterval[]): Array<[
     cursor = Math.max(cursor, end);
   }
   if (scene.endUs > cursor) free.push([cursor, scene.endUs]);
-  return free.filter(([start, end]) => end - start > 0);
+  // 旧版本的已用区间可能含小数微秒，取窗口内的整数范围，避免拼接继承小数边界。
+  return free.map(([start, end]): [number, number] => [Math.ceil(start), Math.floor(end)])
+    .filter(([start, end]) => end > start);
 }
 
 function lockForSegment(plan: NormalizedPlan, segment: NormalizedSegment, globalLocks: AllocationLockInput[]): AllocationLockInput | undefined {
@@ -1120,12 +1122,21 @@ function buildPlanMatchUnits(plan: NormalizedPlan, normalized: NormalizedInput):
 
 function assignOne(
   normalized: NormalizedInput,
-  plan: NormalizedPlan,
+  frozenPlan: NormalizedPlan,
   planIndex: number,
   usedIntervals: UsedInterval[],
   usedOpeningAssets: Set<string>,
   fixedOutputs: ExistingOutput[],
 ): AllocationOutput {
+  // 预计时长均分时按累计边界取整，不能逐句取整后累加。保留原始输入指纹，
+  // 防止旧批次恢复时生成新版本，覆盖用户已调整的安排。
+  const plan: NormalizedPlan = frozenPlan.narration ? frozenPlan : {
+    ...frozenPlan,
+    targetDurationUs: Math.round(frozenPlan.targetDurationUs),
+    segments: frozenPlan.segments.map(segment => ({
+      ...segment, startUs: Math.round(segment.startUs), endUs: Math.round(segment.endUs),
+    })),
+  };
   const availableAssets = normalized.assets.filter((asset) => !normalized.excludedAssetIds.includes(asset.assetId));
   const assetById = new Map(normalized.assets.map((asset) => [asset.assetId, asset]));
   const warnings: string[] = [];
@@ -1235,11 +1246,12 @@ function assignOne(
     for (const asset of allocatableAssets) {
       if (conflictsWithUsedSource(asset, usedGroupKeys, usedAssetIds)) continue;
       for (const scene of asset.scenes) {
-        if (scene.endUs - scene.startUs < durationUs || asset.durationUs < durationUs) continue;
-        const maxStart = scene.endUs - durationUs;
-        const base = scene.startUs + Math.max(0, Math.floor((maxStart - scene.startUs) / 2));
-        const starts = [scene.startUs, base, maxStart, scene.startUs + (stableHash(`${normalized.seed}:${plan.planId}:${unit.unitId}:${asset.assetId}:${scene.index}`) % Math.max(1, Math.floor(maxStart - scene.startUs + 1)))];
-        for (const startUs of [...new Set(starts.map((value) => Math.max(scene.startUs, Math.min(maxStart, Math.round(value)))))]) {
+        const minStart = Math.ceil(scene.startUs);
+        const maxStart = Math.floor(scene.endUs) - durationUs;
+        if (maxStart < minStart || asset.durationUs < durationUs) continue;
+        const base = minStart + Math.floor((maxStart - minStart) / 2);
+        const offset = stableHash(`${normalized.seed}:${plan.planId}:${unit.unitId}:${asset.assetId}:${scene.index}`) % (maxStart - minStart + 1);
+        for (const startUs of new Set([minStart, base, maxStart, minStart + offset])) {
           const endUs = startUs + durationUs;
           if (intervalOverlaps({ assetId: asset.assetId, startUs, endUs }, reservedIntervals).length) continue;
           const overlaps = intervalOverlaps({ assetId: asset.assetId, startUs, endUs }, usedIntervals);
