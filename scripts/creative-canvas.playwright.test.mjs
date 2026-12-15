@@ -23,6 +23,11 @@
  */
 
 import assert from 'node:assert/strict';
+import {
+  assertLastTaskReachable, assertNoPageOverflow, assertViewportClose, checkCanvasNavigation,
+  findBlankCanvasPoint, mockedCanvasTasks, readCanvasLayout, readViewportTransform,
+  setTaskDrawerOpen, taskRowTop, visibleTaskRows, waitForMockedTaskRows, waitForTaskPoll,
+} from './canvas-task-drawer-helpers.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -888,127 +893,6 @@ async function surfaceBox(page) {
   return box;
 }
 
-function mockedCanvasTasks({ count, canvasId, nodeId }) {
-  return Array.from({ length: count }, (_, index) => {
-    const number = index + 1;
-    const failed = number % 3 === 0;
-    const longError = '上游返回失败：参考图处理超时，请检查尺寸、格式与网络后重试。'
-      + '\n第二行保留换行，用来确认长错误在有限高度内可读。';
-    return {
-      id: `mock-task-${number}`,
-      runId: `mock-run-${number}`,
-      canvasId,
-      canvasName: '任务面板滚动隔离',
-      nodeId,
-      mediaKind: number % 2 === 0 ? 'video' : 'image',
-      phase: failed ? 'failed' : 'succeeded',
-      submissionState: 'accepted',
-      slotHeld: false,
-      outputAssetId: null,
-      errorCode: failed ? 'mock_failure' : null,
-      errorMessage: failed ? longError : null,
-      cancelRequestedAt: null,
-      variantIndex: 0,
-      createdAt: new Date(Date.UTC(2026, 11, 15, 8, 0, number)).toISOString(),
-      updatedAt: new Date(Date.UTC(2026, 11, 15, 8, 1, number)).toISOString(),
-    };
-  });
-}
-
-async function readCanvasLayout(page) {
-  return page.evaluate(() => {
-    const rect = (element) => {
-      if (!(element instanceof Element)) return null;
-      const box = element.getBoundingClientRect();
-      return {
-        top: box.top,
-        right: box.right,
-        bottom: box.bottom,
-        left: box.left,
-        width: box.width,
-        height: box.height,
-      };
-    };
-    const metrics = (element) => {
-      if (!(element instanceof Element)) return null;
-      const style = getComputedStyle(element);
-      return {
-        tag: element.tagName.toLowerCase(),
-        testId: element.getAttribute('data-testid'),
-        className: typeof element.className === 'string' ? element.className : '',
-        clientHeight: element.clientHeight,
-        scrollHeight: element.scrollHeight,
-        scrollTop: element.scrollTop,
-        clientWidth: element.clientWidth,
-        scrollWidth: element.scrollWidth,
-        overflowY: style.overflowY,
-        overflowX: style.overflowX,
-        minHeight: style.minHeight,
-        height: style.height,
-        display: style.display,
-        flex: style.flex,
-      };
-    };
-    const editor = document.querySelector('[data-testid="canvas-editor"]');
-    const toolbar = editor?.querySelector('.sc-canvas-toolbar') ?? null;
-    const surface = document.querySelector('[data-testid="canvas-surface"]');
-    const drawer = document.querySelector('[data-testid="task-drawer"]');
-    const scrollingElement = document.scrollingElement;
-    const ancestors = [];
-    let current = editor?.parentElement ?? null;
-    while (current && current !== document.documentElement && ancestors.length < 12) {
-      ancestors.push(metrics(current));
-      current = current.parentElement;
-    }
-    return {
-      page: {
-        clientHeight: scrollingElement?.clientHeight ?? 0,
-        scrollHeight: scrollingElement?.scrollHeight ?? 0,
-        clientWidth: scrollingElement?.clientWidth ?? 0,
-        scrollWidth: scrollingElement?.scrollWidth ?? 0,
-        scrollTop: scrollingElement?.scrollTop ?? 0,
-        scrollLeft: scrollingElement?.scrollLeft ?? 0,
-        innerHeight: window.innerHeight,
-        innerWidth: window.innerWidth,
-      },
-      toolbar: rect(toolbar),
-      editor: rect(editor),
-      surface: rect(surface),
-      drawer: rect(drawer),
-      drawerMetrics: metrics(drawer),
-      ancestors,
-    };
-  });
-}
-
-async function waitForMockedTaskRows(page, count) {
-  await page.waitForFunction((expected) => (
-    document.querySelectorAll('[data-testid="task-drawer"] .sc-canvas-task-row').length === expected
-  ), count, { timeout: 15_000 });
-}
-
-async function setTaskDrawerOpen(page, open) {
-  const currentlyOpen = await page.locator('[data-testid="task-drawer"]').count() > 0;
-  if (currentlyOpen === open) return;
-  await page.getByTestId('toggle-tasks').click();
-  if (open) await page.getByTestId('task-drawer').waitFor();
-  else await page.getByTestId('task-drawer').waitFor({ state: 'detached' });
-}
-
-async function assertNoPageOverflow(layout, label) {
-  assert.ok(layout.page.scrollHeight <= layout.page.clientHeight + 1,
-    `${label} 整页不得纵向溢出：${JSON.stringify({ page: layout.page, ancestors: layout.ancestors })}`);
-  assert.ok(layout.page.scrollWidth <= layout.page.clientWidth + 1,
-    `${label} 整页不得横向溢出：scrollWidth=${layout.page.scrollWidth} clientWidth=${layout.page.clientWidth}`);
-  assert.equal(layout.page.scrollTop, 0, `${label} 整页滚动位置应保持在顶部`);
-  assert.ok(layout.toolbar, `${label} 找不到编辑器工具栏`);
-  assert.ok(layout.toolbar.top >= -1 && layout.toolbar.bottom <= layout.page.clientHeight + 1,
-    `${label} 工具栏必须在窗口内`);
-  assert.ok(layout.editor, `${label} 找不到画布编辑器`);
-  assert.ok(layout.editor.bottom <= layout.page.clientHeight + 1,
-    `${label} 编辑器底边必须留在窗口内：${JSON.stringify({ editor: layout.editor, page: layout.page })}`);
-}
-
 async function canvasTaskDrawerRegression(page) {
   const canvasId = await createCanvas(page, '任务面板滚动隔离回归');
   const nodeId = await addNode(page, 'prompt');
@@ -1025,7 +909,9 @@ async function canvasTaskDrawerRegression(page) {
     });
   });
   try {
+    const firstPoll = waitForTaskPoll(page);
     await setTaskDrawerOpen(page, true);
+    await firstPoll;
     await waitForMockedTaskRows(page, 0);
     const empty = await readCanvasLayout(page);
     assertNoPageOverflow(empty, '空列表');
@@ -1072,7 +958,8 @@ async function canvasTaskDrawerRegression(page) {
       >= atBottom.drawerMetrics.scrollHeight - 1, '滚轮必须能到达任务列表底部');
     assert.equal(atBottom.page.scrollTop, 0, '滚到任务列表底部后不得带动整页');
     assertViewportClose(await readViewportTransform(page), viewportBefore, '任务面板滚动不得平移画布');
-    assert.equal(await page.getByTestId('task-logs-mock-task-50').isVisible(), true, '最后一条「查看日志」必须可见');
+    await assertLastTaskReachable(page);
+    await page.mouse.move(longDrawerBox.x + longDrawerBox.width / 2, longDrawerBox.y + longDrawerBox.height / 2);
 
     await page.mouse.wheel(0, 700);
     await page.waitForTimeout(200);
@@ -1116,39 +1003,7 @@ async function canvasTaskDrawerRegression(page) {
     assertViewportClose(await readViewportTransform(page), viewportBefore, '关闭任务面板不得重置视口');
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${baseUrl}/canvas`);
-    await page.waitForSelector('[data-testid="canvas-list"]');
-    const regularPage = await page.evaluate(() => {
-      const probe = document.createElement('div');
-      probe.dataset.test = 'scroll-probe';
-      probe.style.height = '2400px';
-      document.body.appendChild(probe);
-      window.scrollTo(0, 500);
-      const scrollingElement = document.scrollingElement;
-      const bodyStyle = getComputedStyle(document.body);
-      return {
-        editorCount: document.querySelectorAll('[data-testid="canvas-editor"]').length,
-        bodyOverflowY: bodyStyle.overflowY,
-        bodyHeight: bodyStyle.height,
-        clientHeight: scrollingElement?.clientHeight ?? 0,
-        scrollHeight: scrollingElement?.scrollHeight ?? 0,
-        scrollTop: scrollingElement?.scrollTop ?? 0,
-      };
-    });
-    assert.equal(regularPage.editorCount, 0, '离开编辑器后不应残留可见画布');
-    assert.notEqual(regularPage.bodyOverflowY, 'hidden', '普通页面不得继承画布锁滚动');
-    assert.ok(regularPage.scrollHeight > regularPage.clientHeight, '普通长页面必须能纵向滚动');
-    assert.ok(regularPage.scrollTop > 0, '普通长页面滚动位置必须实际改变');
-
-    await page.goto(`${baseUrl}/canvas/${canvasId}`);
-    await page.waitForSelector('[data-testid="canvas-editor"]');
-    const returned = await readCanvasLayout(page);
-    assertNoPageOverflow(returned, '返回编辑器');
-    await setTaskDrawerOpen(page, true);
-    await waitForMockedTaskRows(page, 50);
-    const returnedWithDrawer = await readCanvasLayout(page);
-    assertNoPageOverflow(returnedWithDrawer, '返回编辑器并打开任务');
-    assert.equal(returnedWithDrawer.page.scrollTop, 0, '返回编辑器后页面应保持在顶部');
+    const { regularPage, returnedWithDrawer } = await checkCanvasNavigation(page, canvasId);
     await setTaskDrawerOpen(page, false);
 
     return {
@@ -1169,58 +1024,6 @@ async function canvasTaskDrawerRegression(page) {
   }
 }
 
-async function visibleTaskRows(page) {
-  return page.evaluate(() => {
-    const drawer = document.querySelector('[data-testid="task-drawer"]');
-    if (!(drawer instanceof HTMLElement)) return [];
-    const drawerBox = drawer.getBoundingClientRect();
-    return [...drawer.querySelectorAll('.sc-canvas-task-row')]
-      .map((row) => {
-        const box = row.getBoundingClientRect();
-        const button = row.querySelector('[data-testid^="task-mock-task-"]');
-        return {
-          id: button?.getAttribute('data-testid')?.replace(/^task-/, '') ?? '',
-          top: box.top,
-          bottom: box.bottom,
-          visible: box.top >= drawerBox.top && box.bottom <= drawerBox.bottom,
-        };
-      })
-      .filter((row) => row.visible && row.id);
-  });
-}
-
-async function taskRowTop(page, taskId) {
-  return page.evaluate((id) => {
-    const row = document.querySelector(`[data-testid="task-${id}"]`)?.closest('.sc-canvas-task-row');
-    return row ? row.getBoundingClientRect().top : null;
-  }, taskId);
-}
-
-async function findBlankCanvasPoint(page) {
-  return page.evaluate(() => {
-    const surface = document.querySelector('[data-testid="canvas-surface"]');
-    if (!(surface instanceof HTMLElement)) throw new Error('找不到画布区域');
-    const box = surface.getBoundingClientRect();
-    const fractionsX = [0.08, 0.16, 0.24, 0.32, 0.4, 0.5, 0.6, 0.7];
-    const fractionsY = [0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85];
-    for (const fractionY of fractionsY) {
-      for (const fractionX of fractionsX) {
-        const x = box.left + box.width * fractionX;
-        const y = box.top + box.height * fractionY;
-        const element = document.elementFromPoint(x, y);
-        if (!(element instanceof Element)) continue;
-        if (!element.closest('[data-testid="canvas-surface"]')) continue;
-        if (element.closest('.react-flow__node, .react-flow__edge, .react-flow__minimap, .react-flow__controls,'
-          + ' .react-flow__panel, [data-testid="task-drawer"], [role="dialog"], button, a, input, textarea, select')) {
-          continue;
-        }
-        return { x, y };
-      }
-    }
-    throw new Error('找不到无遮挡的画布空白点');
-  });
-}
-
 async function middleDragCanvas(page, point) {
   await page.mouse.move(point.x, point.y);
   await page.mouse.down({ button: 'middle' });
@@ -1234,7 +1037,6 @@ async function canvasTaskInteractionRegression(page) {
   const nodeId = await addNode(page, 'prompt');
   let taskList = mockedCanvasTasks({ count: 50, canvasId, nodeId });
   taskList[taskList.length - 2].outputAssetId = 'mock-task-thumb';
-  const taskState = { requests: 0 };
   const taskRoute = '**/api/canvas/tasks*';
   const logsRoute = '**/api/canvas/*/logs*';
   const assetRoute = '**/api/canvas/assets/mock-task-thumb*';
@@ -1243,7 +1045,6 @@ async function canvasTaskInteractionRegression(page) {
     'base64',
   );
   await page.route(taskRoute, async (route) => {
-    taskState.requests += 1;
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -1305,22 +1106,20 @@ async function canvasTaskInteractionRegression(page) {
     await page.waitForTimeout(250);
     assertViewportClose(await readViewportTransform(page), afterMiddle, '松开中键后移动指针不得继续平移');
 
-    const sameListRequests = taskState.requests;
     taskList = taskList.map((task) => ({ ...task }));
-    await waitUntil(() => taskState.requests > sameListRequests, 6_000, 50, '等待同一批任务轮询');
-    await page.waitForTimeout(120);
+    await waitForTaskPoll(page);
+    assertViewportClose(await readViewportTransform(page), afterMiddle, '同批任务轮询不得移动画布');
     let stableLayout = await readCanvasLayout(page);
     assert.ok(Math.abs(stableLayout.drawerMetrics.scrollTop - afterMiddleLayout.drawerMetrics.scrollTop) <= 1,
       '同一批任务轮询不得重置任务面板');
     assert.ok(Math.abs((await taskRowTop(page, readingTask.id)) - readingTop) <= 1,
       '同一批任务轮询不得移动当前阅读任务');
 
-    const statusRequests = taskState.requests;
     taskList = taskList.map((task) => task.id === readingTask.id
       ? { ...task, phase: 'polling', errorMessage: null, updatedAt: new Date().toISOString() }
       : task);
-    await waitUntil(() => taskState.requests > statusRequests, 6_000, 50, '等待任务状态轮询');
-    await page.waitForTimeout(120);
+    await page.locator('[data-task-phase="polling"]').getByTestId(`task-${readingTask.id}`).waitFor();
+    assertViewportClose(await readViewportTransform(page), afterMiddle, '任务状态更新不得移动画布');
     stableLayout = await readCanvasLayout(page);
     assert.ok(Math.abs(stableLayout.drawerMetrics.scrollTop - afterMiddleLayout.drawerMetrics.scrollTop) <= 1,
       '任务状态更新不得重置任务面板');
@@ -1331,7 +1130,6 @@ async function canvasTaskInteractionRegression(page) {
       'polling',
     );
 
-    const insertRequests = taskState.requests;
     const topBeforeInsert = await taskRowTop(page, readingTask.id);
     const inserted = {
       ...mockedCanvasTasks({ count: 1, canvasId, nodeId })[0],
@@ -1341,9 +1139,8 @@ async function canvasTaskInteractionRegression(page) {
       updatedAt: new Date().toISOString(),
     };
     taskList = [inserted, ...taskList.slice(0, -1)];
-    await waitUntil(() => taskState.requests > insertRequests, 6_000, 50, '等待顶部插入轮询');
-    await page.waitForSelector('[data-testid="task-mock-task-new"]');
-    await page.waitForTimeout(120);
+    await page.getByTestId('task-mock-task-new').waitFor();
+    assertViewportClose(await readViewportTransform(page), afterMiddle, '顶部插入不得移动画布');
     const topAfterInsert = await taskRowTop(page, readingTask.id);
     assert.ok(topAfterInsert !== null, '顶部插入并移除末条后，阅读任务仍应存在');
     assert.ok(Math.abs(topAfterInsert - topBeforeInsert) <= 2,
@@ -1414,20 +1211,6 @@ async function canvasTaskInteractionRegression(page) {
     await page.unroute(logsRoute);
     await page.unroute(assetRoute);
   }
-}
-
-async function readViewportTransform(page) {
-  const style = await page.locator('.react-flow__viewport').getAttribute('style');
-  assert.ok(style, '找不到 React Flow 视口样式');
-  const match = style.match(/translate\(([-+\d.]+)px,\s*([-+\d.]+)px\)\s*scale\(([-+\d.]+)\)/);
-  assert.ok(match, `无法解析视口变换：${style}`);
-  return { x: Number(match[1]), y: Number(match[2]), zoom: Number(match[3]) };
-}
-
-function assertViewportClose(actual, expected, message) {
-  assert.ok(Math.abs(actual.x - expected.x) < 1, `${message} x=${actual.x} expected=${expected.x}`);
-  assert.ok(Math.abs(actual.y - expected.y) < 1, `${message} y=${actual.y} expected=${expected.y}`);
-  assert.ok(Math.abs(actual.zoom - expected.zoom) < 0.01, `${message} zoom=${actual.zoom} expected=${expected.zoom}`);
 }
 
 async function dropFileOnCanvas(page, filePath, fileName, point) {
