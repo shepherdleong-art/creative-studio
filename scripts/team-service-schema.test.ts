@@ -35,7 +35,7 @@ try {
 
   const team = await checkTeamServiceReadiness(options(root, db));
   assert.equal(team.available, true);
-  assert.deepEqual(team.appliedVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+  assert.deepEqual(team.appliedVersions, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
   const execution = await checkExecutionReadiness(options(root, db));
   assert.equal(execution.available, true);
   assert.deepEqual(execution.appliedVersions, executionVersions);
@@ -46,7 +46,7 @@ try {
   );
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'execution_instances'").get());
   assert.deepEqual(db.prepare('SELECT version FROM team_schema_migrations').all(), [
-    { version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }, { version: 14 }, { version: 15 }, { version: 16 }, { version: 17 }, { version: 18 }, { version: 19 }, { version: 20 },
+    { version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }, { version: 14 }, { version: 15 }, { version: 16 }, { version: 17 }, { version: 18 }, { version: 19 }, { version: 20 }, { version: 21 },
   ]);
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'team_files'").get());
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'team_file_references'").get());
@@ -64,6 +64,15 @@ try {
   assert.equal((db.prepare("SELECT type FROM pragma_table_info('team_uploads') WHERE name = 'targetKind'").get() as { type: string }).type, 'TEXT');
   assert.equal((db.prepare("SELECT type FROM pragma_table_info('team_uploads') WHERE name = 'publishOptionsJson'").get() as { type: string }).type, 'TEXT');
   assert.equal((db.prepare("SELECT type FROM pragma_table_info('team_files') WHERE name = 'verifiedIdentityJson'").get() as { type: string }).type, 'TEXT');
+  for (const column of [
+    'clientEntry', 'capturedAt', 'clientRoute', 'clientOperation', 'exceptionType',
+    'summaryCode', 'messageFingerprint', 'fingerprintVersion', 'sourceFile', 'sourceLine', 'sourceColumn',
+  ]) {
+    assert.ok(
+      db.prepare("SELECT 1 FROM pragma_table_info('team_error_records') WHERE name = ?").get(column),
+      `team_error_records 缺少 ${column}`,
+    );
+  }
   assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'team_sessions'").get());
   assert.deepEqual(db.prepare('SELECT version FROM execution_schema_migrations').all(), executionVersions.map(version => ({ version })));
   for (const table of [
@@ -142,19 +151,76 @@ try {
     VALUES ('legacy-error', 'legacy-user', 'client', 'upload', 'legacy_failed', '旧错误', 'legacy-event', '2026-11-02T08:00:00.000Z')`).run();
   const upgraded = await checkTeamServiceReadiness(options(legacyRoot, legacyDb));
   assert.equal(upgraded.available, true);
-  assert.deepEqual(upgraded.appliedVersions, [14, 15, 16, 17, 18, 19, 20]);
+  assert.deepEqual(upgraded.appliedVersions, [14, 15, 16, 17, 18, 19, 20, 21]);
   assert.deepEqual(legacyDb.prepare('SELECT resolvedAt, resolvedByUserId FROM team_error_records WHERE id = ?').get('legacy-error'), {
     resolvedAt: null, resolvedByUserId: null,
   }, '迁移不应自动隐藏旧错误');
   assert.deepEqual(legacyDb.prepare('SELECT id, code, clientEventId, origin, outcome FROM team_error_records WHERE id = ?').get('legacy-error'), {
     id: 'legacy-error', code: 'legacy_failed', clientEventId: 'legacy-event', origin: 'client', outcome: 'final',
   }, 'v13 既有错误必须经 v14/v15 保留并安全映射');
+  assert.deepEqual(legacyDb.prepare(`SELECT clientEntry, capturedAt, clientRoute, clientOperation, exceptionType,
+    summaryCode, messageFingerprint, fingerprintVersion, sourceFile, sourceLine, sourceColumn
+    FROM team_error_records WHERE id = 'legacy-error'`).get(), {
+    clientEntry: null,
+    capturedAt: null,
+    clientRoute: null,
+    clientOperation: null,
+    exceptionType: null,
+    summaryCode: null,
+    messageFingerprint: null,
+    fingerprintVersion: null,
+    sourceFile: null,
+    sourceLine: null,
+    sourceColumn: null,
+  }, '旧记录不得补造客户端界面诊断信息');
   const { listTeamErrors, reportClientError } = await import('../lib/team-service/diagnostics.ts');
   assert.equal(listTeamErrors(legacyDb, { userId: 'legacy-user', role: 'employee' }).items[0]?.origin, 'client', '旧客户端阶段在出口正确投影');
   const legacyRepeat = reportClientError(legacyDb, { userId: 'legacy-user', role: 'employee' }, {
     clientEventId: 'legacy-event', stage: 'upload', code: 'legacy_failed',
   }, {});
   assert.equal(legacyRepeat.errorId, 'legacy-error', '旧客户端事件升级后仍须幂等');
+
+  const pre21Root = path.join(fixtureRoot, 'pre21-client-ui');
+  const pre21Db = openDatabase(pre21Root);
+  databases.add(pre21Db);
+  pre21Db.exec('CREATE TABLE team_schema_migrations (version INTEGER PRIMARY KEY, appliedAt TEXT NOT NULL)');
+  for (const migration of TEAM_SERVICE_MIGRATIONS.filter((item) => item.version < 21)) {
+    pre21Db.exec(migration.sql);
+    pre21Db.prepare('INSERT INTO team_schema_migrations (version, appliedAt) VALUES (?, ?)')
+      .run(migration.version, '2026-11-02T08:00:00.000Z');
+  }
+  pre21Db.prepare(`INSERT INTO team_users (id, employeeId, displayName, role, status, passwordHash, createdAt, updatedAt)
+    VALUES ('old-admin', '0000', '旧管理员', 'admin', 'active', 'not-used', '2026-11-02T08:00:00.000Z', '2026-11-02T08:00:00.000Z')`).run();
+  pre21Db.prepare(`INSERT INTO team_error_records (
+    id, actorUserId, module, stage, code, safeMessage, clientEventId, phase, createdAt
+  ) VALUES ('pre21-ui', 'old-admin', 'client', 'client_ui', 'ui_runtime_error',
+    '客户端界面运行失败', 'pre21-event', 'error', '2026-11-02T08:00:00.000Z')`).run();
+  const pre21Upgrade = await checkTeamServiceReadiness(options(pre21Root, pre21Db));
+  assert.equal(pre21Upgrade.available, true);
+  assert.deepEqual(pre21Upgrade.appliedVersions, [21]);
+  assert.equal(listTeamErrors(pre21Db, { userId: 'old-admin', role: 'admin' }, {
+    errorId: 'pre21-ui',
+  }).items[0].classification, 'insufficient_info');
+  const pre21View = listTeamErrors(pre21Db, { userId: 'old-admin', role: 'admin' }, {
+    errorId: 'pre21-ui',
+  }, { now: new Date('2026-11-02T08:00:00.000Z') }).items[0];
+  assert.equal(pre21View.clientEntry, null);
+  assert.equal(pre21View.capturedAt, null);
+  assert.equal(pre21View.route, null);
+  assert.equal(pre21View.messageFingerprint, null);
+  assert.equal(pre21View.similarStats?.status, 'insufficient_info');
+  assert.match(pre21View.actionHint, /生产影响未知/);
+  assert.doesNotMatch(pre21View.actionHint, /重试当前任务/);
+  const { getTeamErrorDiagnostic } = await import('../lib/team-service/diagnostics.ts');
+  assert.equal(getTeamErrorDiagnostic(pre21Db, { userId: 'old-admin', role: 'admin' }, 'pre21-ui').classification,
+    'insufficient_info');
+  const pre21Replay = reportClientError(pre21Db, { userId: 'old-admin', role: 'admin' }, {
+    clientEventId: 'pre21-event', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    clientEntry: 'browser', route: '/team/errors', exceptionType: 'type_error',
+    messageFingerprint: '0011223344556677', fingerprintVersion: 'client-ui-v1',
+  }, {});
+  assert.equal(pre21Replay.errorId, 'pre21-ui');
+  assert.equal(pre21Replay.clientEntry, null, '旧事件重放不得补造历史未采集字段');
 
   console.log('team service schema tests passed');
 } finally {
