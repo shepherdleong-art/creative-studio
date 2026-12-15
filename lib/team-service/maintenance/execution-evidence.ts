@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
+import type { ExecutionJournalRecord } from '../../media-core/execution/context.ts';
+import { UNKNOWN_OCCUPANCY_POLICY } from '../../media-core/execution/unknown-occupancy.ts';
 import { createExecutionJournal } from '../../media-core/execution/journal.ts';
 import { assertNoSymlinkPath, readJsonFile, safeMaintenanceId, sha256File, writeJsonAtomic } from './paths.ts';
 
@@ -16,7 +18,48 @@ function executionJournal(config: ReleaseIdentity) {
   });
 }
 
-/** 已有未知回执且租约过期的历史请求仍保留占额和身份。未确认或正在发送的请求继续阻止停机。 */
+// 旧实例在发送后、记回执前退出时，只有新实例实际完成过期占用审计才允许保留未知状态。
+// 核对当时的意图、实例、许可和当前预留。这里只读，不补回执，不触发重试或费用结算。
+function hasRecoveredLlmIntent(db: Database.Database, intent: ExecutionJournalRecord, now: number): boolean {
+  if (intent.module !== 'llm' || !intent.requestHash || intent.terminalState || intent.remoteId || intent.resultRef
+    || intent.actualCost || !Number.isFinite(Date.parse(intent.at))) return false;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_unknown_occupancy_releases'").get()) {
+    return false;
+  }
+  const audit = db.prepare(`
+    SELECT r.releasedAt, r.lastEvidenceAt, r.idleMs, a.leaseUntil, a.updatedAt
+    FROM execution_unknown_occupancy_releases r
+    JOIN execution_attempts a ON a.id = r.attemptId AND a.operationId = r.operationId
+      AND a.permitId = r.permitId AND a.actorId = r.actorId AND a.leaseUntil = r.leaseUntil
+    JOIN execution_operations o ON o.id = a.operationId AND o.actorId = a.actorId
+      AND o.currentAttemptId = a.id AND o.currentPermitId = a.permitId
+    JOIN execution_instances prev ON prev.instanceId = a.instanceId AND prev.fence = a.fence
+      AND prev.instanceId = r.previousInstanceId AND prev.fence = r.previousFence
+    JOIN execution_instances newer ON newer.instanceId = r.instanceId AND newer.fence = r.fence
+      AND newer.deploymentId = prev.deploymentId AND newer.fence > prev.fence AND newer.instanceId <> prev.instanceId
+    WHERE r.permitId = @permitId AND r.attemptId = @attemptId AND r.operationId = @operationId
+      AND r.actorId = @actorId AND r.policyVersion = @policy AND prev.deploymentId = @deploymentId
+      AND r.journalHash = @hash AND r.journalSeq = @seq AND a.intentJournalSeq = r.journalSeq
+      AND a.leaseOwner = a.instanceId AND a.transportSeq = @transportSeq AND a.requestHash = @requestHash
+      AND o.inputHash = @inputHash AND o.step = @step AND o.module = 'llm' AND o.status = 'unknown'
+      AND a.submissionState = 'maybe_sent' AND a.terminalState IS NULL AND a.remoteId IS NULL
+      AND a.receiptJournalSeq IS NULL AND a.receiptJson IS NULL AND a.actualMinor IS NULL
+      AND EXISTS (SELECT 1 FROM execution_reservations c WHERE c.permitId = r.permitId
+        AND c.operationId = r.operationId AND c.actorId = r.actorId AND c.attemptId = a.id
+        AND c.kind = 'cost' AND c.state = 'held' AND c.actualMinor IS NULL)
+      AND EXISTS (SELECT 1 FROM execution_reservations c WHERE c.permitId = r.permitId AND c.kind = 'concurrency')
+      AND NOT EXISTS (SELECT 1 FROM execution_reservations c WHERE c.permitId = r.permitId AND c.kind = 'concurrency'
+        AND (c.state <> 'released' OR c.releaseReason IS NOT r.policyVersion OR c.operationId <> r.operationId OR c.actorId <> r.actorId))
+  `).get({ ...intent, policy: UNKNOWN_OCCUPANCY_POLICY }) as {
+    releasedAt: string; lastEvidenceAt: string; idleMs: number; leaseUntil: string; updatedAt: string;
+  } | undefined;
+  if (!audit || !Number.isSafeInteger(audit.idleMs) || audit.idleMs < 60_000) return false;
+  const last = Math.max(Date.parse(intent.at), Date.parse(audit.leaseUntil), Date.parse(audit.updatedAt));
+  const released = Date.parse(audit.releasedAt);
+  return last === Date.parse(audit.lastEvidenceAt) && released >= last + audit.idleMs && released <= now;
+}
+
+/** 仅把有未知回执或已审计回收的旧实例 LLM 意图作为历史未知项保留。 */
 export function readReleaseDrain(config: ReleaseIdentity, db: Database.Database, now = Date.now()) {
   const pending = db.prepare(`
     SELECT a.id, a.operationId, a.submissionState, a.leaseUntil, a.remoteId, a.terminalState,
@@ -32,11 +75,17 @@ export function readReleaseDrain(config: ReleaseIdentity, db: Database.Database,
       && Date.parse(a.leaseUntil) < now)) return blocked;
     const journal = executionJournal(config).verify({ repairTail: false });
     if (!journal.valid) throw new Error('执行日志校验失败，不能确认在途状态');
-    const latest = new Map(journal.records.map(row => [row.attemptId, row]));
+    const latest = new Map<string, ExecutionJournalRecord>();
+    const multiple = new Set<string>();
+    for (const record of journal.records) {
+      if (latest.has(record.attemptId)) multiple.add(record.attemptId);
+      latest.set(record.attemptId, record);
+    }
     for (const a of pending) {
-      const receipt = latest.get(a.id);
-      if (receipt?.eventType !== 'receipt' || receipt.terminalState !== 'unknown' || receipt.operationId !== a.operationId
-        || receipt.permitId !== a.currentPermitId) return blocked;
+      const last = latest.get(a.id);
+      if (!last || last.operationId !== a.operationId || last.permitId !== a.currentPermitId) return blocked;
+      if (last.eventType === 'receipt' && last.terminalState === 'unknown') continue;
+      if (last.eventType !== 'submit_intent' || multiple.has(a.id) || !hasRecoveredLlmIntent(db, last, now)) return blocked;
     }
   }
   const unknownAttemptIds = db.prepare("SELECT currentAttemptId FROM execution_operations WHERE status='unknown' AND currentAttemptId IS NOT NULL ORDER BY currentAttemptId")

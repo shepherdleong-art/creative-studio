@@ -23,7 +23,7 @@ async function fixture(name:string,enabled=true,monthlyLimitMinor:number|null=nu
  registerExecutionInstance(db,{...identity,deploymentId});
  upsertExecutionPool(db,{poolKey:'shared',kind:'remote',capacity:10,enabled:true,mappingSnapshot:{fixture:true},expectedVersion:0});
  updateActorPolicy(db,{actorId:'user',monthlyLimitMinor,personalConcurrency:10,paused:false,expectedVersion:0});
- const journal=createExecutionJournal({deploymentId,directory:path.join(data,'journal'),now:()=>now});
+ const journal=createExecutionJournal({deploymentId,directory:path.join(data,'storage','execution-journal',deploymentId),now:()=>now});
  const options:ExecutionFacadeOptions={db,journal,deploymentId,now:()=>now,actorAllowed:()=>true,scopeAllowed:()=>true,maintenance:()=>paused,
   ...(enabled?{unknownConcurrency:{idleMs:60_000,sweepIntervalMs:1_000}}:{})};
  const runtime=createExecutionFacade(options);const controller=new AbortController();const context={...identity,deploymentId,signal:controller.signal};await runtime.lifecycle.start(context);
@@ -72,7 +72,42 @@ try{
  assert.equal(releaseExpiredUnknownConcurrency(h.options,h.identity,60_000).operations,0,'Same owner without unknown receipt cannot claim its request has stopped');
  h.runtime.closeNewWork();const newer={instanceId:'replacement',fence:2};registerExecutionInstance(h.db,{...newer,deploymentId:h.options.deploymentId});
  assert.throws(()=>releaseExpiredUnknownConcurrency(h.options,h.identity,60_000),/实例已失效/);
+ const { readReleaseDrain } = await import('../lib/team-service/maintenance/execution-evidence.ts');
+ const drain = () => readReleaseDrain({
+   deploymentId: h.options.deploymentId, dataRoot: path.join(root, 'crash'), backupRoot: path.join(root, 'backups'),
+ }, h.db, h.options.now!().getTime());
+ assert.equal(drain().pendingTasks, 1, '新实例尚未审计释放占用，仍须阻止切换');
  assert.equal(releaseExpiredUnknownConcurrency(h.options,newer,60_000).operations,1);assert.equal(h.held(crashed.operationId),0);
+ const snapshot = h.facts(crashed.operationId);
+ const journalBeforeDrain = h.journal.scan();
+ assert.deepEqual(drain(), { pendingTasks: 0, unknownAttemptIds: [crashed.attemptId] },
+   '新实例已审计回收的过期 LLM 意图应保留为未知，不能永久阻止发版');
+ assert.deepEqual(h.facts(crashed.operationId), snapshot, '排空检查不得结算未知请求、释放费用或改写任务');
+ assert.deepEqual(h.journal.scan(), journalBeforeDrain, '不得补造供应商回执');
+ assert.equal(h.sends(), 0);
+ for (const sql of [
+   "UPDATE execution_unknown_occupancy_releases SET journalHash='mismatch'",
+   "UPDATE execution_unknown_occupancy_releases SET previousFence=fence",
+   "UPDATE execution_unknown_occupancy_releases SET leaseUntil='2025-01-01T00:00:00Z'",
+   "UPDATE execution_unknown_occupancy_releases SET journalSeq=journalSeq+1",
+   "UPDATE execution_instances SET deploymentId='other' WHERE fence=2",
+   "UPDATE execution_operations SET module='video'",
+   "UPDATE execution_attempts SET requestHash='mismatch'",
+   "UPDATE execution_attempts SET actorId='other'",
+   "UPDATE execution_attempts SET receiptJournalSeq=999",
+   "UPDATE execution_attempts SET remoteId='late'",
+   "UPDATE execution_attempts SET leaseUntil='2099-01-01T00:00:00Z'",
+   "UPDATE execution_reservations SET state='held' WHERE kind='concurrency'",
+   "UPDATE execution_reservations SET state='released' WHERE kind='cost'",
+ ]) {
+   h.db.exec('SAVEPOINT before_mismatch');
+   try {
+     h.db.exec(sql);
+     assert.equal(drain().pendingTasks, 1, sql);
+   } finally { h.db.exec('ROLLBACK TO before_mismatch; RELEASE before_mismatch'); }
+ }
+ h.journal.appendReceipt({ ...journalBeforeDrain.at(-1)!, remoteId: 'late', at: undefined });
+ assert.equal(drain().pendingTasks, 1, '已有迟到的受理回执时不能只看旧审计');
 
  const a=await fixture('audit');const failed=await a.submitted('audit');a.advance(70_000);
  assert.throws(()=>releaseExpiredUnknownConcurrency({...a.options,journal:{...a.journal,verify:()=>({valid:false,records:[]})}},a.identity,60_000),/完整执行证据/);
