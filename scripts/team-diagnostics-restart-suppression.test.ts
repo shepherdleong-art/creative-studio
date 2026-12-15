@@ -60,6 +60,7 @@ const {
   withTeamRoute,
 } = await import('../lib/team-service/route-wrapper.ts');
 const {
+  getTeamErrorDiagnostic,
   listTeamErrors,
   recordTeamError,
   resolveTeamError,
@@ -85,6 +86,9 @@ const {
   installClientUiDiagnostics,
 } = await import('../desktop/client/ui-diagnostics.ts');
 const resolveAllRoute = await import('../app/api/team/errors/resolve-all/route.ts');
+const reportErrorsRoute = await import('../app/api/team/errors/report/route.ts');
+const errorsRoute = await import('../app/api/team/errors/route.ts');
+const errorDiagnosticsRoute = await import('../app/api/team/errors/[id]/diagnostics/route.ts');
 
 ensureServerDeploymentMarker({
   mode: 'server', dataRoot: root, hostname: '127.0.0.1', port: 3300,
@@ -448,6 +452,140 @@ try {
   const filteredBatch = await resolveAllRoute.POST(write({ errorId: bobThird.errorId }, adminCookie));
   assert.equal(filteredBatch.status, 200, await filteredBatch.clone().text());
   assert.deepEqual(await filteredBatch.json(), { resolved: 1 }, '管理员按当前错误编号筛选批量处理');
+
+  const capturedAt = new Date(Date.now() - 2 * 60_000).toISOString();
+  const apiUiBody = {
+    clientEventId: 'api-ui-diagnostic-1',
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    clientEntry: 'browser', capturedAt,
+    route: 'https://studio.example.test/canvas/1d4ec160-0916-4691-bd90-6b62f5079e45?token=SECRET#node',
+    operation: 'switch_step',
+    exceptionType: 'range_error', summaryCode: 'invalid_index_access',
+    messageFingerprint: '1122334455667788', fingerprintVersion: 'client-ui-v1',
+    sourceFile: 'static/chunks/app/canvas/page-def456.js', sourceLine: 12, sourceColumn: 7,
+    actorUserId: bob.principal.userId, operationId: 'forged-operation', attemptId: 'forged-attempt',
+    message: '合成秘密 C:\\private\\storyboard.png Authorization: Bearer SECRET',
+  };
+  const reportRequest = (body: unknown) => new Request('https://studio.example.test/api/team/errors/report', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: `${alice.cookie}; __Host-team_csrf=restart-csrf`,
+      Origin: 'https://studio.example.test',
+      'x-csrf-token': 'restart-csrf',
+      'x-creative-studio-client-version': '0.7.1',
+      'x-creative-studio-client-api': '1',
+    },
+    body: JSON.stringify(body),
+  });
+  const apiReportResponse = await reportErrorsRoute.POST(reportRequest(apiUiBody));
+  assert.equal(apiReportResponse.status, 201, await apiReportResponse.clone().text());
+  const apiReport = await apiReportResponse.json() as {
+    errorId: string;
+    actorUserId: string;
+    operationId: string | null;
+    attemptId: string | null;
+    route: string | null;
+    pageLabel: string | null;
+    capturedAt: string | null;
+    actionHint: string;
+    classification: string;
+  };
+  assert.equal(apiReport.actorUserId, alice.principal.userId);
+  assert.equal(apiReport.operationId, null);
+  assert.equal(apiReport.attemptId, null);
+  assert.equal(apiReport.route, '/canvas/<id>');
+  assert.equal(apiReport.pageLabel, '创作画布');
+  assert.equal(apiReport.capturedAt, capturedAt);
+  assert.equal(apiReport.classification, 'classified');
+  assert.match(apiReport.actionHint, /生产影响未知/);
+  assert.doesNotMatch(apiReport.actionHint, /重试当前任务/);
+  assert.doesNotMatch(JSON.stringify(apiReport), /SECRET|C:\\\\private|Authorization/);
+  const apiReplayResponse = await reportErrorsRoute.POST(reportRequest(apiUiBody));
+  assert.equal(apiReplayResponse.status, 201);
+  assert.equal((await apiReplayResponse.json() as { errorId: string }).errorId, apiReport.errorId,
+    'HTTP 重放必须返回原错误编号');
+
+  const employeeListResponse = await errorsRoute.GET(new Request(
+    `https://studio.example.test/api/team/errors?errorId=${encodeURIComponent(apiReport.errorId)}`,
+    { headers: { Cookie: alice.cookie } },
+  ));
+  assert.equal(employeeListResponse.status, 200, await employeeListResponse.clone().text());
+  assert.equal(employeeListResponse.headers.get('cache-control'), 'no-store');
+  const employeeList = await employeeListResponse.json() as {
+    items: Array<{ similarStats: unknown; route: string | null; exceptionTypeLabel: string | null }>;
+  };
+  assert.equal(employeeList.items.length, 1);
+  assert.equal(employeeList.items[0].similarStats, null, '员工列表不得包含团队统计');
+  assert.equal(employeeList.items[0].route, '/canvas/<id>');
+  assert.equal(employeeList.items[0].exceptionTypeLabel, '范围错误');
+
+  const adminListResponse = await errorsRoute.GET(new Request(
+    `https://studio.example.test/api/team/errors?errorId=${encodeURIComponent(apiReport.errorId)}`,
+    { headers: { Cookie: adminCookie } },
+  ));
+  const adminList = await adminListResponse.json() as {
+    items: Array<{ similarStats: { reportCount: number; accountCount: number } | null }>;
+  };
+  assert.equal(adminList.items[0].similarStats?.reportCount, 1);
+  assert.equal(adminList.items[0].similarStats?.accountCount, 1);
+  getTeamErrorDiagnostic(db, { userId: alice.principal.userId, role: 'employee' }, apiReport.errorId);
+
+  const employeeDownloadResponse = await errorDiagnosticsRoute.GET(
+    new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics`, {
+      headers: { Cookie: alice.cookie },
+    }),
+    { params: Promise.resolve({ id: apiReport.errorId }) },
+  );
+  assert.equal(employeeDownloadResponse.status, 200, await employeeDownloadResponse.clone().text());
+  assert.equal(employeeDownloadResponse.headers.get('cache-control'), 'no-store');
+  assert.match(employeeDownloadResponse.headers.get('content-disposition') ?? '', /attachment/);
+  const employeeDownload = await employeeDownloadResponse.json() as {
+    route: string | null;
+    capturedAt: string | null;
+    similarStats: unknown;
+    sourceLocation: { line: number; column: number } | null;
+  };
+  assert.equal(employeeDownload.route, '/canvas/<id>');
+  assert.equal(employeeDownload.capturedAt, capturedAt);
+  assert.equal(employeeDownload.similarStats, null);
+  assert.deepEqual(employeeDownload.sourceLocation, {
+    file: 'static/chunks/app/canvas/page-def456.js', line: 12, column: 7,
+  });
+  assert.doesNotMatch(JSON.stringify(employeeDownload), /SECRET|C:\\\\private|Authorization/);
+  const adminDownloadResponse = await errorDiagnosticsRoute.GET(
+    new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics`, {
+      headers: { Cookie: adminCookie },
+    }),
+    { params: Promise.resolve({ id: apiReport.errorId }) },
+  );
+  assert.equal(adminDownloadResponse.status, 200, await adminDownloadResponse.clone().text());
+  const adminDownload = await adminDownloadResponse.json() as {
+    route: string | null;
+    capturedAt: string | null;
+    sourceLocation: unknown;
+    similarStats: { reportCount: number; accountCount: number } | null;
+  };
+  assert.equal(adminDownload.route, employeeDownload.route);
+  assert.equal(adminDownload.capturedAt, employeeDownload.capturedAt);
+  assert.deepEqual(adminDownload.sourceLocation, employeeDownload.sourceLocation);
+  assert.equal(adminDownload.similarStats?.reportCount, adminList.items[0].similarStats?.reportCount);
+  assert.equal(adminDownload.similarStats?.accountCount, adminList.items[0].similarStats?.accountCount);
+  assert.doesNotMatch(JSON.stringify(adminDownload), /SECRET|C:\\\\private|Authorization/);
+  const bobDownloadResponse = await errorDiagnosticsRoute.GET(
+    new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics`, {
+      headers: { Cookie: bob.cookie },
+    }),
+    { params: Promise.resolve({ id: apiReport.errorId }) },
+  );
+  assert.equal(bobDownloadResponse.status, 404, '跨账号诊断下载必须拒绝');
+  const forgedAssociationResponse = await reportErrorsRoute.POST(reportRequest({
+    clientEventId: 'api-ui-forged-task',
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', taskId: 'task-bob',
+    route: '/projects/project-bob', exceptionType: 'type_error',
+    messageFingerprint: '1122334455667788', fingerprintVersion: 'client-ui-v1',
+  }));
+  assert.equal(forgedAssociationResponse.status, 403, '伪造任务关联必须拒绝');
 
   assert.equal(bob.principal.userId.length > 0, true);
   console.log('PASS restart diagnostics suppression, client filtering, resolved stability and scoped batch resolution');

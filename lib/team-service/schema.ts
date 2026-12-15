@@ -506,6 +506,43 @@ export const TEAM_SERVICE_MIGRATIONS: ReadonlyArray<VersionedSchemaMigration> = 
     version: 20,
     sql: `ALTER TABLE team_uploads ADD COLUMN publishOptionsJson TEXT;`,
   },
+  {
+    version: 21,
+    sql: `
+      ALTER TABLE team_error_records ADD COLUMN clientEntry TEXT
+        CHECK(clientEntry IS NULL OR clientEntry IN ('thin_client', 'browser'));
+      ALTER TABLE team_error_records ADD COLUMN capturedAt TEXT;
+      ALTER TABLE team_error_records ADD COLUMN clientRoute TEXT;
+      ALTER TABLE team_error_records ADD COLUMN clientOperation TEXT
+        CHECK(clientOperation IS NULL OR clientOperation IN ('open_preview', 'switch_step'));
+      ALTER TABLE team_error_records ADD COLUMN exceptionType TEXT
+        CHECK(exceptionType IS NULL OR exceptionType IN (
+          'type_error', 'range_error', 'reference_error', 'syntax_error', 'uri_error', 'error'
+        ));
+      ALTER TABLE team_error_records ADD COLUMN summaryCode TEXT
+        CHECK(summaryCode IS NULL OR summaryCode IN (
+          'nullish_property_access', 'invalid_index_access', 'undefined_reference',
+          'invalid_syntax', 'render_failed', 'async_rejection', 'unknown_ui_error'
+        ));
+      ALTER TABLE team_error_records ADD COLUMN messageFingerprint TEXT
+        CHECK(messageFingerprint IS NULL OR (
+          length(messageFingerprint) BETWEEN 8 AND 32
+          AND messageFingerprint NOT GLOB '*[^0-9a-f]*'
+        ));
+      ALTER TABLE team_error_records ADD COLUMN fingerprintVersion TEXT
+        CHECK(fingerprintVersion IS NULL OR fingerprintVersion = 'client-ui-v1');
+      ALTER TABLE team_error_records ADD COLUMN sourceFile TEXT;
+      ALTER TABLE team_error_records ADD COLUMN sourceLine INTEGER
+        CHECK(sourceLine IS NULL OR sourceLine > 0);
+      ALTER TABLE team_error_records ADD COLUMN sourceColumn INTEGER
+        CHECK(sourceColumn IS NULL OR sourceColumn > 0);
+      CREATE INDEX idx_team_error_client_ui_stats
+        ON team_error_records(
+          createdAt, stage, fingerprintVersion, clientRoute, phase, code,
+          exceptionType, messageFingerprint, actorUserId
+        );
+    `,
+  },
 ];
 
 export type TeamServiceSchemaReadiness = VersionedSchemaReadiness;
@@ -530,11 +567,29 @@ function validateTeamServiceSchema(db: Database.Database): void {
   const publishOptions = db.prepare(`
     SELECT type FROM pragma_table_info('team_uploads') WHERE name = 'publishOptionsJson'
   `).get() as { type: string } | undefined;
+  const clientUiColumns = db.prepare(`
+    SELECT name, type FROM pragma_table_info('team_error_records')
+    WHERE name IN (
+      'clientEntry', 'capturedAt', 'clientRoute', 'clientOperation', 'exceptionType',
+      'summaryCode', 'messageFingerprint', 'fingerprintVersion', 'sourceFile',
+      'sourceLine', 'sourceColumn'
+    )
+  `).all() as Array<{ name: string; type: string }>;
   if (verifiedIdentity?.type.toUpperCase() !== 'TEXT') {
     throw new Error('team-service 衍生文件身份结构检查未通过');
   }
   if (publishOptions?.type.toUpperCase() !== 'TEXT') {
     throw new Error('team-service 上传发布选项结构检查未通过');
+  }
+  const expectedClientUiColumns = new Map([
+    ['clientEntry', 'TEXT'], ['capturedAt', 'TEXT'], ['clientRoute', 'TEXT'],
+    ['clientOperation', 'TEXT'], ['exceptionType', 'TEXT'], ['summaryCode', 'TEXT'],
+    ['messageFingerprint', 'TEXT'], ['fingerprintVersion', 'TEXT'], ['sourceFile', 'TEXT'],
+    ['sourceLine', 'INTEGER'], ['sourceColumn', 'INTEGER'],
+  ]);
+  if (clientUiColumns.length !== expectedClientUiColumns.size
+    || clientUiColumns.some((column) => expectedClientUiColumns.get(column.name) !== column.type.toUpperCase())) {
+    throw new Error('team-service 客户端界面诊断结构检查未通过');
   }
   if (employeeId?.type.toUpperCase() !== 'TEXT' || employeeId.notnull !== 1
     || tokenHash?.type.toUpperCase() !== 'TEXT' || tokenHash.notnull !== 1) {
