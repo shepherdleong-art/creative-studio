@@ -17,6 +17,10 @@ import { useTeamView, useTeamViewConfigCache, type TeamViewIdentity } from '@/co
 import { readWorkbenchImageModels } from '@/components/workbench/image-model-options';
 import type { WorkbenchProgress } from '@/lib/project-progress-query';
 import { TeamStepPrefetchController, type TeamStepPrefetchStep } from '@/lib/team-step-prefetch';
+import {
+  beginClientUiStepSwitch,
+  type ClientUiStepTransition,
+} from '@/lib/team-service/client-ui-operation-context';
 
 import { definePreloadedStep } from './preloaded-step';
 import { CachedScriptNarrationLayout } from '@/components/script-studio/ScriptNarration';
@@ -194,6 +198,16 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
   const updateProjectLocation = view?.updateProjectLocation;
   const positions = useRef(new Map<string, number>());
   const scrollOwner = useRef(panelKey);
+  const pendingStepSwitch = useRef<{
+    transition: ClientUiStepTransition;
+    targetSearch: string;
+  } | null>(null);
+  useEffect(() => {
+    const pending = pendingStepSwitch.current;
+    if (!pending || pending.targetSearch !== search) return;
+    pendingStepSwitch.current = null;
+    pending.transition.complete();
+  }, [search]);
   useLayoutEffect(() => {
     if (scrollOwner.current !== panelKey) {
       const savedTop = positions.current.get(panelKey) ?? 0;
@@ -732,6 +746,11 @@ export default function ProjectDetailPage({ id, session, initialBundle, navigati
     }
     const search = nextParams.toString();
     if (search === searchParams.toString()) return;
+    pendingStepSwitch.current?.transition.complete();
+    pendingStepSwitch.current = {
+      transition: beginClientUiStepSwitch(),
+      targetSearch: search,
+    };
     if (!visited.has(next) && !(filmGroup && filmClip && (next === 'storyboard' || next === 'video'))) {
       setVisited(new Set([...visited, next]));
     }

@@ -70,14 +70,18 @@ const {
   setTeamRuntimePhase,
 } = await import('../lib/team-service/runtime/state.ts');
 const {
+  diagnosticFeatures,
   diagnosticMessageFingerprint,
   diagnosticRoute,
   diagnosticEventSignature,
+  isExpectedClientFormFailure,
   isTransientClientDiagnostic,
 } = await import('../lib/team-service/client-diagnostics-policy.ts');
 const {
+  diagnosticFeatures: desktopDiagnosticFeatures,
   diagnosticMessageFingerprint: desktopMessageFingerprint,
   diagnosticRoute: desktopRoute,
+  isExpectedClientFormFailure: isExpectedDesktopFormFailure,
   isTransientClientDiagnostic: isTransientDesktopDiagnostic,
 } = await import('../desktop/client/diagnostic-policy.ts');
 const { ClientDiagnosticQueue } = await import('../desktop/client/client-diagnostics.ts');
@@ -275,6 +279,13 @@ try {
     assert.equal(isTransientClientDiagnostic(reason), true, `浏览器应过滤：${String(reason)}`);
     assert.equal(isTransientDesktopDiagnostic(reason), true, `桌面壳应过滤：${String(reason)}`);
   }
+  for (const status of [400, 409, 422]) {
+    const formFailure = { response: { status } };
+    assert.equal(isExpectedClientFormFailure(formFailure), true);
+    assert.equal(isExpectedDesktopFormFailure(formFailure), true);
+  }
+  assert.equal(isExpectedClientFormFailure({ response: { status: 500 } }), false);
+  assert.equal(isExpectedDesktopFormFailure({ response: { status: 500 } }), false);
   const realFailure = new Error('render exploded while reading the timeline');
   assert.equal(isTransientClientDiagnostic(realFailure), false);
   assert.equal(isTransientDesktopDiagnostic(realFailure), false);
@@ -299,6 +310,32 @@ try {
     '/team/errors',
   );
   assert.equal(desktopRoute('https://studio.example.test/team/errors?token=secret#detail'), '/team/errors');
+  assert.equal(
+    diagnosticRoute('/projects/11111111-1111-4111-8111-111111111111?token=secret'),
+    '/projects/<id>',
+  );
+  assert.equal(desktopRoute('/projects/11111111-1111-4111-8111-111111111111?token=secret'), '/projects/<id>');
+  assert.equal(diagnosticRoute('/private/employee-name?token=secret'), '');
+  assert.equal(desktopRoute('/private/employee-name?token=secret'), '');
+  const stackFailure = new TypeError('Cannot read properties of null (reading \'timeline\')');
+  stackFailure.stack = [
+    "TypeError: Cannot read properties of null (reading 'timeline')",
+    '    at render (https://studio.example.test/_next/static/chunks/app/projects/page-safe.js:17:9?secret=1)',
+    '    at https://studio.example.test/private/employee.tsx:2:3',
+  ].join('\n');
+  assert.deepEqual(
+    diagnosticFeatures(stackFailure, 'error', 'https://studio.example.test'),
+    desktopDiagnosticFeatures(stackFailure, 'error', 'https://studio.example.test'),
+    '浏览器与桌面壳必须生成相同的类别、摘要、指纹版本和受控位置',
+  );
+  const stackFeatures = diagnosticFeatures(stackFailure, 'error', 'https://studio.example.test');
+  assert.equal(stackFeatures.exceptionType, 'type_error');
+  assert.equal(stackFeatures.summaryCode, 'nullish_property_access');
+  assert.match(stackFeatures.messageFingerprint, /^[a-f0-9]{16}$/);
+  assert.equal(stackFeatures.fingerprintVersion, 'client-ui-v1');
+  assert.equal(stackFeatures.sourceFile, 'static/chunks/app/projects/page-safe.js');
+  assert.equal(stackFeatures.sourceLine, 17);
+  assert.equal(stackFeatures.sourceColumn, 9);
   const browserSignature = (message: string, route: string) => diagnosticEventSignature({
     stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
     messageFingerprint: diagnosticMessageFingerprint(message), route,
@@ -335,6 +372,7 @@ try {
   const scriptReports: unknown[] = [];
   const fakeWindow = {
     addEventListener(name: string, listener: (event: { reason?: unknown }) => void) { scriptListeners.set(name, listener); },
+    location: { pathname: '/projects/11111111-1111-4111-8111-111111111111?token=secret', origin: 'https://studio.example.test' },
     desktopBridge: { reportClientError(input: unknown) { scriptReports.push(input); } },
   };
   new Function('window', 'crypto', CLIENT_UI_DIAGNOSTICS_SCRIPT)(fakeWindow, {
@@ -349,6 +387,11 @@ try {
     desktopMessageFingerprint(realFailure),
     '注入脚本与桌面策略必须生成相同的安全错误指纹',
   );
+  assert.equal((scriptReports[0] as { route?: string }).route, '/projects/<id>');
+  assert.equal((scriptReports[0] as { clientEntry?: string }).clientEntry, 'thin_client');
+  assert.equal((scriptReports[0] as { exceptionType?: string }).exceptionType, 'error');
+  assert.equal((scriptReports[0] as { summaryCode?: string }).summaryCode, 'async_rejection');
+  assert.equal((scriptReports[0] as { fingerprintVersion?: string }).fingerprintVersion, 'client-ui-v1');
 
   const queueFile = path.join(root, 'diagnostic-queue.json');
   const queue = new ClientDiagnosticQueue(queueFile);
@@ -358,13 +401,16 @@ try {
   const duplicate = queue.capture({
     clientEventId: 'event-b', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
   });
-  assert.equal(duplicate.kind, 'duplicate', '离线队列必须按稳定同类签名去重');
-  assert.equal(duplicate.clientEventId, 'event-a');
-  assert.equal(queue.pending().length, 1);
+  assert.equal(duplicate.kind, 'pending', '相同指纹的独立离线事件必须保留');
+  assert.equal(duplicate.clientEventId, 'event-b');
+  assert.equal(queue.pending().length, 2);
+  assert.equal(queue.capture({
+    clientEventId: 'event-a', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+  }).kind, 'duplicate', '同一 clientEventId 的重放仍须去重');
   queue.capture({
     clientEventId: 'event-c', stage: 'client_ui', phase: 'unhandledrejection', code: 'ui_runtime_error',
   });
-  assert.equal(queue.pending().length, 2, '不同阶段或错误码不是同类错误');
+  assert.equal(queue.pending().length, 3, '不同阶段或错误码不是同类错误');
 
   const aliceExtra = recordTeamError(db, {
     actorUserId: alice.principal.userId,
