@@ -1,3 +1,4 @@
+import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { parseUsageSnapshot } from './usage-snapshot.ts';
 import {
   isReassembledReworkJob,
@@ -52,6 +53,7 @@ import {
   LegacyMediaSubmissionUnknownError,
   isServerMediaExecution,
   legacyMediaExecutionRevision,
+  recordLegacyMediaAdmission,
   recoverLegacyMediaSubmission,
   settleLegacyMediaRemote,
   captureLegacyMediaFailure,
@@ -421,6 +423,7 @@ export async function runQueue(options: QueueOptions): Promise<void> {
         }
 
         await runJob(job, { timeoutMs, maxAttempts, abort: abort.signal });
+        if (isServerMediaExecution()) await yieldToIO();
       }
     }
 
@@ -632,9 +635,8 @@ async function runAuthorizedJob(
     }
   }
 
-  // Job was already claimed atomically by the worker pool.
-  // attempt and startedAt were set during claimNextJob().
-  let attempt = job.attempt;
+  const initialAttempt = job.attempt;
+  let attempt = initialAttempt;
   const startedAt = new Date().toISOString();
 
   // Preparation is not a provider call. Only publish these details after admission.
@@ -832,10 +834,7 @@ async function runAuthorizedJob(
           })
           : undefined,
         onAdmitted() {
-          attempt += 1;
-          job.attempt = attempt;
-          db.prepare('UPDATE jobs SET attempt = ?, startedAt = datetime(\'now\') WHERE id = ? AND status = \'running\'')
-            .run(attempt, job.id);
+          attempt = recordLegacyMediaAdmission('image', job);
         },
         send: async () => {
           admitted = true;
@@ -1961,7 +1960,9 @@ async function runAuthorizedJob(
 
     const effectiveMaxAttempts = job.unifiedModel ? 1 : (job.maxAttempts || maxAttempts || 2);
 
-    if (job.unifiedModel || attempt >= effectiveMaxAttempts) {
+    // 准入前失败没有消耗业务次数，回到 retrying 会无限重领。正常资源等待已转入 deferred。
+    const failedBeforeAdmission = isServerMediaExecution() && attempt === initialAttempt;
+    if (failedBeforeAdmission || job.unifiedModel || attempt >= effectiveMaxAttempts) {
       failLegacyMediaOperation({
         module: 'image', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision),
       });

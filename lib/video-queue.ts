@@ -1,3 +1,4 @@
+import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { filmAccountRef, verifiedFilmAccount } from './one-click-film/film-account.ts';
 import { videoJobUsageMeasurement } from './usage-video-measurement.ts';
 import { getDb } from './db.ts';
@@ -52,6 +53,7 @@ import {
   LegacyMediaRemoteFailedError,
   isServerMediaExecution,
   legacyMediaExecutionRevision,
+  recordLegacyMediaAdmission,
   captureLegacyMediaSubmitFailure,
   recoverLegacyMediaSubmission,
   settleLegacyMediaRemote,
@@ -391,6 +393,8 @@ export async function runVideoQueue(options: VideoQueueOptions): Promise<void> {
         const claimed = claimNextVideoJob(projectId, options.jobId);
         if (claimed.job) {
           await runVideoJob(claimed.job, { timeoutMs, abort: abort.signal });
+          // 同步失败只会排入微任务，下一次领取前让 HTTP、停机和定时器有机会运行。
+          if (isServerMediaExecution()) await yieldToIO();
           continue;
         }
         // 没有新任务时,自动续跑已掉出轮询窗口的 needs_check 任务(它们持有
@@ -645,7 +649,8 @@ async function runAuthorizedVideoJob(
     }
   }
 
-  let attempt = job.attempt;
+  const initialAttempt = job.attempt;
+  let attempt = initialAttempt;
   // 存量库旧行 maxAttempts 默认是 1(建表默认值也长期是 1),实际等于“无自动
   // 重试”;这里把 <= 1 的值统一视为未配置,兜底到运行时上限 2,让旧库也能
   // 自动重试一次。显式配置 > 1 的值(如 3)保持原样。
@@ -659,8 +664,6 @@ async function runAuthorizedVideoJob(
     writeLog({ jobId: job.id, projectId: job.projectId, level: 'error', message: msg, attempt });
   const logWarn = (msg: string) =>
     writeLog({ jobId: job.id, projectId: job.projectId, level: 'warn', message: msg, attempt });
-
-  logInfo(`Video job started (attempt ${attempt}/${effectiveMaxAttempts})`);
 
   let cleanupRequestAbort: (() => void) | undefined;
   try {
@@ -718,8 +721,6 @@ async function runAuthorizedVideoJob(
     const adapter = getVideoAdapter(provider.type);
     if (!adapter) throw new Error(`Unknown video provider type: ${provider.type}`);
 
-    logInfo(`Calling video API: ${redactMediaUrlForLog(runtime.baseUrl, apiKey)} (type=${provider.type}, model=${job.model}, duration=${job.durationSec}s)`);
-
     const reqAbort = new AbortController();
     const onAbort = () => reqAbort.abort();
     abort.addEventListener('abort', onAbort, { once: true });
@@ -738,9 +739,13 @@ async function runAuthorizedVideoJob(
       send: () => Promise<SubmitVideoResult>,
       prepare?: () => Promise<void>,
     ): Promise<SubmitVideoResult> {
+      function submit() {
+        logInfo(`开始提交视频（第 ${attempt}/${effectiveMaxAttempts} 次，模型 ${job.model}，时长 ${job.durationSec} 秒）`);
+        return send();
+      }
       if (!isServerMediaExecution()) {
         await prepare?.();
-        return send();
+        return submit();
       }
       usageSnapshot = unifiedExecution
         ? buildVideoJobUsageSnapshot(db, {
@@ -825,13 +830,10 @@ async function runAuthorizedVideoJob(
           }
         },
         onAdmitted() {
-          attempt += 1;
-          job.attempt = attempt;
-          db.prepare('UPDATE video_jobs SET attempt = ?, startedAt = datetime(\'now\') WHERE id = ? AND status = \'running\'')
-            .run(attempt, job.id);
+          attempt = recordLegacyMediaAdmission('video', job);
         },
         send: async () => {
-          const value = await send();
+          const value = await submit();
           const receipt: ExecutionReceipt = value.immediateVideoUrl
             ? { terminalState: 'succeeded', resultRef: value.immediateVideoUrl }
             : { remoteId: value.providerTaskId };
@@ -1007,7 +1009,6 @@ async function runAuthorizedVideoJob(
       }
       logInfo(`Resuming polling for existing task_id=${taskId}`);
     } else {
-      logInfo('Submitting video generation task...');
       const sourceImage = db
         .prepare(`SELECT * FROM image_assets WHERE id = ?`)
         .get(job.sourceImageId) as {
@@ -1319,7 +1320,7 @@ async function runAuthorizedVideoJob(
     }
 
     const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 2000);
-    logError(`Video job failed: ${errorMessage}`);
+    if (!isLegacyMediaExecutionDeferred(err)) logError(`Video job failed: ${errorMessage}`);
 
     if (unifiedExecution
       && (err instanceof LegacyMediaNotCreatedError || err instanceof LegacyMediaRemoteFailedError)) {
@@ -1499,7 +1500,9 @@ async function runAuthorizedVideoJob(
       return;
     }
 
-    if (job.unifiedModel || attempt >= effectiveMaxAttempts) {
+    // 团队版仅在准入后计次。未准入的异常不能靠 maxAttempts 退出，专用等待分支已在上方处理。
+    const failedBeforeAdmission = isServerMediaExecution() && attempt === initialAttempt;
+    if (failedBeforeAdmission || job.unifiedModel || attempt >= effectiveMaxAttempts) {
       failLegacyMediaOperation({
         module: 'video', taskId: job.id, inputRevision: legacyMediaExecutionRevision(job.executionRevision),
       });

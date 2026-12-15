@@ -318,6 +318,95 @@ try {
   assert.equal(held, 0, '远端明确终态后必须释放共享生成池，而不是等本地下载或进程退出');
   console.log('legacy media shared-pool test passed');
 
+  // 2026-12-15 事故：等待中的视频被另一个调度器领取，尚无发送意图。
+  // 在 SQLite 领取点设置上限，避免旧代码的微任务循环连测试超时器也饿死。
+  member('member-stalled');
+  project('project-stalled', 'member-stalled', 'shared-image');
+  videoJob('job-stalled', 'project-stalled', 'member-stalled');
+  const stalledOptions = { projectId: 'project-stalled', concurrency: 1, timeoutMs: 60_000 };
+  const stalledPolicy = { actorId: 'member-stalled', monthlyLimitMinor: null, paused: false };
+  updateActorPolicy(db, { ...stalledPolicy, personalConcurrency: 0, expectedVersion: 1 });
+  const waiting = videoQueue.runVideoQueue(stalledOptions);
+  const waitingUntil = Date.now() + 2000;
+  while (Date.now() < waitingUntil
+    && db.prepare("SELECT status FROM video_jobs WHERE id='job-stalled'").pluck().get() !== 'deferred') await sleep(10);
+  await videoQueue.drainVideoQueues();
+  await waiting;
+  const stalledOp = db.prepare("SELECT id FROM execution_operations WHERE taskId='job-stalled' AND status='deferred'")
+    .pluck().get() as string;
+  assert.ok(stalledOp);
+  assert.equal(db.prepare("SELECT count(*) FROM job_logs WHERE jobId='job-stalled'").pluck().get(), 0,
+    '正常排队等待不应循环写入提交和失败日志');
+  updateActorPolicy(db, { ...stalledPolicy, personalConcurrency: 1, expectedVersion: 2 });
+  const otherGrant = getTeamExecutionFacade().admit({
+    instanceId: 'legacy-media-test-instance', fence: 1, operationId: stalledOp,
+  });
+  assert.equal(otherGrant.kind, 'admitted');
+  db.prepare("UPDATE execution_operations SET updatedAt=datetime('now','-5 seconds') WHERE id=?").run(stalledOp);
+  let claims = 0;
+  let pendingClaims = 0;
+  let yielded = false;
+  db.function('count_stalled_claims', (status) => {
+    // deferred 领取后本来就有 100ms 退避。只测被错误放回 pending 后的连续领取。
+    if (status === 'pending' && ++pendingClaims === 1) setImmediate(() => { yielded = true; });
+    if (++claims > 12) throw new Error(`无进展连续领取 pending ${pendingClaims} 次，事件循环已让出=${yielded}`);
+    return 0;
+  });
+  db.exec(`CREATE TEMP TRIGGER guard_video_loop BEFORE UPDATE OF status ON video_jobs
+    WHEN NEW.projectId='project-stalled' AND NEW.status='running' AND OLD.status!='running'
+    BEGIN SELECT count_stalled_claims(OLD.status); END`);
+  await videoQueue.runVideoQueue(stalledOptions);
+  assert.equal(claims, 1);
+  assert.equal(videoSubmits, 1, '遇到已被领取的操作不能重复发起付费请求');
+  assert.deepEqual(db.prepare("SELECT status,attempt FROM video_jobs WHERE id='job-stalled'").get(),
+    { status: 'needs_check', attempt: 0 });
+  assert.equal(db.prepare('SELECT submissionState FROM execution_attempts WHERE id=?').pluck()
+    .get(otherGrant.grant.attempt.id), 'not_sent', '本次领取不能结算别的执行者持有的许可');
+  await getTeamExecutionFacade().settle({
+    attemptId: otherGrant.grant.attempt.id, outcome: 'not_created', actualCost: null, remoteTerminal: true,
+  });
+
+  // 其他准入前的确定性错误也不消耗 attempt。后续任务必须能运行，且要给 I/O 机会。
+  videoProvider('disabled-video', 'openai-video', baseUrl);
+  db.prepare("UPDATE video_providers SET enabled=0 WHERE id='disabled-video'").run();
+  videoJob('disabled-1', 'project-stalled', 'member-stalled', 'disabled-video');
+  videoJob('disabled-2', 'project-stalled', 'member-stalled', 'disabled-video');
+  claims = 0;
+  yielded = false;
+  await videoQueue.runVideoQueue(stalledOptions);
+  assert.equal(claims, 2);
+  assert.equal(yielded, true, '连续同步失败不能饿死事件循环');
+  assert.equal(db.prepare(`SELECT count(*) FROM video_jobs WHERE id IN ('disabled-1','disabled-2')
+    AND status='failed' AND attempt=0`).pluck().get(), 2);
+
+  // 已取得许可，但还未持久化业务计数。模拟更新失败，检查本次自己的名额和费用预留。
+  videoJob('claim-write-failure', 'project-stalled', 'member-stalled');
+  db.exec(`CREATE TEMP TRIGGER fail_video_counter BEFORE UPDATE OF attempt ON video_jobs
+    WHEN NEW.id='claim-write-failure' AND NEW.attempt>OLD.attempt
+    BEGIN SELECT RAISE(ABORT,'模拟业务计数写入失败'); END`);
+  await videoQueue.runVideoQueue({ ...stalledOptions, jobId: 'claim-write-failure' });
+  assert.deepEqual(db.prepare("SELECT status,attempt FROM video_jobs WHERE id='claim-write-failure'").get(),
+    { status: 'failed', attempt: 0 });
+  assert.deepEqual(db.prepare(`SELECT a.terminalState, a.intentJournalSeq FROM execution_attempts a
+    JOIN execution_operations o ON a.operationId=o.id WHERE o.taskId='claim-write-failure'`).all(),
+  [{ terminalState: 'not_created', intentJournalSeq: null }]);
+  assert.equal(db.prepare(`SELECT count(*) FROM execution_reservations r JOIN execution_operations o
+    ON r.operationId=o.id WHERE o.taskId='claim-write-failure' AND r.state='held'`).pluck().get(), 0);
+  assert.equal(videoSubmits, 1);
+  db.exec('DROP TRIGGER fail_video_counter');
+  db.exec('DROP TRIGGER guard_video_loop');
+  provider('missing-key-image', 'openai-compatible', baseUrl);
+  db.prepare("UPDATE providers SET apiKey='' WHERE id='missing-key-image'").run();
+  imageJob('missing-key', 'project-stalled', 'member-stalled', 'missing-key-image');
+  db.exec(`CREATE TEMP TRIGGER guard_image_loop BEFORE UPDATE OF status ON jobs
+    WHEN NEW.id='missing-key' AND NEW.status='retrying'
+    BEGIN SELECT RAISE(ABORT,'未准入的图片不得无限回队'); END`);
+  await queue.runQueue({ ...stalledOptions, maxAttempts: 2 });
+  assert.deepEqual(db.prepare("SELECT status,attempt FROM jobs WHERE id='missing-key'").get(),
+    { status: 'failed', attempt: 0 });
+  db.exec('DROP TRIGGER guard_image_loop');
+  console.log('legacy video admission conflict and preflight guard passed');
+
   const canvasOperation = getTeamExecutionFacade().enqueue({
     operationKey: 'canvas/canvas-before-legacy/submit/r0',
     actor: { userId: 'member-image' },
