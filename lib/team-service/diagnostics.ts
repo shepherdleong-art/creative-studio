@@ -30,6 +30,7 @@ export type TeamErrorStage = typeof TEAM_ERROR_STAGES[number];
 export type TeamErrorOrigin = 'server' | 'server_api' | 'worker' | 'client';
 export type TeamErrorOutcome = 'final' | 'recovered';
 const CLIENT_UI_STATS_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const CLIENT_UI_STATS_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
 export interface TeamViewer {
   userId: string;
@@ -46,6 +47,18 @@ export class TeamDiagnosticsError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export function parseTeamErrorStatsSnapshot(value: string | null, now: Date = new Date()): Date {
+  if (value === null) return now;
+  if (!CLIENT_UI_STATS_TIMESTAMP.test(value)) {
+    throw new TeamDiagnosticsError(400, 'invalid_stats_snapshot', '统计时点格式无效。');
+  }
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || parsed > now.getTime()) {
+    throw new TeamDiagnosticsError(400, 'invalid_stats_snapshot', '统计时点无效或晚于当前时间。');
+  }
+  return new Date(parsed);
 }
 
 export interface TeamErrorView {
@@ -274,6 +287,12 @@ function optionalId(value: unknown): string | null {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,127}$/i.test(value) ? value : null;
 }
 
+function optionalTaskId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim();
+  return /^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(normalized) ? normalized : null;
+}
+
 function optionalVersion(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const normalized = value.trim();
@@ -282,6 +301,21 @@ function optionalVersion(value: unknown): string | null {
 
 function optionalStatus(value: unknown): number | null {
   return Number.isInteger(value) && Number(value) >= 100 && Number(value) <= 599 ? Number(value) : null;
+}
+
+function normalizedClientUiPhase(value: unknown): string | null {
+  return requiredToken(value, '', 80) || null;
+}
+
+function assertClientUiEventPair(stage: TeamErrorStage, phase: string | null, code: string): void {
+  if (stage !== 'client_ui') return;
+  if ((phase === 'error' && code === 'ui_runtime_error')
+    || (phase === 'unhandledrejection' && code === 'unhandled_rejection')) return;
+  throw new TeamDiagnosticsError(
+    400,
+    'invalid_client_ui_event_pair',
+    '客户端界面错误只接受 error/ui_runtime_error 或 unhandledrejection/unhandled_rejection。',
+  );
 }
 
 function safeProviderSnapshotModel(serialized: string | null | undefined): string | null {
@@ -308,7 +342,8 @@ function clientUiFieldsForRow(row: ErrorRow): SanitizedClientUiDiagnostic | null
 
 function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = null): TeamErrorView {
   const remotePollRecovered = row.remotePollRecovered === 1;
-  const taskAssociation = row.taskId ? 'verified' : 'unknown';
+  const taskId = optionalTaskId(row.taskId);
+  const taskAssociation = taskId ? 'verified' : 'unknown';
   const clientUi = clientUiFieldsForRow(row);
   const classification: ClientUiClassification = clientUi
     ? clientUiClassification(clientUi, row.phase, row.code)
@@ -319,7 +354,7 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
     ...(row.employeeId !== undefined ? { employeeId: row.employeeId } : {}),
     ...(row.displayName !== undefined ? { actorDisplayName: row.displayName } : {}),
     module: row.module,
-    taskId: row.taskId,
+    taskId,
     operationId: row.operationId,
     attemptId: row.attemptId,
     transferId: row.transferId ?? null,
@@ -342,9 +377,9 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
     eventKey: row.eventKey ?? null,
     scopeName: row.scopeName ?? null,
     model: row.model ?? safeProviderSnapshotModel(row.providerSnapshotJson),
-    taskHref: row.taskId ? `/team/errors/${encodeURIComponent(row.id)}/task` : null,
+    taskHref: taskId ? `/team/errors/${encodeURIComponent(row.id)}/task` : null,
     taskAssociation,
-    impactLabel: row.taskId ? '已关联生产任务' : '生产影响未知',
+    impactLabel: taskId ? '已关联生产任务' : '生产影响未知',
     clientEntry: clientUi?.clientEntry ?? null,
     clientEntryLabel: clientUi?.clientEntry ? CLIENT_UI_ENTRY_LABELS[clientUi.clientEntry] : null,
     capturedAt: clientUi?.capturedAt ?? null,
@@ -483,9 +518,13 @@ export function recordTeamError(
       .pluck().get(actorUserId, clientEventId) as string | undefined;
     if (existing) return getError(db, existing)!;
   }
-  const id = randomUUID();
   const stage = input.stage;
+  const code = requiredToken(input.code, 'unknown_error');
+  const phase = normalizedClientUiPhase(input.phase);
+  assertClientUiEventPair(stage, phase, code);
+  const id = randomUUID();
   const receivedAt = options.now ?? new Date();
+  const taskId = associated?.taskId ?? optionalTaskId(input.taskId);
   const clientUi = stage === 'client_ui' ? sanitizeClientUiDiagnostic(input, receivedAt) : null;
   db.prepare(`
     INSERT INTO team_error_records (
@@ -498,18 +537,18 @@ export function recordTeamError(
   `).run(
     id, actorUserId,
     associated?.module ?? requiredToken(input.module, 'unknown', 60),
-    associated?.taskId ?? input.taskId ?? null,
+    taskId,
     associated?.operationId ?? input.operationId ?? null,
     associated?.attemptId ?? input.attemptId ?? null,
     associated?.scopeType ?? input.scope?.resourceType ?? null,
     associated?.scopeId ?? input.scope?.resourceId ?? null,
-    stage, requiredToken(input.code, 'unknown_error'), optionalStatus(input.statusCode),
+    stage, code, optionalStatus(input.statusCode),
     STAGE_MESSAGES[stage],
     optionalVersion(input.clientVersion) ?? optionalVersion(associated?.clientVersion),
     optionalVersion(input.serverReleaseId) ?? optionalVersion(associated?.serverReleaseId),
     optionalVersion(input.configVersion) ?? optionalVersion(associated?.configVersion),
     clientEventId, optionalId(input.transferId),
-    requiredToken(input.phase, '', 80) || null,
+    phase,
     eventKey, input.origin ?? teamErrorOrigin(stage), outcome, receivedAt.toISOString(),
     clientUi?.clientEntry ?? null,
     clientUi?.capturedAt ?? null,
@@ -594,12 +633,13 @@ export function reportClientError(
   },
   versions: { clientVersion?: string; serverReleaseId?: string },
 ): TeamErrorView {
-  const association = input.taskId?.trim()
-    ? associationForTask(db, input.taskId.trim())
+  const requestedTaskId = optionalTaskId(input.taskId);
+  const association = requestedTaskId
+    ? associationForTask(db, requestedTaskId)
     : input.resourceType && input.resourceId
       ? associationForResource(db, requiredToken(input.resourceType, ''), input.resourceId)
       : null;
-  const associationRequested = Boolean(input.taskId?.trim() || (input.resourceType && input.resourceId));
+  const associationRequested = Boolean(requestedTaskId || (input.resourceType && input.resourceId));
   if (associationRequested && (!association || (viewer.role !== 'admin' && association.actorId !== viewer.userId))) {
     throw new TeamDiagnosticsError(403, 'error_task_forbidden', '无法核验该任务的归属，错误上报已拒绝。');
   }
@@ -616,7 +656,7 @@ export function reportClientError(
   return recordTeamError(db, {
     actorUserId,
     module: association?.module ?? 'client',
-    taskId: association?.taskId ?? input.taskId ?? null,
+    taskId: association?.taskId ?? null,
     operationId: association?.operationId || null,
     attemptId: association?.attemptId ?? null,
     scope: association ? { resourceType: association.scopeType, resourceId: association.scopeId } : null,
@@ -650,7 +690,8 @@ export function getTeamErrorTask(
   errorId: string,
 ) {
   const row = db.prepare('SELECT taskId FROM team_error_records WHERE id = ?').get(errorId) as { taskId: string | null } | undefined;
-  if (!row?.taskId || !listTeamErrors(db, viewer, { errorId }).items.length) {
+  const taskId = optionalTaskId(row?.taskId);
+  if (!taskId || !listTeamErrors(db, viewer, { errorId }).items.length) {
     throw new TeamDiagnosticsError(404, 'error_not_found', '错误记录不存在。');
   }
   return db.prepare(`SELECT o.id AS operationId, o.taskId, o.step, o.module,
@@ -658,7 +699,7 @@ export function getTeamErrorTask(
     a.id AS attemptId, a.transportSeq, a.terminalState, a.errorCode,
     a.providerSnapshotJson
     FROM execution_operations o LEFT JOIN execution_attempts a ON a.operationId = o.id
-    WHERE o.taskId = ? ORDER BY o.updatedAt DESC, a.transportSeq DESC LIMIT 100`).all(row.taskId)
+    WHERE o.taskId = ? ORDER BY o.updatedAt DESC, a.transportSeq DESC LIMIT 100`).all(taskId)
     .map((value) => {
       const item = value as Record<string, unknown>;
       return {

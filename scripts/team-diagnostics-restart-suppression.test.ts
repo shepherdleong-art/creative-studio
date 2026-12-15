@@ -295,7 +295,7 @@ try {
   );
   assert.notEqual(
     diagnosticEventSignature({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error' }),
-    diagnosticEventSignature({ stage: 'client_ui', phase: 'unhandledrejection', code: 'ui_runtime_error' }),
+    diagnosticEventSignature({ stage: 'client_ui', phase: 'unhandledrejection', code: 'unhandled_rejection' }),
   );
   for (const message of [
     'render exploded at https://example.test/?signature=secret',
@@ -408,7 +408,7 @@ try {
     clientEventId: 'event-a', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
   }).kind, 'duplicate', '同一 clientEventId 的重放仍须去重');
   queue.capture({
-    clientEventId: 'event-c', stage: 'client_ui', phase: 'unhandledrejection', code: 'ui_runtime_error',
+    clientEventId: 'event-c', stage: 'client_ui', phase: 'unhandledrejection', code: 'unhandled_rejection',
   });
   assert.equal(queue.pending().length, 3, '不同阶段或错误码不是同类错误');
 
@@ -571,10 +571,18 @@ try {
     { headers: { Cookie: adminCookie } },
   ));
   const adminList = await adminListResponse.json() as {
-    items: Array<{ similarStats: { reportCount: number; accountCount: number } | null }>;
+    items: Array<{
+      similarStats: {
+        reportCount: number;
+        accountCount: number;
+        windowStart: string;
+        windowEnd: string;
+      } | null;
+    }>;
   };
   assert.equal(adminList.items[0].similarStats?.reportCount, 1);
   assert.equal(adminList.items[0].similarStats?.accountCount, 1);
+  const adminSnapshotAt = adminList.items[0].similarStats!.windowEnd;
   getTeamErrorDiagnostic(db, { userId: alice.principal.userId, role: 'employee' }, apiReport.errorId);
 
   const employeeDownloadResponse = await errorDiagnosticsRoute.GET(
@@ -600,7 +608,7 @@ try {
   });
   assert.doesNotMatch(JSON.stringify(employeeDownload), /SECRET|C:\\\\private|Authorization/);
   const adminDownloadResponse = await errorDiagnosticsRoute.GET(
-    new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics`, {
+    new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics?at=${encodeURIComponent(adminSnapshotAt)}`, {
       headers: { Cookie: adminCookie },
     }),
     { params: Promise.resolve({ id: apiReport.errorId }) },
@@ -610,14 +618,23 @@ try {
     route: string | null;
     capturedAt: string | null;
     sourceLocation: unknown;
-    similarStats: { reportCount: number; accountCount: number } | null;
+    similarStats: { reportCount: number; accountCount: number; windowStart: string; windowEnd: string } | null;
   };
   assert.equal(adminDownload.route, employeeDownload.route);
   assert.equal(adminDownload.capturedAt, employeeDownload.capturedAt);
   assert.deepEqual(adminDownload.sourceLocation, employeeDownload.sourceLocation);
-  assert.equal(adminDownload.similarStats?.reportCount, adminList.items[0].similarStats?.reportCount);
-  assert.equal(adminDownload.similarStats?.accountCount, adminList.items[0].similarStats?.accountCount);
+  assert.deepEqual(adminDownload.similarStats, adminList.items[0].similarStats,
+    '诊断下载必须使用列表快照 at 生成完全相同的统计窗口');
   assert.doesNotMatch(JSON.stringify(adminDownload), /SECRET|C:\\\\private|Authorization/);
+  for (const invalidAt of ['not-a-time', new Date(Date.now() + 60_000).toISOString()]) {
+    const invalidSnapshotResponse = await errorDiagnosticsRoute.GET(
+      new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics?at=${encodeURIComponent(invalidAt)}`, {
+        headers: { Cookie: adminCookie },
+      }),
+      { params: Promise.resolve({ id: apiReport.errorId }) },
+    );
+    assert.equal(invalidSnapshotResponse.status, 400, `非法/未来统计时点必须拒绝：${invalidAt}`);
+  }
   const bobDownloadResponse = await errorDiagnosticsRoute.GET(
     new Request(`https://studio.example.test/api/team/errors/${apiReport.errorId}/diagnostics`, {
       headers: { Cookie: bob.cookie },
@@ -632,6 +649,40 @@ try {
     messageFingerprint: '1122334455667788', fingerprintVersion: 'client-ui-v1',
   }));
   assert.equal(forgedAssociationResponse.status, 403, '伪造任务关联必须拒绝');
+  const whitespaceTaskResponse = await reportErrorsRoute.POST(reportRequest({
+    clientEventId: 'api-ui-whitespace-task',
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', taskId: '   ',
+  }));
+  assert.equal(whitespaceTaskResponse.status, 201);
+  const whitespaceTask = await whitespaceTaskResponse.json() as {
+    taskId: string | null;
+    taskAssociation: string;
+    impactLabel: string;
+    taskHref: string | null;
+  };
+  assert.equal(whitespaceTask.taskId, null);
+  assert.equal(whitespaceTask.taskAssociation, 'unknown');
+  assert.equal(whitespaceTask.impactLabel, '生产影响未知');
+  assert.equal(whitespaceTask.taskHref, null);
+  const forgedSourceResponse = await reportErrorsRoute.POST(reportRequest({
+    clientEventId: 'api-ui-forged-source',
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    route: '/settings', exceptionType: 'error', summaryCode: 'render_failed',
+    messageFingerprint: '1122334455667788', fingerprintVersion: 'client-ui-v1',
+    sourceFile: 'components/team/TeamErrorsPanel.tsx', sourceLine: 88, sourceColumn: 5,
+  }));
+  assert.equal(forgedSourceResponse.status, 201, '非法代码位置只能单项丢弃，基础报告仍须有效');
+  const forgedSource = await forgedSourceResponse.json() as {
+    sourceLocation: unknown;
+    classification: string;
+  };
+  assert.equal(forgedSource.sourceLocation, null);
+  assert.equal(forgedSource.classification, 'classified');
+  const invalidPairResponse = await reportErrorsRoute.POST(reportRequest({
+    clientEventId: 'api-ui-invalid-pair',
+    stage: 'client_ui', phase: 'error', code: 'unhandled_rejection',
+  }));
+  assert.equal(invalidPairResponse.status, 400, 'API 必须拒绝任意 client_ui phase/code 组合');
 
   assert.equal(bob.principal.userId.length > 0, true);
   console.log('PASS restart diagnostics suppression, client filtering, resolved stability and scoped batch resolution');

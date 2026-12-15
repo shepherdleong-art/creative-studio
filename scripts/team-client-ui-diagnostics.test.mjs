@@ -223,6 +223,34 @@ try {
   assert.notEqual(bridgePayloads.at(-2).clientEventId, bridgePayloads.at(-1).clientEventId,
     '相同指纹的独立异常对象必须保留不同事件编号');
 
+  const primitiveListeners = new Map();
+  const primitivePayloads = [];
+  const primitiveWindow = {
+    addEventListener(name, listener) { primitiveListeners.set(name, listener); },
+    removeEventListener() {},
+    location: { pathname: '/team/errors', origin: 'https://studio.example.test' },
+    desktopBridge: {
+      reportClientError(input) { primitivePayloads.push(structuredClone(input)); },
+    },
+  };
+  new Function('window', 'crypto', CLIENT_UI_DIAGNOSTICS_SCRIPT)(primitiveWindow, {
+    randomUUID: () => crypto.randomUUID(),
+  });
+  const realDateNow = Date.now;
+  let primitiveNow = realDateNow();
+  try {
+    Date.now = () => primitiveNow;
+    primitiveListeners.get('unhandledrejection')({ reason: 'identical primitive reason' });
+    primitiveListeners.get('unhandledrejection')({ reason: 'identical primitive reason' });
+    assert.equal(primitivePayloads.length, 1, '同一短窗口内的原始值重复通知仍须抑制');
+    primitiveNow += 1_100;
+    primitiveListeners.get('unhandledrejection')({ reason: 'identical primitive reason' });
+    assert.equal(primitivePayloads.length, 2, '相同字符串原因在防风暴窗口后必须能作为独立事件上报');
+    assert.notEqual(primitivePayloads[0].clientEventId, primitivePayloads[1].clientEventId);
+  } finally {
+    Date.now = realDateNow;
+  }
+
   const ttlListeners = new Map();
   const ttlReports = [];
   const ttlTarget = {

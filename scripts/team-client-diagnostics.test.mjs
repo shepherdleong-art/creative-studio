@@ -5,14 +5,14 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { ClientDiagnosticQueue } = require('../dist-desktop/client/client-diagnostics.js');
+const { ClientDiagnosticQueue, sanitizeClientDiagnostic } = require('../dist-desktop/client/client-diagnostics.js');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'team-client-diagnostics-'));
 const filePath = path.join(root, 'accounts', 'account-a', 'diagnostics.json');
 try {
   const queue = new ClientDiagnosticQueue(filePath, { maxEvents: 2 });
   const input = {
     clientEventId: 'ui-event-a', stage: 'client_ui', phase: 'unhandledrejection',
-    code: 'async_rejection', clientVersion: '0.7.1',
+    code: 'unhandled_rejection', clientVersion: '0.7.1',
     message: 'Cookie=secret Authorization: Bearer secret https://example.test/?signature=secret C:\\private\\original.png',
     stack: 'sensitive source text', requestBody: 'must not persist', cookies: 'must not persist',
   };
@@ -102,6 +102,53 @@ try {
   const legacyPersisted = fs.readFileSync(legacyFile, 'utf8');
   assert.equal(legacyPersisted.includes('legacy raw secret'), false, '旧队列重读后必须清除原文');
   assert.equal(legacyPersisted.includes('legacy raw stack'), false, '旧队列重读后必须清除堆栈');
+
+  const observedQueueFile = path.join(root, 'observed-new', 'diagnostics.json');
+  const observedQueue = new ClientDiagnosticQueue(observedQueueFile);
+  observedQueue.capture({
+    clientEventId: 'new-without-capture', stage: 'download', phase: 'transport', code: 'offline',
+  });
+  const observedNew = observedQueue.pending()[0];
+  assert.equal(Object.hasOwn(observedNew, 'capturedAt'), false, '新事件缺捕获时间时不得伪造 capturedAt');
+  assert.match(observedNew.queuedAt, /^\d{4}-\d{2}-\d{2}T/, '新事件必须获得内部排队观察时间');
+
+  const legacyObservedAt = Date.now() - 2 * 24 * 60 * 60 * 1000;
+  const legacyYoungFile = path.join(root, 'legacy-young', 'diagnostics.json');
+  fs.mkdirSync(path.dirname(legacyYoungFile), { recursive: true });
+  fs.writeFileSync(legacyYoungFile, JSON.stringify({
+    schemaVersion: 1,
+    events: [{
+      clientEventId: 'legacy-young-missing-time', stage: 'client_ui', phase: 'error',
+      code: 'ui_runtime_error', route: '/team/errors',
+    }],
+  }));
+  const legacyObservedDate = new Date(legacyObservedAt);
+  fs.utimesSync(legacyYoungFile, legacyObservedDate, legacyObservedDate);
+  const legacyYoung = new ClientDiagnosticQueue(legacyYoungFile);
+  const youngEvent = legacyYoung.pending()[0];
+  assert.ok(youngEvent, '缺捕获时间但年轻于 7 天的旧事件必须仍可读');
+  assert.equal(Object.hasOwn(youngEvent, 'capturedAt'), false);
+  assert.ok(Math.abs(Date.parse(youngEvent.queuedAt) - legacyObservedAt) < 5,
+    '首次读取旧文件必须使用文件 mtime 作为内部观察时间');
+  assert.equal(
+    new ClientDiagnosticQueue(legacyYoungFile).pending()[0]?.queuedAt,
+    youngEvent.queuedAt,
+    '重读旧队列必须保留首次观察时间，不能刷新为当前时间',
+  );
+
+  const legacyOldFile = path.join(root, 'legacy-old', 'diagnostics.json');
+  fs.mkdirSync(path.dirname(legacyOldFile), { recursive: true });
+  fs.writeFileSync(legacyOldFile, JSON.stringify({
+    schemaVersion: 1,
+    events: [{
+      clientEventId: 'legacy-old-missing-time', stage: 'client_ui', phase: 'error',
+      code: 'ui_runtime_error', route: '/team/errors',
+    }],
+  }));
+  const legacyOldDate = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(legacyOldFile, legacyOldDate, legacyOldDate);
+  assert.deepEqual(new ClientDiagnosticQueue(legacyOldFile).pending(), [],
+    '缺捕获时间且文件 mtime 超过 7 天的旧事件必须丢弃');
   console.log('PASS client diagnostic stable identity, bounded persistence and acknowledgement');
   const { ClientDiagnosticReporter } = require('../dist-desktop/client/client-diagnostic-reporter.js');
   let userId = 'alice';
@@ -127,7 +174,7 @@ try {
     origin: 'https://studio.example.test', stateRoot: root, clientDeviceId: '11111111-1111-4111-8111-111111111111',
     clientVersion: '0.7.1', session,
   });
-  reporter.capture({ stage: 'client_ui', phase: 'error', code: 'render_failed', clientEventId: 'logged-out-event' });
+  reporter.capture({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', clientEventId: 'logged-out-event' });
   assert.equal(reporter.pending().length, 0, '未登录事件不能绑定到之后的账号');
   reporter.setIdentity(userId);
   const event = { stage: 'download', phase: 'transport', code: 'network_offline', transferId: '22222222-2222-4222-8222-222222222222', clientEventId: 'transfer-alice' };
@@ -196,6 +243,17 @@ try {
     messageFingerprint: '0011223344556677', fingerprintVersion: 'client-ui-v1',
     sourceFile: 'static/chunks/app/project.js', sourceLine: 17, sourceColumn: 9,
   }, '实际 POST 必须携带完整白名单契约字段');
+  const forgedSource = sanitizeClientDiagnostic({
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    sourceFile: 'components/team/TeamErrorsPanel.tsx', sourceLine: 88, sourceColumn: 5,
+  });
+  assert.equal(Object.hasOwn(forgedSource, 'sourceFile'), false,
+    '桌面队列只接受 canonical 构建产物代码位置');
+  const canonicalSource = sanitizeClientDiagnostic({
+    stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
+    sourceFile: 'static/chunks/app/settings/page-safe.js', sourceLine: 8, sourceColumn: 3,
+  });
+  assert.equal(canonicalSource.sourceFile, 'static/chunks/app/settings/page-safe.js');
   assert.equal(JSON.stringify(fullBodies[0]).includes('secret'), false);
   const transportFiles = fs.readdirSync(transportRoot, { recursive: true })
     .filter((entry) => String(entry).endsWith('.json'))
@@ -206,6 +264,14 @@ try {
   assert.equal(transportFiles.includes('must-not-persist'), false, '离线文件不得保留任意扩展字段');
   await fullReporter.flush();
   assert.equal(fullBodies.length, 1, '旧服务端成功确认后不得重发');
+  fullReporter.capture({
+    clientEventId: 'full-without-capture', stage: 'download', phase: 'transport', code: 'offline',
+  });
+  await fullReporter.flush();
+  assert.equal(fullBodies.length, 2);
+  assert.equal(Object.hasOwn(fullBodies[1], 'capturedAt'), false);
+  assert.equal(Object.hasOwn(fullBodies[1], 'queuedAt'), false,
+    '内部 queuedAt 绝不得进入桌面 POST 正文');
 
   const raceRoot = path.join(root, 'account-race');
   let activeUser = 'alice';

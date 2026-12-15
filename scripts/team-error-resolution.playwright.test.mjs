@@ -27,7 +27,7 @@ const LONG_ERROR_ID = `ticket04-long-${'a'.repeat(84)}`;
 const LONG_OPERATION_ID = `operation-${'b'.repeat(108)}`;
 const LONG_ATTEMPT_ID = `attempt-${'c'.repeat(112)}`;
 const LONG_TRANSFER_ID = `transfer-${'d'.repeat(112)}`;
-const LONG_SOURCE_FILE = `components/team/${'deeply-nested-diagnostic-'.repeat(3)}panel.tsx`;
+const LONG_SOURCE_FILE = `static/chunks/team/${'deeply-nested-diagnostic-'.repeat(3)}panel.js`;
 const LONG_FINGERPRINT = 'deadbeef'.repeat(4);
 const LINKED_TASK_ID = 'ticket04-linked-task';
 const records = new WeakMap();
@@ -204,23 +204,27 @@ function triggerProductionDesktopError(remote, {
   return bridgePayload;
 }
 
-async function captureDesktopProjectError(ctx) {
-  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lins-desktop-bridge-'));
-  const harness = createDesktopSessionHarness(ctx.employeeSession, ctx.api.baseUrl);
+function ticketProjectFailure(ctx) {
+  const failure = new TypeError(
+    `项目时间线无法读取 Authorization=${SENSITIVE_FIXTURE} 机密素材-林视产品主图.png`,
+  );
+  failure.stack = [
+    `TypeError: ${failure.message}`,
+    `    at renderProject (${ctx.api.baseUrl}/_next/static/chunks/app/projects/page-ticket04.js:44:9?signature=${encodeURIComponent(SENSITIVE_FIXTURE)})`,
+  ].join('\n');
+  return failure;
+}
+
+async function captureDesktopUiFailure(ctx, session, label, failure, pathname, operation) {
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), `lins-desktop-${label}-`));
+  const harness = createDesktopSessionHarness(session, ctx.api.baseUrl);
   const remote = await startCompiledDesktopStack(harness, stateRoot);
   try {
-    const failure = new TypeError(
-      `项目时间线无法读取 Authorization=${SENSITIVE_FIXTURE} 机密素材-林视产品主图.png`,
-    );
-    failure.stack = [
-      `TypeError: ${failure.message}`,
-      `    at renderProject (${ctx.api.baseUrl}/_next/static/chunks/app/projects/page-ticket04.js:44:9?signature=${encodeURIComponent(SENSITIVE_FIXTURE)})`,
-    ].join('\n');
     const bridgePayload = triggerProductionDesktopError(remote, {
       origin: ctx.api.baseUrl,
-      pathname: `/projects/${ctx.project.id}?signature=${encodeURIComponent(SENSITIVE_FIXTURE)}`,
+      pathname,
       error: failure,
-      operation: 'switch_step',
+      operation,
     });
     let row;
     try {
@@ -235,15 +239,9 @@ async function captureDesktopProjectError(ctx) {
     assert.equal(harness.postedHeaders[0].clientVersion, '0.7.1',
       '真实桥接必须保留客户端版本以通过兼容闸门');
     assert.equal(bridgePayload.clientEntry, 'thin_client');
-    assert.equal(bridgePayload.route, '/projects/<id>');
-    assert.equal(bridgePayload.operation, 'switch_step');
-    assert.equal(bridgePayload.exceptionType, 'type_error');
-    assert.equal(bridgePayload.sourceFile, 'static/chunks/app/projects/page-ticket04.js');
-    assert.deepEqual([bridgePayload.sourceLine, bridgePayload.sourceColumn], [44, 9]);
     assert.equal(row.clientEntry, 'thin_client');
-    assert.equal(row.clientOperation, 'switch_step');
+    assert.equal(row.clientOperation, operation ?? null);
     assert.equal(row.exceptionType, 'type_error');
-    assert.equal(row.sourceFile, 'static/chunks/app/projects/page-ticket04.js');
     assertSensitiveAbsent(JSON.stringify({ bridgePayload, postedBody: harness.postedBodies[0], row }),
       '桌面桥接/队列/正文/记录');
     const localState = fs.readdirSync(stateRoot, { recursive: true })
@@ -251,17 +249,6 @@ async function captureDesktopProjectError(ctx) {
       .map((entry) => fs.readFileSync(path.join(stateRoot, String(entry)), 'utf8'))
       .join('\n');
     assertSensitiveAbsent(localState, '桌面本地诊断文件');
-    closedLoop.A.desktop = {
-      passed: true,
-      errorId: row.id,
-      route: row.clientRoute,
-      operation: row.clientOperation,
-      exceptionType: row.exceptionType,
-      source: `${row.sourceFile}:${row.sourceLine}:${row.sourceColumn}`,
-      clientVersion: row.clientVersion,
-      capturedAt: row.capturedAt,
-      receivedAt: row.createdAt,
-    };
     return {
       errorId: row.id,
       receivedAt: row.createdAt,
@@ -273,6 +260,36 @@ async function captureDesktopProjectError(ctx) {
     await remote.stop();
     fs.rmSync(stateRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+}
+
+async function captureDesktopProjectError(ctx) {
+  const captured = await captureDesktopUiFailure(
+    ctx,
+    ctx.employeeSession,
+    'bridge',
+    ticketProjectFailure(ctx),
+    `/projects/${ctx.project.id}?signature=${encodeURIComponent(SENSITIVE_FIXTURE)}`,
+    'switch_step',
+  );
+  const { bridgePayload, row } = captured;
+  assert.equal(bridgePayload.route, '/projects/<id>');
+  assert.equal(bridgePayload.operation, 'switch_step');
+  assert.equal(bridgePayload.exceptionType, 'type_error');
+  assert.equal(bridgePayload.sourceFile, 'static/chunks/app/projects/page-ticket04.js');
+  assert.deepEqual([bridgePayload.sourceLine, bridgePayload.sourceColumn], [44, 9]);
+  assert.equal(row.sourceFile, 'static/chunks/app/projects/page-ticket04.js');
+  closedLoop.A.desktop = {
+    passed: true,
+    errorId: row.id,
+    route: row.clientRoute,
+    operation: row.clientOperation,
+    exceptionType: row.exceptionType,
+    source: `${row.sourceFile}:${row.sourceLine}:${row.sourceColumn}`,
+    clientVersion: row.clientVersion,
+    capturedAt: row.capturedAt,
+    receivedAt: row.createdAt,
+  };
+  return captured;
 }
 
 async function waitForDiagnosticPending(remote, clientEventId) {
@@ -538,7 +555,41 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
   const target = targetLookup.items[0];
   assert.equal(target?.errorId, desktopCapture.errorId, '按编号必须能读回真实桌面采集记录');
   const projectRoute = `/projects/${ctx.project.id}`;
-  const shared = uiDiagnostic('ticket04-shared-second', {
+  const projectPath = `/projects/${ctx.project.id}?signature=${encodeURIComponent(SENSITIVE_FIXTURE)}`;
+  const aliceSecondCapture = await captureDesktopUiFailure(
+    ctx,
+    ctx.employeeSession,
+    'b-alice-second',
+    ticketProjectFailure(ctx),
+    projectPath,
+    'switch_step',
+  );
+  const bobCapture = await captureDesktopUiFailure(
+    ctx,
+    secondSession,
+    'b-bob',
+    ticketProjectFailure(ctx),
+    projectPath,
+    'switch_step',
+  );
+  const sameClassCaptures = [desktopCapture, aliceSecondCapture, bobCapture];
+  assert.equal(new Set(sameClassCaptures.map((capture) => capture.postedBody.clientEventId)).size, 3,
+    'B 的三条独立报告必须来自三次真实采集，而不是手工复制最终正文');
+  for (const capture of sameClassCaptures) {
+    assert.equal(capture.postedBody.route, '/projects/<id>');
+    assert.equal(capture.postedBody.exceptionType, 'type_error');
+    assert.equal(capture.postedBody.summaryCode, desktopCapture.postedBody.summaryCode,
+      'B 的三条报告必须属于同一摘要分类');
+    assert.equal(capture.postedBody.messageFingerprint,
+      desktopCapture.postedBody.messageFingerprint, 'B 的三条报告必须属于同一指纹组');
+    assert.equal(capture.row.messageFingerprint, capture.postedBody.messageFingerprint);
+  }
+  const aliceUserId = await findUserIdByEmployeeId(ctx, ctx.employee.employeeId);
+  const bobUserId = await findUserIdByEmployeeId(ctx, SECOND_EMPLOYEE_ID);
+  assert.deepEqual(sameClassCaptures.map((capture) => capture.row.actorUserId),
+    [aliceUserId, aliceUserId, bobUserId], 'B 必须来自 Alice/Alice/Bob 三次真实桌面上报');
+
+  const shared = uiDiagnostic('ticket04-shared-probe', {
     clientEntry: desktopCapture.postedBody.clientEntry,
     capturedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
     route: desktopCapture.postedBody.route,
@@ -550,16 +601,6 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
     sourceFile: desktopCapture.postedBody.sourceFile,
     sourceLine: desktopCapture.postedBody.sourceLine,
     sourceColumn: desktopCapture.postedBody.sourceColumn,
-  });
-  await report(ctx.employeeSession, {
-    ...shared,
-    clientEventId: 'ticket04-shared-second',
-    clientEntry: 'browser',
-  });
-  const secondTarget = await report(secondSession, {
-    ...shared,
-    clientEventId: 'ticket04-shared-second-account',
-    clientEntry: 'browser',
   });
   const statsBeforeReplay = (await ctx.api.json(
     ctx.adminSession,
@@ -641,7 +682,7 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
     exceptionType: 'type_error',
     summaryCode: 'nullish_property_access',
     messageFingerprint: 'fedcba9876543210',
-    sourceFile: 'components/team/TeamErrorsPanel.tsx',
+    sourceFile: 'static/chunks/app/team/errors-panel-abc123.js',
     sourceLine: 88,
     sourceColumn: 5,
   }));
@@ -665,6 +706,7 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
     materialName: '机密素材-林视产品主图.png',
     materialPath: 'C:\\private\\raw-stack\\机密素材-林视产品主图.png',
     query: `?signature=${encodeURIComponent(SENSITIVE_FIXTURE)}`,
+    queuedAt: new Date().toISOString(),
   }));
   {
     const db = await ctx.openIsolatedDatabase();
@@ -672,6 +714,7 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
       const stored = db.prepare('SELECT * FROM team_error_records WHERE id = ?').get(unsafe.errorId);
       assert.ok(stored, '恶意扩展字段的基础报告仍须按白名单接收');
       assertSensitiveAbsent(JSON.stringify(stored), '隔离数据库记录');
+      assert.equal(Object.hasOwn(stored, 'queuedAt'), false, '内部 queuedAt 不得进入数据库记录');
       assert.equal(stored.clientRoute, null);
       assert.equal(stored.exceptionType, null);
       assert.equal(stored.messageFingerprint, null);
@@ -684,6 +727,39 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
       db.close();
     }
   }
+  const whitespaceTask = await report(ctx.employeeSession, {
+    ...shared,
+    clientEventId: 'ticket04-whitespace-task',
+    taskId: '   ',
+    messageFingerprint: '0f0e0d0c0b0a0908',
+  });
+  assert.equal(whitespaceTask.taskId, null, '空白 taskId 不得持久化为任务关联');
+  assert.equal(whitespaceTask.taskAssociation, 'unknown');
+  assert.equal(whitespaceTask.impactLabel, '生产影响未知');
+  assert.equal(whitespaceTask.taskHref, null);
+  closedLoop.D.whitespaceTaskRejected = true;
+  const forgedSource = await report(ctx.employeeSession, {
+    ...shared,
+    clientEventId: 'ticket04-forged-source-location',
+    messageFingerprint: 'f0e1d2c3b4a59687',
+    sourceFile: 'components/team/TeamErrorsPanel.tsx',
+    sourceLine: 88,
+    sourceColumn: 5,
+  });
+  assert.equal(forgedSource.sourceLocation, null, '任意相对源码名不得作为代码位置保存');
+  assert.equal(forgedSource.classification, 'classified', '丢弃伪造代码位置后基础报告仍须有效');
+  closedLoop.D.forgedSourceDropped = true;
+  const invalidPair = await ctx.api.raw(ctx.employeeSession, '/api/team/errors/report', {
+    method: 'POST',
+    json: {
+      ...shared,
+      clientEventId: 'ticket04-invalid-phase-code',
+      phase: 'error',
+      code: 'unhandled_rejection',
+    },
+  });
+  assert.equal(invalidPair.status, 400, 'API 必须拒绝不符合固定组合的 client_ui phase/code');
+  closedLoop.D.invalidPairRejected = invalidPair.status;
   const forgedAssociation = await ctx.api.raw(ctx.employeeSession, '/api/team/errors/report', {
     method: 'POST',
     headers: {
@@ -750,9 +826,15 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
     legacyBaseRowAccepted: true,
     resolvedExactLookup: true,
   };
+  closedLoop.F.linkedTaskProbe = 'synthetic API fixture; authorization probe only, not a production capture path';
   await exerciseDesktopOfflineRestartAndAccountSwitch(ctx, secondSession);
   closedLoop.B = {
     passed: true,
+    capturePath: 'compiled desktop injection -> remote-host reporter -> account queue -> HTTP -> isolated service',
+    actualCaptureCount: sameClassCaptures.length,
+    actualActors: ['Alice', 'Alice', 'Bob'],
+    actualClientEventIds: sameClassCaptures.map((capture) => capture.postedBody.clientEventId),
+    networkReplay: 'already-captured posted body for Alice event 1',
     reportCount: statsAfterProcessing.reportCount,
     accountCount: statsAfterProcessing.accountCount,
     replayStable: true,
@@ -777,7 +859,7 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
     resolution,
     linked,
     long: { errorId: LONG_ERROR_ID },
-    second: { errorId: secondTarget.errorId },
+    second: { errorId: bobCapture.errorId },
     longExpected: {
       operationId: LONG_OPERATION_ID,
       attemptId: LONG_ATTEMPT_ID,
@@ -801,7 +883,8 @@ async function reportError(page) {
       body: JSON.stringify({
         clientEventId,
         stage: 'client_ui',
-        code: 'resolution_browser_fixture',
+        phase: 'error',
+        code: 'ui_runtime_error',
       }),
     });
     if (!response.ok) throw new Error(`fixture report: ${response.status}`);
@@ -826,14 +909,6 @@ function formatTimestamp(value) {
     timeZone: 'Asia/Shanghai',
     hour12: false,
   });
-}
-
-function normalizeDiagnosticWindow(value) {
-  if (!value?.similarStats) return value;
-  return {
-    ...value,
-    similarStats: normalizeSimilarStats(value.similarStats),
-  };
 }
 
 function normalizeSimilarStats(stats) {
@@ -968,6 +1043,10 @@ for (const screen of SCREENS.filter(({ id }) => ['home', 'errors'].includes(id))
       await page.getByText('已处理', { exact: true }).waitFor();
       assert.equal(await page.getByTestId('error-similar-stats').count(), 0,
         '员工查看本人记录也不得收到团队统计');
+      const employeeDownloadHref = await page.getByRole('link', { name: '下载诊断包', exact: true })
+        .getAttribute('href');
+      assert.equal(new URL(employeeDownloadHref, page.url()).searchParams.has('at'), false,
+        '员工无团队统计时不得附加快照时点');
       await page.evaluate(() => {
         window.__ticketCopiedEmployee = '';
         Object.defineProperty(navigator, 'clipboard', {
@@ -1052,7 +1131,7 @@ const adminErrors = {
         '捕获时间', '服务端收到时间', '错误指纹', '指纹规则版本',
         ticketFixtures.desktopCapture.postedBody.messageFingerprint, 'client-ui-v1',
         'static/chunks/app/projects/page-ticket04.js:44:9',
-        '可归类', '旧版未采集', '未知', '0.7.1',
+        '可归类', '未采集', '未知', '0.7.1',
       ]) {
         assert.ok(technicalText.includes(expected), `技术详情缺少 ${expected}`);
       }
@@ -1061,11 +1140,17 @@ const adminErrors = {
       assert.ok(technicalText.includes(formatTimestamp(target.receivedAt)), '技术详情必须显示服务端收到时间');
       assertSensitiveAbsent(technicalText, '技术详情');
 
-      const serverDiagnostic = await page.evaluate(async (errorId) => {
-        const response = await fetch(`/api/team/errors/${encodeURIComponent(errorId)}/diagnostics`);
+      const downloadHref = await page.getByRole('link', { name: '下载诊断包', exact: true })
+        .getAttribute('href');
+      const snapshotAt = new URL(downloadHref, page.url()).searchParams.get('at');
+      assert.ok(snapshotAt, '管理员下载链接必须携带当前列表统计快照');
+      const serverDiagnostic = await page.evaluate(async ({ errorId, at }) => {
+        const response = await fetch(
+          `/api/team/errors/${encodeURIComponent(errorId)}/diagnostics?at=${encodeURIComponent(at)}`,
+        );
         if (!response.ok) throw new Error(`diagnostic ${response.status}`);
         return response.json();
-      }, target.errorId);
+      }, { errorId: target.errorId, at: snapshotAt });
 
       await page.evaluate(() => {
         window.__ticketCopiedAdmin = '';
@@ -1095,13 +1180,11 @@ const adminErrors = {
       }
       assert.equal(copied.message, copied.safeMessage, '旧复制字段 message 必须保留');
       assert.equal(copied.action, copied.actionHint, '旧复制字段 action 必须保留');
-      assert.deepEqual(normalizeDiagnosticWindow(copied), normalizeDiagnosticWindow(downloaded),
-        '复制与下载必须使用同一服务端脱敏投影');
-      assert.deepEqual(
-        normalizeDiagnosticWindow(copied),
-        normalizeDiagnosticWindow(serverDiagnostic),
-        '复制内容必须直接来自授权诊断接口',
-      );
+      assert.deepEqual(copied, downloaded,
+        '复制与下载必须在同一列表快照下逐字段相等，包括统计窗口起止');
+      assert.deepEqual(copied, serverDiagnostic,
+        '复制内容必须直接来自同一 at 快照的授权诊断接口');
+      assert.equal(copied.similarStats.windowEnd, snapshotAt);
       assert.equal(copied.similarStats.reportCount, 3);
       assert.equal(copied.similarStats.accountCount, 2);
       assert.equal(downloaded.similarStats.reportCount, 3);
@@ -1128,11 +1211,8 @@ const adminErrors = {
       const fallback = page.getByRole('dialog').getByLabel('可手动复制的排查信息');
       await fallback.waitFor({ timeout: 30_000 });
       const fallbackText = await fallback.inputValue();
-      assert.deepEqual(
-        normalizeDiagnosticWindow(JSON.parse(fallbackText)),
-        normalizeDiagnosticWindow(copied),
-        '剪贴板失败后的全文必须包含同一脱敏投影',
-      );
+      assert.deepEqual(JSON.parse(fallbackText), copied,
+        '剪贴板失败后的全文必须与同一快照的复制/下载内容完全一致');
       const selected = await fallback.evaluate((element) => {
         element.focus();
         element.select();
@@ -1158,7 +1238,7 @@ const adminErrors = {
       const technicalText = await page.getByTestId('error-technical-details').innerText();
       assert.match(technicalText, /操作\s*未知/);
       assert.match(technicalText, /页面路径\s*\/canvas\/<id>/);
-      assert.match(technicalText, /代码位置\s*旧版未采集/);
+      assert.match(technicalText, /代码位置\s*未采集/);
       assert.ok(technicalText.includes(browser.postedBody.messageFingerprint));
       assert.ok(technicalText.includes('0.7.1'));
       assert.notEqual(browser.row.capturedAt, browser.row.createdAt);
@@ -1216,6 +1296,11 @@ const adminErrors = {
       assert.match(await page.locator('body').innerText(), /范围错误，访问了不存在的索引/);
       const statsText = await page.getByTestId('error-similar-stats').innerText();
       assert.match(statsText, /近 7 天同类上报 1 次，涉及 1 人/);
+      await page.getByText('技术详情与版本', { exact: true }).click();
+      const technicalText = await page.getByTestId('error-technical-details').innerText();
+      assert.match(technicalText, /捕获时间\s*未采集（仅显示服务端收到时间）/,
+        '新记录缺捕获时间必须显示未采集而不是旧版未采集或裸 —');
+      assert.doesNotMatch(technicalText, /旧版未采集/, '有采集时代字段的新记录不得标为旧版');
     },
     async (page) => {
       await gotoError(page, ticketFixtures.legacy.errorId);
@@ -1225,6 +1310,7 @@ const adminErrors = {
       await page.getByText('技术详情与版本', { exact: true }).click();
       const technicalText = await page.getByTestId('error-technical-details').innerText();
       assert.match(technicalText, /旧版未采集/);
+      assert.match(technicalText, /捕获时间\s*旧版未采集（仅显示服务端收到时间）/);
       assert.match(technicalText, /未知/);
     },
     async (page) => {
@@ -1317,6 +1403,7 @@ closedLoop.D.passed = Object.values(closedLoop.D.surfaces).every(Boolean)
 closedLoop.A.passed = Boolean(closedLoop.A.desktop?.passed && closedLoop.A.browser?.passed);
 closedLoop.B.passed = closedLoop.B.reportCount === 3
   && closedLoop.B.accountCount === 2
+  && closedLoop.B.actualCaptureCount === 3
   && closedLoop.B.replayStable === true
   && closedLoop.B.processingStable === true
   && closedLoop.B.processingUiStable === true;
@@ -1330,6 +1417,10 @@ closedLoop.nativeSimulation = {
     'dist-desktop/client/remote-host.js RemoteClientController.reportUiError',
     'dist-desktop/client/client-diagnostic-reporter.js queue, retry and HTTP POST',
     'isolated Next team service, browser ClientDiagnostics and team SQLite',
+  ],
+  synthetic: [
+    'the verified linked-task record used for F is a direct API authorization probe, not a capture path',
+    'the four page/category/fingerprint/missing-fingerprint variant records are API grouping/authorization probes',
   ],
   simulated: [
     'Electron BrowserWindow and renderer process',
@@ -1380,11 +1471,11 @@ fs.writeFileSync(path.join(evidenceDirectory, 'redaction-comparison.json'),
 const rows = ['A', 'B', 'C', 'D', 'E', 'F', 'G'].map((key) => {
   const detail = {
     A: 'desktop project TypeError + browser canvas RangeError through real capture paths',
-    B: '3 reports / 2 accounts, replay stable, page/category/fingerprint/missing do not merge',
+    B: '3 actual desktop-capture reports (Alice/Alice/Bob) / 2 accounts, real network replay, API grouping probes do not merge',
     C: 'offline queue, restart, captured time and account switch isolation',
     D: 'forged extension fields and associations redacted/rejected across all surfaces',
     E: 'legacy missing fields and resolved exact lookup',
-    F: 'unlinked impact unknown; verified task access with stable task/billing snapshot',
+    F: 'unlinked impact unknown; synthetic verified-task authorization probe with stable task/billing snapshot',
     G: 'copy/download equivalence, employee isolation, full responsive/theme matrix',
   }[key];
   return `| ${key} | passed | ${detail} |`;
