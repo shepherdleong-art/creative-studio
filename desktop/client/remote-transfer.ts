@@ -352,6 +352,10 @@ export class RemoteTransferController {
     return this.clientDeviceId;
   }
 
+  get clientDeploymentId(): string {
+    return this.deploymentId;
+  }
+
   /** 是否已经拿到过一次会话身份（登录或未登录都算）。 */
   get identityReady(): boolean {
     return this.identityResolved && !this.synchronizing;
@@ -371,6 +375,7 @@ export class RemoteTransferController {
     this.diagnostics?.capture({
       actorUserId, clientEventId: result.clientEventId, stage: 'client_update',
       phase: result.phase ?? (result.status === 'rolled_back' ? 'recovery' : 'installation'), code: result.status === 'rejected' ? 'update_rejected' : 'update_recovery_failed',
+      capturedAt: new Date().toISOString(),
     });
     void this.diagnostics?.flush().catch(() => undefined);
   }

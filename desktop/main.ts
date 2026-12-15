@@ -108,6 +108,7 @@ async function boot(): Promise<void> {
           actorUserId: actorUserId ?? undefined,
           clientDeviceId: transfers?.clientIdentity,
           clientVersion: app.getVersion(),
+          deploymentId: transfers?.clientDeploymentId,
           onPauseRequested: async () => {
             if (windowHost?.mode === 'remote') await windowHost.remote.pauseForUpdate();
           },

@@ -300,7 +300,9 @@ export class RemoteClientController {
   }
 
   reportUiError(input: ClientDiagnosticInput): void {
-    this.diagnostics.report(sanitizeClientDiagnostic({ ...input, stage: 'client_ui' }) as DiagnosticInput);
+    try {
+      this.diagnostics.report(sanitizeClientDiagnostic({ ...input, stage: 'client_ui' }) as DiagnosticInput);
+    } catch { /* Diagnostics never interrupt the renderer. */ }
   }
 
   private async handshake(): Promise<void> {
