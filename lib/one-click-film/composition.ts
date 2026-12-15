@@ -207,8 +207,9 @@ export async function renderFilmBody(
 ): Promise<void> {
   body = await playableFilmBody(body);
   const { segments, continuousSound, baseTrim } = filmBodyPictureSegments(body, hd);
-  const soundProbe = await probeVideoMedia(continuousSound);
-  const first = await probeVideoMedia(segments[0]!.file);
+  const firstFile = segments[0]!.file;
+  const sound = probeVideoMedia(continuousSound);
+  const [soundProbe, first] = await Promise.all([sound, firstFile === continuousSound ? sound : probeVideoMedia(firstFile)]);
   if (first.width < 2 || first.height < 2) throw new Error('无法读取成片画面');
   const width = first.width - first.width % 2;
   const height = first.height - first.height % 2;
@@ -248,6 +249,34 @@ export async function getFilmPreview(db: Database.Database, run: OneClickFilmRun
   return videoJobFileUrl(await getFilmPreviewPath(db, run, body, highDefinition))!;
 }
 
+function verifiedPreviewTarget(run: OneClickFilmRun, body: FilmBody, hd?: Map<string, string>) {
+  const signature = createHash('sha256').update(JSON.stringify(['verified-frames-v1', body.signature, body.frames, hd ? [...hd] : null])).digest('hex');
+  return filmStoragePath(path.join('one-click-film', 'previews', run.id, `${signature}.mp4`));
+}
+
+function needsComposition(body: FilmBody, highDefinition: boolean) {
+  return highDefinition || body.edits.length > 0 || Boolean(body.snapshot.narrationPath);
+}
+
+function registerPreview(run: OneClickFilmRun, output: string) {
+  registerManagedFile({ absolutePath: output, mimeType: 'video/mp4',
+    references: [{ resourceType: 'project', resourceId: run.projectId, role: 'derivative' }] });
+}
+
+/** Only return a playable URL. Cold compositions are requested after the timeline is visible. */
+export async function availableFilmPreview(db: Database.Database, run: OneClickFilmRun, body: FilmBody, highDefinition: boolean) {
+  if (!needsComposition(body, highDefinition)) return videoJobFileUrl(body.originalPath);
+  body = await playableFilmBody(body);
+  const output = verifiedPreviewTarget(run, body, highDefinition ? readyHdPaths(db, run, body) : undefined);
+  try { await fs.access(output); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  registerPreview(run, output);
+  return videoJobFileUrl(output);
+}
+
 export async function getVerifiedFilmBodyPath(
   db: Database.Database,
   run: OneClickFilmRun,
@@ -257,9 +286,8 @@ export async function getVerifiedFilmBodyPath(
 ): Promise<string> {
   body = await playableFilmBody(body);
   const hd = highDefinition ? readyHdPaths(db, run, body) : undefined;
-  const signature = createHash('sha256').update(JSON.stringify(['verified-frames-v1', body.signature, body.frames, hd ? [...hd] : null])).digest('hex');
-  const directory = filmStoragePath(path.join('one-click-film', 'previews', run.id));
-  const output = path.join(directory, `${signature}.mp4`);
+  const output = verifiedPreviewTarget(run, body, hd);
+  const directory = path.dirname(output);
   let work = pending.get(output);
   if (!work) {
     work = (async () => {
@@ -272,8 +300,7 @@ export async function getVerifiedFilmBodyPath(
           await fs.rename(temporary, output);
         } finally { await fs.rm(temporary, { force: true }); }
       }
-      registerManagedFile({ absolutePath: output, mimeType: 'video/mp4',
-        references: [{ resourceType: 'project', resourceId: run.projectId, role: 'derivative' }] });
+      registerPreview(run, output);
       return output;
     })().finally(() => pending.delete(output));
     pending.set(output, work);
@@ -282,6 +309,6 @@ export async function getVerifiedFilmBodyPath(
 }
 
 export async function getFilmPreviewPath(db: Database.Database, run: OneClickFilmRun, body: FilmBody, highDefinition = false): Promise<string> {
-  if (!body.edits.length && !body.snapshot.narrationPath && !highDefinition) return body.originalPath;
+  if (!needsComposition(body, highDefinition)) return body.originalPath;
   return getVerifiedFilmBodyPath(db, run, body, highDefinition);
 }

@@ -3,7 +3,7 @@ import { resolveFilmSubtitleStyle } from './packaging-edit.ts';
 import type Database from 'better-sqlite3';
 import { v4 as uuidv4 } from 'uuid';
 import { OneClickFilmError } from './errors.ts';
-import { getAnalysis, listEntries, type OneClickFilmRun } from './store.ts';
+import { getAnalysis, getEntry, listEntries, type OneClickFilmRun } from './store.ts';
 import { FINAL_EDIT_FPS } from '../media-core/render-contract.ts';
 import { filmAudioSignature, readFilmBody } from './composition.ts';
 import { parseFilmCoverMedia, resolveFilmCoverMedia, type FilmCoverMedia } from './cover-media.ts';
@@ -231,29 +231,32 @@ export function packagingEligibility(db: Database.Database, run: OneClickFilmRun
   ready: boolean;
   reason: string;
 } {
-  const body = readFilmBody(db, run, entryCode);
+  return bodyEligibility(readFilmBody(db, run, entryCode));
+}
+
+function bodyEligibility(body: ReturnType<typeof readFilmBody>) {
   if (!body) return { ready: false, reason: '还没有生成原片' };
   if (!body.approved) return { ready: false, reason: '待审片' };
   if (body.draft && !body.hdApproved) return { ready: false, reason: '样片待转高清并复核' };
   return { ready: true, reason: '' };
 }
 
-export function listPackaging(db: Database.Database, run: OneClickFilmRun): PackagingRecord[] {
-  const entries = new Map(listEntries(db, run.id).map(entry => [entry.code, entry]));
+export function listPackaging(db: Database.Database, run: OneClickFilmRun, entryCode?: string): PackagingRecord[] {
+  const entries = entryCode === undefined ? new Map(listEntries(db, run.id).map(entry => [entry.code, entry])) : null;
   const rows = db.prepare(`SELECT p.* FROM one_click_film_packaging p JOIN one_click_film_entries e ON e.id=p.entryId
-    WHERE p.runId = ? AND e.retired=0 ORDER BY p.entryCode`)
-    .all(run.id) as Array<{
+    WHERE p.runId = ? AND e.retired=0 ${entryCode === undefined ? '' : 'AND p.entryCode = ?'} ORDER BY p.entryCode`)
+    .all(...(entryCode === undefined ? [run.id] : [run.id, entryCode])) as Array<{
       id: string; entryCode: string; status: PackagingRecord['status']; template: PackagingTemplateId;
       optionsJson: string; title: string; subtitleCuesJson: string; pointCuesJson: string;
       revision: number; errorMessage: string | null; sourceSignature: string; relativePath: string; coverRelativePath: string | null;
       audioSignature: string | null; coverClampSignature: string | null; soundMode: string;
     }>;
   return rows.map((row) => {
-    const eligibility = packagingEligibility(db, run, row.entryCode);
     const current = readFilmBody(db, run, row.entryCode);
+    const eligibility = bodyEligibility(current);
     const ready = eligibility.ready && row.status === 'ready' && !!row.relativePath && row.sourceSignature === current?.signature;
     const options = parsePackagingOptions(row.optionsJson);
-    const entry = entries.get(row.entryCode);
+    const entry = entries ? entries.get(row.entryCode) : getEntry(db, run.id, row.entryCode);
     const soundMode = resolveSoundMode(current?.snapshot.soundMode ?? entry?.soundMode ?? row.soundMode);
     const subtitlesPrepared = !!current && row.audioSignature === filmAudioSignature(current);
     const savedSubtitles = parseCues(row.subtitleCuesJson);
