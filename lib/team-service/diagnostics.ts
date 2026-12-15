@@ -889,6 +889,8 @@ export function getTeamErrorDiagnostic(
     statusCode: error.statusCode,
     safeMessage: error.safeMessage,
     actionHint: error.actionHint,
+    message: error.safeMessage,
+    action: error.actionHint,
     origin: error.origin,
     outcome: error.outcome,
     eventKey: error.eventKey,

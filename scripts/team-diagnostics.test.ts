@@ -322,16 +322,18 @@ try {
     assert.equal(serialized.includes(forbidden), false, `诊断包不得包含 ${forbidden}`);
   }
   assert.deepEqual(Object.keys(diagnostic).sort(), [
-    'actionHint', 'actorUserId', 'attemptId', 'capturedAt', 'classification', 'clientEntry',
+    'action', 'actionHint', 'actorUserId', 'attemptId', 'capturedAt', 'classification', 'clientEntry',
     'clientEntryLabel', 'clientVersion', 'code', 'configVersion', 'createdAt', 'errorId',
     'eventKey', 'exceptionType', 'exceptionTypeLabel', 'fingerprintVersion', 'impactLabel',
-    'messageFingerprint', 'model', 'module', 'operation', 'operationId', 'operationLabel',
+    'message', 'messageFingerprint', 'model', 'module', 'operation', 'operationId', 'operationLabel',
     'origin', 'outcome', 'pageLabel', 'phase', 'receivedAt', 'resolvedAt', 'resolvedByUserId',
     'route', 'safeMessage', 'schemaVersion', 'scope', 'serverReleaseId', 'similarStats',
     'sourceLocation', 'stage', 'statusCode', 'summary', 'summaryCode', 'taskAssociation',
     'taskHref', 'taskId', 'transferId',
   ].sort());
   assert.equal(diagnostic.schemaVersion, 1);
+  assert.equal(diagnostic.message, diagnostic.safeMessage, '旧复制字段 message 必须保留并指向安全文案');
+  assert.equal(diagnostic.action, diagnostic.actionHint, '旧复制字段 action 必须保留并指向安全处理建议');
   assert.throws(() => getTeamErrorDiagnostic(db, bobView, uploaded.errorId), (error: unknown) => (error as { status?: number }).status === 404);
   assert.equal(getTeamErrorDiagnostic(db, adminView, uploaded.errorId).errorId, uploaded.errorId);
   assert.equal(listTeamErrors(db, adminView).items.length, 17);
