@@ -608,7 +608,7 @@ assert.deepEqual(failed.shots.map((shot) => [shot.startUs, shot.endUs]), [[0, 12
 
 // Legacy reviews used the container duration: 25 pictures with audio through frame 26.
 const { runFfmpeg, probeVideoMedia } = await import('../lib/ffmpeg.ts');
-const { bodyFrame, playableFilmBody, renderFilmBody } = await import('../lib/one-click-film/composition.ts');
+const { availableFilmPreview, bodyFrame, getFilmPreview, playableFilmBody, renderFilmBody } = await import('../lib/one-click-film/composition.ts');
 const { countFilmFrames } = await import('../lib/one-click-film/frames.ts');
 const original = path.join(dataRoot, 'audio-tail.mp4');
 await runFfmpeg(['-f', 'lavfi', '-i', 'color=s=64x64:r=24:d=1.04', '-f', 'lavfi', '-i', 'anullsrc=r=48000:d=1.072',
@@ -625,6 +625,12 @@ assert.equal(playable.frames, 25);
 assert.equal(playable.edits[0]!.end, 25);
 assert.equal(playable.signature, saved.signature);
 assert.equal(saved.edits[0]!.end, 26);
+assert.equal(await availableFilmPreview(db, run, { ...saved, edits: [] }, false), videoJobFileUrl(original));
+assert.equal(await availableFilmPreview(db, run, saved, false), null, '未合成时先返回时间轴，不得回退到原片');
+const composedUrl = await getFilmPreview(db, run, saved);
+assert.equal(await availableFilmPreview(db, run, playable, false), composedUrl, '已校验的预览立即可播');
+assert.equal(await availableFilmPreview(db, run, saved, true), null, '高清预览不能复用样片');
+assert.equal(await availableFilmPreview(db, run, { ...saved, signature: 'new-edit' }, false), null, '换剪辑不复用旧视频');
 const preview = path.join(dataRoot, 'preview.mp4');
 await renderFilmBody(saved, preview);
 assert.equal(await countFilmFrames(preview), 25);

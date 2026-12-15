@@ -7,7 +7,7 @@ import { currentHdPlan, ensureHdQueueRunning, syncHdConversions } from '@/lib/on
 import { getEntry, getRunForProject } from '@/lib/one-click-film/store';
 import { extractFilmPackagingPoints, listPackaging, listPackagingPreviewSources, parsePackagingOptions, preparePackaging, updatePackagingDraft, type TextCue } from '@/lib/one-click-film/packaging';
 import { filmPreviewFontCss, listFilmBgm, recognizeFilmPackagingSubtitles } from '@/lib/one-click-film/packaging-render';
-import { getFilmPreview, playableFilmBody, readFilmBody, readyHdPaths, sourceIdsForBody } from '@/lib/one-click-film/composition';
+import { availableFilmPreview, getFilmPreview, playableFilmBody, readFilmBody, readyHdPaths, sourceIdsForBody } from '@/lib/one-click-film/composition';
 import { listReviews, reviewForPlayback, undoableMergeId } from '@/lib/one-click-film/review';
 import { resolveReviewSourcePromptText } from '@/lib/one-click-film/rework-generation';
 import { packagingOverlayConfig } from '@/lib/one-click-film/packaging-edit';
@@ -59,7 +59,7 @@ async function __teamRouteGET(
       if (!run || !saved) throw new OneClickFilmError('not_found', '还没有生成原片', 404);
       const body = await playableFilmBody(saved);
       // 卡片缩略图走 card-covers 路由；本接口其余读取保持 no-store。
-      const record = listPackaging(db, run).find(item => item.entryCode === coverCode);
+      const [record] = listPackaging(db, run, coverCode);
       const cover = await previewFilmCover(db, run, body, record?.options.cover ? record.options.coverMedia : undefined);
       return new NextResponse(new Uint8Array(cover), { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } });
     }
@@ -68,7 +68,7 @@ async function __teamRouteGET(
       const body = run && readFilmBody(db, run, autoCode);
       if (!run || !body) throw new OneClickFilmError('not_found', '还没有生成原片', 404);
       scheduleFilmAutoCover(db, run, body);
-      return NextResponse.json({ record: listPackaging(db, run).find(item => item.entryCode === autoCode) });
+      return NextResponse.json({ record: listPackaging(db, run, autoCode)[0] });
     }
     if (run) {
       await syncGenerationStatus(db, run);
@@ -79,8 +79,6 @@ async function __teamRouteGET(
       packaging: run ? listPackaging(db, run) : [],
       previews: run ? listPackagingPreviewSources(db, run) : [],
       hd: run ? currentHdPlan(db, run) : null,
-      coverGeneration: await filmCoverGenerationConfig(db),
-      coverCandidates: run ? listFilmCoverCandidates(db, run) : [],
       bgm: (await listFilmBgm(db)).map(({ id, name, category }) => ({ id, name, category })),
     });
   } catch (error) {
@@ -157,6 +155,10 @@ async function __teamRoutePOST(
       return NextResponse.json({ packaging: listPackaging(db, run) });
     }
     if (action === 'recognize-subtitles') {
+      if (body.prepareIfMissing === true && body.sourceSignature !== undefined
+        && readFilmBody(db, run, entryCode)?.signature !== body.sourceSignature) {
+        throw new OneClickFilmError('conflict', '成片已更新，请重新打开审片。', 409);
+      }
       try {
         await recognizeFilmPackagingSubtitles(db, run, entryCode, Number(body.revision), body.prepareIfMissing === true ? 'open' : 'explicit');
       } catch (error) {
@@ -201,12 +203,18 @@ async function __teamRoutePOST(
         });
         return NextResponse.json({ coverImage, html: html.replace('</head>', `<style>${filmPreviewFontCss(config)}</style></head>`) });
       }
-      let record = listPackaging(db, run).find((item) => item.entryCode === entryCode);
+      syncHdConversions(db, run);
+      const hdReady = film.draft && readyHdPaths(db, run, film).size === sourceIdsForBody(film).length;
+      const url = body.deferPreview === true
+        ? await availableFilmPreview(db, run, film, hdReady)
+        : await getFilmPreview(db, run, film, hdReady);
+      let [record] = listPackaging(db, run, entryCode);
       if (!record) {
         preparePackaging(db, { run, options: body.options, codes: [entryCode], allowPreview: true });
-        record = listPackaging(db, run).find((item) => item.entryCode === entryCode);
+        [record] = listPackaging(db, run, entryCode);
       }
-      scheduleFilmAutoCover(db, run, film);
+      if (record?.autoCover?.status === 'pending' || record?.autoCoverPublicationPending) scheduleFilmAutoCover(db, run, film);
+      // 旧客户端可随打开请求对时。新编辑器在首屏之后单独请求，不阻塞审片。
       let subtitleWarning: string | undefined;
       let subtitleWaiting = false;
       if (body.prepareSubtitles === true && record?.options.subtitles && !record.subtitlesPrepared && film.snapshot.soundMode !== 'none') {
@@ -219,23 +227,23 @@ async function __teamRoutePOST(
             : isExecutionUnknownError(error) ? '口播识别已提交，正在等待结果核对。'
               : '口播对时未完成。可在字幕面板校对草稿或重新识别。';
         }
+        [record] = listPackaging(db, run, entryCode);
       }
-      const review = listReviews(db, run).find((item) => item.jobId === film.jobId);
-      if (!review) throw new OneClickFilmError('not_found', '审片记录尚未准备好', 404);
-      syncHdConversions(db, run);
-      const hdReady = film.draft && readyHdPaths(db, run, film).size === sourceIdsForBody(film).length;
-      const url = await getFilmPreview(db, run, film, hdReady);
+      const [review] = listReviews(db, run, film.jobId);
+      const current = readFilmBody(db, run, entryCode);
+      if (current?.signature !== film.signature) {
+        throw new OneClickFilmError('conflict', '当前剪辑已变更，请重新打开审片。', 409);
+      }
       const playback = reviewForPlayback(review, Math.round(durationSec * 1e6));
-      record = listPackaging(db, run).find(item => item.entryCode === entryCode);
       if (record?.subtitlesPrepared) {
         subtitleWaiting = false;
         subtitleWarning = undefined;
       }
       return NextResponse.json({
         record, subtitleWarning, subtitleWaiting,
-        coverGeneration: await filmCoverGenerationConfig(db), coverCandidates: listFilmCoverCandidates(db, run, film.entryId),
+        // 封面面板通过 ?coverCandidates= 按需检查通道，审片不等待供应商探活。
         media: { url, durationSec, shots: playback.shots, signature: film.signature, sharedFonts: access.kind === 'team', review: { ...playback, entryId: film.entryId, draft: film.draft,
-          hdApproved: film.hdApproved, hdVideoUrl: hdReady ? url : null, undoMergeId: undoableMergeId(db, review),
+          hdApproved: current.hdApproved, hdVideoUrl: hdReady ? url : null, undoMergeId: undoableMergeId(db, review),
           sourcePromptText: resolveReviewSourcePromptText(db, review.jobId, review.reviewSourceId, film.snapshot.promptText) } },
       });
     }

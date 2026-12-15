@@ -63,9 +63,10 @@ function ensureReview(db: Database.Database, run: OneClickFilmRun, jobId: string
   throw new OneClickFilmError('not_found', '还没有这条成片的审片记录', 404);
 }
 
-export function listReviews(db: Database.Database, run: OneClickFilmRun): ReviewState[] {
-  const rows = db.prepare(`SELECT * FROM one_click_film_reviews WHERE runId = ? AND supersededAt IS NULL ORDER BY entryCode`)
-    .all(run.id) as ReviewRow[];
+export function listReviews(db: Database.Database, run: OneClickFilmRun, jobId?: string): ReviewState[] {
+  const rows = jobId === undefined
+    ? db.prepare(`SELECT * FROM one_click_film_reviews WHERE runId = ? AND supersededAt IS NULL ORDER BY entryCode`).all(run.id) as ReviewRow[]
+    : [ensureReview(db, run, jobId)];
   return rows.map((row) => {
     const active = readReviewScene(db, row);
     return {

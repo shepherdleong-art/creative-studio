@@ -30,6 +30,12 @@ function bundle(filename) {
   }).outputText : raw;
   const require = createRequire(filename);
   for (const [, request] of entry.source.matchAll(/require\(["']([^"']+)["']\)/g)) {
+    if (request === 'uuid') {
+      // hd.ts 只在服务端写任务时使用 v4，浏览器夹具不加载 Node ESM 入口。
+      if (!modules.has(request)) modules.set(request, { id: modules.size, source: 'exports.v4=()=>crypto.randomUUID()', deps: {} });
+      entry.deps[request] = modules.get(request).id;
+      continue;
+    }
     const local = request.startsWith('@/') ? path.join(root, request.slice(2))
       : request.startsWith('.') ? path.resolve(path.dirname(filename), request) : null;
     const resolved = local && ['', '.ts', '.tsx', '.js'].map(ext => local + ext).find(p => fs.existsSync(p) && fs.statSync(p).isFile());
@@ -39,6 +45,7 @@ function bundle(filename) {
 }
 
 const editorId = bundle(path.join(root, 'components/one-click-film/PackagingDraftEditor.tsx'));
+const stageId = bundle(path.join(root, 'components/one-click-film/PackagingStage.tsx'));
 const require = createRequire(import.meta.url);
 const reactId = bundle(require.resolve('react'));
 const domId = bundle(require.resolve('react-dom/client'));
@@ -106,7 +113,11 @@ function App(){
   onRefresh:async()=>{window.refreshCount=(window.refreshCount||0)+1},
   onAdjustSound:()=>{},onRetryAutoCover:()=>{}});
 }
-load(${domId}).createRoot(document.getElementById('root')).render(React.createElement(App));
+window.cardFixture={record:{...initialDraft,subtitlesPrepared:false,autoCover:{status:'fallback',sourceSignature:media.signature}},media};
+const screen=location.search==='?cards'
+ ? React.createElement(load(${stageId}).PackagingStage,{state:{project:{id:'test'},entries:[entry],images:[]},leaveGuard:{current:null},onClearFocus:()=>{}})
+ : React.createElement(App);
+load(${domId}).createRoot(document.getElementById('root')).render(screen);
 `;
 
 const globalCss = (await postcss([tailwind()]).process(fs.readFileSync(path.join(root, 'app/globals.css'), 'utf8'), {
@@ -168,6 +179,105 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const origin = `http://127.0.0.1:${server.address().port}`;
+  const cards = await browser.newPage({ viewport: { width: 1536, height: 864 } });
+  cards.on('pageerror', error => errors.push(error.message));
+  let recognition = Promise.withResolvers();
+  const composition = Promise.withResolvers();
+  let calls = 0;
+  const opens = [];
+  const saves = [];
+  let cold = false;
+  await cards.route('**/card-covers/**', route => route.fulfill({
+    contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="180" height="240"><rect width="180" height="240" fill="green"/></svg>',
+  }));
+  await cards.route('**/test/packaging', async route => {
+    const body = route.request().postDataJSON();
+    if (body?.action === 'preview') return route.fulfill({ json: { html: '', coverImage: '' } });
+    const { record, media } = await cards.evaluate(() => window.cardFixture);
+    if (!body) return route.fulfill({ json: { packaging: [record], previews: [{ entryCode: 'F01', signature: media.signature }] } });
+    if (body.action === 'open') {
+      opens.push(body.deferPreview);
+      if (cold && body.deferPreview) media.url = null;
+      if (cold && !body.deferPreview) await composition.promise;
+    }
+    if (body.action === 'edit') {
+      saves.push(body);
+      if (body.revision === 1) return route.fulfill({ status: 409, json: { message: '自动对时先落库' } });
+      record.subtitleCues = body.subtitleCues;
+      record.options.subtitleCuesEdited = true;
+      record.subtitlesPrepared = true;
+      record.revision = 3;
+    }
+    if (body.action === 'recognize-subtitles' || (body.action === 'open' && body.prepareSubtitles)) {
+      calls++;
+      await recognition.promise;
+      record.subtitlesPrepared = true;
+      record.revision++;
+      record.subtitleCues[0].text = '对时完成';
+    }
+    await route.fulfill({ json: { record, media, packaging: [record] } });
+  });
+  await cards.goto(origin + '/?cards');
+  const card = cards.getByRole('button', { name: '打开 F01 预览与编辑' });
+  await card.click();
+  const monitor = cards.locator('video[aria-label="F01 编辑预览"]');
+  try {
+    await expect(cards.getByRole('region', { name: '审片时间轴', exact: true }), '口播对时不能阻塞打开审片').toBeVisible({ timeout: 1500 });
+    await expect.poll(() => monitor.evaluate(el => el.readyState)).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => calls).toBe(1);
+  } finally {
+    recognition.resolve();
+  }
+  await expect(cards.getByRole('group', { name: '字幕', exact: true })).toContainText('对时完成');
+  assert.deepEqual(opens, [true], '已有预览只请求一次');
+  const back = cards.getByRole('button', { name: '返回成片卡片' });
+  await back.click();
+  cold = true;
+  await cards.evaluate(() => { window.cardFixture.record.subtitlesPrepared = true; });
+  await cards.getByRole('button', { name: '预览与编辑', exact: true }).click();
+  await expect(cards.getByText('正在合成预览…')).toBeVisible();
+  await expect(cards.locator('[data-packaging-track="picture"]')).toBeVisible();
+  await expect(monitor).toHaveAttribute('poster', /card-covers\/F01/);
+  assert.equal(await monitor.getAttribute('src'), null, '不得把样片当作合成结果');
+  await expect(cards.getByRole('button', { name: '选入导出' })).toBeDisabled();
+  await expect.poll(() => opens.length).toBe(3);
+  await back.click();
+  await expect(card).toBeEnabled();
+  await card.click();
+  await expect.poll(() => opens.length).toBe(5);
+  composition.resolve();
+  await expect(monitor).toHaveAttribute('src', '/source.mp4');
+  await expect(cards.getByRole('button', { name: '选入导出' })).toBeEnabled();
+  assert.deepEqual(opens, [true, true, false, true, false]);
+  assert.equal(calls, 1, '已对时的卡片不得重复识别');
+  await back.click();
+  cold = false;
+  recognition = Promise.withResolvers();
+  await cards.evaluate(() => { window.cardFixture.record.subtitlesPrepared = false; });
+  await cards.route('**/test/packaging?autoCover=F01', async route => {
+    const { record } = await cards.evaluate(() => window.cardFixture);
+    record.revision = 2;
+    record.subtitlesPrepared = true;
+    record.subtitleCues[0].text = '自动对时的结果';
+    await route.fulfill({ json: { record } });
+  });
+  await card.click();
+  await expect.poll(() => calls).toBe(2);
+  const captions = cards.getByRole('group', { name: '字幕', exact: true });
+  await captions.getByRole('button').first().dblclick();
+  const field = cards.getByRole('textbox', { name: '编辑字幕文字' });
+  await field.fill('手工校对');
+  await field.press('Enter');
+  try {
+    await expect.poll(() => saves.map(item => item.revision)).toEqual([1, 2]);
+    assert.equal(saves[1].subtitleCues[0].text, '手工校对');
+    await expect(cards.getByText('已自动保存', { exact: true })).toBeVisible();
+  } finally {
+    recognition.resolve();
+  }
+  await expect(captions).toContainText('手工校对');
+  await cards.unrouteAll({ behavior: 'wait' });
+  await cards.close();
   await page.goto(origin);
 
   const timeline = page.getByRole('region', { name: '审片时间轴', exact: true });

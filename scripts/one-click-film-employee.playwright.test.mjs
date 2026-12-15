@@ -1132,8 +1132,11 @@ try {
   await page.route('**/api/one-click-film/*/packaging', async (route) => {
     if (route.request().method() !== 'POST') return route.continue();
     const body = route.request().postDataJSON();
-    if (body.action !== 'open' || body.prepareSubtitles !== true) return route.continue();
-    await route.continue({ postData: JSON.stringify({ ...body, prepareSubtitles: false }) });
+    // 保持 F02 未对时，直至用户手工识别；自动对时现在独立于打开请求。
+    if (body.entryCode === 'F02' && body.action === 'recognize-subtitles' && body.prepareIfMissing) {
+      return route.fulfill({ status: 202, json: { subtitleWaiting: true } });
+    }
+    return route.continue();
   });
   await openPackaging('F02');
   await expect(page.getByRole('region', { name: '审片时间轴', exact: true })).toBeVisible();

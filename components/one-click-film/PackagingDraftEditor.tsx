@@ -41,7 +41,8 @@ import type { FilmImage, FilmEntry } from './types';
 import styles from './one-click-film.module.css';
 
 export type PackagingMedia = {
-  url: string;
+  url: string | null;
+  poster?: string;
   durationSec: number;
   sharedFonts: boolean;
   signature: string;
@@ -152,6 +153,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     stickers: Map<string, string>;
   } | null>(null);
   const video = useRef<HTMLVideoElement>(null);
+  const [loadedUrl, setLoadedUrl] = useState<string>();
   const music = useRef<HTMLAudioElement>(null);
   const canvas = useRef<HTMLDivElement>(null);
   const time = useRef(position);
@@ -235,6 +237,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   const pointContentJson = JSON.stringify(draft.pointCues);
   const stickerContentJson = JSON.stringify(draft.options.assetStickers ?? []);
   useEffect(() => {
+    if (!media.url) return;
     const points = new Map((JSON.parse(pointContentJson) as TextCue[]).map((cue) => [cue.id, JSON.stringify(cue)]));
     const stickers = new Map((JSON.parse(stickerContentJson) as Array<{ id: string }>)
       .map((sticker) => [sticker.id, JSON.stringify(sticker)]));
@@ -262,7 +265,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
       } catch (cause) {
         if (!abort.signal.aborted) setPreviewError(cause instanceof Error ? cause.message : String(cause));
       }
-    }, 160);
+    }, loaded ? 160 : 0);
     return () => { clearTimeout(timer); abort.abort(); };
   }, [projectId, media.signature, media.url, overlayInput, overlayStructuralInput, pointContentJson, stickerContentJson]);
 
@@ -406,7 +409,9 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
   };
   const stopDrag = () => { positionDrag.current = null; };
 
-  const thumbnail = useShotThumbnails(media.url, media.review.shots.map((shot) => Math.round((shot.startUs + shot.endUs) / 2)).join(','));
+  // 首帧抵达后再启动第二个解码器，避免时间轴抽帧和主播放器抢带宽。
+  const thumbnail = useShotThumbnails(loadedUrl === media.url ? media.url : null,
+    media.review.shots.map((shot) => Math.round((shot.startUs + shot.endUs) / 2)).join(','));
   const cueClip = (cue: TextCue, prefix: string): TimelineClip => ({
     id: `${prefix}:${cue.id}`, text: cue.text, start: cue.startSec + offset, end: Math.min(duration, cue.endSec + offset), editable: !busy,
   });
@@ -725,7 +730,7 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
     return () => window.removeEventListener('keydown', keydown);
   });
 
-  return <div className={styles.draftEditor}>
+  return <div className={styles.draftEditor} inert={!media.url}>
     <div className={styles.draftCenter}>
       <div className={styles.draftMonitor} ref={monitor} data-expanded={expanded}>
         <div className={styles.draftCanvas} ref={canvas} style={{ aspectRatio: size.width / size.height }}
@@ -740,7 +745,8 @@ export function PackagingDraftEditor({ projectId, images, entry, initialShot, dr
             addSticker(choice, { x: clamp((event.clientX - bounds.left) / bounds.width * 100, 17, 83),
               y: clamp((event.clientY - bounds.top) / bounds.height * 100, 10, 85) });
           }}>
-          <video ref={video} src={media.url} aria-label={`${draft.entryCode} 编辑预览`} playsInline preload="auto"
+          <video ref={video} src={media.url ?? undefined} poster={media.poster} aria-label={`${draft.entryCode} 编辑预览`} playsInline preload="auto"
+            onLoadedData={() => setLoadedUrl(media.url ?? undefined)}
             onLoadedMetadata={(event) => {
               const element = event.currentTarget;
               element.currentTime = clamp(time.current - offset, 0, media.durationSec);

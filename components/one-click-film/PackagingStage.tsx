@@ -31,6 +31,9 @@ interface ExportRecord {
 }
 
 type PreviewSource = { entryCode: string; signature: string };
+function cardCoverUrl(base: string, code: string, revision: number, signature: string) {
+  return `${base}/card-covers/${encodeURIComponent(code)}?${new URLSearchParams({ revision: String(revision), signature })}`;
+}
 type ResponseBody = {
   packaging?: PackagingRecord[];
   subtitleWarning?: string;
@@ -123,6 +126,28 @@ function hasOnlyAutomaticCoverChange(previous: PackagingRecord, next: PackagingR
     && draftValues(previous) === draftValues({ ...next, options: { ...next.options, coverMedia: oldCover } });
 }
 
+// 对时可能在本地编辑后的 650ms 自动保存窗口内先落库。仅接纳同一剪辑的自动对时字段，
+// 用户已经动过的字幕、花字或贴纸整轨保留，其他并发修改仍按冲突处理。
+function mergeAutomaticSubtitles(editing: PackagingRecord, previous: PackagingRecord, next: PackagingRecord) {
+  if (previous.subtitlesPrepared || !next.subtitlesPrepared || next.options.subtitleCuesEdited
+    || !previous.autoCover || previous.autoCover.sourceSignature !== next.autoCover?.sourceSignature) return;
+  const unchanged = hasOnlyAutomaticCoverChange(previous, {
+    ...next, subtitleCues: previous.subtitleCues, pointCues: previous.pointCues,
+    options: { ...next.options, assetStickers: previous.options.assetStickers, subtitleCuesEdited: previous.options.subtitleCuesEdited },
+  });
+  if (!unchanged) return;
+  const merged = rebaseDraft(editing, previous, next);
+  if (JSON.stringify(editing.subtitleCues) !== JSON.stringify(previous.subtitleCues)) {
+    merged.subtitleCues = editing.subtitleCues;
+    merged.options.subtitleCuesEdited = true;
+  }
+  if (JSON.stringify(editing.pointCues) !== JSON.stringify(previous.pointCues)) merged.pointCues = editing.pointCues;
+  if (JSON.stringify(editing.options.assetStickers) !== JSON.stringify(previous.options.assetStickers)) {
+    merged.options.assetStickers = editing.options.assetStickers;
+  }
+  return merged;
+}
+
 async function readResponse(response: Response): Promise<ResponseBody> {
   const body = await response.json() as ResponseBody;
   if (!response.ok) throw new Error(body.message || body.error || '操作失败');
@@ -201,7 +226,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
   const [confirm, setConfirm] = useState(false);
   const closeConfirm = useCallback(() => setConfirm(false), []);
   const exportList = useRef<HTMLDivElement>(null);
-  const focusAbort = useRef<AbortController | null>(null);
+  const openAbort = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -249,50 +274,63 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }));
 
-  const openEditor = useCallback(async (entryCode: string, shotId?: string, signal?: AbortSignal) => {
+  const openEditor = useCallback(async (entryCode: string, shotId?: string) => {
+    openAbort.current?.abort();
+    const abort = new AbortController();
+    openAbort.current = abort;
+    const { signal } = abort;
     setWorking(`open:${entryCode}`);
     setError('');
     setNotice('');
-    try {
+    const readDraft = async (deferPreview: boolean) => {
       const result = await fetch(`${base}/packaging`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'open', entryCode, prepareSubtitles: true }), signal }).then(readResponse);
-      if (!result.record || !result.media) throw new Error('这条成片的包装草稿不可用');
-      if (signal?.aborted) return;
-      publishSession({ baseline: result.record, draft: result.record });
-      setSaveError('');
-      setMedia(result.media);
-      lastSubtitleSignature.current = result.media.signature;
-      setNotice(result.subtitleWarning || '');
-      setSubtitleWaiting(result.subtitleWaiting ? { entryCode, fromOpen: true } : null);
+        body: JSON.stringify({ action: 'open', entryCode, deferPreview }), signal }).then(readResponse);
+      signal.throwIfAborted();
+      const { record, media } = result;
+      if (!record || !media || (!deferPreview && !media.url)) throw new Error('这条成片的包装草稿不可用');
+      if (!deferPreview) setHistoryVersion(version => version + 1);
+      publishSession({ baseline: record, draft: record });
+      setMedia({ ...media, poster: cardCoverUrl(base, entryCode, record.revision, media.signature) });
       setInitialShot(shotId);
-    } catch (cause) { if (!signal?.aborted) setError(message(cause)); }
-    finally { if (!signal?.aborted) setWorking(''); }
+      return { record, media };
+    };
+    try {
+      setSaveError('');
+      const first = await readDraft(true);
+      // 直出和已有合成只需一次请求。仅未合成时先展示只读时间轴，再取校验过的成片。
+      const { record, media } = first.media.url ? first : await readDraft(false);
+      if (signal.aborted) return;
+      lastSubtitleSignature.current = media.signature;
+      const prepare = record.options.subtitles && !record.subtitlesPrepared && record.soundMode !== 'none';
+      setSubtitleWaiting(prepare ? { entryCode, fromOpen: true, immediate: true } : null);
+    } catch (cause) {
+      if (signal.aborted) return;
+      publishSession(null);
+      setMedia(null);
+      setError(message(cause));
+    } finally {
+      if (openAbort.current === abort) {
+        openAbort.current = null;
+        setWorking('');
+      }
+    }
   }, [base, publishSession]);
 
   useEffect(() => () => {
-    focusAbort.current?.abort();
-    focusAbort.current = null;
+    openAbort.current?.abort();
+    openAbort.current = null;
   }, []);
   useEffect(() => {
     if (!focus) return;
-    focusAbort.current?.abort();
-    const abort = new AbortController();
-    focusAbort.current = abort;
-    let started = false;
     const timer = setTimeout(() => {
-      started = true;
       onClearFocus();
-      void openEditor(focus.code, focus.shotId, abort.signal).finally(() => {
-        if (focusAbort.current === abort) focusAbort.current = null;
-      });
+      void openEditor(focus.code, focus.shotId);
     }, 0);
-    return () => {
-      clearTimeout(timer);
-      if (!started) abort.abort();
-    };
+    return () => clearTimeout(timer);
   }, [onClearFocus, openEditor, focus]);
 
   const canPrepareSubtitles = Boolean(draft && baseline && draft.entryCode === subtitleWaiting?.entryCode && draft.options.subtitles
+    && (!subtitleWaiting?.fromOpen || (!draft.subtitlesPrepared && draft.soundMode !== 'none'))
     && draftValues(draft) === draftValues(baseline));
   useEffect(() => {
     if (!canPrepareSubtitles || !subtitleWaiting || working) return;
@@ -302,8 +340,16 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
     const check = async () => {
       try {
         const revision = sessionRef.current?.draft.revision;
-        const result = await fetch(`${base}/packaging`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: abort.signal,
-          body: JSON.stringify({ action: 'recognize-subtitles', entryCode, revision, prepareIfMissing: fromOpen }) }).then(readResponse);
+        const response = await fetch(`${base}/packaging`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: abort.signal,
+          body: JSON.stringify({ action: 'recognize-subtitles', entryCode, revision, prepareIfMissing: fromOpen,
+            sourceSignature: fromOpen ? lastSubtitleSignature.current : undefined }) });
+        if (fromOpen && !response.ok && response.status !== 409) {
+          if (abort.signal.aborted) return;
+          setSubtitleWaiting(null);
+          setNotice('口播对时未完成。可在字幕面板校对草稿或重新识别。');
+          return;
+        }
+        const result = await readResponse(response);
         if (abort.signal.aborted) return;
         if (result.subtitleWaiting) {
           setNotice(result.subtitleWarning || '口播识别正在等待名额，空出后自动对时。');
@@ -312,9 +358,15 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
         }
         const updated = result.packaging?.find(item => item.entryCode === entryCode);
         if (!updated) throw new Error('未能读取字幕识别结果');
-        setRecords(result.packaging!);
         const current = sessionRef.current;
-        if (current?.draft.id === updated.id) publishSession({ baseline: updated, draft: rebaseDraft(current.draft, current.baseline, updated) });
+        if (current?.draft.id !== updated.id || current.baseline.revision > updated.revision) {
+          setSubtitleWaiting(null);
+          setNotice('');
+          return;
+        }
+        setRecords(result.packaging!);
+        publishSession({ baseline: updated, draft: mergeAutomaticSubtitles(current.draft, current.baseline, updated)
+          ?? rebaseDraft(current.draft, current.baseline, updated) });
         setHistoryVersion(version => version + 1);
         setSelected(current => Object.hasOwn(current, updated.entryCode) ? { ...current, [updated.entryCode]: updated.revision } : current);
         setSubtitleWaiting(null);
@@ -449,6 +501,15 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
           const latest = fresh.record;
           const editing = sessionRef.current;
           if (latest?.id === record.id && editing?.draft.id === record.id && latest.revision > expected.revision) {
+            const aligned = mergeAutomaticSubtitles(editing.draft, expected, latest);
+            if (aligned) {
+              publishSession({ baseline: latest, draft: aligned });
+              setSubtitleWaiting(null);
+              setHistoryVersion(version => version + 1);
+              setNotice('口播字幕已对时。');
+              rebased = true;
+              continue;
+            }
             const automaticCover = hasOnlyAutomaticCoverChange(expected, latest);
             if (automaticCover || draftValues(latest) === draftValues(record)) {
               publishSession({ baseline: latest, draft: rebaseDraft(editing.draft, automaticCover ? expected : record, latest) });
@@ -538,6 +599,13 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
   };
 
   const returnToCards = async () => {
+    if (media && !media.url) {
+      openAbort.current?.abort();
+      openAbort.current = null;
+      setWorking('');
+      await leaveEditor();
+      return;
+    }
     if (await flushBeforeLeaving()) await leaveEditor();
   };
 
@@ -653,18 +721,18 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
     });
     return <div className={styles.draftWorkspace}>
     <div className={styles.draftToolbar}>
-      <ToolbarButton icon="chevron-left" disabled={busy} onClick={() => void returnToCards()}>返回成片卡片</ToolbarButton>
+      <ToolbarButton icon="chevron-left" disabled={busy && !!media.url} onClick={() => void returnToCards()}>返回成片卡片</ToolbarButton>
       <div className={styles.draftToolbarTitle}>
         <b>{draft.entryCode} · {draft.title}</b>
-        <FilmStatusBadge status={editorStatus} />
+        {media.url ? <FilmStatusBadge status={editorStatus} /> : null}
       </div>
       <div className={styles.footActions} role="group" aria-label="审片工具栏操作">
         <span className={styles.draftSaveStatus} role="status">
-          {saving ? '正在自动保存…' : saveError ? '自动保存失败' : dirty ? '等待自动保存…' : '已自动保存'}
+          {!media.url ? '正在合成预览…' : saving ? '正在自动保存…' : saveError ? '自动保存失败' : dirty ? '等待自动保存…' : '已自动保存'}
         </span>
         <ToolbarButton variant="primary" disabled={busy || media.review.approved} onClick={() => void finishEditing('approve')}
           data-testid="one-click-film-approve">{media.review.approved ? '已通过审片' : '标记审片通过'}</ToolbarButton>
-        {media.review.approved && media.review.draft ? <FilmHdActions key={`${media.review.jobId}:${media.signature}`}
+        {media.url && media.review.approved && media.review.draft ? <FilmHdActions key={`${media.review.jobId}:${media.signature}`}
           projectId={state.project.id} review={media.review} busy={busy} reload={refreshReview} onError={setError}
           onStatusChange={setHdStatus} /> : null}
         {Object.hasOwn(selected, draft.entryCode)
@@ -682,7 +750,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       </div>
     </div> : null}
     {!draft.canExport && !hdStatus ? <p className={styles.hintWarn}>{draft.reason || '待审片复核'}</p> : null}
-    {notice ? <p className={styles.hint} role="status">{notice}</p> : null}
+    {notice || canPrepareSubtitles ? <p className={styles.hint} role="status">{notice || '正在识别口播字幕…'}</p> : null}
     {error ? <p className={styles.hintFail} role="alert">{error}</p> : null}
     {saveError ? <div className={styles.inlineActions}>
       <p className={styles.hintFail} role="alert">自动保存失败：{saveError}</p>
@@ -757,7 +825,7 @@ export function PackagingStage({ state, focus, onClearFocus, onAdjustSound, leav
       {state.entries.length === 0 ? <EmptyState icon="film" title="还没有成片" /> : <div className={styles.packagingList}>
         {cardItems.map(({ entry, record, preview, entryHdSummary, status: cardStatus }) => {
           const coverUrl = preview
-            ? `${base}/card-covers/${encodeURIComponent(entry.code)}?${new URLSearchParams({ revision: String(record?.revision ?? 0), signature: preview.signature })}` : undefined;
+            ? cardCoverUrl(base, entry.code, record?.revision ?? 0, preview.signature) : undefined;
           return <article key={entry.id} className={styles.packagingCard} data-status-tone={cardStatus.tone} data-status-stage={cardStatus.stage}>
             <div className={styles.packagingHead}>
               <b>{entry.code}</b>
