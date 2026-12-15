@@ -232,7 +232,19 @@ function admitFor(operationId: string): ExecutionGrant {
   const result = facade.admit({ ...instance, operationId });
   if (result.kind === 'admitted') return result.grant;
   if (result.kind === 'deferred') throw new LegacyMediaExecutionDeferredError(result.reasons);
-  throw new ExecutionError('execution_not_ready', '旧媒体操作当前不可领取，禁止绕过定向准入。');
+  // idle 与等待名额不同。操作可能已由另一执行者领取，不能归还其许可或重新提交。
+  throw new LegacyMediaSubmissionUnknownError('当前任务未取得执行许可，请核对原执行记录');
+}
+
+/** 只有写入成功才推进重试计数。此处抛错时，提交方仍可安全释放本次未发送的许可。 */
+export function recordLegacyMediaAdmission(module: 'image' | 'video', job: { id: string; attempt: number }): number {
+  const table = module === 'video' ? 'video_jobs' : 'jobs';
+  const result = getDb().prepare(`
+    UPDATE ${table} SET attempt = attempt + 1, startedAt = datetime('now')
+    WHERE id = ? AND status = 'running' AND attempt = ?
+  `).run(job.id, job.attempt);
+  if (result.changes !== 1) throw new ExecutionError('attempt_conflict', '任务状态已变化，已停止本次提交。');
+  return ++job.attempt;
 }
 
 function currentAttempt(operationId: string): AttemptRecord | null {
@@ -345,9 +357,9 @@ export async function submitLegacyMediaOperation<T>(input: LegacyMediaSubmitInpu
   }
 
   const grant = admitFor(enqueued.operation.id);
-  input.onAdmitted?.();
   let intent;
   try {
+    input.onAdmitted?.();
     intent = await facade.markSubmitting({ grant, requestSnapshot: input.requestSnapshot });
   } catch (error) {
     if (grant.attempt.submissionState === 'not_sent') {

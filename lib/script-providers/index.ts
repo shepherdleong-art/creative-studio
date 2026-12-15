@@ -506,9 +506,11 @@ export async function completeJson<T>(input: CompleteJsonInput): Promise<T> {
     if (operation.status === 'unknown' || operation.status === 'reconciling') {
       throw unknownLlmOperation(operation);
     }
+    // 保留文本任务之间的成员轮转。其他模块有自己的 worker，不能代领后留下未发送的许可。
     const admitted = moduleRuntime.facade.admit({
       instanceId: moduleRuntime.instanceId,
       fence: moduleRuntime.fence,
+      module: 'llm',
     });
     if (admitted.kind !== 'admitted') {
       throw new LlmExecutionDeferredError(operation.id, operation.waitReason);

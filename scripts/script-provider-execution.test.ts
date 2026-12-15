@@ -104,6 +104,32 @@ try {
   );
 
   configureProvider('openai-compatible');
+  // 媒体任务先排队，轮转游标正好指向它。文本请求只能领取 LLM 操作，
+  // 不能替视频、图片或画布占住一个没有对应执行器的 not_sent 名额。
+  upsertExecutionPool(db, {
+    poolKey: 'video:remote', kind: 'remote', capacity: 1, enabled: true,
+    mappingSnapshot: { providerId: 'video-test' }, expectedVersion: 0,
+  });
+  const waitingVideo = execution.facade.enqueue({
+    actor: { userId: 'user-a' }, scope: { resourceType: 'project', resourceId: 'user-a-project' },
+    operationKey: 'video/older-video/submit/r0', module: 'video', taskId: 'older-video',
+    step: 'submit', inputRevision: 'r0', businessAttempt: { id: 'older-video:r0', number: 1 },
+    inputSnapshot: {}, inputHash: 'older-video', continuationKey: 'legacy-video.submit',
+    providerSnapshot: { providerId: 'video-test' }, requiredPools: ['video:remote'], quote: { kind: 'unpriced' },
+  }).operation;
+  globalThis.fetch = async () => Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+  assert.deepEqual(await call('user-b', 'parallel-text'), { ok: true });
+  assert.deepEqual(db.prepare(`
+    SELECT status, currentAttemptId, currentPermitId FROM execution_operations WHERE id=?
+  `).get(waitingVideo.id), { status: 'pending', currentAttemptId: null, currentPermitId: null },
+  '文本请求不能截领媒体任务、占用名额');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM execution_attempts WHERE operationId=?').pluck().get(waitingVideo.id), 0);
+  const videoGrant = execution.facade.admit({ ...identity, operationId: waitingVideo.id });
+  assert.equal(videoGrant.kind, 'admitted');
+  await execution.facade.settle({
+    attemptId: videoGrant.grant.attempt.id, outcome: 'failed', actualCost: null, remoteTerminal: true,
+  });
+
   let fallbackPosts = 0;
   globalThis.fetch = async () => {
     fallbackPosts += 1;
