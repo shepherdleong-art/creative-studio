@@ -1,11 +1,14 @@
 import { spawn } from 'node:child_process';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { atomicJson } from './atomic-json';
 import { ClientUpdateCoordinator, type UpdateResult } from './update-coordinator';
-import { ClientDiagnosticQueue } from './client-diagnostics';
+import {
+  ClientDiagnosticQueue,
+  clientDiagnosticAccountKey,
+} from './client-diagnostics';
 
 export interface UpdateHelperJob {
   preparedSha256?: string;
@@ -20,6 +23,7 @@ export interface UpdateHelperJob {
   actorUserId?: string;
   clientDeviceId?: string;
   clientVersion?: string;
+  deploymentId?: string;
 }
 
 function delay(milliseconds: number): Promise<void> {
@@ -151,7 +155,8 @@ export async function runIndependentUpdateJob(jobFile: string): Promise<UpdateRe
     || path.resolve(job.installRoot) !== path.resolve(path.join(jobFile, '..', '..', '..'))
     || !Number.isSafeInteger(job.currentPid) || job.currentPid === process.pid
     || (job.actorUserId !== undefined && !/^[a-z0-9][a-z0-9-]{0,127}$/i.test(job.actorUserId))
-    || (job.clientDeviceId !== undefined && !/^[a-f0-9-]{36}$/.test(job.clientDeviceId))) {
+    || (job.clientDeviceId !== undefined && !/^[a-f0-9-]{36}$/.test(job.clientDeviceId))
+    || (job.deploymentId !== undefined && !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(job.deploymentId))) {
     throw new Error('独立更新任务文件或安装根无效');
   }
   if (new URL(job.manifestUrl).origin !== new URL(job.serverOrigin).origin
@@ -169,11 +174,17 @@ export async function runIndependentUpdateJob(jobFile: string): Promise<UpdateRe
   });
   const result = await coordinator.applyFromUrl(job.manifestUrl);
   if (job.actorUserId && job.clientDeviceId && result.status !== 'committed' && result.clientEventId) {
-    const accountKey = createHash('sha256').update(`\n${new URL(job.serverOrigin).origin}\n${job.actorUserId}\n${job.clientDeviceId}`).digest('hex');
+    const accountKey = clientDiagnosticAccountKey({
+      deploymentId: job.deploymentId,
+      origin: job.serverOrigin,
+      userId: job.actorUserId,
+      clientDeviceId: job.clientDeviceId,
+    });
     const queue = new ClientDiagnosticQueue(path.join(job.installRoot, 'client-state', 'accounts', accountKey, 'diagnostics.json'));
     queue.capture({
       clientEventId: result.clientEventId, stage: 'client_update', phase: result.phase ?? 'installation',
-      code: 'update_failed', clientVersion: job.clientVersion ?? 'unknown',
+      code: 'update_failed', capturedAt: new Date().toISOString(),
+      clientVersion: job.clientVersion ?? 'unknown',
     });
   }
   atomicJson(paths.result, { schemaVersion: 1, jobId: job.jobId, ...result });
@@ -189,6 +200,7 @@ export interface SpawnHelperOptions {
   actorUserId?: string;
   clientDeviceId?: string;
   clientVersion?: string;
+  deploymentId?: string;
   onPauseRequested(): Promise<void>;
   onResumeRequested(): Promise<void>;
   onStopRequested(): Promise<void>;
@@ -213,7 +225,8 @@ export async function spawnIndependentUpdateHelper(options: SpawnHelperOptions):
     preparedSha256: options.preparedSha256,
     schemaVersion: 1, jobId, installRoot, manifestUrl: manifest.href, serverOrigin: server.origin,
     currentPid: options.currentPid, actorUserId: options.actorUserId,
-    clientDeviceId: options.clientDeviceId, clientVersion: options.clientVersion, platform: process.platform === 'win32' ? 'win32' : 'darwin',
+    clientDeviceId: options.clientDeviceId, clientVersion: options.clientVersion,
+    deploymentId: options.deploymentId, platform: process.platform === 'win32' ? 'win32' : 'darwin',
     arch: process.arch === 'arm64' ? 'arm64' : 'x64',
   };
   const paths = jobPaths(job);
@@ -231,10 +244,16 @@ export async function spawnIndependentUpdateHelper(options: SpawnHelperOptions):
     if (settled) return;
     if (result.status !== 'committed' && options.actorUserId && options.clientDeviceId) {
       try {
-        const accountKey = createHash('sha256').update(`\n${server.origin}\n${options.actorUserId}\n${options.clientDeviceId}`).digest('hex');
+        const accountKey = clientDiagnosticAccountKey({
+          deploymentId: options.deploymentId,
+          origin: server.origin,
+          userId: options.actorUserId,
+          clientDeviceId: options.clientDeviceId,
+        });
         new ClientDiagnosticQueue(path.join(installRoot, 'client-state', 'accounts', accountKey, 'diagnostics.json')).capture({
           clientEventId: result.clientEventId ?? jobId, stage: 'client_update',
-          phase: result.phase ?? 'installation', code: 'update_failed', clientVersion: options.clientVersion ?? 'unknown',
+          phase: result.phase ?? 'installation', code: 'update_failed',
+          capturedAt: new Date().toISOString(), clientVersion: options.clientVersion ?? 'unknown',
         });
       } catch { /* Diagnostics do not block the update result. */ }
     }
