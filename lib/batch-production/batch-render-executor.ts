@@ -66,6 +66,16 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
         });
       }
 
+      // 候选可能因取消、过期或契约变化被丢弃。文件与引用必须和任务成功一起提交，
+      // 避免清理候选后留下指向缺失文件的 ready 记录，导致后续备份失败。
+      const registerOutput = (absolutePath: string, mimeType: string) => registerManagedFile({
+        absolutePath, mimeType,
+        references: [
+          { resourceType: 'batch_task', resourceId: claim.task.id, role: 'output' },
+          { resourceType: 'batch_output_version', resourceId: lineage.outputVersionId, role: 'output' },
+        ],
+      });
+
       if (claim.task.targetKind === 'output_version_cover') {
         const coverInput: BatchCoverRenderInput = {
           db,
@@ -98,18 +108,12 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
             return renderBatchOutputCover(coverInput);
           },
         );
-        registerManagedFile({
-          absolutePath: result.coverAbsolutePath,
-          mimeType: 'image/png',
-          references: [
-            { resourceType: 'batch_task', resourceId: claim.task.id, role: 'output' },
-            { resourceType: 'batch_output_version', resourceId: lineage.outputVersionId, role: 'output' },
-          ],
-        });
+        const resultJson = { ...result, coverAbsolutePath: undefined };
         return {
-          resultJson: {
-            ...result,
-            coverAbsolutePath: undefined,
+          resultJson,
+          commit() {
+            registerOutput(result.coverAbsolutePath, 'image/png');
+            return { resultJson };
           },
           discard: () => discardBatchCoverRenderResult(result),
         };
@@ -145,24 +149,13 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
         { taskId: claim.task.id, step: 'render-output', wait: false, signal },
         () => renderBatchOutputVersion(renderInput),
       );
-      for (const [absolutePath, mimeType] of [
-        [result.videoAbsolutePath, 'video/mp4'],
-        [result.coverAbsolutePath, 'image/png'],
-      ] as const) {
-        registerManagedFile({
-          absolutePath,
-          mimeType,
-          references: [
-            { resourceType: 'batch_task', resourceId: claim.task.id, role: 'output' },
-            { resourceType: 'batch_output_version', resourceId: lineage.outputVersionId, role: 'output' },
-          ],
-        });
-      }
+      const resultJson = { ...result, videoAbsolutePath: undefined, coverAbsolutePath: undefined };
       return {
-        resultJson: {
-          ...result,
-          videoAbsolutePath: undefined,
-          coverAbsolutePath: undefined,
+        resultJson,
+        commit() {
+          registerOutput(result.videoAbsolutePath, 'video/mp4');
+          registerOutput(result.coverAbsolutePath, 'image/png');
+          return { resultJson };
         },
         discard: () => discardBatchRenderResult(result),
         ...(options.autoPublish !== false && result.productionReady && task.batchId ? {

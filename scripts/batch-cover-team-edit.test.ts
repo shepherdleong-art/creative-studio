@@ -237,10 +237,52 @@ try {
   }));
   finishTaskAttempt(db, otherTask, startTaskAttempt(db, otherTask), { status: 'succeeded', resultJson: {} });
   runWithAccessContext(access, () => retryTask(db, projectId, fullTaskId));
+  // 整片和封面都已经写入登记后，如果任务成功落账失败，两者都必须回滚。
+  db.exec(`CREATE TEMP TRIGGER reject_render_commit BEFORE UPDATE OF status ON batch_task_attempts
+    WHEN NEW.status='succeeded'
+    BEGIN SELECT RAISE(ABORT, 'test rejected render success'); END`);
+  const renderFiles = () => db.prepare("SELECT relativePath FROM team_files WHERE relativePath LIKE 'batch-renders/%' ORDER BY id").all();
+  const beforeRejected = renderFiles();
+  await runPendingOnce({ db, workerId: 'reject-commit', executors: [executor], concurrency: 1, log: () => {} });
+  db.exec('DROP TRIGGER reject_render_commit');
+  assert.match(db.prepare('SELECT errorMessage FROM batch_task_attempts WHERE taskId=? ORDER BY attemptNumber DESC LIMIT 1')
+    .pluck().get(fullTaskId) as string, /test rejected render success/);
+  assert.deepEqual(renderFiles(), beforeRejected, '整片登记必须和成功状态同时回滚');
+  assert.equal(db.prepare("SELECT count(*) FROM team_file_references WHERE resourceType='batch_task' AND resourceId=?")
+    .pluck().get(fullTaskId), 0);
+  runWithAccessContext(access, () => retryTask(db, projectId, fullTaskId));
   const messages: string[] = [];
   await runPendingOnce({ db, workerId: 'export-retry', executors: [executor], concurrency: 1, log: entry => messages.push(entry.message) });
   assert.equal(workspaceCard().exportStatus, 'exported', messages.join('\n'));
   assert.equal(db.prepare('SELECT COUNT(*) FROM batch_artifacts WHERE outputVersionId=?').pluck().get(outputVersionId), 2);
+  // 复现迟到封面：JPEG 已生成，任务还未提交成功，这时用户停止任务。
+  const lastEdit = await runWithAccessContext(access, () => editBatchOutput(db, projectId, batchId, planId,
+    { type: 'set_cover', assetId: replacementAsset, timeUs: 625_000 }, editOptions));
+  const cancelledId = lastEdit.coverTaskId!;
+  assert.ok(cancelledId);
+  const stop = new AbortController();
+  let discardedPath = '';
+  await runPendingOnce({
+    db, workerId: 'stop-after-render', concurrency: 1, log: () => {}, signal: stop.signal,
+    executors: [{
+      workTypes: ['render'],
+      async execute(context) {
+        assert.equal(context.claim.task.id, cancelledId);
+        const candidate = await executor.execute(context);
+        discardedPath = (candidate.resultJson as { coverRelativePath: string }).coverRelativePath;
+        assert.ok(fs.existsSync(path.join(storageRoot, discardedPath)));
+        stop.abort();
+        return candidate;
+      },
+    }],
+  });
+  assert.ok(discardedPath);
+  assert.equal(db.prepare('SELECT status FROM batch_tasks WHERE id=?').pluck().get(cancelledId), 'cancelled');
+  assert.equal(fs.existsSync(path.join(storageRoot, discardedPath)), false, '被拒绝的候选文件必须清理');
+  assert.equal(db.prepare("SELECT count(*) FROM team_files WHERE relativePath=? AND state='ready'").pluck().get(discardedPath),
+    0, '取消封面后不能留下会让增量备份失败的就绪记录');
+  assert.equal(db.prepare("SELECT count(*) FROM team_file_references WHERE resourceType='batch_task' AND resourceId=? AND releasedAt IS NULL")
+    .pluck().get(cancelledId), 0);
   console.log('PASS: team allocation, replace/trim, readable cover, approval, legacy retry, reallocation and owner isolation');
 } finally {
   setTaskAccessContextFactory(null);
