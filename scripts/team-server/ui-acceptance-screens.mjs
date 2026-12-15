@@ -52,9 +52,32 @@
  *   - 已知问题只能用 `knownFailure: '<票号>'` 标记；对应票修好后必须删掉标记让它变回硬失败。
  */
 
+import assert from 'node:assert/strict';
+import {
+  assertLastTaskReachable, assertNoPageOverflow, assertViewportClose, checkCanvasNavigation,
+  findBlankCanvasPoint, mockedCanvasTasks, readCanvasLayout, readViewportTransform,
+  setTaskDrawerOpen, taskRowTop, visibleTaskRows, waitForMockedTaskRows, waitForTaskPoll,
+} from '../canvas-task-drawer-helpers.mjs';
 import { CHECK_KEYS } from './ui-acceptance-checks.mjs';
 
 export const ALL_CHECKS = [...CHECK_KEYS];
+
+async function installCanvasTaskMock(page, fixture) {
+  const state = {
+    rows: mockedCanvasTasks({ ...fixture, count: 2 }),
+  };
+  await page.route('**/api/canvas/tasks*', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ tasks: state.rows }),
+    });
+  });
+  await setTaskDrawerOpen(page, true);
+  await waitForMockedTaskRows(page, 2);
+  page.__canvasTaskMock = state;
+  return state;
+}
 
 
 /** 场景、分镜和混剪使用共用空状态。 */
@@ -120,6 +143,18 @@ export const SCREENS = [
       await page.getByRole('link', { name: '画布删除验收', exact: true }).waitFor({ timeout: 60_000 });
     },
     actions: [
+      async (page, { fixture }) => {
+        // 编辑器专用夹具与列表空态同时跑时，先临时软删独立画布，再量「删到空」。
+        // 它会在最后一个动作里恢复，编辑器屏幕随后使用同一个隔离对象。
+        if (!fixture.canvasEditorTasks) return;
+        await fixture.api.json(
+          fixture.employeeSession,
+          `/api/canvas/${fixture.canvasEditorTasks.canvasId}`,
+          'DELETE',
+        );
+        await page.reload();
+        await page.getByRole('link', { name: '画布删除验收', exact: true }).waitFor({ timeout: 60_000 });
+      },
       async (page) => {
         await page.getByRole('button', { name: '删除画布 画布删除验收' }).click();
         await page.getByRole('dialog', { name: '删除画布' }).waitFor();
@@ -137,6 +172,125 @@ export const SCREENS = [
         await fixture.api.json(fixture.employeeSession, '/api/team/recycle-bin/restore', 'POST', {
           resourceType: 'canvas', resourceId: fixture.canvasListItem.id,
         });
+        if (fixture.canvasEditorTasks) {
+          await fixture.api.json(fixture.employeeSession, '/api/team/recycle-bin/restore', 'POST', {
+            resourceType: 'canvas', resourceId: fixture.canvasEditorTasks.canvasId,
+          });
+        }
+      },
+    ],
+  }),
+  base('canvas-editor-tasks', '创作画布编辑器 · 任务面板滚动隔离', 'bug-canvas-task-scroll', {
+    href: ({ canvasEditorTasks }) => `/canvas/${canvasEditorTasks.canvasId}`,
+    skipUnless: 'canvasEditorTasks',
+    ready: async page => {
+      await page.locator('aside[data-testid="workspace-sidebar"]').waitFor({ timeout: 60_000 });
+      await page.getByTestId('canvas-editor').waitFor({ timeout: 60_000 });
+      await page.locator('[data-testid="canvas-name"]').waitFor({ timeout: 60_000 });
+      await page.locator('.react-flow__node[data-id="ui-canvas-editor-task-node"]').waitFor({ timeout: 60_000 });
+    },
+    actions: [
+      async (page, { fixture }) => {
+        const state = await installCanvasTaskMock(page, fixture.canvasEditorTasks);
+        const short = await readCanvasLayout(page);
+        assertNoPageOverflow(short, '团队版短列表');
+        assert.ok(short.drawerMetrics.scrollHeight <= short.drawerMetrics.clientHeight + 1, '短列表任务面板不应出现滚动');
+
+        state.rows = mockedCanvasTasks({ ...fixture.canvasEditorTasks, count: 50 });
+        await waitForMockedTaskRows(page, 50);
+        const long = await readCanvasLayout(page);
+        assertNoPageOverflow(long, '团队版长列表');
+        assert.ok(long.drawerMetrics.scrollHeight > long.drawerMetrics.clientHeight, '长列表必须由任务面板内部滚动');
+        assert.ok(Math.abs(long.toolbar.top - short.toolbar.top) <= 1, '2 条变 50 条不得移动团队版工具栏');
+        assert.ok(Math.abs(long.surface.height - short.surface.height) <= 1, '2 条变 50 条不得改变团队版画布高度');
+
+        const drawer = await page.getByTestId('task-drawer').boundingBox();
+        assert.ok(drawer, '找不到团队版任务面板');
+        await page.mouse.move(drawer.x + drawer.width / 2, drawer.y + drawer.height / 2);
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          await page.mouse.wheel(0, 700);
+          await page.waitForTimeout(40);
+        }
+        await assertLastTaskReachable(page);
+        const bottom = await readCanvasLayout(page);
+        assert.equal(bottom.page.scrollTop, 0, '团队版任务列表到底不得带动整页');
+      },
+      async (page, { theme, viewport }) => {
+        const browserName = page.context().browser()?.browserType().name();
+        if (browserName !== 'chromium' || theme !== 'light' || viewport.label !== '1280x720') return;
+        const state = page.__canvasTaskMock;
+        assert.ok(state, '找不到任务模拟状态');
+        const drawer = await page.getByTestId('task-drawer').boundingBox();
+        assert.ok(drawer, '找不到团队版任务面板');
+        await page.mouse.move(drawer.x + drawer.width / 2, drawer.y + drawer.height / 2);
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          await page.mouse.wheel(0, -700);
+          await page.waitForTimeout(40);
+        }
+        const readingRows = await visibleTaskRows(page);
+        assert.ok(readingRows.length >= 4, '团队版中段应有多条可读任务');
+        const readingTask = readingRows[Math.max(0, readingRows.length - 2)];
+        const readingTop = await taskRowTop(page, readingTask.id);
+
+        const beforePan = await readViewportTransform(page);
+        const beforeLayout = await readCanvasLayout(page);
+        const blank = await findBlankCanvasPoint(page);
+        await page.mouse.move(blank.x, blank.y);
+        await page.mouse.down({ button: 'middle' });
+        await page.mouse.move(blank.x + 140, blank.y + 90, { steps: 10 });
+        await page.mouse.up({ button: 'middle' });
+        await page.waitForTimeout(250);
+        const afterPan = await readViewportTransform(page);
+        const afterLayout = await readCanvasLayout(page);
+        assert.ok(afterPan.x - beforePan.x > 20 && afterPan.y - beforePan.y > 20,
+          `团队版中键斜拖应平移：before=${JSON.stringify(beforePan)} after=${JSON.stringify(afterPan)}`);
+        assert.ok(Math.abs(afterPan.zoom - beforePan.zoom) < 0.01, '团队版中键平移不得改变缩放');
+        assert.equal(afterLayout.page.scrollTop, 0, '团队版中键平移不得滚动整页');
+        assert.ok(Math.abs(afterLayout.drawerMetrics.scrollTop - beforeLayout.drawerMetrics.scrollTop) <= 1,
+          '团队版中键平移不得滚动任务面板');
+        assert.ok(Math.abs(afterLayout.toolbar.top - beforeLayout.toolbar.top) <= 1,
+          '团队版中键平移不得移动工具栏');
+        await page.mouse.move(blank.x + 280, blank.y + 180);
+        await page.waitForTimeout(250);
+        assertViewportClose(await readViewportTransform(page), afterPan, '团队版松开中键后不得残留拖动');
+
+        state.rows = state.rows.map((task) => ({ ...task }));
+        await waitForTaskPoll(page);
+        assertViewportClose(await readViewportTransform(page), afterPan, '团队版同批轮询不得移动画布');
+        const sameListLayout = await readCanvasLayout(page);
+        assert.ok(Math.abs(sameListLayout.drawerMetrics.scrollTop - afterLayout.drawerMetrics.scrollTop) <= 1,
+          '团队版同批任务轮询不得重置阅读位置');
+        assert.ok(Math.abs((await taskRowTop(page, readingTask.id)) - readingTop) <= 1,
+          '团队版同批任务轮询不得移动阅读任务');
+
+        const topBeforeInsert = await taskRowTop(page, readingTask.id);
+        state.rows = [{
+          ...mockedCanvasTasks({ ...state.rows[0], count: 1 })[0],
+          id: 'mock-task-new',
+          runId: 'mock-run-new',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }, ...state.rows.slice(0, -1)];
+        await page.getByTestId('task-mock-task-new').waitFor();
+        assertViewportClose(await readViewportTransform(page), afterPan, '团队版顶部插入不得移动画布');
+        const topAfterInsert = await taskRowTop(page, readingTask.id);
+        assert.ok(topAfterInsert !== null, '团队版顶部插入后阅读任务仍应存在');
+        assert.ok(Math.abs(topAfterInsert - topBeforeInsert) <= 2,
+          `团队版顶部插入应保持阅读位置：before=${topBeforeInsert} after=${topAfterInsert}`);
+
+        // 手势已断言完毕，反向平移回接近初始视口。React Flow 的 overflow:hidden
+        // 是画布裁切语义；若停在节点越出视口的位置，静态尺寸检查会把它误报成隐藏内容。
+        const restorePoint = await findBlankCanvasPoint(page);
+        await page.mouse.move(restorePoint.x, restorePoint.y);
+        await page.mouse.down({ button: 'middle' });
+        await page.mouse.move(restorePoint.x - 140, restorePoint.y - 90, { steps: 10 });
+        await page.mouse.up({ button: 'middle' });
+        await page.waitForTimeout(250);
+        const restoredViewport = await readViewportTransform(page);
+        assert.ok(Math.abs(restoredViewport.x - beforePan.x) < 2
+          && Math.abs(restoredViewport.y - beforePan.y) < 2,
+          `团队版手势结束后应回到原视口：before=${JSON.stringify(beforePan)} restored=${JSON.stringify(restoredViewport)}`);
+        await checkCanvasNavigation(page, state.rows[0].canvasId);
       },
     ],
   }),

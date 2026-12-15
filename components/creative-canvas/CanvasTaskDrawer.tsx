@@ -134,7 +134,7 @@ export function CanvasTaskDrawer({
                     ) : null}
                     {task.errorMessage ? (
                       <div
-                        className={`text-[11px] ${task.phase === 'cancelled' && task.outputAssetId
+                        className={`whitespace-pre-wrap text-[11px] ${task.phase === 'cancelled' && task.outputAssetId
                           ? 'text-ink-tertiary'
                           : 'text-[var(--color-fail)]'}`}
                         data-testid={`task-error-${task.id}`}

@@ -26,12 +26,9 @@
   background: var(--color-content);
 }
 
-/* 编辑器类整幅页面（画布）：去掉外壳内边距，自己铺满。 */
-:global(body:has(> aside[data-testid='workspace-sidebar'])) > main:has(> [data-testid='canvas-editor']) {
+/* 仅覆盖团队外壳的内边距，编辑器高度和滚动约束由 globals.css 统一处理。 */
+:global(body:has(> aside[data-testid='workspace-sidebar'])) > main:has([data-testid='canvas-editor']:not([hidden] *)) {
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
 }
 
 /* 主区的直接子项允许收缩，表格由自己的容器负责横向滚动。 */
