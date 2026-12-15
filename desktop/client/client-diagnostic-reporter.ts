@@ -104,7 +104,12 @@ export class ClientDiagnosticReporter {
         queue = new ClientDiagnosticQueue(path.join(this.accountRoot(owner), 'diagnostics.json'));
         this.queues.set(owner, queue);
       }
-      queue.capture({ ...input, clientVersion: input.clientVersion || this.options.clientVersion });
+      queue.capture({
+        ...input,
+        clientVersion: !input.clientVersion || input.clientVersion === 'unknown'
+          ? this.options.clientVersion
+          : input.clientVersion,
+      });
     } catch { /* A full or unavailable diagnostic disk must not interrupt work. */ }
   }
 

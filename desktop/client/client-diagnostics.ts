@@ -73,6 +73,7 @@ interface DiagnosticFile {
 }
 
 const TOKEN = /^[a-z][a-z0-9_.-]*$/i;
+const VERSION_TOKEN = /^[0-9][0-9a-z_.-]{0,63}$/i;
 const MANAGED_ID = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
@@ -99,6 +100,10 @@ function readProperty(value: unknown, key: string): unknown {
 
 function safeToken(value: unknown, fallback: string, maximum = 80): string {
   return typeof value === 'string' && value.length <= maximum && TOKEN.test(value) ? value : fallback;
+}
+
+function safeVersion(value: unknown): string {
+  return typeof value === 'string' && VERSION_TOKEN.test(value) ? value : 'unknown';
 }
 
 function safeId(value: unknown): string | undefined {
@@ -178,7 +183,7 @@ export function sanitizeClientDiagnostic(input: ClientDiagnosticInput): ClientDi
     ...(fingerprint ? { messageFingerprint: fingerprint } : {}),
     ...(fingerprint && input.fingerprintVersion === 'client-ui-v1'
       ? { fingerprintVersion: 'client-ui-v1' as const } : {}),
-    clientVersion: safeToken(input.clientVersion, 'unknown'),
+    clientVersion: safeVersion(input.clientVersion),
   });
 }
 

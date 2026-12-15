@@ -47,6 +47,7 @@ const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const MANAGED_ID = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 const TOKEN = /^[a-z][a-z0-9_.-]{0,79}$/i;
+const VERSION_TOKEN = /^[0-9][0-9a-z_.-]{0,63}$/i;
 const SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
 const CLIENT_ENTRIES = new Set<ClientEntry>(['thin_client', 'browser']);
 const OPERATIONS = new Set<ClientOperation>(['open_preview', 'switch_step']);
@@ -62,6 +63,10 @@ const BROWSER_GUARD = '__creativeStudioBrowserDiagnosticsInstalled';
 
 function token(value: unknown, fallback = ''): string {
   return typeof value === 'string' && TOKEN.test(value) ? value : fallback;
+}
+
+function versionToken(value: unknown): string {
+  return typeof value === 'string' && VERSION_TOKEN.test(value) ? value : '';
 }
 
 function oneOf<T extends string>(allowed: Set<T>, value: unknown): T | undefined {
@@ -118,7 +123,7 @@ function normalize(value: unknown): DiagnosticEvent | null {
     ...(fingerprint && candidate.fingerprintVersion === 'client-ui-v1'
       ? { fingerprintVersion: 'client-ui-v1' as const } : {}),
     ...(ui && sourceFile && sourceLine && sourceColumn ? { sourceFile, sourceLine, sourceColumn } : {}),
-    ...(token(candidate.clientVersion) ? { clientVersion: token(candidate.clientVersion) } : {}),
+    ...(versionToken(candidate.clientVersion) ? { clientVersion: versionToken(candidate.clientVersion) } : {}),
   });
 }
 
@@ -244,6 +249,7 @@ export default function ClientDiagnostics() {
             method: 'POST', credentials: 'same-origin', cache: 'no-store',
             headers: {
               'content-type': 'application/json',
+              'x-creative-studio-client-api': '1',
               ...(event.clientVersion ? { 'x-creative-studio-client-version': event.clientVersion } : {}),
             },
             body: JSON.stringify(event),
@@ -334,7 +340,7 @@ export default function ClientDiagnostics() {
         }
         const capturedAt = new Date().toISOString();
         const route = diagnosticRoute(window.location.pathname);
-        const currentVersion = token(document.documentElement.dataset.clientVersion);
+        const currentVersion = versionToken(document.documentElement.dataset.clientVersion);
         const features = diagnosticFeatures(reason, phase, window.location.origin);
         const operation = currentOperation();
         report({

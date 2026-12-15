@@ -54,7 +54,7 @@ const server = http.createServer((request, response) => {
     response.end(script);
   } else {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.end('<html data-deployment-mode="server"><body><div id="root"></div><script src="/fixture.js"></script></body></html>');
+    response.end('<html data-deployment-mode="server" data-client-version="0.7.1"><body><div id="root"></div><script src="/fixture.js"></script></body></html>');
   }
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -74,6 +74,7 @@ try {
     window.sessionReads = 0;
     window.sent = [];
     window.reportAttempts = [];
+    window.reportHeaders = [];
     window.listenerCounts = {};
     const nativeAddEventListener = window.addEventListener.bind(window);
     window.addEventListener = function (type, listener, options) {
@@ -106,6 +107,10 @@ try {
       if (url === '/api/team/errors/report') {
         const body = JSON.parse(options.body);
         window.reportAttempts.push({ body, userAtRequest: window.userId, offline: window.offline });
+        window.reportHeaders.push({
+          clientVersion: options.headers['x-creative-studio-client-version'] ?? null,
+          clientApi: options.headers['x-creative-studio-client-api'] ?? null,
+        });
         if (window.offline) throw new Error('network_offline');
         window.sent.push({ body, userAtRequest: window.userId });
         return Response.json({ errorId: 'server-event' }, { status: 201 });
@@ -180,6 +185,13 @@ try {
   assert.equal(events.length, 8, '过滤、同对象去重与独立同指纹事件必须得到精确队列');
   assert.ok(events.every((event) => event.clientEntry === 'browser'));
   assert.ok(events.every((event) => /^\d{4}-\d{2}-\d{2}T/.test(event.capturedAt)));
+  const reportHeaders = await page.evaluate(() => window.reportHeaders);
+  assert.ok(reportHeaders.length > 0);
+  assert.ok(reportHeaders.every((headers) => headers.clientApi === '1'),
+    '浏览器诊断 POST 必须始终携带 API 兼容版本');
+  assert.ok(reportHeaders.every((headers) => headers.clientVersion === null
+    || headers.clientVersion === '0.7.1'), '新事件保留客户端版本，旧事件不伪造版本');
+  assert.ok(reportHeaders.some((headers) => headers.clientVersion === '0.7.1'));
   assert.equal(events[0].route, '/projects/<id>');
   assert.equal(events[0].operation, 'switch_step');
   assert.equal(events[0].exceptionType, 'type_error');

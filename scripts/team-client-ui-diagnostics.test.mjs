@@ -12,6 +12,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'team-client-ui-diagnostics-'
 const syntheticSecret = 'synthetic-client-ui-secret-02';
 try {
   const reports = [];
+  const reportHeaders = [];
   const reporter = new ClientDiagnosticReporter({
     origin: 'https://studio.example.test', stateRoot: root, clientDeviceId: '11111111-1111-4111-8111-111111111111',
     clientVersion: '0.7.1', session: {
@@ -19,6 +20,10 @@ try {
       async fetch(url, options) {
         if (url.endsWith('/csrf')) return Response.json({ csrfToken: 'csrf' });
         reports.push(JSON.parse(options.body));
+        reportHeaders.push({
+          clientVersion: options.headers['x-creative-studio-client-version'],
+          clientApi: options.headers['x-creative-studio-client-api'],
+        });
         return Response.json({ errorId: 'diagnostic-1' }, { status: 201 });
       },
     },
@@ -29,6 +34,8 @@ try {
   reporter.capture({ actorUserId: 'alice', stage: 'download', phase: 'content', code: 'offline', clientEventId: 'original-alice' });
   await reporter.flush();
   assert.equal(reports.length, 1);
+  assert.deepEqual(reportHeaders[0], { clientVersion: '0.7.1', clientApi: '1' },
+    '真实发送器必须把配置版本写入兼容头，而不是“unknown”');
   assert.equal(Object.hasOwn(reports[0], 'actorUserId'), false, '归属由服务端会话重新确认，不发送可伪造 actor');
 
   const listeners = new Map();
