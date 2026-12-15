@@ -32,14 +32,15 @@ function clientUiDiagnosticsRuntime(
   cryptoApi: { randomUUID?: () => string } | undefined,
   bridge: UiDiagnosticBridge | undefined,
   fixedRoute?: string,
-  operationTtlMs = 5_000,
+  operationTtlMs = 4_000,
 ): () => void {
   if (!target || typeof target.addEventListener !== 'function') return () => undefined;
   if (target.__creativeStudioDiagnosticsInstalled) return () => undefined;
   target.__creativeStudioDiagnosticsInstalled = true;
 
   const seen = new WeakSet<object>();
-  const reported = new Set<string>();
+  const reportedPrimitives = new Map<string, number>();
+  const primitiveDedupeMs = 1_000;
   const transientPatterns = [
     /chunkloaderror|loading (?:css )?chunk .*failed/i,
     /error loading dynamically imported module|importing a module script failed/i,
@@ -60,7 +61,7 @@ function clientUiDiagnosticsRuntime(
     [/^\/one-click-film\/[^/]+$/, '/one-click-film/<id>'],
     [/^\/team\/errors\/[^/]+\/task$/, '/team/errors/<id>/task'],
   ] as Array<[RegExp, string]>;
-  const safeSourceFile = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
+  const safeSourceFile = /^(?!.*(?:\.\.|\/\/))static\/chunks\/[a-z0-9][a-z0-9._/-]{0,99}\.js$/i;
   const exceptionNames: Record<string, string> = {
     TypeError: 'type_error', RangeError: 'range_error', ReferenceError: 'reference_error',
     SyntaxError: 'syntax_error', URIError: 'uri_error', Error: 'error',
@@ -184,7 +185,7 @@ function clientUiDiagnosticsRuntime(
   let operationExpiresAt = 0;
   let operationTimer: ReturnType<typeof setTimeout> | undefined;
   const ttl = Number.isFinite(operationTtlMs) && Number(operationTtlMs) > 0
-    ? Math.min(Number(operationTtlMs), 60_000) : 5_000;
+    ? Math.min(Number(operationTtlMs), 60_000) : 4_000;
   const clearOperation = (transitionId?: string) => {
     if (transitionId && operationTransitionId && transitionId !== operationTransitionId) return;
     operation = '';
@@ -233,9 +234,17 @@ function clientUiDiagnosticsRuntime(
         if (seen.has(reason as object)) return;
         seen.add(reason as object);
       } else {
+        const now = Date.now();
+        for (const [key, reportedAt] of reportedPrimitives) {
+          if (now - reportedAt >= primitiveDedupeMs) reportedPrimitives.delete(key);
+        }
         const identity = `${phase}:${typeof reason}:${asString(reason).slice(0, 80)}`;
-        if (reported.has(identity)) return;
-        reported.add(identity);
+        if ((reportedPrimitives.get(identity) ?? -Infinity) > now - primitiveDedupeMs) return;
+        reportedPrimitives.set(identity, now);
+        if (reportedPrimitives.size > 64) {
+          const oldest = reportedPrimitives.keys().next().value as string | undefined;
+          if (oldest) reportedPrimitives.delete(oldest);
+        }
       }
       const capturedAt = new Date().toISOString();
       const pathname = fixedRoute !== undefined ? fixedRoute : (() => {

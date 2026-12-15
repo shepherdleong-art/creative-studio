@@ -88,7 +88,7 @@ const CLIENT_UI_DYNAMIC_ROUTES: ReadonlyArray<{ pattern: RegExp; template: strin
   { pattern: /^\/team\/errors\/[^/]+\/task$/, template: '/team/errors/<id>/task' },
 ];
 
-const CLIENT_UI_SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
+const CLIENT_UI_SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))static\/chunks\/[a-z0-9][a-z0-9._/-]{0,99}\.js$/i;
 const CLIENT_UI_FINGERPRINT = /^[a-f0-9]{8,32}$/i;
 const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 

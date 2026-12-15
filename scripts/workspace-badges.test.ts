@@ -86,7 +86,7 @@ assert.equal(readWorkspaceBadgeCounts(db, adminViewer, { actorUserId: 'alice' })
 assert.equal(readWorkspaceBadgeCounts(db, adminViewer, { actorUserId: 'alice' }).errors, 2);
 
 const resolvedHistory = recordTeamError(db, {
-  actorUserId: 'alice', module: 'client', stage: 'client_ui', code: 'old_ui_error',
+  actorUserId: 'alice', module: 'client', stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
 });
 resolveTeamError(db, employeeViewer, resolvedHistory.errorId);
 recordTeamError(db, {

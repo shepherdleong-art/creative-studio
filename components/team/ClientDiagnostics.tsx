@@ -22,6 +22,7 @@ type SummaryCode = 'nullish_property_access' | 'invalid_index_access' | 'undefin
 type DiagnosticEvent = {
   clientEventId: string;
   capturedAt?: string;
+  queuedAt?: string;
   stage: DiagnosticStage;
   phase: string;
   code: string;
@@ -48,7 +49,7 @@ const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const MANAGED_ID = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 const TOKEN = /^[a-z][a-z0-9_.-]{0,79}$/i;
 const VERSION_TOKEN = /^[0-9][0-9a-z_.-]{0,63}$/i;
-const SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
+const SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))static\/chunks\/[a-z0-9][a-z0-9._/-]{0,99}\.js$/i;
 const CLIENT_ENTRIES = new Set<ClientEntry>(['thin_client', 'browser']);
 const OPERATIONS = new Set<ClientOperation>(['open_preview', 'switch_step']);
 const EXCEPTION_TYPES = new Set<ExceptionType>([
@@ -127,9 +128,51 @@ function normalize(value: unknown): DiagnosticEvent | null {
   });
 }
 
+function queueObservation(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value >= Date.UTC(2000, 0, 1) ? new Date(value).toISOString() : undefined;
+  }
+  if (typeof value !== 'string' || !UTC_TIMESTAMP.test(value)) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed >= Date.UTC(2000, 0, 1)
+    ? new Date(parsed).toISOString()
+    : undefined;
+}
+
+function withQueueObservation(event: DiagnosticEvent, observation: unknown): DiagnosticEvent {
+  if (event.capturedAt) return event;
+  return Object.freeze({
+    ...event,
+    queuedAt: queueObservation(observation) ?? new Date().toISOString(),
+  });
+}
+
 function current(event: DiagnosticEvent): boolean {
-  if (!event.capturedAt) return true;
-  return Date.now() - Date.parse(event.capturedAt) <= MAX_AGE_MS;
+  const observedAt = event.capturedAt ?? event.queuedAt;
+  if (!observedAt) return false;
+  const parsed = Date.parse(observedAt);
+  return Number.isFinite(parsed) && Date.now() - parsed <= MAX_AGE_MS;
+}
+
+function postBody(event: DiagnosticEvent): Record<string, unknown> {
+  return {
+    clientEventId: event.clientEventId,
+    ...(event.capturedAt ? { capturedAt: event.capturedAt } : {}),
+    stage: event.stage,
+    phase: event.phase,
+    code: event.code,
+    ...(event.clientEntry ? { clientEntry: event.clientEntry } : {}),
+    ...(event.route ? { route: event.route } : {}),
+    ...(event.operation ? { operation: event.operation } : {}),
+    ...(event.exceptionType ? { exceptionType: event.exceptionType } : {}),
+    ...(event.summaryCode ? { summaryCode: event.summaryCode } : {}),
+    ...(event.messageFingerprint ? { messageFingerprint: event.messageFingerprint } : {}),
+    ...(event.fingerprintVersion ? { fingerprintVersion: event.fingerprintVersion } : {}),
+    ...(event.sourceFile ? { sourceFile: event.sourceFile } : {}),
+    ...(event.sourceLine ? { sourceLine: event.sourceLine } : {}),
+    ...(event.sourceColumn ? { sourceColumn: event.sourceColumn } : {}),
+    ...(event.clientVersion ? { clientVersion: event.clientVersion } : {}),
+  };
 }
 
 function readQueues(): StoredQueue[] {
@@ -147,9 +190,14 @@ function readQueues(): StoredQueue[] {
       const ids = new Set<string>();
       for (const event of account.events) {
         const safe = normalize(event);
-        if (!safe || !current(safe) || ids.has(safe.clientEventId)) continue;
-        ids.add(safe.clientEventId);
-        events.push(safe);
+        if (!safe || ids.has(safe.clientEventId)) continue;
+        const observed = withQueueObservation(
+          safe,
+          queueObservation((event as Partial<DiagnosticEvent>).queuedAt) ?? account.updatedAt,
+        );
+        if (!current(observed)) continue;
+        ids.add(observed.clientEventId);
+        events.push(observed);
       }
       return events.length
         ? [{ userId: account.userId, events: events.slice(-MAX_EVENTS), updatedAt: account.updatedAt }]
@@ -184,7 +232,8 @@ export default function ClientDiagnostics() {
     let operation: { transitionId: string; expiresAt: number } | null = null;
     let operationTimer: ReturnType<typeof setTimeout> | undefined;
     const seen = new WeakSet<object>();
-    const reported = new Set<string>();
+    const reportedPrimitives = new Map<string, number>();
+    const primitiveDedupeMs = 1_000;
     let queues = readQueues();
     writeQueues(queues);
 
@@ -252,7 +301,7 @@ export default function ClientDiagnostics() {
               'x-creative-studio-client-api': '1',
               ...(event.clientVersion ? { 'x-creative-studio-client-version': event.clientVersion } : {}),
             },
-            body: JSON.stringify(event),
+            body: JSON.stringify(postBody(event)),
             signal: controller.signal,
           });
           if (activeAbort === controller) activeAbort = null;
@@ -312,12 +361,14 @@ export default function ClientDiagnostics() {
       if (!identity) return;
       try {
         const safe = normalize(event);
-        if (!safe || !current(safe)) return;
+        if (!safe) return;
+        const observed = withQueueObservation(safe, Date.now());
+        if (!current(observed)) return;
         const account = queues.find((candidate) => candidate.userId === identity);
-        if (account?.events.some((candidate) => candidate.clientEventId === safe.clientEventId
+        if (account?.events.some((candidate) => candidate.clientEventId === observed.clientEventId
           && current(candidate))) return;
         const next: AccountQueue = account ?? { userId: identity, events: [] };
-        next.events = [...next.events.filter(current), safe].slice(-MAX_EVENTS);
+        next.events = [...next.events.filter(current), observed].slice(-MAX_EVENTS);
         queues = [
           ...queues.filter((candidate) => candidate.userId !== identity),
           { ...next, updatedAt: Date.now() },
@@ -334,9 +385,17 @@ export default function ClientDiagnostics() {
           if (seen.has(reason as object)) return;
           seen.add(reason as object);
         } else {
+          const now = Date.now();
+          for (const [reportedKey, reportedAt] of reportedPrimitives) {
+            if (now - reportedAt >= primitiveDedupeMs) reportedPrimitives.delete(reportedKey);
+          }
           const key = `${phase}:${typeof reason}:${String(reason).slice(0, 80)}`;
-          if (reported.has(key)) return;
-          reported.add(key);
+          if ((reportedPrimitives.get(key) ?? -Infinity) > now - primitiveDedupeMs) return;
+          reportedPrimitives.set(key, now);
+          if (reportedPrimitives.size > 64) {
+            const oldest = reportedPrimitives.keys().next().value as string | undefined;
+            if (oldest) reportedPrimitives.delete(oldest);
+          }
         }
         const capturedAt = new Date().toISOString();
         const route = diagnosticRoute(window.location.pathname);

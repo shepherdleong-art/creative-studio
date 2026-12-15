@@ -47,6 +47,8 @@ export interface ClientDiagnosticInput {
 export interface ClientDiagnosticEvent {
   clientEventId: string;
   capturedAt?: string;
+  /** Local queue observation only. Never included in a POST or server payload. */
+  queuedAt?: string;
   stage: ClientDiagnosticStage;
   phase: string;
   code: string;
@@ -76,7 +78,7 @@ const TOKEN = /^[a-z][a-z0-9_.-]*$/i;
 const VERSION_TOKEN = /^[0-9][0-9a-z_.-]{0,63}$/i;
 const MANAGED_ID = /^[a-z0-9][a-z0-9-]{0,127}$/i;
 const UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-const SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
+const SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))static\/chunks\/[a-z0-9][a-z0-9._/-]{0,99}\.js$/i;
 const STAGES = new Set<ClientDiagnosticStage>(['client_ui', 'upload', 'download', 'client_update']);
 const CLIENT_ENTRIES = new Set<ClientDiagnosticEntry>(['thin_client', 'browser']);
 const OPERATIONS = new Set<ClientDiagnosticOperation>(['open_preview', 'switch_step']);
@@ -187,9 +189,27 @@ export function sanitizeClientDiagnostic(input: ClientDiagnosticInput): ClientDi
   });
 }
 
+function queueObservationTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !UTC_TIMESTAMP.test(value)) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed >= Date.UTC(2000, 0, 1)
+    ? new Date(parsed).toISOString()
+    : undefined;
+}
+
+function withQueueObservation(event: ClientDiagnosticEvent, observation: unknown): ClientDiagnosticEvent {
+  if (event.capturedAt) return event;
+  return Object.freeze({
+    ...event,
+    queuedAt: queueObservationTimestamp(observation) ?? new Date().toISOString(),
+  });
+}
+
 function current(event: ClientDiagnosticEvent): boolean {
-  if (!event.capturedAt) return true;
-  return Date.now() - Date.parse(event.capturedAt) <= MAX_AGE_MS;
+  const observedAt = event.capturedAt ?? event.queuedAt;
+  if (!observedAt) return false;
+  const parsed = Date.parse(observedAt);
+  return Number.isFinite(parsed) && Date.now() - parsed <= MAX_AGE_MS;
 }
 
 export class ClientDiagnosticQueue {
@@ -211,12 +231,16 @@ export class ClientDiagnosticQueue {
 
   private load(): ClientDiagnosticEvent[] {
     try {
+      const fileObservedAt = fs.statSync(this.filePath).mtime.toISOString();
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<DiagnosticFile>;
       if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.events)) return [];
       const events = new Map<string, ClientDiagnosticEvent>();
       for (const value of parsed.events) {
         try {
-          const event = sanitizeClientDiagnostic(value as ClientDiagnosticInput);
+          const event = withQueueObservation(
+            sanitizeClientDiagnostic(value as ClientDiagnosticInput),
+            queueObservationTimestamp(readProperty(value, 'queuedAt')) ?? fileObservedAt,
+          );
           if (!current(event)) continue;
           events.set(event.clientEventId, event);
         } catch { /* Ignore malformed local entries. */ }
@@ -232,7 +256,7 @@ export class ClientDiagnosticQueue {
   }
 
   capture(input: ClientDiagnosticInput): { kind: 'pending' | 'duplicate'; clientEventId: string } {
-    const event = sanitizeClientDiagnostic(input);
+    const event = withQueueObservation(sanitizeClientDiagnostic(input), new Date().toISOString());
     const existing = this.events.find((candidate) => candidate.clientEventId === event.clientEventId
       && current(candidate));
     if (existing) return { kind: 'duplicate', clientEventId: existing.clientEventId };

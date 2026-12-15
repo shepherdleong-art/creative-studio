@@ -123,6 +123,31 @@ function technicalValue(value: string | null | undefined, missing = '旧版未�
   return value?.trim() || missing;
 }
 
+function hasCaptureEraFields(item: ErrorItem): boolean {
+  return Boolean(
+    item.clientEntry
+    || item.capturedAt
+    || item.route
+    || item.operation
+    || item.exceptionType
+    || item.summaryCode
+    || item.messageFingerprint
+    || item.fingerprintVersion
+    || item.sourceLocation,
+  );
+}
+
+function missingCaptureLabel(item: ErrorItem): string {
+  return hasCaptureEraFields(item) ? '未采集' : '旧版未采集';
+}
+
+function diagnosticHref(item: ErrorItem): string {
+  const params = new URLSearchParams();
+  if (item.similarStats?.windowEnd) params.set('at', item.similarStats.windowEnd);
+  const query = params.toString();
+  return `/api/team/errors/${encodeURIComponent(item.errorId)}/diagnostics${query ? `?${query}` : ''}`;
+}
+
 function SimilarStats({ stats }: { stats: TeamErrorSimilarStats }) {
   const insufficient = stats.status === 'insufficient_info';
   return (
@@ -188,7 +213,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
 
   async function loadDiagnostic(item: ErrorItem): Promise<Record<string, unknown>> {
     const response = await fetch(
-      `/api/team/errors/${encodeURIComponent(item.errorId)}/diagnostics`,
+      diagnosticHref(item),
       { credentials: 'same-origin', cache: 'no-store' },
     );
     if (!response.ok) throw new Error(await teamError(response, '诊断信息读取失败'));
@@ -302,7 +327,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-ink">{STAGE_LABELS[item.stage] ?? '服务故障'}</span>
                     {item.stage === 'client_ui' && (
-                      <Tag tone="idle">{item.clientEntryLabel ?? '旧版未采集'}</Tag>
+                      <Tag tone="idle">{item.clientEntryLabel ?? missingCaptureLabel(item)}</Tag>
                     )}
                     {item.stage === 'client_ui' && item.pageLabel && (
                       <Tag tone="idle">{item.pageLabel}</Tag>
@@ -345,7 +370,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                   </button>
                   <a
                     className="cap"
-                    href={`/api/team/errors/${encodeURIComponent(item.errorId)}/diagnostics`}
+                    href={diagnosticHref(item)}
                   >
                     下载诊断包
                   </a>
@@ -359,7 +384,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                 <div className="min-w-0"><dt className="inline text-ink-tertiary">项目 / 画布：</dt><dd className="inline break-all">{item.scopeName ?? '未关联'}</dd></div>
                 <div className="min-w-0"><dt className="inline text-ink-tertiary">实际模型：</dt><dd className="inline break-all">{item.model ?? '未记录'}</dd></div>
                 <div className="min-w-0"><dt className="inline text-ink-tertiary">任务关联：</dt><dd className="inline">{item.impactLabel}</dd></div>
-                <div className="min-w-0"><dt className="inline text-ink-tertiary">客户端：</dt><dd className="inline break-all">{versionText(item.clientVersion, '旧版未采集')}</dd></div>
+                <div className="min-w-0"><dt className="inline text-ink-tertiary">客户端：</dt><dd className="inline break-all">{versionText(item.clientVersion, item.stage === 'client_ui' ? missingCaptureLabel(item) : '旧版未采集')}</dd></div>
                 <div className="min-w-0"><dt className="inline text-ink-tertiary">服务端：</dt><dd className="inline break-all">{versionText(item.serverReleaseId)}</dd></div>
               </dl>
 
@@ -369,18 +394,18 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                   <div className="min-w-0"><dt className="text-ink-tertiary">错误编号</dt><dd className="break-all font-mono"><code>{item.errorId}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">技术错误码</dt><dd className="break-all font-mono"><code>{item.code}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">模块 / 阶段</dt><dd className="break-all">{item.module} / {item.stage}</dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">捕获时间</dt><dd className="break-all tnum">{item.capturedAt ? formatTime(item.capturedAt) : '旧版未采集（仅显示服务端收到时间）'}</dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">捕获时间</dt><dd className="break-all tnum">{item.capturedAt ? formatTime(item.capturedAt) : `${missingCaptureLabel(item)}（仅显示服务端收到时间）`}</dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">服务端收到时间</dt><dd className="break-all tnum">{formatTime(item.receivedAt)}</dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">客户端入口</dt><dd className="break-all">{technicalValue(item.clientEntryLabel)}</dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">页面</dt><dd className="break-all">{technicalValue(item.pageLabel)}</dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">页面路径</dt><dd className="break-all font-mono"><code>{technicalValue(item.route)}</code></dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">客户端入口</dt><dd className="break-all">{technicalValue(item.clientEntryLabel, missingCaptureLabel(item))}</dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">页面</dt><dd className="break-all">{technicalValue(item.pageLabel, missingCaptureLabel(item))}</dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">页面路径</dt><dd className="break-all font-mono"><code>{technicalValue(item.route, missingCaptureLabel(item))}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">操作</dt><dd className="break-all">{technicalValue(item.operationLabel, '未知')}</dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">异常类别</dt><dd className="break-all">{technicalValue(item.exceptionTypeLabel, '未知')}</dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">摘要分类</dt><dd className="break-all">{item.summary ?? (item.classification === 'insufficient_info' ? '无法明确分类' : '不适用')}</dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">分类结果</dt><dd className="break-all">{classification}</dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">错误指纹</dt><dd className="break-all font-mono"><code>{technicalValue(item.messageFingerprint)}</code></dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">错误指纹</dt><dd className="break-all font-mono"><code>{technicalValue(item.messageFingerprint, missingCaptureLabel(item))}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">指纹规则版本</dt><dd className="break-all font-mono"><code>{technicalValue(item.fingerprintVersion, '未知')}</code></dd></div>
-                  <div className="min-w-0 sm:col-span-2"><dt className="text-ink-tertiary">代码位置</dt><dd className="break-all font-mono"><code>{item.sourceLocation ? `${item.sourceLocation.file}:${item.sourceLocation.line}:${item.sourceLocation.column}` : (item.stage === 'client_ui' ? '旧版未采集' : '未知')}</code></dd></div>
+                  <div className="min-w-0 sm:col-span-2"><dt className="text-ink-tertiary">代码位置</dt><dd className="break-all font-mono"><code>{item.sourceLocation ? `${item.sourceLocation.file}:${item.sourceLocation.line}:${item.sourceLocation.column}` : (item.stage === 'client_ui' ? missingCaptureLabel(item) : '未知')}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">任务</dt><dd className="break-all font-mono"><code>{item.taskId ?? '未关联'}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">任务关联</dt><dd>{item.impactLabel}</dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">执行记录</dt><dd className="break-all font-mono"><code>{item.operationId ?? '未记录'}</code></dd></div>
@@ -388,9 +413,9 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                   <div className="min-w-0"><dt className="text-ink-tertiary">传输</dt><dd className="break-all font-mono"><code>{item.transferId ?? '未知'}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">客户端阶段</dt><dd className="break-all">{item.phase ?? '未记录'}</dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">资源</dt><dd className="break-all font-mono"><code>{item.scope ? `${item.scope.resourceType}/${item.scope.resourceId}` : '未关联'}</code></dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">客户端版本</dt><dd className="break-all font-mono"><code>{versionText(item.clientVersion, '旧版未采集')}</code></dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">客户端版本</dt><dd className="break-all font-mono"><code>{versionText(item.clientVersion, item.stage === 'client_ui' ? missingCaptureLabel(item) : '旧版未采集')}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">服务端版本</dt><dd className="break-all font-mono"><code>{versionText(item.serverReleaseId)}</code></dd></div>
-                  <div className="min-w-0"><dt className="text-ink-tertiary">配置版本</dt><dd className="break-all font-mono"><code>{versionText(item.configVersion, '旧版未采集')}</code></dd></div>
+                  <div className="min-w-0"><dt className="text-ink-tertiary">配置版本</dt><dd className="break-all font-mono"><code>{versionText(item.configVersion, item.stage === 'client_ui' ? missingCaptureLabel(item) : '旧版未采集')}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">HTTP 状态</dt><dd className="tnum">{item.statusCode ?? '未记录'}</dd></div>
                   <div className="min-w-0 sm:col-span-2"><dt className="text-ink-tertiary">事件键</dt><dd className="break-all font-mono"><code>{item.eventKey ?? '未记录'}</code></dd></div>
                 </dl>

@@ -19,6 +19,7 @@ const { registerTaskPrincipal } = await import('../lib/team-service/task-princip
 const {
   getTeamErrorDiagnostic,
   listTeamErrors,
+  parseTeamErrorStatsSnapshot,
   recordTeamError,
   resolveTeamError,
   recordTeamExecutionError,
@@ -117,6 +118,18 @@ try {
   assert.throws(() => reportClientError(db, aliceView, {
     clientEventId: 'client-forged-task', taskId: 'task-bob', stage: 'download', code: 'offline',
   }, { clientVersion: '0.7.1', serverReleaseId: 'server-release-13' }), (error: unknown) => (error as { status?: number }).status === 403);
+  for (const [clientEventId, taskId] of [
+    ['client-whitespace-task', '   '],
+    ['client-invalid-task', 'not a task id'],
+  ] as const) {
+    const unassociated = reportClientError(db, aliceView, {
+      clientEventId, taskId, stage: 'download', code: 'offline',
+    }, { clientVersion: '0.7.1', serverReleaseId: 'server-release-13' });
+    assert.equal(unassociated.taskId, null, `伪造/空白任务编号 ${JSON.stringify(taskId)} 不得持久化`);
+    assert.equal(unassociated.taskAssociation, 'unknown');
+    assert.equal(unassociated.impactLabel, '生产影响未知');
+    assert.equal(unassociated.taskHref, null);
+  }
   assert.throws(() => reportClientError(db, aliceView, {
     clientEventId: 'client-forged-resource', resourceType: 'test_resource', resourceId: 'bob-project', stage: 'upload', code: 'offline',
   }, { clientVersion: '0.7.1' }), (error: unknown) => (error as { status?: number }).status === 403);
@@ -129,7 +142,7 @@ try {
   }, { clientVersion: '0.7.1', serverReleaseId: 'server-release-13' });
   assert.equal(repeated.errorId, uploaded.errorId, 'clientEventId 必须幂等');
   const uiEvent = reportClientError(db, aliceView, {
-    clientEventId: 'client-ui-1', stage: 'client_ui', phase: 'unhandledrejection', code: 'async_rejection',
+    clientEventId: 'client-ui-1', stage: 'client_ui', phase: 'unhandledrejection', code: 'unhandled_rejection',
   }, { clientVersion: '0.7.1' });
   assert.equal(uiEvent.stage, 'client_ui');
   assert.equal(uiEvent.phase, 'unhandledrejection');
@@ -221,6 +234,47 @@ try {
     FROM team_error_records WHERE id = ?`).get(invalidUi.errorId);
   assert.ok(Object.values(invalidStored as Record<string, unknown>).every((value) => value === null));
   assert.doesNotMatch(JSON.stringify(getTeamErrorDiagnostic(db, aliceView, invalidUi.errorId)), /SECRET|C:\\\\private/);
+  for (const [index, sourceFile] of [
+    'components/team/TeamErrorsPanel.tsx',
+    'static/project.js',
+    'static/chunks/app/project.tsx',
+    'static/chunks/app/project.js?token=SECRET',
+    'static//chunks/app/project.js',
+    'static/chunks/../project.js',
+  ].entries()) {
+    const sourceProbe = reportClientError(db, aliceView, {
+      clientEventId: `client-ui-source-probe-${index}`, stage: 'client_ui', phase: 'error',
+      code: 'ui_runtime_error', route: '/settings', exceptionType: 'error',
+      summaryCode: 'render_failed', messageFingerprint: '0123456789abcdef',
+      fingerprintVersion: 'client-ui-v1', sourceFile, sourceLine: 12, sourceColumn: 4,
+    }, { clientVersion: '0.7.1' });
+    assert.equal(sourceProbe.sourceLocation, null, `非法代码位置 ${sourceFile} 只能被单项丢弃`);
+    assert.equal(sourceProbe.classification, 'classified', '丢弃非法代码位置后基础报告仍必须有效');
+  }
+  for (const [phase, code] of [
+    ['error', 'async_rejection'],
+    ['unhandledrejection', 'ui_runtime_error'],
+    ['legacy_phase', 'ui_runtime_error'],
+  ] as const) {
+    assert.throws(() => reportClientError(db, aliceView, {
+      clientEventId: `client-ui-invalid-pair-${phase}-${code}`, stage: 'client_ui', phase, code,
+    }, {}), (error: unknown) => (error as { status?: number }).status === 400,
+    `client_ui 只接受固定的 phase/code 组合：${phase}/${code}`);
+  }
+  assert.throws(() => recordTeamError(db, {
+    actorUserId: 'alice', module: 'client', stage: 'client_ui',
+    phase: 'unhandledrejection', code: 'ui_runtime_error',
+  }), (error: unknown) => (error as { status?: number }).status === 400,
+  '直接写服务层也必须执行相同的 phase/code 约束');
+  const legacyPair = recordTeamError(db, {
+    actorUserId: 'alice', module: 'client', stage: 'server_api', code: 'legacy_pair_placeholder',
+  });
+  db.prepare(`UPDATE team_error_records SET stage = 'client_ui', phase = 'legacy_phase',
+    code = 'legacy_ui_code' WHERE id = ?`).run(legacyPair.errorId);
+  const legacyPairView = listTeamErrors(db, aliceView, { errorId: legacyPair.errorId }).items[0];
+  assert.equal(legacyPairView.phase, 'legacy_phase');
+  assert.equal(legacyPairView.code, 'legacy_ui_code');
+  assert.equal(legacyPairView.classification, 'insufficient_info', '旧 phase/code 组合仍必须可读');
   assert.throws(() => reportClientError(db, aliceView, {
     clientEventId: 'client-ui-forged-task', taskId: 'task-bob', stage: 'client_ui', phase: 'error',
     code: 'ui_runtime_error', route: '/projects/project-bob', exceptionType: 'type_error',
@@ -291,14 +345,10 @@ try {
   }, {});
   assert.equal(listTeamErrors(db, adminView, { errorId: differentFingerprint.errorId }).items[0].similarStats?.reportCount, 1);
   const differentPhase = reportClientError(db, aliceView, {
-    clientEventId: 'client-ui-different-phase', ...sameCause, phase: 'unhandledrejection',
-  }, {});
-  assert.equal(listTeamErrors(db, adminView, { errorId: differentPhase.errorId }).items[0].similarStats?.reportCount, 1);
-  const differentCode = reportClientError(db, aliceView, {
-    clientEventId: 'client-ui-different-code', ...sameCause,
+    clientEventId: 'client-ui-different-phase', ...sameCause,
     phase: 'unhandledrejection', code: 'unhandled_rejection',
   }, {});
-  assert.equal(listTeamErrors(db, adminView, { errorId: differentCode.errorId }).items[0].similarStats?.reportCount, 1);
+  assert.equal(listTeamErrors(db, adminView, { errorId: differentPhase.errorId }).items[0].similarStats?.reportCount, 1);
   assert.equal(uiEvent.classification, 'insufficient_info');
   const insufficient = listTeamErrors(db, adminView, { errorId: uiEvent.errorId }).items[0];
   assert.equal(insufficient.classification, 'insufficient_info');
@@ -336,7 +386,7 @@ try {
   assert.equal(diagnostic.action, diagnostic.actionHint, '旧复制字段 action 必须保留并指向安全处理建议');
   assert.throws(() => getTeamErrorDiagnostic(db, bobView, uploaded.errorId), (error: unknown) => (error as { status?: number }).status === 404);
   assert.equal(getTeamErrorDiagnostic(db, adminView, uploaded.errorId).errorId, uploaded.errorId);
-  assert.equal(listTeamErrors(db, adminView).items.length, 17);
+  assert.equal(listTeamErrors(db, adminView).items.length, 25);
 
   const maliciousMetadata = {
     clientVersion: 'Bearer SECRET',
@@ -416,6 +466,26 @@ try {
   assert.equal(boundaryStats?.latestReceivedAt, new Date(statsAnchor.getTime() - 1).toISOString());
   assert.equal(boundaryStats?.windowStart, new Date(statsAnchor.getTime() - sevenDays).toISOString());
   assert.equal(boundaryStats?.windowEnd, statsAnchor.toISOString());
+  const boundaryDiagnostic = getTeamErrorDiagnostic(
+    db, adminView, leftClosed.errorId, { now: statsAnchor },
+  );
+  assert.equal(boundaryDiagnostic.similarStats?.reportCount, 2);
+  assert.equal(boundaryDiagnostic.similarStats?.windowStart, boundaryStats?.windowStart);
+  assert.equal(boundaryDiagnostic.similarStats?.windowEnd, boundaryStats?.windowEnd);
+  assert.equal(
+    parseTeamErrorStatsSnapshot(statsAnchor.toISOString(), statsAnchor).toISOString(),
+    statsAnchor.toISOString(),
+  );
+  for (const invalidSnapshot of [
+    '', 'not-a-time', '2026-12-15 12:00:00 +08:00',
+    new Date(statsAnchor.getTime() + 1).toISOString(),
+  ]) {
+    assert.throws(
+      () => parseTeamErrorStatsSnapshot(invalidSnapshot, statsAnchor),
+      (error: unknown) => (error as { status?: number }).status === 400,
+      `非法统计时点必须拒绝：${invalidSnapshot}`,
+    );
+  }
 
   const emptyWindowRecord = recordTeamError(db, {
     actorUserId: 'alice',

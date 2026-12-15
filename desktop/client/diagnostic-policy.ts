@@ -44,7 +44,7 @@ const DYNAMIC_ROUTES: ReadonlyArray<{ pattern: RegExp; template: string }> = [
   { pattern: /^\/team\/errors\/[^/]+\/task$/, template: '/team/errors/<id>/task' },
 ];
 
-const SAFE_SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))[a-z0-9][a-z0-9._/-]{0,119}$/i;
+const SAFE_SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))static\/chunks\/[a-z0-9][a-z0-9._/-]{0,99}\.js$/i;
 const EXCEPTION_NAMES: Readonly<Record<string, DiagnosticFeatureProjection['exceptionType']>> = {
   TypeError: 'type_error',
   RangeError: 'range_error',

@@ -174,6 +174,12 @@ try {
       error: window.ttlFailure,
       message: window.ttlFailure.message,
     }));
+    const primitive = new PromiseRejectionEvent('unhandledrejection', {
+      reason: 'plain string rejection',
+      promise: Promise.resolve(),
+    });
+    primitive.preventDefault();
+    window.dispatchEvent(primitive);
     window.history.pushState({}, '', '/team/downloads?signature=hidden');
   });
   await page.waitForTimeout(50);
@@ -182,7 +188,7 @@ try {
   assert.equal(state.accounts.length, 1);
   assert.equal(state.accounts[0].userId, 'alice');
   const events = state.accounts[0].events;
-  assert.equal(events.length, 8, '过滤、同对象去重与独立同指纹事件必须得到精确队列');
+  assert.equal(events.length, 9, '过滤、短窗防风暴与独立同指纹事件必须得到精确队列');
   assert.ok(events.every((event) => event.clientEntry === 'browser'));
   assert.ok(events.every((event) => /^\d{4}-\d{2}-\d{2}T/.test(event.capturedAt)));
   const reportHeaders = await page.evaluate(() => window.reportHeaders);
@@ -211,6 +217,9 @@ try {
   assert.equal(Object.hasOwn(events[5], 'messageFingerprint'), false);
   assert.equal(events[6].route, '/team/tasks');
   assert.equal(events[7].route, '/team/tasks');
+  assert.equal(events[8].messageFingerprint, events[4].messageFingerprint,
+    '防风暴窗口失效后相同字符串原因必须能再次上报');
+  assert.notEqual(events[8].clientEventId, events[4].clientEventId);
   assert.ok(events.every((event) => Object.hasOwn(event, 'message') === false));
   assert.ok(events.every((event) => Object.hasOwn(event, 'stack') === false));
   assert.ok(events.every((event) => event.route && !event.route.includes('?')));
@@ -248,6 +257,7 @@ try {
         clientEventId: 'legacy-independent-a', stage: 'client_ui', phase: 'error',
         code: 'ui_runtime_error', route: '/team/errors',
         messageFingerprint: 'aaaabbbbccccdddd', fingerprintVersion: 'client-ui-v1',
+        sourceFile: 'components/team/TeamErrorsPanel.tsx', sourceLine: 88, sourceColumn: 5,
       },
       {
         clientEventId: 'legacy-independent-b', stage: 'client_ui', phase: 'error',
@@ -283,16 +293,21 @@ try {
   const offlineStored = await reopened.evaluate((key) => localStorage.getItem(key), storageKey);
   const offlineState = JSON.parse(offlineStored);
   const offlineEvents = offlineState.accounts.find((candidate) => candidate.userId === 'alice').events;
-  assert.equal(offlineEvents.length, 11, '旧队列三个合法事件与本次八个事件都必须保留');
+  assert.equal(offlineEvents.length, 12, '旧队列三个合法事件与本次九个事件都必须保留');
   const legacyMissing = offlineEvents.find((event) => event.clientEventId === 'legacy-missing-time');
   assert.equal(Object.hasOwn(legacyMissing, 'capturedAt'), false, '旧队列缺捕获时间不得伪造成当前时间');
+  assert.equal(legacyMissing.queuedAt,
+    new Date(offlineState.accounts.find((candidate) => candidate.userId === 'alice').updatedAt).toISOString(),
+    '浏览器旧事件必须使用账号 updatedAt 作为内部排队观察时间');
   assert.equal(legacyMissing.route, '/projects/<id>');
   assert.deepEqual(offlineEvents.filter((event) => event.clientEventId.startsWith('legacy-independent'))
     .map((event) => event.clientEventId), ['legacy-independent-a', 'legacy-independent-b']);
+  assert.equal(Object.hasOwn(offlineEvents.find((event) => event.clientEventId === 'legacy-independent-a'),
+    'sourceFile'), false, '浏览器旧队列只接受 canonical 构建产物代码位置');
   assert.equal(offlineStored.includes('legacy raw browser'), false, '旧浏览器队列重读后必须清除原文');
   assert.equal(offlineStored.includes(syntheticSecret), false);
   await reopened.evaluate(() => { window.offline = false; window.dispatchEvent(new Event('online')); });
-  await reopened.waitForFunction(() => window.sent.length === 11);
+  await reopened.waitForFunction(() => window.sent.length === 12);
   const sent = await reopened.evaluate(() => window.sent);
   assert.ok(sent.every((entry) => entry.userAtRequest === 'alice'));
   assert.ok(sent.every((entry) => !JSON.stringify(entry.body).includes(syntheticSecret)));
@@ -300,6 +315,8 @@ try {
   assert.equal(sentLegacy.length, 3);
   assert.equal(Object.hasOwn(sentLegacy.find((entry) => entry.body.clientEventId === 'legacy-missing-time').body,
     'capturedAt'), false);
+  assert.equal(Object.hasOwn(sentLegacy.find((entry) => entry.body.clientEventId === 'legacy-missing-time').body,
+    'queuedAt'), false, '浏览器 POST 不得携带内部 queuedAt');
   assert.equal(sentLegacy.find((entry) => entry.body.clientEventId === 'legacy-independent-a').body.route,
     '/team/errors');
   assert.notEqual(sentLegacy.find((entry) => entry.body.clientEventId === 'legacy-independent-a').body.clientEventId,
@@ -311,7 +328,7 @@ try {
   await reopened.waitForFunction((key) => localStorage.getItem(key) === null, storageKey);
   await reopened.evaluate(() => window.dispatchEvent(new Event('online')));
   await reopened.waitForTimeout(100);
-  assert.equal(await reopened.evaluate(() => window.sent.length), 11, '成功确认后不得重发');
+  assert.equal(await reopened.evaluate(() => window.sent.length), 12, '成功确认后不得重发');
 
   await reopened.evaluate(() => {
     window.history.pushState({}, '', '/team/errors');
@@ -354,7 +371,7 @@ try {
   await reopened.evaluate(() => window.releaseReport());
   await reopened.waitForFunction(() => window.sent.some((entry) => entry.body.clientEventId
     && entry.userAtRequest === 'bob'));
-  const switchedSent = await reopened.evaluate(() => window.sent.slice(11));
+  const switchedSent = await reopened.evaluate(() => window.sent.slice(12));
   const bobSent = switchedSent.filter((entry) => entry.userAtRequest === 'bob');
   assert.ok(bobSent.some((entry) => entry.body.code === 'ui_runtime_error'));
   assert.equal(bobSent.some((entry) => entry.body.route === '/team/errors'), false,
@@ -393,6 +410,14 @@ try {
       messageFingerprint: 'aaaabbbbccccdddd', fingerprintVersion: 'client-ui-v1',
     }));
     events.push({
+      clientEventId: 'bounded-missing-capture-recent', stage: 'client_ui', phase: 'error',
+      code: 'ui_runtime_error', route: '/team/errors',
+    });
+    events.push({
+      clientEventId: 'bounded-missing-capture-old', queuedAt: new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString(),
+      stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', route: '/team/errors',
+    });
+    events.push({
       clientEventId: 'bounded-expired', capturedAt: new Date(now - 8 * 24 * 60 * 60 * 1000).toISOString(),
       stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', route: '/team/errors',
     });
@@ -409,6 +434,12 @@ try {
   assert.equal(boundedEvents.length, 100, '浏览器账号队列必须严格有界');
   assert.equal(boundedEvents.some((event) => event.clientEventId === 'bounded-expired'), false,
     '浏览器必须丢弃超过七天的有效捕获时间事件');
+  assert.equal(boundedEvents.some((event) => event.clientEventId === 'bounded-missing-capture-old'), false,
+    '浏览器必须丢弃超过七天的 queuedAt 旧事件');
+  const boundedRecent = boundedEvents.find((event) => event.clientEventId === 'bounded-missing-capture-recent');
+  assert.ok(boundedRecent, '缺捕获时间但年轻于 7 天的浏览器旧事件必须仍可读');
+  assert.equal(Object.hasOwn(boundedRecent, 'capturedAt'), false);
+  assert.match(boundedRecent.queuedAt, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(new Set(boundedEvents.map((event) => event.clientEventId)).size, 100,
     '同指纹的独立事件不得被合并');
   assert.deepEqual(boundedErrors, []);
