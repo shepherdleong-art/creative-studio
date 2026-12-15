@@ -888,6 +888,534 @@ async function surfaceBox(page) {
   return box;
 }
 
+function mockedCanvasTasks({ count, canvasId, nodeId }) {
+  return Array.from({ length: count }, (_, index) => {
+    const number = index + 1;
+    const failed = number % 3 === 0;
+    const longError = '上游返回失败：参考图处理超时，请检查尺寸、格式与网络后重试。'
+      + '\n第二行保留换行，用来确认长错误在有限高度内可读。';
+    return {
+      id: `mock-task-${number}`,
+      runId: `mock-run-${number}`,
+      canvasId,
+      canvasName: '任务面板滚动隔离',
+      nodeId,
+      mediaKind: number % 2 === 0 ? 'video' : 'image',
+      phase: failed ? 'failed' : 'succeeded',
+      submissionState: 'accepted',
+      slotHeld: false,
+      outputAssetId: null,
+      errorCode: failed ? 'mock_failure' : null,
+      errorMessage: failed ? longError : null,
+      cancelRequestedAt: null,
+      variantIndex: 0,
+      createdAt: new Date(Date.UTC(2026, 11, 15, 8, 0, number)).toISOString(),
+      updatedAt: new Date(Date.UTC(2026, 11, 15, 8, 1, number)).toISOString(),
+    };
+  });
+}
+
+async function readCanvasLayout(page) {
+  return page.evaluate(() => {
+    const rect = (element) => {
+      if (!(element instanceof Element)) return null;
+      const box = element.getBoundingClientRect();
+      return {
+        top: box.top,
+        right: box.right,
+        bottom: box.bottom,
+        left: box.left,
+        width: box.width,
+        height: box.height,
+      };
+    };
+    const metrics = (element) => {
+      if (!(element instanceof Element)) return null;
+      const style = getComputedStyle(element);
+      return {
+        tag: element.tagName.toLowerCase(),
+        testId: element.getAttribute('data-testid'),
+        className: typeof element.className === 'string' ? element.className : '',
+        clientHeight: element.clientHeight,
+        scrollHeight: element.scrollHeight,
+        scrollTop: element.scrollTop,
+        clientWidth: element.clientWidth,
+        scrollWidth: element.scrollWidth,
+        overflowY: style.overflowY,
+        overflowX: style.overflowX,
+        minHeight: style.minHeight,
+        height: style.height,
+        display: style.display,
+        flex: style.flex,
+      };
+    };
+    const editor = document.querySelector('[data-testid="canvas-editor"]');
+    const toolbar = editor?.querySelector('.sc-canvas-toolbar') ?? null;
+    const surface = document.querySelector('[data-testid="canvas-surface"]');
+    const drawer = document.querySelector('[data-testid="task-drawer"]');
+    const scrollingElement = document.scrollingElement;
+    const ancestors = [];
+    let current = editor?.parentElement ?? null;
+    while (current && current !== document.documentElement && ancestors.length < 12) {
+      ancestors.push(metrics(current));
+      current = current.parentElement;
+    }
+    return {
+      page: {
+        clientHeight: scrollingElement?.clientHeight ?? 0,
+        scrollHeight: scrollingElement?.scrollHeight ?? 0,
+        clientWidth: scrollingElement?.clientWidth ?? 0,
+        scrollWidth: scrollingElement?.scrollWidth ?? 0,
+        scrollTop: scrollingElement?.scrollTop ?? 0,
+        scrollLeft: scrollingElement?.scrollLeft ?? 0,
+        innerHeight: window.innerHeight,
+        innerWidth: window.innerWidth,
+      },
+      toolbar: rect(toolbar),
+      editor: rect(editor),
+      surface: rect(surface),
+      drawer: rect(drawer),
+      drawerMetrics: metrics(drawer),
+      ancestors,
+    };
+  });
+}
+
+async function waitForMockedTaskRows(page, count) {
+  await page.waitForFunction((expected) => (
+    document.querySelectorAll('[data-testid="task-drawer"] .sc-canvas-task-row').length === expected
+  ), count, { timeout: 15_000 });
+}
+
+async function setTaskDrawerOpen(page, open) {
+  const currentlyOpen = await page.locator('[data-testid="task-drawer"]').count() > 0;
+  if (currentlyOpen === open) return;
+  await page.getByTestId('toggle-tasks').click();
+  if (open) await page.getByTestId('task-drawer').waitFor();
+  else await page.getByTestId('task-drawer').waitFor({ state: 'detached' });
+}
+
+async function assertNoPageOverflow(layout, label) {
+  assert.ok(layout.page.scrollHeight <= layout.page.clientHeight + 1,
+    `${label} 整页不得纵向溢出：${JSON.stringify({ page: layout.page, ancestors: layout.ancestors })}`);
+  assert.ok(layout.page.scrollWidth <= layout.page.clientWidth + 1,
+    `${label} 整页不得横向溢出：scrollWidth=${layout.page.scrollWidth} clientWidth=${layout.page.clientWidth}`);
+  assert.equal(layout.page.scrollTop, 0, `${label} 整页滚动位置应保持在顶部`);
+  assert.ok(layout.toolbar, `${label} 找不到编辑器工具栏`);
+  assert.ok(layout.toolbar.top >= -1 && layout.toolbar.bottom <= layout.page.clientHeight + 1,
+    `${label} 工具栏必须在窗口内`);
+  assert.ok(layout.editor, `${label} 找不到画布编辑器`);
+  assert.ok(layout.editor.bottom <= layout.page.clientHeight + 1,
+    `${label} 编辑器底边必须留在窗口内：${JSON.stringify({ editor: layout.editor, page: layout.page })}`);
+}
+
+async function canvasTaskDrawerRegression(page) {
+  const canvasId = await createCanvas(page, '任务面板滚动隔离回归');
+  const nodeId = await addNode(page, 'prompt');
+  const viewportBefore = await readViewportTransform(page);
+  const tasks = { count: 0 };
+  const taskRoute = '**/api/canvas/tasks*';
+  await page.route(taskRoute, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        tasks: mockedCanvasTasks({ count: tasks.count, canvasId, nodeId }),
+      }),
+    });
+  });
+  try {
+    await setTaskDrawerOpen(page, true);
+    await waitForMockedTaskRows(page, 0);
+    const empty = await readCanvasLayout(page);
+    assertNoPageOverflow(empty, '空列表');
+
+    await setTaskDrawerOpen(page, false);
+    tasks.count = 2;
+    await setTaskDrawerOpen(page, true);
+    await waitForMockedTaskRows(page, 2);
+    const short = await readCanvasLayout(page);
+    assertNoPageOverflow(short, '短列表');
+    assert.ok(short.drawerMetrics && short.drawerMetrics.scrollHeight <= short.drawerMetrics.clientHeight + 1,
+      `短列表不应让任务面板自身产生滚动：${JSON.stringify(short.drawerMetrics)}`);
+    const shortDrawerBox = await page.getByTestId('task-drawer').boundingBox();
+    assert.ok(shortDrawerBox, '找不到任务面板');
+    await page.mouse.move(shortDrawerBox.x + shortDrawerBox.width / 2, shortDrawerBox.y + shortDrawerBox.height / 2);
+    await page.mouse.wheel(0, 600);
+    await page.waitForTimeout(250);
+    const shortAfterWheel = await readCanvasLayout(page);
+    assertNoPageOverflow(shortAfterWheel, '短列表滚轮后');
+    assertViewportClose(await readViewportTransform(page), viewportBefore, '短列表滚动不得传给画布');
+
+    tasks.count = 50;
+    await waitForMockedTaskRows(page, 50);
+    const long = await readCanvasLayout(page);
+    assertNoPageOverflow(long, '长列表');
+    assert.ok(long.drawerMetrics && long.drawerMetrics.scrollHeight > long.drawerMetrics.clientHeight,
+      `长列表必须由任务面板内部滚动：${JSON.stringify(long.drawerMetrics)}`);
+    assert.ok(Math.abs(long.toolbar.top - short.toolbar.top) <= 1,
+      `2 条变 50 条不得移动工具栏：short=${short.toolbar.top} long=${long.toolbar.top}`);
+    assert.ok(Math.abs(long.surface.height - short.surface.height) <= 1,
+      `2 条变 50 条不得改变画布高度：short=${short.surface.height} long=${long.surface.height}`);
+
+    const longDrawerBox = await page.getByTestId('task-drawer').boundingBox();
+    assert.ok(longDrawerBox, '找不到长列表任务面板');
+    await page.mouse.move(longDrawerBox.x + longDrawerBox.width / 2, longDrawerBox.y + longDrawerBox.height / 2);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await page.mouse.wheel(0, 700);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(200);
+    const atBottom = await readCanvasLayout(page);
+    assert.ok(atBottom.drawerMetrics.scrollTop > 0, '滚轮必须改变任务面板 scrollTop');
+    assert.ok(atBottom.drawerMetrics.scrollTop + atBottom.drawerMetrics.clientHeight
+      >= atBottom.drawerMetrics.scrollHeight - 1, '滚轮必须能到达任务列表底部');
+    assert.equal(atBottom.page.scrollTop, 0, '滚到任务列表底部后不得带动整页');
+    assertViewportClose(await readViewportTransform(page), viewportBefore, '任务面板滚动不得平移画布');
+    assert.equal(await page.getByTestId('task-logs-mock-task-50').isVisible(), true, '最后一条「查看日志」必须可见');
+
+    await page.mouse.wheel(0, 700);
+    await page.waitForTimeout(200);
+    const afterBoundary = await readCanvasLayout(page);
+    assert.equal(afterBoundary.page.scrollTop, 0, '任务列表到底后继续滚不得带动整页');
+    assertViewportClose(await readViewportTransform(page), viewportBefore, '任务列表到底后不得平移画布');
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await page.mouse.wheel(0, -700);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(200);
+    const atTop = await readCanvasLayout(page);
+    assert.ok(atTop.drawerMetrics.scrollTop <= 1, '滚轮必须能回到任务列表顶部');
+    assert.equal(atTop.page.scrollTop, 0, '滚回任务列表顶部不得带动整页');
+    assertViewportClose(await readViewportTransform(page), viewportBefore, '任务面板回滚不得平移画布');
+    assert.equal(await page.getByTestId('task-mock-task-1').isVisible(), true, '首条任务必须可见');
+
+    const viewportAtTop = await readViewportTransform(page);
+    await page.setViewportSize({ width: 1024, height: 720 });
+    await page.waitForTimeout(250);
+    const narrow = await readCanvasLayout(page);
+    assertNoPageOverflow(narrow, '1024×720 长列表');
+    assert.ok(narrow.drawerMetrics.scrollHeight > narrow.drawerMetrics.clientHeight,
+      '1024×720 下任务面板仍应独立滚动');
+    assert.equal(await page.getByTestId('fixture-banner').isVisible(), true, '运行提示条必须可见');
+    assertViewportClose(await readViewportTransform(page), viewportAtTop, '窗口缩放不得自动适配画布');
+
+    await page.setViewportSize({ width: 900, height: 640 });
+    await page.waitForTimeout(250);
+    const wrapped = await readCanvasLayout(page);
+    assertNoPageOverflow(wrapped, '900×640 工具栏换行');
+    assert.ok(wrapped.toolbar.height > long.toolbar.height,
+      `窄窗口工具栏应换行增高：normal=${long.toolbar.height} wrapped=${wrapped.toolbar.height}`);
+    assertViewportClose(await readViewportTransform(page), viewportAtTop, '工具栏换行不得移动画布视口');
+
+    await setTaskDrawerOpen(page, false);
+    const closed = await readCanvasLayout(page);
+    assertNoPageOverflow(closed, '关闭面板');
+    assert.ok(Math.abs(closed.toolbar.top - short.toolbar.top) <= 1, '关闭面板不得移动工具栏');
+    assertViewportClose(await readViewportTransform(page), viewportBefore, '关闭任务面板不得重置视口');
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${baseUrl}/canvas`);
+    await page.waitForSelector('[data-testid="canvas-list"]');
+    const regularPage = await page.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.dataset.test = 'scroll-probe';
+      probe.style.height = '2400px';
+      document.body.appendChild(probe);
+      window.scrollTo(0, 500);
+      const scrollingElement = document.scrollingElement;
+      const bodyStyle = getComputedStyle(document.body);
+      return {
+        editorCount: document.querySelectorAll('[data-testid="canvas-editor"]').length,
+        bodyOverflowY: bodyStyle.overflowY,
+        bodyHeight: bodyStyle.height,
+        clientHeight: scrollingElement?.clientHeight ?? 0,
+        scrollHeight: scrollingElement?.scrollHeight ?? 0,
+        scrollTop: scrollingElement?.scrollTop ?? 0,
+      };
+    });
+    assert.equal(regularPage.editorCount, 0, '离开编辑器后不应残留可见画布');
+    assert.notEqual(regularPage.bodyOverflowY, 'hidden', '普通页面不得继承画布锁滚动');
+    assert.ok(regularPage.scrollHeight > regularPage.clientHeight, '普通长页面必须能纵向滚动');
+    assert.ok(regularPage.scrollTop > 0, '普通长页面滚动位置必须实际改变');
+
+    await page.goto(`${baseUrl}/canvas/${canvasId}`);
+    await page.waitForSelector('[data-testid="canvas-editor"]');
+    const returned = await readCanvasLayout(page);
+    assertNoPageOverflow(returned, '返回编辑器');
+    await setTaskDrawerOpen(page, true);
+    await waitForMockedTaskRows(page, 50);
+    const returnedWithDrawer = await readCanvasLayout(page);
+    assertNoPageOverflow(returnedWithDrawer, '返回编辑器并打开任务');
+    assert.equal(returnedWithDrawer.page.scrollTop, 0, '返回编辑器后页面应保持在顶部');
+    await setTaskDrawerOpen(page, false);
+
+    return {
+      empty,
+      short,
+      long,
+      atBottom,
+      afterBoundary,
+      atTop,
+      narrow,
+      wrapped,
+      closed,
+      regularPage,
+      returnedWithDrawer,
+    };
+  } finally {
+    await page.unroute(taskRoute);
+  }
+}
+
+async function visibleTaskRows(page) {
+  return page.evaluate(() => {
+    const drawer = document.querySelector('[data-testid="task-drawer"]');
+    if (!(drawer instanceof HTMLElement)) return [];
+    const drawerBox = drawer.getBoundingClientRect();
+    return [...drawer.querySelectorAll('.sc-canvas-task-row')]
+      .map((row) => {
+        const box = row.getBoundingClientRect();
+        const button = row.querySelector('[data-testid^="task-mock-task-"]');
+        return {
+          id: button?.getAttribute('data-testid')?.replace(/^task-/, '') ?? '',
+          top: box.top,
+          bottom: box.bottom,
+          visible: box.top >= drawerBox.top && box.bottom <= drawerBox.bottom,
+        };
+      })
+      .filter((row) => row.visible && row.id);
+  });
+}
+
+async function taskRowTop(page, taskId) {
+  return page.evaluate((id) => {
+    const row = document.querySelector(`[data-testid="task-${id}"]`)?.closest('.sc-canvas-task-row');
+    return row ? row.getBoundingClientRect().top : null;
+  }, taskId);
+}
+
+async function findBlankCanvasPoint(page) {
+  return page.evaluate(() => {
+    const surface = document.querySelector('[data-testid="canvas-surface"]');
+    if (!(surface instanceof HTMLElement)) throw new Error('找不到画布区域');
+    const box = surface.getBoundingClientRect();
+    const fractionsX = [0.08, 0.16, 0.24, 0.32, 0.4, 0.5, 0.6, 0.7];
+    const fractionsY = [0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85];
+    for (const fractionY of fractionsY) {
+      for (const fractionX of fractionsX) {
+        const x = box.left + box.width * fractionX;
+        const y = box.top + box.height * fractionY;
+        const element = document.elementFromPoint(x, y);
+        if (!(element instanceof Element)) continue;
+        if (!element.closest('[data-testid="canvas-surface"]')) continue;
+        if (element.closest('.react-flow__node, .react-flow__edge, .react-flow__minimap, .react-flow__controls,'
+          + ' .react-flow__panel, [data-testid="task-drawer"], [role="dialog"], button, a, input, textarea, select')) {
+          continue;
+        }
+        return { x, y };
+      }
+    }
+    throw new Error('找不到无遮挡的画布空白点');
+  });
+}
+
+async function middleDragCanvas(page, point) {
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.down({ button: 'middle' });
+  await page.mouse.move(point.x + 140, point.y + 90, { steps: 10 });
+  await page.mouse.up({ button: 'middle' });
+  await page.waitForTimeout(250);
+}
+
+async function canvasTaskInteractionRegression(page) {
+  const canvasId = await createCanvas(page, '任务面板交互回归');
+  const nodeId = await addNode(page, 'prompt');
+  let taskList = mockedCanvasTasks({ count: 50, canvasId, nodeId });
+  taskList[taskList.length - 2].outputAssetId = 'mock-task-thumb';
+  const taskState = { requests: 0 };
+  const taskRoute = '**/api/canvas/tasks*';
+  const logsRoute = '**/api/canvas/*/logs*';
+  const assetRoute = '**/api/canvas/assets/mock-task-thumb*';
+  const thumbnail = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9pNwUYQAAAAASUVORK5CYII=',
+    'base64',
+  );
+  await page.route(taskRoute, async (route) => {
+    taskState.requests += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ tasks: taskList }),
+    });
+  });
+  await page.route(logsRoute, async (route) => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+  });
+  await page.route(assetRoute, async (route) => {
+    await route.fulfill({ status: 200, contentType: 'image/png', body: thumbnail });
+  });
+  try {
+    const surface = await surfaceBox(page);
+    await page.mouse.move(surface.x + surface.width / 2, surface.y + surface.height / 2);
+    await page.mouse.wheel(100, 80);
+    await page.keyboard.down('Control');
+    try {
+      await page.mouse.wheel(0, 60);
+    } finally {
+      await page.keyboard.up('Control');
+    }
+    await page.waitForTimeout(300);
+
+    await setTaskDrawerOpen(page, true);
+    await waitForMockedTaskRows(page, 50);
+    const drawerBox = await page.getByTestId('task-drawer').boundingBox();
+    assert.ok(drawerBox, '找不到任务面板');
+    await page.mouse.move(drawerBox.x + drawerBox.width / 2, drawerBox.y + drawerBox.height / 2);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      await page.mouse.wheel(0, 700);
+      await page.waitForTimeout(40);
+    }
+    await page.waitForTimeout(150);
+    const midLayout = await readCanvasLayout(page);
+    assert.ok(midLayout.drawerMetrics.scrollTop > 0, '任务列表应滚到中段');
+    const readingRows = await visibleTaskRows(page);
+    assert.ok(readingRows.length >= 4, `中段应有多条可读任务：${JSON.stringify(readingRows)}`);
+    const readingTask = readingRows[Math.max(0, readingRows.length - 2)];
+    const readingTop = await taskRowTop(page, readingTask.id);
+    assert.ok(readingTop !== null, '找不到阅读任务的行位置');
+
+    const beforeMiddle = await readViewportTransform(page);
+    const beforeMiddleLayout = await readCanvasLayout(page);
+    const blank = await findBlankCanvasPoint(page);
+    await middleDragCanvas(page, blank);
+    const afterMiddle = await readViewportTransform(page);
+    const afterMiddleLayout = await readCanvasLayout(page);
+    assert.ok(afterMiddle.x - beforeMiddle.x > 20 && afterMiddle.y - beforeMiddle.y > 20,
+      `中键斜拖应让 x、y 沿拖动方向移动：before=${JSON.stringify(beforeMiddle)} after=${JSON.stringify(afterMiddle)}`);
+    assert.ok(Math.abs(afterMiddle.zoom - beforeMiddle.zoom) < 0.01, '中键平移不得改变缩放');
+    assert.equal(afterMiddleLayout.page.scrollTop, beforeMiddleLayout.page.scrollTop, '中键平移不得滚动整页');
+    assert.ok(Math.abs(afterMiddleLayout.drawerMetrics.scrollTop - beforeMiddleLayout.drawerMetrics.scrollTop) <= 1,
+      '中键平移不得滚动任务面板');
+    assert.ok(Math.abs(afterMiddleLayout.toolbar.top - beforeMiddleLayout.toolbar.top) <= 1,
+      '中键平移不得移动工具栏');
+
+    await page.mouse.move(blank.x + 260, blank.y + 180);
+    await page.waitForTimeout(250);
+    assertViewportClose(await readViewportTransform(page), afterMiddle, '松开中键后移动指针不得继续平移');
+
+    const sameListRequests = taskState.requests;
+    taskList = taskList.map((task) => ({ ...task }));
+    await waitUntil(() => taskState.requests > sameListRequests, 6_000, 50, '等待同一批任务轮询');
+    await page.waitForTimeout(120);
+    let stableLayout = await readCanvasLayout(page);
+    assert.ok(Math.abs(stableLayout.drawerMetrics.scrollTop - afterMiddleLayout.drawerMetrics.scrollTop) <= 1,
+      '同一批任务轮询不得重置任务面板');
+    assert.ok(Math.abs((await taskRowTop(page, readingTask.id)) - readingTop) <= 1,
+      '同一批任务轮询不得移动当前阅读任务');
+
+    const statusRequests = taskState.requests;
+    taskList = taskList.map((task) => task.id === readingTask.id
+      ? { ...task, phase: 'polling', errorMessage: null, updatedAt: new Date().toISOString() }
+      : task);
+    await waitUntil(() => taskState.requests > statusRequests, 6_000, 50, '等待任务状态轮询');
+    await page.waitForTimeout(120);
+    stableLayout = await readCanvasLayout(page);
+    assert.ok(Math.abs(stableLayout.drawerMetrics.scrollTop - afterMiddleLayout.drawerMetrics.scrollTop) <= 1,
+      '任务状态更新不得重置任务面板');
+    assert.equal(
+      await page.getByTestId(`task-${readingTask.id}`).evaluate((element) => (
+        element.closest('.sc-canvas-task-row')?.getAttribute('data-task-phase') ?? null
+      )),
+      'polling',
+    );
+
+    const insertRequests = taskState.requests;
+    const topBeforeInsert = await taskRowTop(page, readingTask.id);
+    const inserted = {
+      ...mockedCanvasTasks({ count: 1, canvasId, nodeId })[0],
+      id: 'mock-task-new',
+      runId: 'mock-run-new',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    taskList = [inserted, ...taskList.slice(0, -1)];
+    await waitUntil(() => taskState.requests > insertRequests, 6_000, 50, '等待顶部插入轮询');
+    await page.waitForSelector('[data-testid="task-mock-task-new"]');
+    await page.waitForTimeout(120);
+    const topAfterInsert = await taskRowTop(page, readingTask.id);
+    assert.ok(topAfterInsert !== null, '顶部插入并移除末条后，阅读任务仍应存在');
+    assert.ok(Math.abs(topAfterInsert - topBeforeInsert) <= 2,
+      `顶部插入应保持阅读任务位置：before=${topBeforeInsert} after=${topAfterInsert}`);
+
+    const beforeClose = await readViewportTransform(page);
+    await setTaskDrawerOpen(page, false);
+    await page.waitForTimeout(200);
+    assertViewportClose(await readViewportTransform(page), beforeClose, '关闭任务面板不得重置视口');
+    await page.mouse.move(blank.x, blank.y);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.move(blank.x - 120, blank.y - 70, { steps: 10 });
+    await page.mouse.up({ button: 'middle' });
+    await page.waitForTimeout(250);
+    const afterClosedPan = await readViewportTransform(page);
+    assert.ok(afterClosedPan.x - beforeClose.x < -20 && afterClosedPan.y - beforeClose.y < -20,
+      `关闭面板后中键仍应平移：before=${JSON.stringify(beforeClose)} after=${JSON.stringify(afterClosedPan)}`);
+    await setTaskDrawerOpen(page, true);
+    await waitForMockedTaskRows(page, 50);
+    assertViewportClose(await readViewportTransform(page), afterClosedPan, '重新打开任务面板不得重置视口');
+
+    const beforeLocate = await readViewportTransform(page);
+    await page.getByTestId(`task-${readingTask.id}`).scrollIntoViewIfNeeded();
+    await page.getByTestId(`task-${readingTask.id}`).click();
+    await page.waitForTimeout(450);
+    const afterLocate = await readViewportTransform(page);
+    assert.notDeepEqual(afterLocate, beforeLocate, '点击当前画布任务应主动定位节点');
+
+    const bottomDrawerBox = await page.getByTestId('task-drawer').boundingBox();
+    assert.ok(bottomDrawerBox, '定位后找不到任务面板');
+    await page.mouse.move(
+      bottomDrawerBox.x + bottomDrawerBox.width / 2,
+      bottomDrawerBox.y + bottomDrawerBox.height / 2,
+    );
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await page.mouse.wheel(0, 700);
+      await page.waitForTimeout(40);
+    }
+    await page.getByTestId('task-thumb-mock-task-49').click();
+    const preview = page.getByTestId('task-lightbox');
+    await preview.waitFor();
+    await preview.getByRole('button', { name: '关闭全屏预览' }).click();
+    await preview.waitFor({ state: 'detached' });
+    await page.getByTestId('task-logs-mock-task-49').click();
+    const logs = page.getByRole('dialog', { name: '运行日志' });
+    await logs.waitFor();
+    await logs.getByRole('button', { name: '关闭', exact: true }).click();
+    await logs.waitFor({ state: 'detached' });
+
+    return {
+      middleDrag: {
+        before: beforeMiddle,
+        after: afterMiddle,
+        pageScrollTop: afterMiddleLayout.page.scrollTop,
+        drawerScrollTop: afterMiddleLayout.drawerMetrics.scrollTop,
+      },
+      readingTask: readingTask.id,
+      topInsertShift: Math.abs(topAfterInsert - topBeforeInsert),
+      closedPanelMiddleDrag: {
+        before: beforeClose,
+        after: afterClosedPan,
+      },
+      locateChangedViewport: true,
+      taskPreviewAndLogs: true,
+    };
+  } finally {
+    await page.unroute(taskRoute);
+    await page.unroute(logsRoute);
+    await page.unroute(assetRoute);
+  }
+}
+
 async function readViewportTransform(page) {
   const style = await page.locator('.react-flow__viewport').getAttribute('style');
   assert.ok(style, '找不到 React Flow 视口样式');
@@ -3237,11 +3765,16 @@ async function regressionSuite(page) {
   const staleAfter = await page.evaluate(async (id) => (await (await fetch(`/api/canvas/${id}`)).json()).canvas, staleCanvasId);
   assert.equal(staleAfter.tasks.length, staleState.tasks.length, '过期运行不得增加任务数');
 
+  const taskDrawer = await canvasTaskDrawerRegression(page);
+  const taskInteractions = await canvasTaskInteractionRegression(page);
+
   return {
     delayedSave: delayedSaved,
     concurrentConflict: true,
     viewport: viewportServer,
     staleRunStatus: staleRun.status,
+    taskDrawer,
+    taskInteractions,
   };
 }
 

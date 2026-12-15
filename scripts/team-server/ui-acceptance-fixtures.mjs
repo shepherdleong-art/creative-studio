@@ -235,6 +235,38 @@ export const FIXTURE_HOOKS = {
     return ctx;
   },
 
+  /**
+   * 画布编辑器任务面板验收：独立员工画布 + 一个提示词节点。
+   * 只走正式画布 API；任务列表在浏览器测试里拦截，不启动供应商，也不写任务表。
+   */
+  async canvasEditorTasks(ctx) {
+    const { canvas } = await ctx.api.json(ctx.employeeSession, '/api/canvas', 'POST', {
+      name: '画布编辑器任务验收',
+    }, 201);
+    const nodeId = 'ui-canvas-editor-task-node';
+    const graph = {
+      schemaVersion: 1,
+      nodes: [{
+        id: nodeId,
+        kind: 'prompt',
+        position: { x: 80, y: 80 },
+        data: { title: '任务面板验收节点', text: '用于验证任务定位与中键平移。' },
+      }],
+      edges: [],
+    };
+    const saved = await ctx.api.json(ctx.employeeSession, `/api/canvas/${canvas.id}`, 'PATCH', {
+      expectedGraphRevision: canvas.graphRevision,
+      graph,
+      viewport: { x: 40, y: 60, zoom: 0.9 },
+    });
+    ctx.canvasEditorTasks = {
+      canvasId: canvas.id,
+      nodeId,
+      graphRevision: saved.canvas.graphRevision,
+    };
+    return ctx;
+  },
+
   async cleanupCandidate(ctx) {
     const project = await ctx.api.createProject(ctx.employeeSession, {
       providerId: ctx.provider.id, productCode: 'UI-CLEANUP',
