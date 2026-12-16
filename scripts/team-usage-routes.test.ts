@@ -374,6 +374,20 @@ try {
   const errorsAfterMaliciousReport = await errorsRoute.GET(request('https://studio.example.test/api/team/errors', alice.cookie));
   assert.equal((await errorsAfterMaliciousReport.json()).items.length, 1, '被拒绝的异常版本不得写入诊断记录');
 
+  // 离线报告通过当前客户端的兼容校验，诊断中仍展示采集版本。
+  for (const capturedClientVersion of [null, '0.6.1']) {
+    const replay = await reportRoute.POST(request('https://studio.example.test/api/team/errors/report', alice.cookie, {
+      method: 'POST',
+      ...json({
+        clientEventId: capturedClientVersion ? 'replay-old' : 'replay-unknown',
+        stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', capturedClientVersion,
+      }),
+      headers: { 'content-type': 'application/json', 'x-creative-studio-diagnostic-owner': alice.principal.userId },
+    }));
+    assert.equal(replay.status, 201);
+    assert.equal((await replay.json()).clientVersion, capturedClientVersion);
+  }
+
   const tasks = await tasksRoute.GET(request('https://studio.example.test/api/team/tasks', alice.cookie));
   assert.equal(tasks.status, 200);
   const taskItems = (await tasks.json()).items;

@@ -68,6 +68,18 @@ export interface ClientDiagnosticInput {
   stage: 'client_ui';
   phase: 'error' | 'unhandledrejection';
   code: 'ui_runtime_error' | 'unhandled_rejection';
+  clientEntry?: 'thin_client' | 'browser';
+  capturedAt?: string;
+  route?: string;
+  operation?: 'open_preview' | 'switch_step';
+  exceptionType?: 'type_error' | 'range_error' | 'reference_error' | 'syntax_error' | 'uri_error' | 'error';
+  summaryCode?: 'nullish_property_access' | 'invalid_index_access' | 'undefined_reference'
+    | 'invalid_syntax' | 'render_failed' | 'async_rejection' | 'unknown_ui_error';
+  messageFingerprint?: string;
+  fingerprintVersion?: 'client-ui-v1';
+  sourceFile?: string;
+  sourceLine?: number;
+  sourceColumn?: number;
 }
 
 export interface ClientStatus {

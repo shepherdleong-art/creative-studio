@@ -545,7 +545,7 @@ test('team warm views preserve role boundaries and click history against standal
       await t.test('resolving an error and refreshing the administrator overview immediately change badge values', async () => {
         const admin = await api.login(fixtures.admin.id, fixtures.admin.password);
         const reportError = session => api.json(session, '/api/team/errors/report', 'POST', {
-          clientEventId: randomUUID(), stage: 'client_ui', code: 'speed_badge_fixture',
+          clientEventId: randomUUID(), stage: 'client_ui', phase: 'error', code: 'ui_runtime_error',
         }, 201);
         const error = await reportError(admin);
         await withPage(browser, service.origin, admin, async page => {

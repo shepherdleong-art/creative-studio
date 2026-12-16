@@ -195,6 +195,8 @@ export class RemoteClientController {
       void deliveries.then(
         (ids) => {
           if (this.transfers !== transfers) { this.transferPolling = false; return; }
+          // 联网恢复时补传当前账号的离线诊断，不阻塞交付轮询。
+          void transfers.flushDiagnostics();
           this.failurePollDelay = TRANSFER_POLL_FAILURE_INITIAL_MS;
           if (ids.length > 0) {
             this.idlePollDelay = TRANSFER_POLL_IDLE_INITIAL_MS;
@@ -300,7 +302,9 @@ export class RemoteClientController {
   }
 
   reportUiError(input: ClientDiagnosticInput): void {
-    this.diagnostics.report(sanitizeClientDiagnostic({ ...input, stage: 'client_ui' }) as DiagnosticInput);
+    try {
+      this.diagnostics.report(sanitizeClientDiagnostic({ ...input, stage: 'client_ui' }) as DiagnosticInput);
+    } catch { /* Diagnostics never interrupt the renderer. */ }
   }
 
   private async handshake(): Promise<void> {

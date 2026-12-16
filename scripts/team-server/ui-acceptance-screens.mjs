@@ -180,7 +180,7 @@ export const SCREENS = [
       },
     ],
   }),
-  base('canvas-editor-tasks', '创作画布编辑器 · 任务面板滚动隔离', 'bug-canvas-task-scroll', {
+  base('canvas-editor-tasks', '创作画布编辑器 · 任务面板滚动隔离', '03', {
     href: ({ canvasEditorTasks }) => `/canvas/${canvasEditorTasks.canvasId}`,
     skipUnless: 'canvasEditorTasks',
     ready: async page => {
@@ -316,6 +316,11 @@ export const SCREENS = [
   base('downloads', '下载与交付', 'ui-14', {
     href: () => '/team/downloads',
     ready: async (page) => { await page.getByTestId('page-toolbar-title').first().waitFor({ timeout: 60_000 }); },
+  }),
+  base('errors-admin', '出错的任务 · 管理员诊断', 'ui-14', {
+    audience: 'admin',
+    href: () => '/team/errors',
+    ready: async (page) => { await SCREENS.find(screen => screen.id === 'errors').ready(page); },
   }),
   base('errors', '出错的任务', 'ui-14', {
     href: () => '/team/errors',

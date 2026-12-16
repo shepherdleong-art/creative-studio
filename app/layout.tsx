@@ -12,6 +12,7 @@ import { readCurrentTeamPrincipal } from "@/lib/team-service/auth/session-reques
 import { teamViewSessionScope } from '@/lib/team-service/auth/view-scope';
 import TeamViewPresenter, { TeamViewHeader, TeamViewOutlet } from '@/components/team/TeamViewPresenter';
 import type { TeamViewIdentity } from '@/components/team/TeamViewContext';
+import packageJson from '../package.json';
 import "./globals.css";
 
 // 标题按端区分：员工端「林视创作台」、管理员端「林视控制台」、个人本地版与
@@ -91,7 +92,13 @@ export default function RootLayout({
   // 本地版保持原样，避免影响个人工作台。
   const team = deploymentMode === 'server';
   return (
-    <html lang="zh-CN" className="h-full antialiased" suppressHydrationWarning data-deployment-mode={deploymentMode}>
+    <html
+      lang="zh-CN"
+      className="h-full antialiased"
+      suppressHydrationWarning
+      data-deployment-mode={deploymentMode}
+      data-client-version={packageJson.version}
+    >
       <body className="min-h-full flex flex-col bg-surface text-ink">
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
         <ClientDiagnostics />
