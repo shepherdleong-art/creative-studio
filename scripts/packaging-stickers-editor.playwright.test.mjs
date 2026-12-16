@@ -143,7 +143,7 @@ async function verifyBatchCoverTitles(baseUrl, page) {
     await page.goto(batchCoverOnly ? baseUrl + '/__fixture' : baseUrl + '/api/batch-production/readiness');
     await page.setContent(preview.html);
     await page.waitForFunction(() => Boolean(window.__timelines?.overlay));
-    await page.evaluate(() => window.__timelines.overlay.seek(10 / 24));
+    await page.evaluate(() => { window.__timelines.overlay.seek(10 / 24); });
     for (const [index, part] of ['title', 'subtitle'].entries()) {
       const title = page.locator('[data-point-id="cover:' + part + '"]');
       await eventually(async () => await title.count() === 1 && await title.isVisible() && (await title.textContent()).trim() === expected[index],
