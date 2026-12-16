@@ -981,7 +981,7 @@ export default function BatchUnifiedReviewWorkspace({
             setSelection(null);
           }
         }
-      } else if ((e.metaKey || e.ctrlKey) && e.key === 'z') {
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) {
           handleRedo();
@@ -1006,6 +1006,9 @@ export default function BatchUnifiedReviewWorkspace({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [active, coverEditorOpen, sourceSession, stickerCopySourceId, selection, selectedPlanId, films, playheadSec, handleMediaEdit, handleDeleteSticker, handleUndo, handleRedo]);
 
+  const redoEntry = redoStack.at(-1);
+  const canRedo = !historyPending && !!redoEntry
+    && (redoEntry.kind !== 'sticker-copy' || redoEntry.targets.every(target => editableView(target.planId)));
   const approvedCount = films.filter((f) => f.approved).length;
 
   // v14 时间轴行筛选:全部 / 待检查 / 已确认 / 区间重复(只影响行展示,不改数据与眼睛)
@@ -1151,7 +1154,7 @@ export default function BatchUnifiedReviewWorkspace({
             onUndo={handleUndo}
             onRedo={handleRedo}
             canUndo={!historyPending && undoStack.length > 0}
-            canRedo={!historyPending && redoStack.length > 0}
+            canRedo={canRedo}
             poolAssets={poolAssets}
             onToggleEye={handleToggleEye}
             onTogglePlanSelect={(planId, checked) => onTogglePlan(planId, checked)}

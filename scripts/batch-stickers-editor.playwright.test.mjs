@@ -532,7 +532,41 @@ async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arran
   await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === before.coverTimeUs, '撤销必须恢复封面帧');
   const undone = await fetchArrangement(spec);
   assert.deepEqual(undone.packaging, layout.packaging, '用旧抽屉保存后撤销仍应保留服务端提交的六张贴纸和布局');
-  console.log('反向精调与撤销通过，后台写入的六张贴纸和规范布局完整保留。');
+  const redo = page.getByTitle('重做 (⌘⇧Z)');
+  await eventually(() => redo.isEnabled(), '撤销完成后必须可以重做');
+  await page.evaluate(() => {
+    document.addEventListener('keydown', function recordRedo(event) {
+      if (event.code !== 'KeyZ') return;
+      document.removeEventListener('keydown', recordRedo, true);
+      document.documentElement.dataset.redoKey = JSON.stringify({
+        key: event.key, code: event.code, ctrl: event.ctrlKey, shift: event.shiftKey,
+      });
+    }, true);
+  });
+  const [redoResponse] = await Promise.all([
+    page.waitForResponse(response => response.url() === clipsUrl && response.request().method() === 'POST'
+      && response.request().postDataJSON()?.type === 'restore_arrangement', { timeout: 8_000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+      return null;
+    }),
+    page.keyboard.press('Control+Shift+Z'),
+  ]);
+  const key = JSON.parse(await page.locator('html').getAttribute('data-redo-key'));
+  assert.deepEqual(key, { key: 'Z', code: 'KeyZ', ctrl: true, shift: true });
+  assert.ok(redoResponse, '大写 Ctrl+Shift+Z 必须提交重做请求');
+  assert.equal(redoResponse.status(), 200, await redoResponse.text());
+  const redoRequest = redoResponse.request().postDataJSON();
+  assert.equal(redoRequest.expectedOutputVersionId, undone.outputVersionId);
+  assert.equal(redoRequest.expectedEditRevision, undone.editRevision);
+  const redone = await fetchArrangement(spec);
+  assert.equal(redone.coverTimeUs, after.coverTimeUs);
+  assert.equal(redone.editRevision, undone.editRevision + 1);
+  assert.deepEqual(redone.packaging, layout.packaging, '重做也必须保留六张贴纸和布局');
+
+  const staleRedo = await page.request.post(clipsUrl, { data: redoRequest });
+  assert.equal(staleRedo.status(), 409, '旧修订的重做请求必须被拒绝');
+  assert.deepEqual(await fetchArrangement(spec), redone);
+  console.log('反向精调、撤销、大写 Ctrl+Shift+Z 重做通过，六张贴纸、布局与旧修订门禁完整保留。');
 }
 
 async function run() {
@@ -894,6 +928,14 @@ async function run() {
   await eventually(async () => (await fetchArrangement(targetExisting)).packaging.stickers.length === 7, '局部撤销必须恢复复制结果');
   const beforeWholeUndo = rawPlans(fixture);
   await eventually(async () => await page.getByTitle('撤销 (⌘Z)').isEnabled(), '复制完成后整体撤销必须可用');
+  // Keep workspace on its real pre-undo revision until the explicit undo refresh has completed.
+  const workspaceUrl = `${server.baseUrl}/api/batch-production/batches/${fixture.batchId}/workspace?projectId=${fixture.projectId}`;
+  const workspaceResponse = await page.request.get(workspaceUrl);
+  assert.equal(workspaceResponse.status(), 200);
+  const workspaceBeforeUndo = await workspaceResponse.json();
+  const holdWorkspaceRevision = route => route.fulfill({ json: workspaceBeforeUndo });
+  await page.route(workspaceUrl, holdWorkspaceRevision);
+
   // Keep the authoritative refresh pending after the write has completed: history must remain locked.
   let releaseRefresh;
   let reportRefresh;
@@ -932,6 +974,27 @@ async function run() {
   assert.equal(afterUndo.source.raw, beforeCopy.source.raw, '整体撤销不得改写来源');
 
   await eventually(async () => await page.getByTitle('重做 (⌘⇧Z)').isEnabled(), '整体撤销完成后重做必须可用');
+  // Now let a real workspace poll reveal the new revision, but delay its detail response.
+  const lateDetail = Promise.withResolvers();
+  const holdLateDetail = async route => { await lateDetail.promise; await route.continue().catch(() => {}); };
+  await page.route(refreshMatcher, holdLateDetail);
+  try {
+    await page.unroute(workspaceUrl, holdWorkspaceRevision);
+    await page.getByText('正在更新成片安排，播放器保持当前位置…', { exact: true }).waitFor();
+    assert.equal(await page.getByTitle('重做 (⌘⇧Z)').isEnabled(), false, '任一整体重做目标正在刷新详情时，重做不得启用');
+    const restoreDuringRefresh = page.waitForRequest(request => request.method() === 'POST'
+      && new URL(request.url()).pathname === stickerCopyPath && request.postDataJSON()?.type === 'restore',
+    { timeout: 300 }).then(() => true, error => {
+      if (error.name !== 'TimeoutError') throw error;
+      return false;
+    });
+    await page.keyboard.press('Control+Shift+z');
+    assert.equal(await restoreDuringRefresh, false, '目标详情刷新期间快捷键也不得重做');
+  } finally {
+    lateDetail.resolve();
+    await page.unroute(refreshMatcher, holdLateDetail);
+  }
+  await eventually(() => page.getByTitle('重做 (⌘⇧Z)').isEnabled(), '两个目标详情更新完成后才可整体重做');
   const redoneResult = await stickerCopyRequest('restore', () => page.keyboard.press('Control+Shift+z'));
   for (const target of redoneResult.request.targets) {
     const copiedTarget = copiedResult.body.targets.find((item) => item.planId === target.planId);
@@ -945,6 +1008,7 @@ async function run() {
     assert.deepEqual(afterRedo[spec.key].arrangement.packaging.stickerDefaults, afterCopy[spec.key].arrangement.packaging.stickerDefaults);
   }
   assert.equal(afterRedo.source.raw, beforeCopy.source.raw, '整体重做不得改写来源');
+  console.log('Production batch editor: whole-copy undo and lowercase redo restored both saved variants');
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await enterReview();
