@@ -7,7 +7,6 @@ import type { StickerAssetChoice } from '@/components/mixcut/StickerPanel';
 import BatchStickerPanel, { type BatchAutoLayoutCandidatePayload, type BatchAutoLayoutCommandResult, type BatchStickerPanelView } from './BatchStickerPanel';
 import styles from '@/components/mixcut/mixcut-content.module.css';
 
-const fallback: FinalEditPackagingConfig = { enabled: false, template: 'overlay-poster', varsOverrides: {} };
 type PackagingTab = 'settings' | 'stickers';
 
 export default function BatchPackagingEditor({
@@ -39,7 +38,7 @@ export default function BatchPackagingEditor({
   onCopyStickers?: () => void;
   onLayoutCommand?: (type: 'auto_layout_stickers' | 'revalidate_packaging_layout' | 'reextract_points_layout', candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
 }) {
-  const config = view.packaging ?? fallback;
+  const config = view.packaging;
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
   const [message, setMessage] = useState('');
@@ -55,7 +54,7 @@ export default function BatchPackagingEditor({
   const editRevision = 'editRevision' in view && typeof view.editRevision === 'number' ? view.editRevision : 0;
   const hasLayoutCommand = Boolean(onLayoutCommand);
   useEffect(() => {
-    if (commandPending || draft || !planId || !hasLayoutCommand || !config.enabled || config.layoutRuntimeBundleVersion !== 2
+    if (commandPending || draft || !planId || !hasLayoutCommand || !config?.enabled || config.layoutRuntimeBundleVersion !== 2
       || config.layoutResolution?.status === 'resolved') return;
     const key = JSON.stringify([planId, editRevision, layoutRetry, { ...config, layoutResolution: undefined }]);
     if (revalidateKeyRef.current === key) return;
@@ -77,6 +76,8 @@ export default function BatchPackagingEditor({
     setPreviousStickerSelection(stickerSelection);
     setActiveTab('stickers');
   }
+  if (!config) return <p role="status" className="text-xs text-ink-tertiary">正在读取包装设置…</p>;
+
   const save = async (next: FinalEditPackagingConfig, reextract = false) => {
     if (saving.current || !view.editable) return;
     saving.current = true; setBusy(true); setMessage('');
