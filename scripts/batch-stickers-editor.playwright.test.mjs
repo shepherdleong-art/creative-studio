@@ -1,5 +1,6 @@
 // 运行：node scripts/batch-stickers-editor.playwright.test.mjs
 // 真实 Next + 临时数据根 + 内置 Chrome。D5 单独运行 --review-export-only，须设置 STICKER_TEST_STANDALONE、STICKER_TEST_TEAM=1 和 STICKER_TEST_EVIDENCE_DIR。
+// --copy-history-only 只验证真实跨片复制、详情等待和两条历史快捷键。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -24,6 +25,7 @@ import { registerReadyTeamFile } from '../lib/team-service/files/registry.ts';
 
 const reviewExportOnly = process.argv.includes('--review-export-only');
 const coverRebaseOnly = process.argv.includes('--cover-rebase-only');
+const copyHistoryOnly = process.argv.includes('--copy-history-only');
 const firstStickerFixture = reviewExportOnly || coverRebaseOnly;
 if (reviewExportOnly) {
   assert.ok(process.env.STICKER_TEST_STANDALONE && process.env.STICKER_TEST_TEAM === '1',
@@ -271,7 +273,7 @@ async function seedFixture() {
       const snapshotId = snapshotScriptIntoBatch(db, batchVersionId, { scriptId, copyCount: 1 });
       const [planId] = createOutputPlansForSnapshot(db, batchVersionId, snapshotId);
       const stickers = spec.key === 'source'
-        ? [manualSticker('source-manual'), ...sourceAutomatic]
+        ? [manualSticker('source-manual'), ...(copyHistoryOnly ? [] : sourceAutomatic)]
         : spec.key === 'target-existing'
           ? [manualSticker('target-old-sticker', { assetId: 'recommend', startFrame: 20, endFrame: 60, animation: 'none' })]
           : [];
@@ -648,6 +650,44 @@ async function run() {
     assert.equal(body.targets.length, 2);
     return { request, body };
   };
+  const workspaceUrl = `${server.baseUrl}/api/batch-production/batches/${fixture.batchId}/workspace?projectId=${fixture.projectId}`;
+  const refreshMatcher = url => [arrangementPath(targetExisting), arrangementPath(targetEmpty)].includes(url.pathname);
+  const isRestoreRequest = request => request.method() === 'POST'
+    && new URL(request.url()).pathname === stickerCopyPath && request.postDataJSON()?.type === 'restore';
+
+  async function holdCurrentWorkspace() {
+    const response = await page.request.get(workspaceUrl);
+    assert.equal(response.status(), 200);
+    const workspace = await response.json();
+    const holdRevision = route => route.fulfill({ json: workspace });
+    await page.route(workspaceUrl, holdRevision);
+    return () => page.unroute(workspaceUrl, holdRevision);
+  }
+
+  async function verifyCopyHistoryWait(title, shortcut, resumeWorkspace) {
+    const button = page.getByTitle(title);
+    await eventually(() => button.isEnabled(), `${title} 的历史已可用`);
+    // Deliver the real workspace revision from the write before releasing its target details.
+    const lateDetail = Promise.withResolvers();
+    const holdLateDetail = async route => { await lateDetail.promise; await route.continue().catch(() => {}); };
+    await page.route(refreshMatcher, holdLateDetail);
+    try {
+      await resumeWorkspace();
+      await page.getByText('正在更新成片安排，播放器保持当前位置…', { exact: true }).waitFor();
+      assert.equal(await button.isEnabled(), false, `任一整体历史目标正在刷新详情时，${title}不得启用`);
+      const restoreDuringRefresh = page.waitForRequest(isRestoreRequest, { timeout: 300 }).then(() => true, error => {
+        if (error.name !== 'TimeoutError') throw error;
+        return false;
+      });
+      await page.keyboard.press(shortcut);
+      assert.equal(await restoreDuringRefresh, false, `目标详情刷新期间快捷键不得触发${title}`);
+    } finally {
+      lateDetail.resolve();
+      await page.unroute(refreshMatcher, holdLateDetail);
+    }
+    await eventually(() => button.isEnabled(), `两个目标详情更新完成后才可${title}`);
+  }
+
   const enterReview = async () => {
     const batchTab = page.getByRole('tab', { name: '批量生产', exact: true });
     await batchTab.waitFor();
@@ -676,6 +716,38 @@ async function run() {
   await enterReview();
   await page.locator(`[data-sticker-clip-id="target-old-sticker"]`).waitFor();
   let panel = await openFilmStickers(source);
+  if (copyHistoryOnly) {
+    const before = rawPlans(fixture);
+    await panel.getByRole('button', { name: '复制到其他成片', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '复制贴纸到其他成片' });
+    await dialog.getByRole('button', { name: '全选有效', exact: true }).click();
+    const resumeAfterCopy = await holdCurrentWorkspace();
+    const copied = await stickerCopyRequest('copy', () => dialog.getByRole('button', { name: '复制并生成变体（2）', exact: true }).click());
+    await dialog.waitFor({ state: 'detached' });
+    const afterCopy = rawPlans(fixture);
+    await openFilmStickers(targetExisting);
+    await verifyCopyHistoryWait('撤销 (⌘Z)', 'Control+z', resumeAfterCopy);
+    const resumeAfterUndo = await holdCurrentWorkspace();
+    await stickerCopyRequest('restore', () => page.keyboard.press('Control+z'));
+    const undone = rawPlans(fixture);
+    for (const spec of [targetExisting, targetEmpty]) {
+      assert.deepEqual(undone[spec.key].arrangement.packaging.stickers, before[spec.key].arrangement.packaging.stickers);
+    }
+    await verifyCopyHistoryWait('重做 (⌘⇧Z)', 'Control+Shift+z', resumeAfterUndo);
+    const redone = await stickerCopyRequest('restore', () => page.keyboard.press('Control+Shift+Z'));
+    for (const target of redone.request.targets) {
+      const original = copied.body.targets.find(item => item.planId === target.planId);
+      assert.ok(original);
+      assert.deepEqual(target.snapshot, original.after);
+    }
+    const afterRedo = rawPlans(fixture);
+    for (const spec of [targetExisting, targetEmpty]) {
+      assert.deepEqual(afterRedo[spec.key].arrangement.packaging.stickers, afterCopy[spec.key].arrangement.packaging.stickers);
+    }
+    assert.equal(afterRedo.source.raw, before.source.raw);
+    console.log('双目标详情等待、真实 Ctrl+z / Ctrl+Shift+Z 与原贴纸快照恢复通过。');
+    return;
+  }
   assert.equal(await page.getByRole('tab', { name: '包装设置', exact: true }).count(), 1);
   assert.equal(await page.getByRole('tab', { name: '贴纸', exact: true }).getAttribute('aria-selected'), 'true');
   const assetButtons = panel.getByRole('button', { name: /^添加贴纸 / });
@@ -929,23 +1001,24 @@ async function run() {
   const beforeWholeUndo = rawPlans(fixture);
   await eventually(async () => await page.getByTitle('撤销 (⌘Z)').isEnabled(), '复制完成后整体撤销必须可用');
   // Keep workspace on its real pre-undo revision until the explicit undo refresh has completed.
-  const workspaceUrl = `${server.baseUrl}/api/batch-production/batches/${fixture.batchId}/workspace?projectId=${fixture.projectId}`;
-  const workspaceResponse = await page.request.get(workspaceUrl);
-  assert.equal(workspaceResponse.status(), 200);
-  const workspaceBeforeUndo = await workspaceResponse.json();
-  const holdWorkspaceRevision = route => route.fulfill({ json: workspaceBeforeUndo });
-  await page.route(workspaceUrl, holdWorkspaceRevision);
+  const resumeAfterUndo = await holdCurrentWorkspace();
 
   // Keep the authoritative refresh pending after the write has completed: history must remain locked.
   let releaseRefresh;
   let reportRefresh;
   const heldRefresh = new Promise(resolve => { releaseRefresh = resolve; });
   const refreshRequested = new Promise(resolve => { reportRefresh = resolve; });
-  const refreshMatcher = url => [arrangementPath(targetExisting), arrangementPath(targetEmpty)].includes(url.pathname);
-  const holdRefresh = async route => { reportRefresh(); await heldRefresh; await route.continue().catch(() => {}); };
+  let restoreStarted = false;
+  const trackRestore = request => { if (isRestoreRequest(request)) restoreStarted = true; };
+  const holdRefresh = async route => {
+    if (restoreStarted) { reportRefresh(); await heldRefresh; }
+    await route.continue().catch(() => {});
+  };
+  page.on('request', trackRestore);
   await page.route(refreshMatcher, holdRefresh);
   let undoneResult;
   try {
+    await eventually(() => page.getByTitle('撤销 (⌘Z)').isEnabled(), '两个目标详情就绪后可整体撤销');
     undoneResult = await stickerCopyRequest('restore', () => page.keyboard.press('Control+z'));
     await refreshRequested;
     assert.equal(await page.getByTitle('撤销 (⌘Z)').isEnabled(), false, '恢复结果刷新完成前必须禁用撤销');
@@ -961,6 +1034,7 @@ async function run() {
     page.off('request', watchWrite);
     assert.deepEqual(duplicateWrites, [], '恢复结果刷新期间快捷键、局部编辑与跨片复制均不得写入或改变历史');
   } finally {
+    page.off('request', trackRestore);
     releaseRefresh();
     await page.unroute(refreshMatcher, holdRefresh);
   }
@@ -974,27 +1048,7 @@ async function run() {
   assert.equal(afterUndo.source.raw, beforeCopy.source.raw, '整体撤销不得改写来源');
 
   await eventually(async () => await page.getByTitle('重做 (⌘⇧Z)').isEnabled(), '整体撤销完成后重做必须可用');
-  // Now let a real workspace poll reveal the new revision, but delay its detail response.
-  const lateDetail = Promise.withResolvers();
-  const holdLateDetail = async route => { await lateDetail.promise; await route.continue().catch(() => {}); };
-  await page.route(refreshMatcher, holdLateDetail);
-  try {
-    await page.unroute(workspaceUrl, holdWorkspaceRevision);
-    await page.getByText('正在更新成片安排，播放器保持当前位置…', { exact: true }).waitFor();
-    assert.equal(await page.getByTitle('重做 (⌘⇧Z)').isEnabled(), false, '任一整体重做目标正在刷新详情时，重做不得启用');
-    const restoreDuringRefresh = page.waitForRequest(request => request.method() === 'POST'
-      && new URL(request.url()).pathname === stickerCopyPath && request.postDataJSON()?.type === 'restore',
-    { timeout: 300 }).then(() => true, error => {
-      if (error.name !== 'TimeoutError') throw error;
-      return false;
-    });
-    await page.keyboard.press('Control+Shift+z');
-    assert.equal(await restoreDuringRefresh, false, '目标详情刷新期间快捷键也不得重做');
-  } finally {
-    lateDetail.resolve();
-    await page.unroute(refreshMatcher, holdLateDetail);
-  }
-  await eventually(() => page.getByTitle('重做 (⌘⇧Z)').isEnabled(), '两个目标详情更新完成后才可整体重做');
+  await verifyCopyHistoryWait('重做 (⌘⇧Z)', 'Control+Shift+z', resumeAfterUndo);
   const redoneResult = await stickerCopyRequest('restore', () => page.keyboard.press('Control+Shift+z'));
   for (const target of redoneResult.request.targets) {
     const copiedTarget = copiedResult.body.targets.find((item) => item.planId === target.planId);

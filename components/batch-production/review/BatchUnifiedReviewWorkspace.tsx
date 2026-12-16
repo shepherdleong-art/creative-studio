@@ -511,10 +511,14 @@ export default function BatchUnifiedReviewWorkspace({
     }
   }, [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
 
+  const stickerCopyTargetsReady = useCallback((entry: StickerCopyHistoryEntry) => (
+    entry.targets.every(target => editableView(target.planId))
+  ), [editableView]);
+
   const postRestoreStickerCopy = useCallback(async (entry: StickerCopyHistoryEntry, side: 'before' | 'after'): Promise<
     { status: 'ok'; entry: StickerCopyHistoryEntry } | { status: 'conflict' | 'error' }
   > => {
-    if (entry.targets.some(target => !editableView(target.planId))) return { status: 'error' };
+    if (!stickerCopyTargetsReady(entry)) return { status: 'error' };
     try {
       const response = await fetch(`/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/sticker-copy?projectId=${encodeURIComponent(projectId)}`, {
         method: 'POST',
@@ -551,7 +555,7 @@ export default function BatchUnifiedReviewWorkspace({
       alert(error instanceof Error ? error.message : '跨片贴纸撤销/重做失败');
       return { status: 'error' };
     }
-  }, [editableView, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
+  }, [stickerCopyTargetsReady, batchId, projectId, refreshFilmArrangement, advanceLocalHistory]);
 
   // Pool assets: aggregate from all loaded arrangements
   const poolAssets = useMemo(() => {
@@ -1006,9 +1010,8 @@ export default function BatchUnifiedReviewWorkspace({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [active, coverEditorOpen, sourceSession, stickerCopySourceId, selection, selectedPlanId, films, playheadSec, handleMediaEdit, handleDeleteSticker, handleUndo, handleRedo]);
 
-  const redoEntry = redoStack.at(-1);
-  const canRedo = !historyPending && !!redoEntry
-    && (redoEntry.kind !== 'sticker-copy' || redoEntry.targets.every(target => editableView(target.planId)));
+  const canRestoreHistory = (entry: ReviewHistoryEntry | undefined) => !historyPending && !!entry
+    && (entry.kind !== 'sticker-copy' || stickerCopyTargetsReady(entry));
   const approvedCount = films.filter((f) => f.approved).length;
 
   // v14 时间轴行筛选:全部 / 待检查 / 已确认 / 区间重复(只影响行展示,不改数据与眼睛)
@@ -1153,8 +1156,8 @@ export default function BatchUnifiedReviewWorkspace({
             onToggleSnap={() => setSnapEnabled((s) => !s)}
             onUndo={handleUndo}
             onRedo={handleRedo}
-            canUndo={!historyPending && undoStack.length > 0}
-            canRedo={canRedo}
+            canUndo={canRestoreHistory(undoStack.at(-1))}
+            canRedo={canRestoreHistory(redoStack.at(-1))}
             poolAssets={poolAssets}
             onToggleEye={handleToggleEye}
             onTogglePlanSelect={(planId, checked) => onTogglePlan(planId, checked)}
