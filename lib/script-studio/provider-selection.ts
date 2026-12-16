@@ -1,8 +1,8 @@
 import type { ProviderMeta } from '../script-providers/types.ts';
 import { ScriptStudioError } from './errors.ts';
+import { COMPANY_DEEPSEEK_SCRIPT_MODEL } from '../script-providers/company-deepseek.ts';
 
-export const COMPANY_DEEPSEEK_SCRIPT_MODEL = 'DeepSeek-V4-1-Flash-OpenAi';
-export const COMPANY_DEEPSEEK_SCRIPT_LIMITS = { maxTokens: 16_384, timeoutMs: 240_000 } as const;
+export { COMPANY_DEEPSEEK_SCRIPT_LIMITS, COMPANY_DEEPSEEK_SCRIPT_MODEL } from '../script-providers/company-deepseek.ts';
 
 type ScriptStudioProviderOption = Pick<ProviderMeta, 'configured' | 'executionScope' | 'name' | 'model' | 'supportsVision'>;
 

@@ -73,4 +73,52 @@ await assert.rejects(
 );
 assert.equal(deferredCalls, 1, 'deferred 不得触发识图业务重试');
 assert.deepEqual(deferredSteps, ['batch:0:request:1'], '识图操作必须绑定稳定批次与请求序号');
+
+for (const succeedsOnRetry of [true, false]) {
+  const events: string[] = [];
+  const timeout = new Error('请求失败（HTTP 408）');
+  const onTimeout = createDirectVisionExtractor(async ({ executionStep }) => {
+    events.push(`开始 ${executionStep}`);
+    await Promise.resolve();
+    events.push(`结束 ${executionStep}`);
+    if (succeedsOnRetry && executionStep?.endsWith(':2')) return response();
+    throw timeout;
+  }, { id: 'deepseek', model: COMPANY_DEEPSEEK_SCRIPT_MODEL }, COMPANY_DEEPSEEK_SCRIPT_LIMITS);
+  if (succeedsOnRetry) {
+    const result = await onTimeout.extract(input(1));
+    assert.equal(result.batchMetrics?.[0]?.attempts, 2);
+    assert.equal(result.sellingPoints.length, 1);
+  } else {
+    await assert.rejects(onTimeout.extract(input(1)), (error) => error === timeout);
+  }
+  assert.deepEqual(events, [
+    '开始 batch:0:request:1', '结束 batch:0:request:1',
+    '开始 batch:0:request:2', '结束 batch:0:request:2',
+  ], '代理明确返回 408 时每批最多两次顺序请求');
+}
+
+let unknownCalls = 0;
+const unknown = Object.assign(new Error('结果未知'), { code: 'llm_execution_unknown' });
+const unknownExtractor = createDirectVisionExtractor(async () => {
+  unknownCalls++;
+  throw unknown;
+}, { id: 'deepseek', model: COMPANY_DEEPSEEK_SCRIPT_MODEL }, COMPANY_DEEPSEEK_SCRIPT_LIMITS);
+await assert.rejects(unknownExtractor.extract(input(1)), (error) => error === unknown);
+assert.equal(unknownCalls, 1, '受理不明不能换一个请求序号重发');
+
+const controller = new AbortController();
+const started = Promise.withResolvers<void>();
+let cancelledCalls = 0;
+const activeExtractor = createDirectVisionExtractor(async ({ signal }) => {
+  cancelledCalls++;
+  started.resolve();
+  await new Promise<never>((_, reject) => {
+    signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+  });
+}, { id: 'deepseek', model: COMPANY_DEEPSEEK_SCRIPT_MODEL }, COMPANY_DEEPSEEK_SCRIPT_LIMITS);
+const extracting = activeExtractor.extract(input(1), controller.signal);
+await started.promise;
+controller.abort();
+await assert.rejects(extracting, { name: 'AbortError' });
+assert.equal(cancelledCalls, 1, '识图进行中取消，不进入下一次请求');
 console.log('script-studio-direct-vision.test.ts: ok');
