@@ -16,6 +16,7 @@ import {
   settleInterruptedTask,
 } from './scheduler.ts';
 import { resolveCoverContractHash, resolveFullRenderContractHash } from './cover-contract.ts';
+import { hasActiveCurrentCover, scheduleInitialStickerWork } from './initial-sticker-work.ts';
 import {
   buildCoverRenderTaskRequestKey,
   buildFullRenderTaskRequestKey,
@@ -407,29 +408,35 @@ async function executeOne(
     `).run(JSON.stringify(lastProgress), claim.attempt.id, workerId);
   };
 
+  const readControl = db.prepare(`
+    SELECT COALESCE(p.controlState, 'running') AS controlState, t.expectedState,
+      CASE
+        WHEN t.workType <> 'render' OR t.targetKind NOT IN ('output_version', 'output_version_cover', 'output_version_stickers') THEN 1
+        WHEN EXISTS (
+          SELECT 1 FROM batch_output_versions o
+          JOIN batch_output_plans plan ON plan.id = o.planId
+          WHERE o.id = t.targetId AND plan.currentVersionId = o.id
+        ) THEN 1 ELSE 0
+      END AS targetIsCurrent
+    FROM batch_tasks t
+    LEFT JOIN batch_productions p ON p.id = t.batchId
+    WHERE t.id = ?
+  `);
+  const currentControl = () => readControl.get(claim.task.id) as {
+    controlState: string; expectedState: string; targetIsCurrent: number;
+  } | undefined;
+
   // 独立心跳:定期续租并检查控制状态,不依赖执行器是否报告进度。
   // 同时检查批次 controlState 和这个任务自己的 expectedState——单独暂停/取消
   // 一个任务(不动批次 controlState)必须能在下一个心跳周期内被感知并中止,
   // 不必等任务自然跑完。
+  let coverContractSuperseded = false;
   const heartbeat = setInterval(() => {
     if (!renewLease(db, claim.attempt.id, { workerId, now, leaseDurationMs })) {
       interrupt('lease_lost');
       return;
     }
-    const control = db.prepare(`
-      SELECT COALESCE(p.controlState, 'running') AS controlState, t.expectedState,
-        CASE
-          WHEN t.workType <> 'render' OR t.targetKind NOT IN ('output_version', 'output_version_cover', 'output_version_stickers') THEN 1
-          WHEN EXISTS (
-            SELECT 1 FROM batch_output_versions o
-            JOIN batch_output_plans plan ON plan.id = o.planId
-            WHERE o.id = t.targetId AND plan.currentVersionId = o.id
-          ) THEN 1 ELSE 0
-        END AS targetIsCurrent
-      FROM batch_tasks t
-      LEFT JOIN batch_productions p ON p.id = t.batchId
-      WHERE t.id = ?
-    `).get(claim.task.id) as { controlState: string; expectedState: string; targetIsCurrent: number } | undefined;
+    const control = currentControl();
     if (control?.targetIsCurrent === 0) {
       interrupt('superseded');
     } else if (control && (control.controlState !== 'running' || control.expectedState !== 'running')) {
@@ -470,20 +477,7 @@ async function executeOne(
     // 指针、控制态、租约和成功落账必须在同一 SQLite 事务内检查，避免
     // 重分配刚切换 currentVersionId 时旧 render 仍提交迟到候选。
     db.transaction(() => {
-      const completionState = db.prepare(`
-        SELECT t.expectedState, COALESCE(p.controlState, 'running') AS controlState,
-          CASE
-            WHEN t.workType <> 'render' OR t.targetKind NOT IN ('output_version', 'output_version_cover', 'output_version_stickers') THEN 1
-            WHEN EXISTS (
-              SELECT 1 FROM batch_output_versions o
-              JOIN batch_output_plans plan ON plan.id = o.planId
-              WHERE o.id = t.targetId AND plan.currentVersionId = o.id
-            ) THEN 1 ELSE 0
-          END AS targetIsCurrent
-        FROM batch_tasks t
-        LEFT JOIN batch_productions p ON p.id = t.batchId
-        WHERE t.id = ?
-      `).get(claim.task.id) as { expectedState: string; controlState: string; targetIsCurrent: number } | undefined;
+      const completionState = currentControl();
       if (completionState?.targetIsCurrent === 0) {
         interrupt('superseded');
         throw new Error('渲染目标已被新成片版本替代,不能提交结果');
@@ -506,10 +500,6 @@ async function executeOne(
         interrupt('superseded');
         throw new Error('当前渲染契约无法验证,结果不能提交');
       }
-      if (expectedRequestKey && renderTask?.requestKey !== expectedRequestKey) {
-        interrupt('superseded');
-        throw new Error('渲染契约已变化,旧任务结果不能提交');
-      }
       if (
         !completionState
         || executorSignal.aborted
@@ -522,6 +512,11 @@ async function executeOne(
       if (!hasValidLease(db, claim.attempt.id, workerId, now)) {
         interrupt('lease_lost');
         throw new Error('任务租约已到期,不能提交结果');
+      }
+      if (expectedRequestKey && renderTask?.requestKey !== expectedRequestKey) {
+        coverContractSuperseded = renderTask?.targetKind === 'output_version_cover';
+        interrupt('superseded');
+        throw new Error('渲染契约已变化,旧任务结果不能提交');
       }
       if (execution.commit) {
         const committed = execution.commit();
@@ -615,7 +610,23 @@ async function executeOne(
       // 应用/调度器关闭不是用户停止:尝试结束,任务保持 running 期望并可恢复。
       settleInterruptedTask(db, claim.attempt.id, now, 'scheduler_shutdown');
     } else if (interruptionReason === 'superseded') {
-      settleInterruptedTask(db, claim.attempt.id, now, 'superseded');
+      db.transaction(() => {
+        const { batchId, projectId, targetId: outputVersionId } = claim.task;
+        const control = currentControl();
+        const recordCoverSupersession = coverContractSuperseded && !!batchId && !!lastProgress.initialStickerSolveOutcome
+          && control?.targetIsCurrent === 1 && control.controlState === 'running' && control.expectedState === 'running'
+          && hasValidLease(db, claim.attempt.id, workerId, now);
+        if (recordCoverSupersession) {
+          // 保留已开始的检查点。只有确知旧封面契约作废的成功求解才归还预算。
+          const progress = { ...lastProgress, initialStickerCoverSuperseded: true };
+          db.prepare('UPDATE batch_task_attempts SET progressJson = ? WHERE id = ? AND claimedBy = ?')
+            .run(JSON.stringify(progress), claim.attempt.id, workerId);
+        }
+        settleInterruptedTask(db, claim.attempt.id, now, 'superseded');
+        if (recordCoverSupersession && batchId && !hasActiveCurrentCover(db, outputVersionId)) {
+          scheduleInitialStickerWork(db, { projectId, batchId, outputVersionId });
+        }
+      }).immediate();
     } else if (interruptionReason === 'lease_lost' || !hasValidLease(db, claim.attempt.id, workerId, now)) {
       // 租约丢失不是用户暂停。只做过期恢复,保留 expectedState=running;
       // 如果尝试已被其他恢复流程处理,这里不会覆盖其结果。

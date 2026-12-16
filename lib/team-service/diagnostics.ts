@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ExecutionErrorCapture } from '../media-core/execution/context.ts';
+import { VIDEO_INPUT_REJECTION_CODES, videoInputRejectionHint } from '../media-core/submission-evidence.ts';
 import { getTaskPrincipal } from './task-principals.ts';
 import {
   VIDEO_MEDIA_METADATA_FAILURE_MARKER,
@@ -121,7 +122,7 @@ export interface TeamErrorView {
 interface ErrorRow {
   providerSnapshotJson?: string | null;
   remotePollRecovered?: number;
-  videoPollFailure?: 'checking' | typeof VIDEO_PROVIDER_FAILED | typeof VIDEO_PROVIDER_MEDIA_METADATA_FAILED | null;
+  videoPollFailure?: string | null;
   id: string;
   actorUserId: string;
   employeeId?: string;
@@ -351,11 +352,14 @@ function clientUiFieldsForRow(row: ErrorRow): SanitizedClientUiDiagnostic | null
 function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = null): TeamErrorView {
   const remotePollRecovered = row.remotePollRecovered === 1;
   const videoPollFailure = row.videoPollFailure;
-  const videoPollFailed = !remotePollRecovered
-    && (videoPollFailure === VIDEO_PROVIDER_FAILED || videoPollFailure === VIDEO_PROVIDER_MEDIA_METADATA_FAILED);
+  const videoPollFailed = !remotePollRecovered && !!videoPollFailure && videoPollFailure !== 'checking';
+  const rejectionHint = videoPollFailed
+    ? videoInputRejectionHint({ code: videoPollFailure, category: 'client_rejected', httpStatus: null })
+    : null;
   const videoPollStatus = row.module === 'video' && row.stage === 'remote_poll'
     && (row.code === 'provider_poll_failed' || row.code === VIDEO_PROVIDER_FAILED
-      || row.code === VIDEO_PROVIDER_MEDIA_METADATA_FAILED)
+      || row.code === VIDEO_PROVIDER_MEDIA_METADATA_FAILED || videoPollFailure
+      || (remotePollRecovered && VIDEO_INPUT_REJECTION_CODES.includes(row.code)))
     ? remotePollRecovered ? 'recovered' : videoPollFailed ? 'failed' : 'checking'
     : undefined;
   const taskId = optionalTaskId(row.taskId);
@@ -393,7 +397,7 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
     actionHint: remotePollRecovered
       ? '该任务已有成功结果，历史诊断已保留，无需重复生成。'
       : videoPollFailed
-        ? '请核对当前任务和费用状态，确认后可按需单条重做。'
+        ? rejectionHint ?? '请核对当前任务和费用状态，确认后可按需单条重做。'
         : teamErrorActionHint(row.stage, { taskAssociation, classification }),
     origin: ['server', 'server_api', 'worker', 'client'].includes(row.origin)
       ? row.origin as TeamErrorOrigin : teamErrorOrigin(row.stage),
@@ -454,8 +458,9 @@ function recoveredRemotePollSql(db: Database.Database): string {
   return `(e.stage = 'remote_poll' AND (${successfulAttempt} OR ${successfulUnifiedTask}))`;
 }
 
-const videoTerminalProviderCodeSql = `(e.module = 'video'
-  AND e.code IN ('${VIDEO_PROVIDER_FAILED}', '${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}'))`;
+const videoRejectionCodesSql = VIDEO_INPUT_REJECTION_CODES.map(code => `'${code}'`).join(', ');
+const videoTerminalCodesSql = `('${VIDEO_PROVIDER_FAILED}', '${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}', ${videoRejectionCodesSql})`;
+const videoTerminalProviderCodeSql = `(e.module = 'video' AND e.code IN ${videoTerminalCodesSql})`;
 
 const videoPollIdentitySql = `a.actorId = e.actorUserId AND o.actorId = e.actorUserId
   AND o.module = e.module AND o.taskId = e.taskId AND o.step = 'submit'`;
@@ -468,12 +473,13 @@ function videoPollFailureSql(db: Database.Database): string {
   const videoColumns = db.prepare("SELECT name FROM pragma_table_info('video_jobs')").pluck().all();
   const hasVideoJobs = videoColumns.includes('executionRevision')
     && (!hasUnifiedTasks || videoColumns.includes('unifiedTaskId'));
-  return `CASE WHEN e.stage = 'remote_poll' AND ${videoTerminalProviderCodeSql} THEN (
+  return `CASE WHEN e.stage = 'remote_poll' AND e.module = 'video'
+    AND (e.code = 'provider_poll_failed' OR ${videoTerminalProviderCodeSql}) THEN (
     SELECT CASE
       ${hasUnifiedTasks ? "WHEN o.mediaTaskId IS NOT NULL AND t.status <> 'failed' THEN 'checking'" : ''}
       ${hasVideoJobs ? `WHEN v.id IS NOT NULL
         AND (v.status <> 'failed' OR v.localVideoPath IS NOT NULL OR v.remoteVideoUrl IS NOT NULL) THEN 'checking'` : ''}
-      WHEN a.errorCode = '${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}' THEN a.errorCode
+      WHEN a.errorCode IN ('${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}', ${videoRejectionCodesSql}) THEN a.errorCode
       ${hasVideoJobs ? `WHEN v.providerStatus = 'failed' AND v.providerTaskId = a.remoteId
         AND (instr(lower(CASE WHEN json_valid(v.providerRawResponse)
           THEN json_extract(v.providerRawResponse, '$.error.message') END), '${VIDEO_MEDIA_METADATA_FAILURE_MARKER}') > 0
@@ -491,7 +497,9 @@ function videoPollFailureSql(db: Database.Database): string {
       ${hasUnifiedTasks ? 'AND o.mediaTaskId IS v.unifiedTaskId' : ''}` : ''}
     WHERE a.id = e.attemptId AND o.id = e.operationId AND ${videoPollIdentitySql}
       AND trim(a.remoteId) <> '' AND a.submissionState = 'terminal' AND a.terminalState = 'failed'
-      AND a.errorCode = e.code AND o.status = 'failed' AND o.currentAttemptId = a.id
+      AND a.errorCode IN ${videoTerminalCodesSql}
+      AND (a.errorCode = e.code OR e.code = 'provider_poll_failed')
+      AND o.status = 'failed' AND o.currentAttemptId = a.id
       ${hasUnifiedTasks ? 'AND (o.mediaTaskId IS NULL OR t.id IS NOT NULL)' : ''}
   ) END`;
 }

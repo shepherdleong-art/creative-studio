@@ -10,7 +10,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { chromium } from '@playwright/test';
-import { stickerTestServerLaunch, setupStickerTeamBrowser, verifyBatchStickerProductionExport } from './packaging-sticker-production-test.mjs';
+import { stickerTestServerLaunch, setupStickerTeamBrowser, verifyBatchRollbackDownloads, verifyBatchStickerProductionExport } from './packaging-sticker-production-test.mjs';
 import { createAnalysisVersion, createAsset, setAssetCurrentAnalysis } from '../lib/batch-production/assets.ts';
 import { createProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
 import { addAssetToPool, createBatchProduction, createBatchProductionVersion, updateBatchProductionStatus } from '../lib/batch-production/versions.ts';
@@ -23,6 +23,8 @@ import { planPackagingStickerAutoLayout } from '../lib/media-core/packaging-stic
 import { registerReadyTeamFile } from '../lib/team-service/files/registry.ts';
 
 const reviewExportOnly = process.argv.includes('--review-export-only');
+const coverRebaseOnly = process.argv.includes('--cover-rebase-only');
+const firstStickerFixture = reviewExportOnly || coverRebaseOnly;
 if (reviewExportOnly) {
   assert.ok(process.env.STICKER_TEST_STANDALONE && process.env.STICKER_TEST_TEAM === '1',
     '--review-export-only 需要团队 standalone 隔离实例');
@@ -56,9 +58,9 @@ async function getFreePort() {
   return port;
 }
 
-async function startServer() {
-  const port = await getFreePort();
-  const launch = stickerTestServerLaunch(testEnv, port);
+async function startServer({ port: suppliedPort, rollbackStandalone } = {}) {
+  const port = suppliedPort ?? await getFreePort();
+  const launch = stickerTestServerLaunch(testEnv, port, { rollbackStandalone });
   const child = spawn(process.execPath, launch.args, launch.options);
   let output = '';
   child.stdout.on('data', (chunk) => { output = `${output}${chunk}`.slice(-40_000); });
@@ -170,7 +172,7 @@ async function seedFixture() {
     { key: 'target-empty', title: '目标九秒空白', bodySec: 9, template: 'overlay-minimal', defaultAnimation: 'zoom', reviewed: false },
     { key: 'target-short', title: '目标一秒无效', bodySec: 1, template: 'overlay-variety', defaultAnimation: 'rise', reviewed: false },
   ];
-  const specs = reviewExportOnly ? [editorSpecs[0], editorSpecs[2]] : editorSpecs;
+  const specs = firstStickerFixture ? [editorSpecs[0], editorSpecs[2]] : editorSpecs;
   const narrations = new Map();
   for (const spec of specs) {
     const relativePath = `batch-stickers-e2e/narration-${spec.bodySec}.wav`;
@@ -262,7 +264,7 @@ async function seedFixture() {
         bodyText: `${spec.title}的真实口播正文。`, sourceVersion: '1',
         metadata: {
           targetDurationSec: spec.bodySec,
-          coverTitleJson: { primary: spec.title, secondary: reviewExportOnly ? '批量成片验收 ' + spec.bodySec : '贴纸验收' },
+          coverTitleJson: { primary: spec.title, secondary: firstStickerFixture ? '批量成片验收 ' + spec.bodySec : '贴纸验收' },
           contentRevision: `revision-${spec.key}`,
         },
       });
@@ -277,13 +279,13 @@ async function seedFixture() {
       const narration = narrations.get(spec.bodySec);
       const arrangement = {
         schemaVersion: 'batch-allocation-v1', preset: '3:4', fps: 24, targetDurationUs: durationUs,
-        editRevision: reviewExportOnly ? 0 : index + 1,
+        editRevision: firstStickerFixture ? 0 : index + 1,
         productionReady: true,
-        packaging: reviewExportOnly ? initialBatchPackagingConfig(db, projectId, {
+        packaging: firstStickerFixture ? initialBatchPackagingConfig(db, projectId, {
           planId, coverTitle: null, coverTitleOverride: false, visualDurationUs: durationUs,
           subtitleCues: [], narration: { durationUs },
         }) : packaging(spec, stickers),
-        ...(reviewExportOnly ? { initialStickerIntent: 'pending' } : {}),
+        ...(firstStickerFixture ? { initialStickerIntent: 'pending' } : {}),
         clips: [{
           clipId: `${spec.key}:clip`, segmentId: `${spec.key}:segment`, sourceSegmentId: `${spec.key}:segment`,
           assetId, contentFingerprint: videoFingerprint, sourceStartUs: 0, sourceEndUs: durationUs,
@@ -320,7 +322,7 @@ async function seedFixture() {
     db.prepare(`UPDATE batch_production_versions SET currentAllocationRunId = ?, inputState = 'frozen', frozenAt = ? WHERE id = ?`)
       .run(allocationRunId, now(), batchVersionId);
 
-    if (reviewExportOnly) {
+    if (firstStickerFixture) {
       db.prepare("UPDATE batch_productions SET controlState = 'running' WHERE id = ?").run(batchId);
       for (const spec of specs) {
         db.prepare('UPDATE batch_output_versions SET allocationRunId = ? WHERE id = ?').run(allocationRunId, spec.outputVersionId);
@@ -454,10 +456,83 @@ async function verifyReviewExport(fixture, fetchArrangement, clipsPath) {
   // The two final exports use the same flat source, which makes the presence
   // or absence of rendered sticker pixels measurable without visual inspection.
   const solidBody = [24, 40, 56];
-  await verifyBatchStickerProductionExport(page, fixture, reviewFirst, { approved, solidBody });
-  await verifyBatchStickerProductionExport(page, fixture, edited, { solidBody });
+  const titles = spec => ({ title: spec.title, subtitle: '批量成片验收 ' + spec.bodySec });
+  await verifyBatchStickerProductionExport(page, fixture, reviewFirst, {
+    approved, solidBody, introTitles: { expected: titles(reviewFirst), other: titles(edited) },
+  });
+  const manifest = await verifyBatchStickerProductionExport(page, fixture, edited, {
+    solidBody, introTitles: { expected: titles(edited), other: titles(reviewFirst) },
+  });
+  const rollbackStandalone = process.env.STICKER_TEST_ROLLBACK_STANDALONE;
+  if (rollbackStandalone) {
+    assert.notEqual(fs.realpathSync(rollbackStandalone), fs.realpathSync(process.env.STICKER_TEST_STANDALONE));
+    const port = Number(new URL(server.baseUrl).port);
+    await stopServer(server.child);
+    server = await startServer({ port, rollbackStandalone });
+    await verifyBatchRollbackDownloads(page, fixture, manifest, rollbackStandalone);
+  }
   assert.deepEqual(pageErrors, []);
   console.log('团队审片与正式导出通过：精调后六张贴纸，另一条审核后只补派生布局。');
+}
+
+async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arrangementPath) {
+  const [spec] = fixture.specs;
+  const batch = `${server.baseUrl}/api/batch-production/batches/${fixture.batchId}`;
+  const output = `${batch}/outputs/${spec.planId}`;
+  const query = `?projectId=${fixture.projectId}`;
+  const before = await fetchArrangement(spec);
+  assert.equal(before.packaging.stickers, undefined);
+  await page.goto(`${server.baseUrl}/projects/${projectId}?tab=final-edit`, { waitUntil: 'domcontentloaded' });
+  const tab = page.getByRole('tab', { name: '批量生产', exact: true });
+  await tab.click();
+  await page.getByRole('button', { name: /检查成片/ }).click();
+  await page.getByRole('heading', { name: '批量剪辑 · 统一审片' }).waitFor();
+  const inspector = page.getByLabel('成片属性');
+  await inspector.getByRole('button', { name: '封面', exact: true }).click();
+  const drawer = page.getByRole('dialog', { name: '精调封面' });
+  const time = drawer.getByRole('slider', { name: '封面截帧时间' });
+  await time.press('ArrowRight');
+  const workspaceUrl = batch + '/workspace' + query;
+  const arrangementUrl = server.baseUrl + arrangementPath(spec) + query;
+  const beforeWorkspace = await (await page.request.get(workspaceUrl)).json();
+  let freeze = true;
+  const freezeOn = (data) => route => freeze ? route.fulfill({ json: data }) : route.continue();
+  await page.route(workspaceUrl, freezeOn(beforeWorkspace));
+  await page.route(arrangementUrl, freezeOn(before));
+  const started = await page.request.post(output + '/cover' + query, { data: { timeUs: before.coverTimeUs } });
+  assert.equal(started.status(), 200, await started.text());
+  assert.equal((await started.json()).editRevision, before.editRevision);
+  await eventually(async () => (await fetchArrangement(spec)).packaging.stickers?.length === 6,
+    '后台首次贴纸应在抽屉打开后提交', 120_000);
+  const layout = await fetchArrangement(spec);
+
+  const clipsUrl = server.baseUrl + clipsPath(spec) + query;
+  await page.route(clipsUrl, async route => {
+    if (route.request().postDataJSON()?.type !== 'set_cover') return route.continue();
+    const response = await route.fetch();
+    freeze = false;
+    if (process.env.STICKER_TEST_DROP_REBASE_RECEIPT === '1') {
+      const { coverRebase: ignored, ...withoutReceipt } = await response.json();
+      assert.ok(ignored, '负对照只能移除真实成功回执');
+      return route.fulfill({ response, json: withoutReceipt });
+    }
+    return route.fulfill({ response });
+  });
+  const saved = page.waitForResponse(response => response.url() === clipsUrl
+    && response.request().postDataJSON()?.type === 'set_cover');
+  await drawer.getByRole('button', { name: '应用封面', exact: true }).click();
+  const response = await saved;
+  assert.equal(response.status(), 200, await response.text());
+  assert.equal(response.request().postDataJSON().expectedEditRevision, before.editRevision);
+  const after = await fetchArrangement(spec);
+  assert.notEqual(after.coverTimeUs, before.coverTimeUs);
+  assert.deepEqual(after.packaging, layout.packaging);
+  await drawer.waitFor({ state: 'hidden' });
+  await page.getByTitle('撤销 (⌘Z)').click();
+  await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === before.coverTimeUs, '撤销必须恢复封面帧');
+  const undone = await fetchArrangement(spec);
+  assert.deepEqual(undone.packaging, layout.packaging, '用旧抽屉保存后撤销仍应保留服务端提交的六张贴纸和布局');
+  console.log('反向精调与撤销通过，后台写入的六张贴纸和规范布局完整保留。');
 }
 
 async function run() {
@@ -469,7 +544,8 @@ async function run() {
   const arrangementPath = (spec) => `/api/batch-production/batches/${fixture.batchId}/outputs/${spec.planId}/arrangement`;
 
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  page = await browser.newPage({ ...server.browserOptions, viewport: { width: 1720, height: 1200 }, deviceScaleFactor: 1 });
+  const context = await browser.newContext({ ...server.browserOptions, viewport: { width: 1720, height: 1200 }, deviceScaleFactor: 1 });
+  page = await context.newPage();
   page.setDefaultTimeout(30_000);
   page.on('response', (response) => {
     const url = new URL(response.url());
@@ -485,6 +561,10 @@ async function run() {
   };
   if (reviewExportOnly) {
     await verifyReviewExport(fixture, fetchArrangement, clipsPath);
+    return;
+  }
+  if (coverRebaseOnly) {
+    await verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arrangementPath);
     return;
   }
 

@@ -435,6 +435,50 @@ try {
   assert.deepEqual(fs.readdirSync(path.join(root, 'storage', 'batch-renders')).sort(), coverFiles,
     '布局补试复用封面产物，不抽帧或渲染整片');
 
+  const coverRace = freshOutput('three-cover-contracts');
+  const firstRaceCover = scheduleRenderAfterCoverChange(db, 'project-1', coverRace.batchId, coverRace.planId);
+  assert.ok(firstRaceCover);
+  let raceCalls = 0;
+  const raceEdit = (timeUs: number, opened = coverRace.read()) => editBatchOutput(db, 'project-1', coverRace.batchId, coverRace.planId, {
+    type: 'set_cover', assetId: opened.coverAssetId!, timeUs,
+    expectedOutputVersionId: opened.outputVersionId!, expectedEditRevision: opened.editRevision,
+  }, { wakeScheduler: () => {} });
+  const raceWorker = { ...worker, executors: [createBatchRenderExecutor({
+    async resolveStickerLayout(input) {
+      const call = ++raceCalls;
+      const result = await resolveLayout(input);
+      if (call === 1 || call === 2) await raceEdit(200_000 + call * 200_000);
+      return result;
+    },
+  })] };
+  await runPendingOnce({ ...raceWorker, workerId: 'frame-superseded-twice' });
+  assert.equal(coverRace.read().coverTimeUs, 600_000);
+  assert.equal(listTaskAttempts(db, firstRaceCover)[0].status, 'interrupted');
+  assert.equal(raceCalls, 3, '两次封面换帧作废不应耗尽当前布局的自动预算');
+  assert.equal(coverRace.read().packaging?.stickers?.length, 6);
+
+  for (const status of ['budget_exceeded', 'infeasible'] as const) {
+    const failedAcrossCover = freshOutput('failed-layout-superseded-cover-' + status);
+    assert.ok(scheduleRenderAfterCoverChange(db, 'project-1', failedAcrossCover.batchId, failedAcrossCover.planId));
+    let failedSolveCalls = 0;
+    await runPendingOnce({ ...worker, workerId: 'failed-layout-superseded-cover-' + status, executors: [createBatchRenderExecutor({
+      async resolveStickerLayout() {
+        if (++failedSolveCalls === 1) {
+          const view = failedAcrossCover.read();
+          await editBatchOutput(db, 'project-1', failedAcrossCover.batchId, failedAcrossCover.planId, {
+            type: 'set_cover', assetId: view.coverAssetId!, timeUs: 600_000,
+            expectedOutputVersionId: failedAcrossCover.outputVersionId, expectedEditRevision: view.editRevision,
+          }, { wakeScheduler: () => {} });
+        }
+        return { status };
+      },
+    })] });
+    assert.equal(failedSolveCalls, status === 'infeasible' ? 1 : 2, '封面作废不能重置真实的求解失败');
+    assert.equal(failedAcrossCover.read().packaging?.stickers, undefined);
+    assert.equal(failedAcrossCover.read().stickerRecovery?.action, 'recover_initial_stickers');
+    assert.equal(failedAcrossCover.read().stickerRecovery?.reason, status === 'infeasible' ? 'infeasible' : 'failed');
+  }
+
   const packagingOnly = freshOutput('packaging-only-recovery');
   await packagingOnly.savePackaging({ enabled: false });
   const disabledCover = scheduleRenderAfterCoverChange(db, 'project-1', packagingOnly.batchId, packagingOnly.planId);
@@ -459,7 +503,11 @@ try {
       return { status: 'budget_exceeded' };
     },
   })] };
-  await exhausted.savePackaging({ varsOverrides: { ...exhausted.read().packaging!.varsOverrides, title: '自定义标题' } });
+  await exhausted.savePackaging({
+    varsOverrides: { ...exhausted.read().packaging!.varsOverrides, title: '自定义标题' },
+    layoutRuntimeBundleVersion: 2, pointCues: [{ id: 'stale-point', text: '取放便利', startSec: 1, endSec: 3 }],
+  });
+  assert.deepEqual(exhausted.read().stickerRecovery, { status: 'waiting' }, '长片的排队状态优先于卖点缓存过期');
   assert.equal(await runPendingOnce({ ...failingWorker, workerId: 'two-layout-attempts' }), 2);
   assert.equal(exhaustedCalls, 2);
   assert.equal(exhausted.read().stickerRecovery?.status, 'manual');
@@ -650,6 +698,53 @@ try {
     assert.deepEqual(reviewedWork.commit(), { status: 'skipped', reason: 'reviewed' });
     assert.equal(reviewed.read().packaging?.stickers, undefined);
   }
+
+  for (const decision of [null, 'rework'] as const) {
+    const unreviewed = freshOutput('review-then-edit-' + decision);
+    setBatchPlanReviews(db, 'project-1', unreviewed.batchId, { planIds: [unreviewed.planId], decision: 'approved' });
+    setBatchPlanReviews(db, 'project-1', unreviewed.batchId, { planIds: [unreviewed.planId], decision });
+    const before = unreviewed.read();
+    await editBatchOutput(db, 'project-1', unreviewed.batchId, unreviewed.planId, {
+      type: 'set_cover', assetId: before.coverAssetId!, timeUs: 400_000,
+      expectedOutputVersionId: unreviewed.outputVersionId, expectedEditRevision: before.editRevision,
+    }, { wakeScheduler: () => {} });
+    await runPendingOnce({ ...recoveryWorker, workerId: 'review-then-edit-' + decision });
+    assert.equal(unreviewed.read().packaging?.stickers, undefined, '清除审核展示后仍需显式补齐');
+    assert.equal(unreviewed.read().stickerRecovery?.action, 'recover_initial_stickers');
+  }
+
+  const reverse = freshOutput('auto-layout-before-cover-save');
+  const drawerOpened = reverse.read();
+  assert.ok(scheduleRenderAfterCoverChange(db, 'project-1', reverse.batchId, reverse.planId));
+  await runPendingOnce({ ...recoveryWorker, workerId: 'auto-layout-before-cover-save' });
+  const autoSaved = reverse.read();
+  assert.equal(autoSaved.packaging?.stickers?.length, 6);
+  const frozenEdit = {
+    type: 'set_cover' as const, assetId: drawerOpened.coverAssetId!, timeUs: 400_000,
+    expectedOutputVersionId: reverse.outputVersionId, expectedEditRevision: drawerOpened.editRevision,
+    expectedCoverEditBasis: drawerOpened.coverEditBasis,
+  };
+  // 审核和派生变化可能不增加内容修订，不能借用首次贴纸的合并例外。
+  const reviewedReverse = freshOutput('auto-layout-then-review');
+  const beforeReviewedReverse = reviewedReverse.read();
+  assert.ok(scheduleRenderAfterCoverChange(db, 'project-1', reviewedReverse.batchId, reviewedReverse.planId));
+  await runPendingOnce({ ...recoveryWorker, workerId: 'auto-layout-then-review' });
+  setBatchPlanReviews(db, 'project-1', reviewedReverse.batchId, { planIds: [reviewedReverse.planId], decision: 'approved' });
+  await assert.rejects(editBatchOutput(db, 'project-1', reviewedReverse.batchId, reviewedReverse.planId, {
+    ...frozenEdit, assetId: beforeReviewedReverse.coverAssetId!, expectedOutputVersionId: reviewedReverse.outputVersionId,
+    expectedCoverEditBasis: beforeReviewedReverse.coverEditBasis,
+  }, { wakeScheduler: () => {} }), /成片已被修改/);
+  await assert.rejects(editBatchOutput(db, 'project-1', reverse.batchId, reverse.planId,
+    { ...frozenEdit, packaging: drawerOpened.packaging! }, { wakeScheduler: () => {} }), /成片已被修改/);
+  await assert.rejects(editBatchOutput(db, 'project-1', reverse.batchId, reverse.planId,
+    { ...frozenEdit, expectedCoverEditBasis: undefined }, { wakeScheduler: () => {} }), /成片已被修改/);
+  const rebasedCover = await editBatchOutput(db, 'project-1', reverse.batchId, reverse.planId, frozenEdit, { wakeScheduler: () => {} });
+  assert.deepEqual(rebasedCover.coverRebase, { beforeEditRevision: autoSaved.editRevision, packaging: autoSaved.packaging });
+  assert.equal(reverse.read().coverTimeUs, frozenEdit.timeUs);
+  assert.deepEqual(reverse.read().packaging, autoSaved.packaging);
+  await assert.rejects(editBatchOutput(db, 'project-1', reverse.batchId, reverse.planId, frozenEdit,
+    { wakeScheduler: () => {} }), /成片已被修改/);
+  await runPendingOnce({ ...recoveryWorker, workerId: 'cover-after-auto-layout' });
 
   const stopped = freshOutput('stopped-before-result');
   const stoppedWork = await prepareBatchOutputStickers({ db, outputVersionId: stopped.outputVersionId, resolveLayout });

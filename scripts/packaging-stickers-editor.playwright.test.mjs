@@ -2,6 +2,7 @@
 // 使用临时 CREATIVE_STUDIO_DATA_ROOT、真实 Next API 与真实项目 fixture；不读写开发数据库。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -17,8 +18,10 @@ const loaderPath = pathToFileURL(path.resolve('scripts/typescript-extension-load
 const chrome = path.resolve('packaging/runtime/chrome-headless-shell', process.platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell');
 const batchCoverOnly = process.argv.includes('--batch-cover-only');
 const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-sticker-editor-'));
+const coverFixtureToken = randomUUID();
+fs.writeFileSync(path.join(testDataRoot, '.batch-cover-fixture'), coverFixtureToken, { flag: 'wx' });
 const testEnv = { ...process.env, CREATIVE_STUDIO_DATA_ROOT: testDataRoot, NEXT_TELEMETRY_DISABLED: '1',
-  STICKER_FIXTURE_VARIANTS: '2',
+  STICKER_FIXTURE_VARIANTS: '2', STICKER_BATCH_COVER_FIXTURE_TOKEN: coverFixtureToken,
   ...(process.env.STICKER_TEST_STANDALONE ? { STICKER_FIXTURE_EXPORT_FONT: 'Arial' } : {}),
 };
 let browser;
@@ -34,6 +37,22 @@ async function getFreePort() {
   const port = address.port;
   await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
   return port;
+}
+
+function verifyBatchCoverFixtureIsolation() {
+  const inheritedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'inherited-data-root-test-'));
+  try {
+    const child = spawnSync(process.execPath,
+      ['--no-warnings', '--experimental-loader', loaderPath, 'scripts/batch-packaging-cover.fixture.ts'], {
+        cwd: process.cwd(), env: { ...testEnv, CREATIVE_STUDIO_DATA_ROOT: inheritedRoot },
+        encoding: 'utf8', timeout: 30_000, windowsHide: true,
+      });
+    assert.equal(child.status, 1, '夹具不能只凭继承的数据根启动');
+    assert.match(child.stderr, /批量封面 fixture 需要/);
+    assert.deepEqual(fs.readdirSync(inheritedRoot), []);
+  } finally {
+    fs.rmSync(inheritedRoot, { recursive: true, force: true });
+  }
 }
 
 async function startServer() {
@@ -90,6 +109,29 @@ async function eventually(check, message, timeoutMs = 10_000) {
   assert.fail(message);
 }
 
+async function verifyShortBatchPackaging(baseUrl, page) {
+  const fixture = await (await page.request.get(baseUrl + '/__short_fixture')).json();
+  const output = `${baseUrl}/api/batch-production/batches/${fixture.batchId}/outputs/${fixture.planIds[0]}`;
+  const scope = `?projectId=${fixture.projectId}`;
+  const read = async () => (await page.request.get(`${output}/arrangement${scope}`)).json();
+  const before = await read();
+  assert.equal(before.packaging.pointCues.length, 1);
+  assert.equal(before.stickerRecovery?.action, 'revalidate_packaging_layout', '143 帧正文应能重算卖点布局');
+  const response = await page.request.post(`${output}/clips${scope}`, { data: {
+    type: before.stickerRecovery.action,
+    expectedOutputVersionId: before.outputVersionId, expectedEditRevision: before.editRevision,
+  } });
+  assert.equal((await response.json()).status, 'resolved');
+  const current = await read();
+  assert.equal(current.editRevision, before.editRevision);
+  assert.deepEqual(current.packaging.pointCues, before.packaging.pointCues);
+  assert.deepEqual(current.packaging.varsOverrides, before.packaging.varsOverrides);
+  assert.equal(current.packaging.stickers?.length ?? 0, 0);
+  assert.equal(current.stickerRecovery.reason, 'short');
+  const preview = await (await page.request.get(`${output}/packaging-preview${scope}&format=html`)).text();
+  assert.doesNotMatch(preview, /data-packaging-layout-pending/);
+}
+
 async function verifyBatchStickerRecovery(baseUrl, page) {
   const fixture = await (await page.request.get(baseUrl + '/__recovery_fixture')).json();
   const outputUrl = (planId, action) => baseUrl + '/api/batch-production/batches/'
@@ -114,6 +156,11 @@ async function verifyBatchStickerRecovery(baseUrl, page) {
   assert.equal((await page.request.post(baseUrl + '/__recovery_fixture/rework')).status(), 204);
   const rework = await read(first);
   assert.equal(rework.stickerRecovery.action, 'recover_initial_stickers');
+  for (const type of ['recover_initial_stickers', 'auto_layout_stickers']) {
+    const malformed = await post(first, rework, type, { candidatePayload: { autoGroupId: 'empty', stickers: [] } });
+    assert.equal(malformed.status(), 400, `${type} 拒绝零张候选`);
+  }
+  assert.deepEqual(await read(first), rework, '无效候选不能写入贴纸或修改修订');
   const placement = await post(first, rework, 'recover_initial_stickers');
   const result = await placement.json();
   assert.equal(result.status, 'resolved', JSON.stringify(result));
@@ -122,6 +169,11 @@ async function verifyBatchStickerRecovery(baseUrl, page) {
   assert.equal(completed.packaging.stickers.length, 6);
   assert.equal(completed.editRevision, rework.editRevision + 1);
   assert.equal(completed.packaging.varsOverrides.title, rework.packaging.varsOverrides.title);
+  const mismatched = await post(first, completed, 'auto_layout_stickers', {
+    candidatePayload: { ...result.candidatePayload, autoGroupId: 'different-group' },
+  });
+  assert.equal(mismatched.status(), 400, '六张候选也必须属于本次同一组');
+  assert.deepEqual(await read(first), completed);
   const manual = { ...completed.packaging.stickers[0], origin: { kind: 'manual' }, centerXPct: 7, centerYPct: 78 };
   assert.ok((await post(first, completed, 'set_packaging', { config: {
     ...completed.packaging, stickers: [manual, ...completed.packaging.stickers.slice(1)],
@@ -1064,13 +1116,17 @@ async function verifySingleStickerEditor() {
 
 try {
   assert.ok(!batchCoverOnly || process.env.STICKER_TEST_TEAM !== '1', '批量封面单独验收使用本地隔离实例');
+  if (batchCoverOnly) verifyBatchCoverFixtureIsolation();
   server = await startServer();
   browser = await chromium.launch({ headless: true, executablePath: chrome, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
   page = await browser.newPage({ ...server.browserOptions, viewport: { width: 1600, height: 1100 }, deviceScaleFactor: 1 });
   await page.route(url => ['http:', 'https:'].includes(url.protocol) && url.origin !== server.baseUrl, route => route.abort());
   page.setDefaultTimeout(30_000);
   if (process.env.STICKER_TEST_TEAM !== '1') await verifyBatchCoverTitles(server.baseUrl, page);
-  if (batchCoverOnly) await verifyBatchStickerRecovery(server.baseUrl, page);
+  if (batchCoverOnly) {
+    await verifyShortBatchPackaging(server.baseUrl, page);
+    await verifyBatchStickerRecovery(server.baseUrl, page);
+  }
   if (!batchCoverOnly) await verifySingleStickerEditor();
   passed = true;
 } catch (error) {

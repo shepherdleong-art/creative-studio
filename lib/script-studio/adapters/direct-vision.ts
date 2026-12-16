@@ -74,7 +74,7 @@ export function createDirectVisionExtractor(
                 preserveImageBytes: true, temperature: 1, ...limits, signal,
                 executionStep: `batch:${index}:request:${attempt + 1}`,
               }));
-              if (!Array.isArray(raw.sellingPoints) || (raw.sellingPoints.length === 0 && attempt === 0)) {
+              if (!Array.isArray(raw.sellingPoints)) {
                 throw new Error('识图结果未包含卖点，请重试');
               }
               const sellingPoints: LibrarySellingPointInput[] = raw.sellingPoints.map((value) => {
@@ -108,14 +108,17 @@ export function createDirectVisionExtractor(
                 sellingPoints, pageIdentities,
               };
               attemptElapsedMs.push(Date.now() - started);
-              metrics[index] = { pageIndex: batch[0]!.pageIndex, start: index * batchSize, end: index * batchSize + batch.length, imageCount: batch.length,
-                attempts: attempt + 1, elapsedMs: attemptElapsedMs.reduce((a, b) => a + b, 0), attemptElapsedMs };
-              break;
+              // 已证实的空结果仍可尝试补取一次，保留它作为该批的有效结果。
+              if (sellingPoints.length || attempt === 1) break;
             } catch (error) {
               attemptElapsedMs.push(Date.now() - started);
-              if (signal?.aborted || isExecutionControlError(error) || attempt === 1) { failed = true; throw error; }
+              const stopped = signal?.aborted || isExecutionControlError(error)
+                || (error instanceof Error && error.name === 'AbortError');
+              if (stopped || (attempt === 1 && !results[index])) { failed = true; throw error; }
             }
           }
+          metrics[index] = { pageIndex: batch[0]!.pageIndex, start: index * batchSize, end: index * batchSize + batch.length, imageCount: batch.length,
+            attempts: attemptElapsedMs.length, elapsedMs: attemptElapsedMs.reduce((a, b) => a + b, 0), attemptElapsedMs };
         }
       }
       // 等待已经发出的请求收尾，防止失败返回后仍有后台请求写日志。

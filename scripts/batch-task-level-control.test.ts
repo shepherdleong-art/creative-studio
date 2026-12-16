@@ -261,6 +261,7 @@ try {
   db.prepare("UPDATE batch_output_plans SET currentVersionId='layout-control' WHERE id=?").run(planIds[0]);
   const layoutId = createBatchTask(db, 'project-1', {
     batchId: batch2, workType: 'render', targetKind: 'output_version_stickers', targetId: 'layout-control',
+    requestKey: `initial_stickers:layout-control:${'a'.repeat(64)}:1`,
   });
   const layoutWorker = { db, workerId: 'layout-control', concurrency: 1, executors: [{
     workTypes: ['render'],

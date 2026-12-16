@@ -268,6 +268,8 @@ const videoInputRejectionHints = new Map([
   ['provider_video_parameter_rejected', VIDEO_PARAMETER_REJECTED_HINT],
 ]);
 
+export const VIDEO_INPUT_REJECTION_CODES = [...videoInputRejectionHints.keys()];
+
 /** Recovery has the saved error code even when the original HTTP response is gone. */
 export function videoInputRejectionHint(error: SafeSubmissionError | null | undefined): string | null {
   if (!error) return null;

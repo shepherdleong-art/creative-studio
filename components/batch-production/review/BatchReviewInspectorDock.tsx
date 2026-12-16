@@ -425,7 +425,9 @@ export default function BatchReviewInspectorDock({
               outputPreset={outputPreset}
               packaging={arrangement.packaging}
               packagingPreviewUrl={`/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(film.planId)}/packaging-preview?projectId=${encodeURIComponent(projectId)}`}
-              version={arrangement.outputVersionId ? { editRevision: arrangement.editRevision, outputVersionId: arrangement.outputVersionId } : undefined}
+              version={arrangement.outputVersionId ? {
+                editRevision: arrangement.editRevision, outputVersionId: arrangement.outputVersionId, coverEditBasis: arrangement.coverEditBasis,
+              } : undefined}
               busy={!arrangement.editable}
               onClose={onCloseCoverEditor}
               onApply={async (draft: BatchCoverEditorDraft) => {
@@ -438,6 +440,7 @@ export default function BatchReviewInspectorDock({
                   packaging: draft.packagingEdited ? draft.packaging : undefined,
                   expectedEditRevision: draft.expectedEditRevision,
                   expectedOutputVersionId: draft.expectedOutputVersionId,
+                  expectedCoverEditBasis: draft.expectedCoverEditBasis,
                 });
                 if (ok) await onRefreshFilm(film.planId);
                 return ok;

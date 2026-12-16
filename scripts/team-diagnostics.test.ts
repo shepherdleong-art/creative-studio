@@ -422,6 +422,10 @@ try {
   }
 
   const videoAttempt = await acceptVideo('terminal-video', 0);
+  await runtime.facade.captureError({
+    attemptId: videoAttempt.attemptId, stage: 'remote_poll', errorCode: 'provider_poll_failed', outcome: 'failed',
+  });
+  assert.equal(videoDiagnostic(videoAttempt.attemptId, 'provider_poll_failed').videoPollStatus, 'checking');
   await runtime.facade.settle({
     attemptId: videoAttempt.attemptId, outcome: 'failed', actualCost: null,
     remoteTerminal: true, errorStage: 'remote_poll', errorCode: 'provider_failed',
@@ -430,6 +434,17 @@ try {
   assert.equal(terminalVideo.safeMessage, '上游已判定视频生成失败。');
   assert.equal(terminalVideo.videoPollStatus, 'failed');
   assert.match(terminalVideo.actionHint, /单条重做/);
+  assert.equal(videoDiagnostic(videoAttempt.attemptId, 'provider_poll_failed').videoPollStatus, 'failed',
+    '同一次尝试已有终态时，早期查询故障应显示生成失败');
+
+  const rejectedReference = await acceptVideo('terminal-reference-rejected', 0);
+  await runtime.facade.settle({
+    attemptId: rejectedReference.attemptId, outcome: 'failed', actualCost: null,
+    remoteTerminal: true, errorStage: 'remote_poll', errorCode: 'provider_reference_image_content_rejected',
+  });
+  const rejectedDiagnostic = videoDiagnostic(rejectedReference.attemptId, 'provider_reference_image_content_rejected');
+  assert.equal(rejectedDiagnostic.videoPollStatus, 'failed');
+  assert.match(rejectedDiagnostic.actionHint, /参考图/);
 
   const pollAttempt = await acceptVideo('interrupted-video', 0);
   await runtime.facade.captureError({

@@ -1,6 +1,6 @@
 import { parsePackagingConfig, type FinalEditPackagingConfig } from '../media-core/packaging-vars.ts';
 import { writeServiceLog } from '../logger.ts';
-import { batchPackagingLayoutInput, validateBatchPackagingStickers } from './packaging.ts';
+import { batchCoverEditBasis, batchPackagingLayoutInput, validateBatchPackagingStickers } from './packaging.ts';
 import { assertStickerContentCanChange, readBatchStickerRecovery, type BatchStickerRecovery } from './initial-sticker-work.ts';
 import { packagingAutoLayoutInputHash } from '../media-core/packaging-auto-layout-service.ts';
 import { sourceClipRange } from '../media-core/source-clip-range.ts';
@@ -111,6 +111,7 @@ export interface BatchOutputClipEditView {
   /** 当前版本存在、批次已冻结且未停止，才允许片段编辑。 */
   editable: boolean;
   editRevision: number;
+  coverEditBasis?: string;
   /** 当前片段的真实画面结尾时间（last clip timelineEndUs）。 */
   visualDurationUs: number;
   preserveGaps?: boolean;
@@ -159,7 +160,7 @@ type BatchClipCommand =
   | { type: 'move_audio_clip'; track: AudioTrackKind; clipId: string; timelineStartUs: number }
   | { type: 'insert'; afterClipId: string | null; assetId: string; durationUs?: number; timelineStartUs?: number }
   | { type: 'split'; clipId: string; offsetUs: number }
-  | { type: 'set_cover'; assetId: string; timeUs: number; framing?: CoverFraming | null; title?: unknown; packaging?: FinalEditPackagingConfig; expectedEditRevision?: number; expectedOutputVersionId?: string }
+  | { type: 'set_cover'; assetId: string; timeUs: number; framing?: CoverFraming | null; title?: unknown; packaging?: FinalEditPackagingConfig; expectedEditRevision?: number; expectedOutputVersionId?: string; expectedCoverEditBasis?: string }
   | { type: 'set_music_track'; trackId: string | null }
   | { type: 'set_music_params'; gainDb: number; fadeInSec: number; fadeOutSec: number }
   /** 原子 BGM 编辑：一次校验曲目并写入全部参数，只递增一次 editRevision。 */
@@ -215,6 +216,8 @@ export interface BatchOutputClipEditResult {
   /** 这次有效编辑是否真的清除了既有审核态（reviewCleared=true 时前端应提示重新审核）。 */
   reviewCleared: boolean;
   warnings: string[];
+  /** 当前封面-only 变更与后台首次贴纸合并时，撤销应使用的已提交包装。 */
+  coverRebase?: { beforeEditRevision: number; packaging: FinalEditPackagingConfig };
 }
 
 interface PlanLineageRow {
@@ -759,6 +762,7 @@ export function getBatchOutputArrangementView(
     editable: Boolean(lineage.currentVersionId) && lineage.inputState === 'frozen' && lineage.controlState !== 'stopped',
     ...batchSourceReview(db, arrangement),
     editRevision: readEditRevision(arrangement),
+    ...(arrangement ? { coverEditBasis: batchCoverEditBasis(arrangement) } : {}),
     visualDurationUs: clips.at(-1)?.timelineEndUs ?? 0,
     clips,
     preserveGaps: arrangement?.preserveGaps === true,
@@ -1027,6 +1031,7 @@ export function applyBatchOutputClipEdit(
     let visualChanged = false;
     let splitChanged = false;
     let deleted = false;
+    let coverRebase: BatchOutputClipEditResult['coverRebase'];
 
     if (edit.type === 'set_packaging') {
       if (edit.expectedEditRevision !== editRevision || edit.expectedOutputVersionId !== outputVersionId) throw new BatchDomainError('conflict', '成片已被修改，请刷新后再保存包装');
@@ -1288,9 +1293,20 @@ export function applyBatchOutputClipEdit(
       clips.splice(index, 1, first, second);
       splitChanged = true;
     } else if (edit.type === 'set_cover') {
-      if ((edit.expectedEditRevision !== undefined && edit.expectedEditRevision !== editRevision)
-        || (edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)) {
+      const staleRevision = edit.expectedEditRevision !== undefined && edit.expectedEditRevision !== editRevision;
+      const expectedBasis = edit.expectedCoverEditBasis;
+      const currentBasis = expectedBasis === undefined ? undefined : batchCoverEditBasis(arrangement);
+      const autoWrite = asRecord(arrangement.initialStickerAutoWrite);
+      // 冻结草稿的内容须正好匹配本次自动写入的前像，当前内容须仍是该写入的后像。
+      const automaticStickersOnly = staleRevision && edit.expectedEditRevision === editRevision - 1
+        && edit.expectedOutputVersionId === outputVersionId && edit.packaging === undefined && edit.title === undefined
+        && expectedBasis !== undefined && autoWrite?.before === expectedBasis && autoWrite.after === currentBasis;
+      if ((edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)
+        || ((staleRevision || expectedBasis !== currentBasis) && !automaticStickersOnly)) {
         throw new BatchDomainError('conflict', '成片已被修改，请重新打开封面编辑器');
+      }
+      if (automaticStickersOnly) {
+        coverRebase = { beforeEditRevision: editRevision, packaging: parsePackagingConfig(arrangement.packaging) };
       }
       const target = readAvailableEditingAsset(db, projectId, lineage.batchVersionId, edit.assetId.trim());
       if (!target) throw new BatchDomainError('invalid_input', '封面素材不在本批次冻结素材池或项目可用素材中');
@@ -1336,7 +1352,7 @@ export function applyBatchOutputClipEdit(
       const samePackaging = nextPackaging === undefined || JSON.stringify(nextPackaging) === JSON.stringify(parsePackagingConfig(arrangement.packaging));
       if (currentAssetId === edit.assetId.trim() && currentTimeUs === timeUs
         && !('clipId' in currentCover) && !('segmentId' in currentCover)
-        && sameEffectiveTitle && samePackaging) return unchanged;
+        && sameEffectiveTitle && samePackaging) return coverRebase ? { ...unchanged, coverRebase } : unchanged;
       arrangement.cover = nextCover;
       if (nextPackaging !== undefined) arrangement.packaging = nextPackaging;
       visualChanged = true;
@@ -1744,6 +1760,7 @@ export function applyBatchOutputClipEdit(
       arrangement.clips = clips;
       const nextEditRevision = editRevision + 1;
       arrangement.editRevision = nextEditRevision;
+      if (reviewPresentBefore) arrangement.initialStickerReviewBlocked = true;
       delete arrangement.review;
 
       // 封面是独立的冻结素材抽帧决定,范围是封面素材整段原片;
@@ -1761,6 +1778,7 @@ export function applyBatchOutputClipEdit(
         visualChanged: true,
         reviewCleared: reviewPresentBefore,
         warnings,
+        ...(coverRebase ? { coverRebase } : {}),
       };
     }
 

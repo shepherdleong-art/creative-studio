@@ -14,7 +14,14 @@ import { BatchDomainError } from './errors.ts';
 import { resolveBatchOutputSize } from './output-presets.ts';
 import { safeFontFilename, userFontDir } from '../media-core/packaging-font.ts';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+
+export function batchCoverEditBasis(arrangement: Record<string, unknown>): string {
+  const content = { ...arrangement };
+  delete content.initialStickerAutoWrite;
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex');
+}
 
 type PackagingSource = Pick<BatchOutputClipEditView, 'planId' | 'coverTitle' | 'coverTitleOverride' | 'visualDurationUs'> & {
   subtitleCues: Array<{ text: string; startUs: number; endUs: number }>;
@@ -196,7 +203,7 @@ function readInitialStickerWork(db: Database.Database, outputVersionId: string, 
   }
   if (rawPackaging?.stickers !== undefined || arrangement.initialStickerIntent === 'handled') return skipped('handled');
   if (row.versionNumber !== 1 || !row.allocationRunId) return skipped('derived');
-  if (arrangement.review != null) return skipped('reviewed');
+  if (arrangement.review != null || arrangement.initialStickerReviewBlocked === true) return skipped('reviewed');
 
   const editRevision = arrangement.editRevision === undefined ? 0 : arrangement.editRevision;
   if (typeof editRevision !== 'number' || !Number.isSafeInteger(editRevision) || editRevision < 0) return skipped('legacy');
@@ -226,6 +233,7 @@ export function readBatchInitialStickerState(
 
 /** 求解置于事务外。任务执行器须在现有租约、契约和产物提交事务中调用 commit。 */
 export async function prepareBatchOutputStickers(options: InitialStickerOptions): Promise<{
+  solveOutcome?: 'resolved' | 'retryable_failure' | 'infeasible';
   commit: () => BatchInitialStickerResult;
 }> {
   const { db, outputVersionId, signal } = options;
@@ -258,6 +266,7 @@ export async function prepareBatchOutputStickers(options: InitialStickerOptions)
   }
 
   return {
+    solveOutcome: resolved?.stickers && resolved.layoutResolution ? 'resolved' : retryable ? 'retryable_failure' : 'infeasible',
     commit: () => db.transaction((): BatchInitialStickerResult => {
       signal?.throwIfAborted();
       const latest = readInitialStickerWork(db, outputVersionId, 'write');
@@ -280,8 +289,9 @@ export async function prepareBatchOutputStickers(options: InitialStickerOptions)
         editRevision: latest.editRevision + 1,
         initialStickerIntent: 'handled',
       };
+      const initialStickerAutoWrite = { before: batchCoverEditBasis(latest.arrangement), after: batchCoverEditBasis(next) };
       const updated = db.prepare('UPDATE batch_output_versions SET arrangementJson = ? WHERE id = ? AND arrangementJson = ?')
-        .run(JSON.stringify(next), outputVersionId, latest.arrangementJson);
+        .run(JSON.stringify({ ...next, initialStickerAutoWrite }), outputVersionId, latest.arrangementJson);
       return updated.changes === 1 ? { status: 'completed' } : pending;
     }).immediate(),
   };

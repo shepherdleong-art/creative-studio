@@ -32,7 +32,10 @@ export interface BatchCoverEditorDraft {
   packagingEdited?: boolean;
   expectedEditRevision?: number;
   expectedOutputVersionId?: string;
+  expectedCoverEditBasis?: string;
 }
+
+type CoverEditorVersion = { editRevision: number; outputVersionId: string; coverEditBasis?: string };
 
 interface BatchCoverEditorDrawerProps {
   active: boolean;
@@ -44,7 +47,7 @@ interface BatchCoverEditorDrawerProps {
   outputPreset: OutputPresetId;
   packaging?: FinalEditPackagingConfig;
   packagingPreviewUrl?: string;
-  version?: { editRevision: number; outputVersionId: string };
+  version?: CoverEditorVersion;
   busy: boolean;
   onClose: () => void;
   onApply: (draft: BatchCoverEditorDraft) => Promise<boolean>;
@@ -80,7 +83,7 @@ function createDraft(
   outputWidth: number,
   asset: BatchOutputPoolAssetView | null,
   packaging?: FinalEditPackagingConfig,
-  version?: { editRevision: number; outputVersionId: string },
+  version?: CoverEditorVersion,
 ): BatchCoverEditorDraft {
   return {
     assetId,
@@ -90,6 +93,7 @@ function createDraft(
     packaging: packaging ? structuredClone(packaging) : undefined,
     expectedEditRevision: version?.editRevision,
     expectedOutputVersionId: version?.outputVersionId,
+    expectedCoverEditBasis: version?.coverEditBasis,
   };
 }
 

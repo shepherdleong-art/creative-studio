@@ -547,6 +547,13 @@ try {
     assert.equal((await usageFailures()).length, after.length + 1);
     assert.equal((await usageRoute.GET(request(usageUrl, bob.cookie))).status, 200);
 
+    const beforeResponse = new AbortController();
+    await assertCanceled(await atSql(reportSql,
+      () => queueMicrotask(() => queueMicrotask(() => beforeResponse.abort())),
+      () => usageRoute.GET(request(usageUrl, bob.cookie, { signal: beforeResponse.signal }))),
+    '读取器末检后、路由构建成功响应前取消');
+    assert.equal((await usageFailures()).length, after.length + 1);
+
     for (const abort of [false, true]) {
       process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID = `usage-real-sql-fault-${abort}`;
       const fault = new AbortController();

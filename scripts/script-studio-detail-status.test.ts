@@ -276,6 +276,13 @@ try {
   assert.equal(zero.errorMessage, '详情页中没有提取到可识别的卖点');
   assert.equal(getCurrentLibraryRevision(db, 'p1')?.id, editedAgain.id);
 
+  const zeroThenTimeout = await extract('zero-then-timeout', [empty, 408]);
+  assert.deepEqual(requestImages, [10, 10]);
+  assert.equal(zeroThenTimeout.status, 'failed');
+  assert.equal(zeroThenTimeout.stages.find(({ stage }) => stage === 'extract')?.payload.candidateCount, 0);
+  assert.equal(zeroThenTimeout.errorMessage, '详情页中没有提取到可识别的卖点');
+  assert.equal(getCurrentLibraryRevision(db, 'p1')?.id, editedAgain.id);
+
   const multiPageIds = ['img-1'];
   for (let page = 2; page <= 6; page++) {
     const id = `img-${page}`;

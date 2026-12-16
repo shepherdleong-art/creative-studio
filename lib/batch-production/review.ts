@@ -96,7 +96,7 @@ export function setBatchPlanReviews(
       // json_set 写入当前版本的 arrangement.review;撤销时写成 decision=null 保持字段可见。
       db.prepare(`
         UPDATE batch_output_versions
-        SET arrangementJson = json_set(arrangementJson, '$.review', json(?))
+        SET arrangementJson = json_set(arrangementJson, '$.review', json(?), '$.initialStickerReviewBlocked', json('true'))
         WHERE id = ?
       `).run(reviewJson, plan.currentVersionId);
     }

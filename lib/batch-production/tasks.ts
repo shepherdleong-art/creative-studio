@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { requireAccessContext } from '../media-core/access-context.ts';
 import { BatchDomainError } from './errors.ts';
+import { parseInitialStickerTaskKey } from './render-task-key.ts';
 import type { BatchProductionStatus } from './versions.ts';
 
 /**
@@ -109,9 +110,16 @@ export function createBatchTask(
   } | {
     batchId: string;
     workType: 'render';
-    targetKind: 'output_version_cover' | 'output_version_stickers';
+    targetKind: 'output_version_cover';
     targetId: string;
     requestKey?: string;
+    now?: () => Date;
+  } | {
+    batchId: string;
+    workType: 'render';
+    targetKind: 'output_version_stickers';
+    targetId: string;
+    requestKey: string;
     now?: () => Date;
   } | {
     batchId: string;
@@ -152,6 +160,10 @@ export function createBatchTask(
 ): string {
   const access = requireAccessContext();
   if (access.kind === 'team') access.assertAccess('project', projectId, 'write');
+  if (input.targetKind === 'output_version_stickers'
+    && parseInitialStickerTaskKey(input.requestKey)?.outputVersionId !== input.targetId) {
+    throw new BatchDomainError('invalid_input', '贴纸任务缺少与成片匹配的稳定请求键');
+  }
   const createdAt = nowIso(input.now);
   const batchId = input.batchId ?? null;
   return db.transaction(() => {

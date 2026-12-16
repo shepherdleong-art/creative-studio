@@ -3,7 +3,8 @@ import type { BatchTaskExecutor } from './executors.ts';
 import { registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
 import { withMediaResource } from '../media-core/media-resource-gate.ts';
 import { prepareBatchOutputStickers, readBatchInitialStickerState } from './packaging.ts';
-import { coverCanInitializeStickers, parseInitialStickerTaskKey, reserveInitialStickerSolve, scheduleInitialStickerWork } from './initial-sticker-work.ts';
+import { coverCanInitializeStickers, reserveInitialStickerSolve, scheduleInitialStickerWork } from './initial-sticker-work.ts';
+import { parseInitialStickerTaskKey } from './render-task-key.ts';
 import type { resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
 import { publishSelectedBatchOutputs } from './phase-e.ts';
 import {
@@ -135,6 +136,9 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
             const stickers = coverCanInitializeStickers(db, lineage.outputVersionId)
               ? await prepareStickers()
               : undefined;
+            if (stickers?.solveOutcome) context.reportProgress({
+              phase: 'initial_stickers', initialStickerSolveOutcome: stickers.solveOutcome,
+            }, { persistImmediately: true });
             const result = await renderBatchOutputCover(coverInput);
             return { stickers, result };
           },
