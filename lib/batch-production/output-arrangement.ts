@@ -994,6 +994,7 @@ export function applyBatchOutputClipEdit(
       return record;
     });
     const editRevision = readEditRevision(arrangement);
+    const hadStickerSelection = asRecord(arrangement.packaging)?.stickers !== undefined;
     // 带专用提示的命令仍由下面各自的校验处理，保留封面、修剪及撤销的恢复指引。
     if (edit.type !== 'set_packaging' && edit.type !== 'set_source_range' && edit.type !== 'trim' && edit.type !== 'set_cover'
       && ((edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)
@@ -1718,6 +1719,10 @@ export function applyBatchOutputClipEdit(
     }
 
     if (visualChanged) {
+      // 撤销快照可以恢复包装内容，不能重启已经处理过的首次贴纸。
+      if (arrangement.initialStickerIntent === 'pending' && (hadStickerSelection || asRecord(arrangement.packaging)?.stickers !== undefined)) {
+        arrangement.initialStickerIntent = 'handled';
+      }
       arrangement.clips = clips;
       const nextEditRevision = editRevision + 1;
       arrangement.editRevision = nextEditRevision;
