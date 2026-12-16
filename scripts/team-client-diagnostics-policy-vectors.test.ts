@@ -130,6 +130,21 @@ for (const status of [400, 409, 422]) {
   assert.equal(injected.reports.length, 0, '实际注入脚本必须采用相同的表单失败过滤规则');
 }
 
+for (const reason of [new Error(), 'Script error.', new TypeError('x is not a function'),
+  new RangeError('Invalid array length'), { name: 'constructor', message: 'unexpected failure' }]) {
+  const projection = browserFeatures(reason, 'error', origin);
+  assert.equal(projection.summaryCode, 'unknown_ui_error');
+  assert.deepEqual(desktopFeatures(reason, 'error', origin), projection);
+  if (reason === 'Script error.' || (reason instanceof Error && !reason.message)) {
+    assert.equal(projection.messageFingerprint, '', '占位错误不能产生共同指纹');
+  }
+  if (typeof reason === 'object' && reason.name === 'constructor') assert.equal(projection.exceptionType, 'error');
+  const runtime = installInjected('/projects/new');
+  runtime.listeners.get('error')?.({ error: reason });
+  assert.equal(runtime.reports[0].summaryCode, projection.summaryCode);
+  assert.equal(runtime.reports[0].messageFingerprint ?? '', projection.messageFingerprint);
+}
+
 const injected = installInjected('/projects/11111111-1111-4111-8111-111111111111?token=secret');
 injected.listeners.get('error')?.({ error: failure, message: failure.message });
 assert.equal(injected.reports.length, 1);

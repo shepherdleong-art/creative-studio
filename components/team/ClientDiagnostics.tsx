@@ -289,6 +289,7 @@ export default function ClientDiagnostics() {
       const generation = identityGeneration;
       const account = userId ? queues.find((candidate) => candidate.userId === userId) : undefined;
       if (!active || !userId || !account) return;
+      const senderVersion = versionToken(document.documentElement.dataset.clientVersion);
       for (const event of [...account.events]) {
         if (!active || identity !== userId || identityGeneration !== generation) return;
         const controller = new AbortController();
@@ -298,10 +299,17 @@ export default function ClientDiagnostics() {
             method: 'POST', credentials: 'same-origin', cache: 'no-store',
             headers: {
               'content-type': 'application/json',
-              'x-creative-studio-client-api': '1',
-              ...(event.clientVersion ? { 'x-creative-studio-client-version': event.clientVersion } : {}),
+              'x-creative-studio-diagnostic-owner': userId,
+              ...(senderVersion ? {
+                'x-creative-studio-client-api': '1',
+                'x-creative-studio-client-version': senderVersion,
+              } : {}),
             },
-            body: JSON.stringify(postBody(event)),
+            body: JSON.stringify({
+              ...postBody(event),
+              ...(event.stage === 'client_ui' && event.clientVersion !== senderVersion
+                ? { capturedClientVersion: event.clientVersion ?? null } : {}),
+            }),
             signal: controller.signal,
           });
           if (activeAbort === controller) activeAbort = null;

@@ -142,9 +142,12 @@ try {
   }, { clientVersion: '0.7.1', serverReleaseId: 'server-release-13' });
   assert.equal(repeated.errorId, uploaded.errorId, 'clientEventId 必须幂等');
   const uiEvent = reportClientError(db, aliceView, {
-    clientEventId: 'client-ui-1', stage: 'client_ui', phase: 'unhandledrejection', code: 'unhandled_rejection',
+    clientEventId: 'client-ui-1', resourceType: 'test_resource', resourceId: 'alice-project', stage: 'client_ui', phase: 'unhandledrejection', code: 'unhandled_rejection',
   }, { clientVersion: '0.7.1' });
   assert.equal(uiEvent.stage, 'client_ui');
+  assert.equal(uiEvent.taskAssociation, 'unknown', '只有项目编号时不能将界面错误关联到最近任务');
+  assert.equal(uiEvent.taskHref, null);
+  assert.equal(uiEvent.operationId, null);
   assert.equal(uiEvent.phase, 'unhandledrejection');
   const associatedUiEvent = reportClientError(db, aliceView, {
     clientEventId: 'client-ui-associated', taskId: 'task-alice',

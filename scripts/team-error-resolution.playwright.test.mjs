@@ -226,12 +226,7 @@ async function captureDesktopUiFailure(ctx, session, label, failure, pathname, o
       error: failure,
       operation,
     });
-    let row;
-    try {
-      row = await waitForErrorByClientEvent(ctx, bridgePayload.clientEventId);
-    } catch (error) {
-      throw new Error(`${error.message}; headers=${JSON.stringify(harness.postedHeaders)}`);
-    }
+    const row = await waitForErrorByClientEvent(ctx, bridgePayload.clientEventId);
     for (let attempt = 0; attempt < 100 && !harness.postedBodies.length; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
@@ -408,12 +403,7 @@ async function captureBrowserCanvasError(page, ctx) {
       attempt, status: response.status(), clientVersion: body.clientVersion,
     });
     if (!response.ok()) {
-      const headers = response.request().headers();
-      throw new Error(`浏览器诊断 POST ${response.status()}：${JSON.stringify({
-        clientVersion: body.clientVersion,
-        headerVersion: headers['x-creative-studio-client-version'],
-        headerApi: headers['x-creative-studio-client-api'],
-      })}`);
+      throw new Error('浏览器诊断 POST 失败，状态码 ' + response.status());
     }
     const row = await waitForErrorByClientEvent(ctx, body.clientEventId);
     closedLoopDebug('browser:record-db');
@@ -425,7 +415,7 @@ async function captureBrowserCanvasError(page, ctx) {
   assert.equal(captured.routeAfterError, '/team/errors');
   assert.equal(Object.hasOwn(captured.postedBody, 'operation'), false, '无显式操作上下文时必须未知');
   assert.equal(captured.postedBody.exceptionType, 'range_error');
-  assert.equal(captured.postedBody.summaryCode, 'invalid_index_access');
+  assert.equal(captured.postedBody.summaryCode, 'unknown_ui_error', '数组长度错误不代表访问了不存在的索引');
   assert.equal(Object.hasOwn(captured.postedBody, 'sourceFile'), false, '无同源可用位置时不得编造位置');
   assert.equal(captured.row.clientRoute, '/canvas/<id>');
   assert.equal(captured.row.clientOperation, null);
@@ -547,6 +537,19 @@ FIXTURE_HOOKS.clientUiTicket04 = async (ctx) => {
     body,
     201,
   );
+  const staleReport = await ctx.api.raw(secondSession, '/api/team/errors/report', {
+    method: 'POST',
+    headers: { 'x-creative-studio-diagnostic-owner': employeeUserId },
+    json: uiDiagnostic('ticket04-stale-account'),
+  });
+  assert.equal(staleReport.status, 403, 'Cookie 先于身份轮询切换时必须拒绝错投');
+  const checkDb = await ctx.openIsolatedDatabase();
+  try {
+    assert.equal(checkDb.prepare('SELECT COUNT(*) FROM team_error_records WHERE clientEventId = ?')
+      .pluck().get('ticket04-stale-account'), 0);
+  } finally {
+    checkDb.close();
+  }
   const desktopCapture = await captureDesktopProjectError(ctx);
   const targetLookup = await ctx.api.json(
     ctx.employeeSession,
@@ -1087,12 +1090,8 @@ for (const screen of SCREENS.filter(({ id }) => ['home', 'errors'].includes(id))
   }
 }
 
-const errorsScreen = SCREENS.find(({ id }) => id === 'errors');
-const adminErrors = {
-  ...errorsScreen,
-  id: 'errors-admin',
-  title: '出错的任务 · 管理员诊断',
-  audience: 'admin',
+const adminErrors = SCREENS.find(({ id }) => id === 'errors-admin');
+Object.assign(adminErrors, {
   href: () => `/team/errors?errorId=${encodeURIComponent(ticketFixtures?.target.errorId ?? '')}`,
   skipUnless: 'clientUiTicket04',
   ready: async (page) => {
@@ -1109,8 +1108,7 @@ const adminErrors = {
       const stats = page.getByTestId('error-similar-stats');
       const statsText = await stats.innerText();
       assert.match(statsText, /近 7 天同类上报 3 次，涉及 2 人/);
-      assert.match(statsText, /统计窗口/);
-      assert.match(statsText, /查询时点/);
+      assert.equal(await page.getByTestId('error-similar-window').isVisible(), false);
       assert.equal(await page.getByText('已处理', { exact: true }).count(), 1,
         '按编号必须能打开已处理记录');
       assert.equal((await page.getByTestId('error-impact').innerText()).trim(), '生产影响未知');
@@ -1121,11 +1119,14 @@ const adminErrors = {
       assert.match(await page.locator('body').innerText(), /轻客户端/);
       assert.match(await page.locator('body').innerText(), /项目工作台/);
       assert.match(await page.locator('body').innerText(), /切换步骤/);
-      assert.match(await page.locator('body').innerText(), /界面渲染失败/);
+      assert.match(await page.locator('body').innerText(), /无法明确分类的界面异常/);
       assertSensitiveAbsent(await page.locator('body').innerText(), '管理员页面');
 
       await page.getByText('技术详情与版本', { exact: true }).click();
       const technical = page.getByTestId('error-technical-details');
+      const windowText = await page.getByTestId('error-similar-window').innerText();
+      assert.match(windowText, /统计窗口/);
+      assert.match(windowText, /查询时点/);
       const technicalText = await technical.innerText();
       for (const expected of [
         '捕获时间', '服务端收到时间', '错误指纹', '指纹规则版本',
@@ -1219,17 +1220,17 @@ const adminErrors = {
         return [element.selectionStart, element.selectionEnd, element.value.length];
       });
       assert.deepEqual(selected.slice(0, 2), [0, selected[2]], '回退全文必须可全选');
-      await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
       assert.deepEqual(await taskAndBillingSnapshot(fixture), before,
         '查看、复制和下载不得改变任务或计费状态');
     },
     async (page) => {
+      await page.getByRole('dialog').getByRole('button', { name: '关闭' }).click();
       const browser = ticketFixtures.browserCapture;
       await gotoError(page, browser.row.id);
       const bodyText = await page.locator('body').innerText();
       assert.match(bodyText, /浏览器/);
       assert.match(bodyText, /创作画布/);
-      assert.match(bodyText, /范围错误，访问了不存在的索引/);
+      assert.match(bodyText, /无法明确分类的界面异常/);
       assert.equal(await page.getByRole('link', { name: '查看关联任务', exact: true }).count(), 0);
       assert.equal((await page.getByTestId('error-impact').innerText()).trim(), '生产影响未知');
       const statsText = await page.getByTestId('error-similar-stats').innerText();
@@ -1306,7 +1307,6 @@ const adminErrors = {
       await gotoError(page, ticketFixtures.legacy.errorId);
       const statsText = await page.getByTestId('error-similar-stats').innerText();
       assert.match(statsText, /信息不足，无法归类/);
-      assert.match(statsText, /—/);
       await page.getByText('技术详情与版本', { exact: true }).click();
       const technicalText = await page.getByTestId('error-technical-details').innerText();
       assert.match(technicalText, /旧版未采集/);
@@ -1347,8 +1347,7 @@ const adminErrors = {
       closedLoop.F.verifiedTaskAccess = true;
     },
   ],
-};
-SCREENS.push(adminErrors);
+});
 
 const evidenceDirectory = path.resolve(
   process.env.TEAM_ACCEPTANCE_BROWSER_EVIDENCE_DIR ?? 'outputs/team-client-ui-diagnostics',

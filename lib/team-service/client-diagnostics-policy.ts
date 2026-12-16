@@ -115,7 +115,12 @@ function shortHash(text: string): string {
 /** Hash normalized text so raw error messages and embedded URLs never persist. */
 export function diagnosticMessageFingerprint(reason: unknown): string {
   const normalized = normalizedDiagnosticMessage(reason);
-  return normalized ? shortHash(normalized) : '';
+  return fingerprintForText(normalized);
+}
+
+function fingerprintForText(normalized: string): string {
+  return normalized && !/^(?:uncaught )?(?:(?:type|range|reference|syntax|uri)?error|script error|unknown error)[.:]?$/.test(normalized)
+    ? shortHash(normalized) : '';
 }
 
 function routeTemplate(pathname: string): string {
@@ -155,7 +160,7 @@ export function isTransientClientDiagnostic(reason: unknown): boolean {
 
 function exceptionType(reason: unknown): DiagnosticFeatureProjection['exceptionType'] {
   const name = readProperty(reason, 'name');
-  if (typeof name === 'string' && EXCEPTION_NAMES[name]) return EXCEPTION_NAMES[name];
+  if (typeof name === 'string' && Object.hasOwn(EXCEPTION_NAMES, name)) return EXCEPTION_NAMES[name];
   const prefix = diagnosticText(reason).match(/^(?:uncaught\s+)?(TypeError|RangeError|ReferenceError|SyntaxError|URIError|Error)\b/i)?.[1];
   return prefix && EXCEPTION_NAMES[prefix]
     ? EXCEPTION_NAMES[prefix]
@@ -167,21 +172,17 @@ function summaryCode(
   text: string,
   phase: string,
 ): DiagnosticFeatureProjection['summaryCode'] {
-  if (type === 'type_error') {
-    return /\b(?:null|undefined)\b|cannot read propert|reading ['"][^'"]+['"]|is not a function/i.test(text)
-      ? 'nullish_property_access'
-      : phase === 'unhandledrejection' ? 'async_rejection' : 'render_failed';
+  if (type === 'type_error' && /cannot read propert(?:y|ies).*\b(?:null|undefined)\b|\b(?:null|undefined) is not an object\b/i.test(text)) {
+    return 'nullish_property_access';
   }
-  if (type === 'range_error') {
-    return /\b(?:index|length|array|range)\b/i.test(text)
-      ? 'invalid_index_access'
-      : phase === 'unhandledrejection' ? 'async_rejection' : 'render_failed';
+  if (type === 'range_error' && /\binvalid (?:array )?index\b|\bindex.*out of (?:bounds|range)\b/i.test(text)) {
+    return 'invalid_index_access';
   }
-  if (type === 'reference_error') return 'undefined_reference';
+  if (type === 'reference_error' && /\bis not defined\b|can't find variable/i.test(text)) return 'undefined_reference';
   if (type === 'syntax_error') return 'invalid_syntax';
   if (!text) return 'unknown_ui_error';
   if (phase === 'unhandledrejection') return 'async_rejection';
-  return type === 'error' ? 'render_failed' : 'unknown_ui_error';
+  return /\brender(?:ing)? (?:failed|error)\b/i.test(text) ? 'render_failed' : 'unknown_ui_error';
 }
 
 function sourceLocation(
@@ -224,7 +225,7 @@ export function diagnosticFeatures(
 ): DiagnosticFeatureProjection {
   const text = normalizedDiagnosticMessage(reason);
   const type = exceptionType(reason);
-  const messageFingerprint = text ? shortHash(text) : '';
+  const messageFingerprint = fingerprintForText(text);
   return {
     exceptionType: type,
     summaryCode: summaryCode(type, text, phase),

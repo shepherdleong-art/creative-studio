@@ -149,30 +149,13 @@ function diagnosticHref(item: ErrorItem): string {
 }
 
 function SimilarStats({ stats }: { stats: TeamErrorSimilarStats }) {
-  const insufficient = stats.status === 'insufficient_info';
   return (
-    <section
-      data-testid="error-similar-stats"
-      className="mt-3 min-w-0 rounded-[var(--radius-control)] border border-hairline bg-surface-subtle p-3 text-[12px] text-ink-secondary"
-    >
-      <p className="tnum font-medium text-ink">
-        {insufficient
-          ? '信息不足，无法归类'
-          : `近 7 天同类上报 ${stats.reportCount} 次，涉及 ${stats.accountCount} 人`}
-      </p>
-      <p className="tnum mt-1">
-        {insufficient
-          ? '上报次数：— · 涉及账号：—'
-          : `上报次数：${stats.reportCount} · 涉及账号：${stats.accountCount}`}
-      </p>
-      <p className="mt-1">{stats.summary}</p>
-      <p data-testid="error-similar-window" className="tnum mt-1 break-words text-ink-tertiary">
-        统计窗口：{formatTime(stats.windowStart)} 至 {formatTime(stats.windowEnd)}
-        （查询时点：{formatTime(stats.windowEnd)}）
-      </p>
-      <p className="tnum mt-1 text-ink-tertiary">
-        最近收到：{stats.latestReceivedAt ? formatTime(stats.latestReceivedAt) : '窗口内暂无记录'}
-      </p>
+    <section data-testid="error-similar-window" className="tnum mt-2 break-words text-ink-tertiary">
+      <p>统计窗口：{formatTime(stats.windowStart)} 至 {formatTime(stats.windowEnd)}
+        （查询时点：{formatTime(stats.windowEnd)}）</p>
+      {stats.status === 'classified' && (
+        <p>最近收到：{stats.latestReceivedAt ? formatTime(stats.latestReceivedAt) : '窗口内暂无记录'}</p>
+      )}
     </section>
   );
 }
@@ -377,7 +360,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                 </div>
               </div>
 
-              {item.similarStats && <SimilarStats stats={item.similarStats} />}
+              {item.similarStats && <p data-testid="error-similar-stats" className="tnum mt-2 text-[12px] text-ink-secondary">{item.similarStats.summary}</p>}
 
               <dl className="mt-3 grid min-w-0 gap-x-5 gap-y-1.5 text-[12px] text-ink-secondary sm:grid-cols-2 lg:grid-cols-3">
                 <div className="min-w-0"><dt className="inline text-ink-tertiary">成员：</dt><dd className="inline break-all">{item.actorDisplayName ?? item.actorUserId}{item.employeeId ? `（${item.employeeId}）` : ''}</dd></div>
@@ -390,6 +373,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
 
               <details data-testid="error-technical-details" className="mt-3 min-w-0 text-[12px] text-ink-secondary">
                 <summary className="cursor-pointer">技术详情与版本</summary>
+                {item.similarStats && <SimilarStats stats={item.similarStats} />}
                 <dl className="mt-2 grid min-w-0 gap-x-5 gap-y-2 sm:grid-cols-2">
                   <div className="min-w-0"><dt className="text-ink-tertiary">错误编号</dt><dd className="break-all font-mono"><code>{item.errorId}</code></dd></div>
                   <div className="min-w-0"><dt className="text-ink-tertiary">技术错误码</dt><dd className="break-all font-mono"><code>{item.code}</code></dd></div>

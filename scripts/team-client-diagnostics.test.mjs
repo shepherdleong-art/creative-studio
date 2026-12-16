@@ -165,6 +165,7 @@ try {
       if (pathname === '/api/team/auth/csrf') { csrf += 1; csrfCookie = 'csrf-token'; return Response.json({ csrfToken: csrfCookie }); }
       assert.equal(pathname, '/api/team/errors/report');
       reportCookies.push(options.headers.cookie);
+      if (options.headers['x-creative-studio-diagnostic-owner'] !== userId) return new Response(null, { status: 403 });
       if (offline) throw new Error('network_offline');
       sent.push(JSON.parse(options.body));
       return Response.json({ errorId: `server-${sent.length}` }, { status: 201 });
@@ -185,6 +186,11 @@ try {
   assert.equal(sent.length, 0);
   assert.equal(reporter.pending().length, 1, '离线失败和重复通知只保留一个事件');
   offline = false;
+  userId = 'bob'; // Cookie 已变，身份轮询仍是 Alice。
+  await reporter.flush();
+  assert.equal(sent.length, 0);
+  assert.equal(reporter.pending().length, 1, '会话切换不得确认旧账号事件');
+  userId = 'alice';
   await reporter.flush();
   await reporter.flush();
   assert.equal(sent.length, 1, '重试不得生成重复上报请求');

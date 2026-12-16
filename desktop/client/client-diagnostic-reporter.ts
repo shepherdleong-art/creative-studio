@@ -162,10 +162,15 @@ export class ClientDiagnosticReporter {
             accept: 'application/json', 'content-type': 'application/json',
             cookie, origin: this.origin,
             'x-csrf-token': csrfToken,
-            'x-creative-studio-client-version': event.clientVersion,
+            'x-creative-studio-diagnostic-owner': identity,
+            'x-creative-studio-client-version': event.stage === 'client_ui' ? this.options.clientVersion : event.clientVersion,
             'x-creative-studio-client-api': '1',
           },
-          body: JSON.stringify(reportBody(event)),
+          body: JSON.stringify({
+            ...reportBody(event),
+            ...(event.stage === 'client_ui' && event.clientVersion !== this.options.clientVersion
+              ? { capturedClientVersion: event.clientVersion === 'unknown' ? null : event.clientVersion } : {}),
+          }),
           credentials: 'include', cache: 'no-store', redirect: 'error',
           signal: controller.signal,
         });
@@ -173,6 +178,7 @@ export class ClientDiagnosticReporter {
         if (response.ok) {
           queue.acknowledge(event.clientEventId);
         } else if (response.status === 401 || response.status === 403) {
+          if (generation === this.identityGeneration) this.csrfToken = null;
           return;
         } else if (response.status === 400 || response.status === 409 || response.status === 422) {
           // A permanently invalid local row must not block later valid events.

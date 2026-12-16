@@ -275,6 +275,9 @@ try {
       if (url === '/api/team/errors/report') {
         const body = JSON.parse(options.body);
         const userAtRequest = window.userId;
+        if (options.headers['x-creative-studio-diagnostic-owner'] !== userAtRequest) return new Response(null, { status: 403 });
+        if (options.headers['x-creative-studio-client-api'] !== '1'
+          || options.headers['x-creative-studio-client-version'] !== '0.7.1') return new Response(null, { status: 426 });
         window.reportAttempts.push({ body, userAtRequest, offline: window.offline });
         if (window.offline) throw new Error('network_offline');
         if (window.holdNextReport) {
@@ -313,6 +316,7 @@ try {
   assert.ok(sent.every((entry) => !JSON.stringify(entry.body).includes(syntheticSecret)));
   const sentLegacy = sent.filter((entry) => entry.body.clientEventId.startsWith('legacy-'));
   assert.equal(sentLegacy.length, 3);
+  assert.ok(sentLegacy.every(({ body }) => body.capturedClientVersion === null), '旧事件不得冒用发送器版本');
   assert.equal(Object.hasOwn(sentLegacy.find((entry) => entry.body.clientEventId === 'legacy-missing-time').body,
     'capturedAt'), false);
   assert.equal(Object.hasOwn(sentLegacy.find((entry) => entry.body.clientEventId === 'legacy-missing-time').body,

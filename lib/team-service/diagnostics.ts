@@ -634,15 +634,17 @@ export function reportClientError(
   versions: { clientVersion?: string; serverReleaseId?: string },
 ): TeamErrorView {
   const requestedTaskId = optionalTaskId(input.taskId);
-  const association = requestedTaskId
+  const verified = requestedTaskId
     ? associationForTask(db, requestedTaskId)
     : input.resourceType && input.resourceId
       ? associationForResource(db, requiredToken(input.resourceType, ''), input.resourceId)
       : null;
   const associationRequested = Boolean(requestedTaskId || (input.resourceType && input.resourceId));
-  if (associationRequested && (!association || (viewer.role !== 'admin' && association.actorId !== viewer.userId))) {
+  if (associationRequested && (!verified || (viewer.role !== 'admin' && verified.actorId !== viewer.userId))) {
     throw new TeamDiagnosticsError(403, 'error_task_forbidden', '无法核验该任务的归属，错误上报已拒绝。');
   }
+  // 资源归属可以核验，但项目最近一次执行不能证明与界面异常有关。
+  const association = input.stage === 'client_ui' && !requestedTaskId ? null : verified;
   const actorUserId = association?.actorId ?? viewer.userId;
   if (viewer.role !== 'admin' && actorUserId !== viewer.userId) {
     throw new TeamDiagnosticsError(403, 'error_actor_forbidden', '不能代其他成员上报错误。');

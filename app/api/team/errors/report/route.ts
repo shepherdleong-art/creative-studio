@@ -7,6 +7,13 @@ import { teamServiceError } from '@/lib/team-service/http-error';
 async function __teamRoutePOST(request: Request): Promise<Response> {
   try {
     const access = requireAccessContext();
+    // Cookie 可能已被另一个标签页切换。队列账号只用于拒绝错投，不能替代会话授权。
+    const queueOwner = request.headers.get('x-creative-studio-diagnostic-owner');
+    if (queueOwner !== null && queueOwner !== access.actor.userId) {
+      return Response.json({ error: 'diagnostic_account_changed' }, {
+        status: 403, headers: { 'Cache-Control': 'no-store' },
+      });
+    }
     const body = await request.json() as Record<string, unknown>;
     if (typeof body.stage !== 'string' || !(TEAM_ERROR_STAGES as readonly string[]).includes(body.stage)
       || typeof body.code !== 'string' || !body.code.trim()) {
@@ -44,7 +51,11 @@ async function __teamRoutePOST(request: Request): Promise<Response> {
       sourceLine: body.sourceLine,
       sourceColumn: body.sourceColumn,
     }, {
-      clientVersion: request.headers.get('x-creative-studio-client-version') || undefined,
+      // 兼容闸门检查当前发送器版本。离线报告另存异常发生时的版本，旧队列可能未采集。
+      clientVersion: body.stage === 'client_ui' && Object.hasOwn(body, 'capturedClientVersion')
+        ? typeof body.capturedClientVersion === 'string' && /^\d+\.\d+\.\d+$/.test(body.capturedClientVersion)
+          ? body.capturedClientVersion : undefined
+        : request.headers.get('x-creative-studio-client-version') || undefined,
       serverReleaseId: process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID?.trim() || 'unknown',
     });
     return Response.json(result, { status: 201, headers: { 'Cache-Control': 'no-store' } });

@@ -130,6 +130,7 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
   const pollModule = load('desktop/client/remote-host.ts', {
     ...remoteHostModules,
     './remote-transfer': require('../dist-desktop/client/remote-transfer.js'),
+    './client-diagnostics': require('../dist-desktop/client/client-diagnostics.js'),
     './client-diagnostic-reporter': require('../dist-desktop/client/client-diagnostic-reporter.js'),
   }, { setTimeout, clearTimeout, setInterval, clearInterval });
   const PollHost = pollModule.RemoteClientController;
@@ -148,6 +149,7 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
     sha256: createHash('sha256').update(payloadB).digest('hex'),
     etag: 'poll-etag-b', displayName: 'poll-b.bin',
   };
+  let diagnosticReports = 0;
   let identityReads = 0, deliveryReads = 0, fileDownloads = 0, receipts = 0;
   let holdDelivery, deliverySignal;
   let offline = false;
@@ -165,6 +167,10 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
           return Response.json({ authenticated: true, user: { id: account } });
         case '/api/team/auth/csrf': return Response.json({ csrfToken: 'fixture' });
         case '/api/team/devices': return Response.json({ id: 'poll-device' });
+        case '/api/team/errors/report':
+          if (offline) throw new Error('network_offline');
+          diagnosticReports++;
+          return Response.json({ errorId: 'reconnected' }, { status: 201 });
         case '/api/team/downloads':
           deliveryReads++;
           deliverySignal = init.signal;
@@ -255,6 +261,9 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
 
     // 失败：5s → 10s → 20s → 30s 上限；503 不得触发会话重读。
     offline = true;
+    pollHost.reportUiError({ stage: 'client_ui', phase: 'error', code: 'ui_runtime_error', clientEventId: 'offline-poll' });
+    await flush();
+    assert.equal(pollHost.diagnostics.pending().length, 1);
     await advance(8000);
     assert.equal(deliveryReads, 14);
     await advance(4999);
@@ -279,6 +288,8 @@ const updateCaps = { apiVersion: 1, deploymentId: 'test', supportedClientRange: 
     offline = false;
     await advance(30000);
     assert.equal(deliveryReads, 19);
+    assert.equal(diagnosticReports, 1, '恢复联网后无新异常也应补传');
+    assert.equal(pollHost.diagnostics.pending().length, 0);
     await advance(15999);
     assert.equal(deliveryReads, 19);
     await advance(1);
