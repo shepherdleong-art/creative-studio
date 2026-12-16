@@ -3,6 +3,12 @@ import type Database from 'better-sqlite3';
 import type { ExecutionErrorCapture } from '../media-core/execution/context.ts';
 import { getTaskPrincipal } from './task-principals.ts';
 import {
+  VIDEO_MEDIA_METADATA_FAILURE_MARKER,
+  VIDEO_PROVIDER_FAILED,
+  VIDEO_PROVIDER_MEDIA_METADATA_FAILED,
+  videoPollFailureMessage,
+} from '../video-poll-failure.ts';
+import {
   CLIENT_UI_ENTRY_LABELS,
   CLIENT_UI_EXCEPTION_LABELS,
   CLIENT_UI_OPERATION_LABELS,
@@ -86,6 +92,7 @@ export interface TeamErrorView {
   scopeName: string | null;
   model: string | null;
   taskHref: string | null;
+  videoPollStatus?: 'checking' | 'failed' | 'recovered';
   taskAssociation: 'verified' | 'unknown';
   impactLabel: '已关联生产任务' | '生产影响未知';
   clientEntry: ClientUiEntry | null;
@@ -114,6 +121,7 @@ export interface TeamErrorView {
 interface ErrorRow {
   providerSnapshotJson?: string | null;
   remotePollRecovered?: number;
+  videoPollFailure?: 'checking' | typeof VIDEO_PROVIDER_FAILED | typeof VIDEO_PROVIDER_MEDIA_METADATA_FAILED | null;
   id: string;
   actorUserId: string;
   employeeId?: string;
@@ -342,6 +350,12 @@ function clientUiFieldsForRow(row: ErrorRow): SanitizedClientUiDiagnostic | null
 
 function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = null): TeamErrorView {
   const remotePollRecovered = row.remotePollRecovered === 1;
+  const videoPollFailure = row.videoPollFailure;
+  const videoPollFailed = !remotePollRecovered
+    && (videoPollFailure === VIDEO_PROVIDER_FAILED || videoPollFailure === VIDEO_PROVIDER_MEDIA_METADATA_FAILED);
+  const videoPollStatus = row.module === 'video' && row.stage === 'remote_poll'
+    ? remotePollRecovered ? 'recovered' : videoPollFailed ? 'failed' : 'checking'
+    : undefined;
   const taskId = optionalTaskId(row.taskId);
   const taskAssociation = taskId ? 'verified' : 'unknown';
   const clientUi = clientUiFieldsForRow(row);
@@ -363,15 +377,26 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
       ? { resourceType: row.scopeType, resourceId: row.scopeId }
       : null,
     stage: row.stage,
-    code: row.code,
+    code: row.module === 'video' && row.stage === 'remote_poll' && row.code === VIDEO_PROVIDER_MEDIA_METADATA_FAILED
+      ? VIDEO_PROVIDER_FAILED
+      : row.code,
     statusCode: row.statusCode,
-    safeMessage: STAGE_MESSAGES[row.stage] ?? '发生故障，请凭错误编号联系管理员。',
+    safeMessage: remotePollRecovered && row.module === 'video'
+      ? '该任务已有成功结果。'
+      : videoPollFailed
+        ? videoPollFailureMessage(videoPollFailure)
+        : videoPollFailure === 'checking'
+          ? '当前生成轮次仍需核查远端结果。'
+          : STAGE_MESSAGES[row.stage] ?? '发生故障，请凭错误编号联系管理员。',
     actionHint: remotePollRecovered
       ? '该任务已有成功结果，历史诊断已保留，无需重复生成。'
-      : teamErrorActionHint(row.stage, { taskAssociation, classification }),
+      : videoPollFailed
+        ? '请核对当前任务和费用状态，确认后可按需单条重做。'
+        : teamErrorActionHint(row.stage, { taskAssociation, classification }),
     origin: ['server', 'server_api', 'worker', 'client'].includes(row.origin)
       ? row.origin as TeamErrorOrigin : teamErrorOrigin(row.stage),
     outcome: remotePollRecovered || row.outcome === 'recovered' ? 'recovered' : 'final',
+    ...(videoPollStatus ? { videoPollStatus } : {}),
     resolvedAt: row.resolvedAt ?? null,
     resolvedByUserId: row.resolvedByUserId ?? null,
     eventKey: row.eventKey ?? null,
@@ -406,27 +431,72 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
 
 /** 原 attempt 或同一统一制作任务的备用通道成功，表示远端错误已恢复；不跨人工重开的生成轮次。 */
 function recoveredRemotePollSql(db: Database.Database): string {
-  if (!tableExists(db, 'execution_attempts')) return '0';
-  const successfulAttempt = `(e.code = 'provider_poll_failed' AND EXISTS (
-    SELECT 1 FROM execution_attempts recovered_attempt
-    WHERE recovered_attempt.id = e.attemptId AND recovered_attempt.operationId = e.operationId
-      AND recovered_attempt.terminalState = 'succeeded'
+  if (!tableExists(db, 'execution_attempts') || !tableExists(db, 'execution_operations')) return '0';
+  const successfulAttempt = `((e.code = 'provider_poll_failed' OR ${videoTerminalProviderCodeSql}) AND EXISTS (
+    SELECT 1 FROM execution_attempts a
+    JOIN execution_operations o ON o.id = a.operationId
+    WHERE a.id = e.attemptId AND o.id = e.operationId AND a.terminalState = 'succeeded'
+      AND (e.module <> 'video' OR (${videoPollIdentitySql}))
   ))`;
-  const successfulUnifiedTask = tableExists(db, 'execution_media_tasks') && tableExists(db, 'execution_operations')
-    ? `(e.code IN ('provider_poll_failed', 'provider_failed') AND EXISTS (
-      SELECT 1 FROM execution_attempts original_attempt
-      JOIN execution_operations original_operation ON original_operation.id = original_attempt.operationId
-      JOIN execution_media_tasks recovered_task ON recovered_task.id = original_operation.mediaTaskId
-      WHERE original_attempt.id = e.attemptId AND original_operation.id = e.operationId
-        AND recovered_task.taskId = e.taskId AND recovered_task.module = e.module
-        AND recovered_task.actorId = e.actorUserId AND recovered_task.status = 'succeeded'
+  const successfulUnifiedTask = tableExists(db, 'execution_media_tasks')
+    ? `((e.code IN ('provider_poll_failed', 'provider_failed') OR ${videoTerminalProviderCodeSql}) AND EXISTS (
+      SELECT 1 FROM execution_attempts a
+      JOIN execution_operations o ON o.id = a.operationId
+      JOIN execution_media_tasks t ON t.id = o.mediaTaskId
+      WHERE a.id = e.attemptId AND o.id = e.operationId
+        AND t.taskId = e.taskId AND t.module = e.module
+        AND t.actorId = e.actorUserId AND t.status = 'succeeded'
+        AND (e.module <> 'video' OR (${videoPollIdentitySql}))
     ))`
     : '0';
   return `(e.stage = 'remote_poll' AND (${successfulAttempt} OR ${successfulUnifiedTask}))`;
 }
 
+const videoTerminalProviderCodeSql = `(e.module = 'video'
+  AND e.code IN ('${VIDEO_PROVIDER_FAILED}', '${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}'))`;
+
+const videoPollIdentitySql = `a.actorId = e.actorUserId AND o.actorId = e.actorUserId
+  AND o.module = e.module AND o.taskId = e.taskId AND o.step = 'submit'`;
+
+// The attempt identifies the original operation. A unified parent identifies its
+// generation round even after the business job points to a new one.
+function videoPollFailureSql(db: Database.Database): string {
+  if (!tableExists(db, 'execution_attempts') || !tableExists(db, 'execution_operations')) return 'NULL';
+  const hasUnifiedTasks = tableExists(db, 'execution_media_tasks');
+  const videoColumns = db.prepare("SELECT name FROM pragma_table_info('video_jobs')").pluck().all();
+  const hasVideoJobs = videoColumns.includes('executionRevision')
+    && (!hasUnifiedTasks || videoColumns.includes('unifiedTaskId'));
+  return `CASE WHEN e.stage = 'remote_poll' AND ${videoTerminalProviderCodeSql} THEN (
+    SELECT CASE
+      ${hasUnifiedTasks ? "WHEN o.mediaTaskId IS NOT NULL AND t.status <> 'failed' THEN 'checking'" : ''}
+      ${hasVideoJobs ? `WHEN v.id IS NOT NULL
+        AND (v.status <> 'failed' OR v.localVideoPath IS NOT NULL OR v.remoteVideoUrl IS NOT NULL) THEN 'checking'` : ''}
+      WHEN a.errorCode = '${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}' THEN a.errorCode
+      ${hasVideoJobs ? `WHEN v.providerStatus = 'failed' AND v.providerTaskId = a.remoteId
+        AND (instr(lower(CASE WHEN json_valid(v.providerRawResponse)
+          THEN json_extract(v.providerRawResponse, '$.error.message') END), '${VIDEO_MEDIA_METADATA_FAILURE_MARKER}') > 0
+          OR (v.errorMessage LIKE 'Video generation failed: %'
+            AND instr(lower(v.errorMessage), '${VIDEO_MEDIA_METADATA_FAILURE_MARKER}') > 0))
+        THEN '${VIDEO_PROVIDER_MEDIA_METADATA_FAILED}'` : ''}
+      ELSE '${VIDEO_PROVIDER_FAILED}'
+    END
+    FROM execution_attempts a
+    JOIN execution_operations o ON o.id = a.operationId
+    ${hasUnifiedTasks ? `LEFT JOIN execution_media_tasks t ON t.id = o.mediaTaskId
+      AND t.actorId = e.actorUserId AND t.module = e.module AND t.taskId = e.taskId` : ''}
+    ${hasVideoJobs ? `LEFT JOIN video_jobs v ON v.id = o.taskId
+      AND o.inputRevision = 'r' || COALESCE(v.executionRevision, 0)
+      ${hasUnifiedTasks ? 'AND o.mediaTaskId IS v.unifiedTaskId' : ''}` : ''}
+    WHERE a.id = e.attemptId AND o.id = e.operationId AND ${videoPollIdentitySql}
+      AND trim(a.remoteId) <> '' AND a.submissionState = 'terminal' AND a.terminalState = 'failed'
+      AND a.errorCode = e.code AND o.status = 'failed' AND o.currentAttemptId = a.id
+      ${hasUnifiedTasks ? 'AND (o.mediaTaskId IS NULL OR t.id IS NOT NULL)' : ''}
+  ) END`;
+}
+
 function getError(db: Database.Database, errorId: string): TeamErrorView | null {
-  const row = db.prepare(`SELECT e.*, ${recoveredRemotePollSql(db)} AS remotePollRecovered
+  const row = db.prepare(`SELECT e.*, ${recoveredRemotePollSql(db)} AS remotePollRecovered,
+    ${videoPollFailureSql(db)} AS videoPollFailure
     FROM team_error_records e WHERE e.id = ?`).get(errorId) as ErrorRow | undefined;
   return row ? mapError(row) : null;
 }
@@ -691,28 +761,37 @@ export function getTeamErrorTask(
   viewer: TeamViewer,
   errorId: string,
 ) {
-  const row = db.prepare('SELECT taskId FROM team_error_records WHERE id = ?').get(errorId) as { taskId: string | null } | undefined;
+  const row = db.prepare('SELECT taskId, module, stage FROM team_error_records WHERE id = ?').get(errorId) as
+    { taskId: string | null; module: string; stage: TeamErrorStage } | undefined;
   const taskId = optionalTaskId(row?.taskId);
   if (!taskId || !listTeamErrors(db, viewer, { errorId }).items.length) {
     throw new TeamDiagnosticsError(404, 'error_not_found', '错误记录不存在。');
   }
-  return db.prepare(`SELECT o.id AS operationId, o.taskId, o.step, o.module,
+  const videoPoll = row?.module === 'video' && row.stage === 'remote_poll';
+  if (videoPoll && (!tableExists(db, 'execution_operations') || !tableExists(db, 'execution_attempts'))) return [];
+  const rows = db.prepare(`SELECT o.id AS operationId, o.taskId, o.step, o.module,
     o.businessAttemptNo, o.inputRevision, o.createdAt, o.updatedAt,
     a.id AS attemptId, a.transportSeq, a.terminalState, a.errorCode,
     a.providerSnapshotJson
-    FROM execution_operations o LEFT JOIN execution_attempts a ON a.operationId = o.id
-    WHERE o.taskId = ? ORDER BY o.updatedAt DESC, a.transportSeq DESC LIMIT 100`).all(taskId)
-    .map((value) => {
-      const item = value as Record<string, unknown>;
-      return {
-        operationId: item.operationId, taskId: item.taskId, step: item.step, module: item.module,
-        businessAttemptNo: item.businessAttemptNo, inputRevision: item.inputRevision,
-        createdAt: item.createdAt, updatedAt: item.updatedAt,
-        attemptId: item.attemptId ?? null, transportSeq: item.transportSeq ?? null,
-        terminalState: item.terminalState ?? null, errorCode: item.errorCode ?? null,
-        model: safeProviderSnapshotModel(item.providerSnapshotJson as string | null),
-      };
-    });
+    ${videoPoll ? `FROM team_error_records e
+      JOIN execution_operations o ON o.id = e.operationId
+      JOIN execution_attempts a ON a.id = e.attemptId AND a.operationId = o.id
+      WHERE e.id = ? AND ${videoPollIdentitySql}`
+      : `FROM execution_operations o LEFT JOIN execution_attempts a ON a.operationId = o.id
+        WHERE o.taskId = ? ORDER BY o.updatedAt DESC, a.transportSeq DESC LIMIT 100`}
+  `).all(videoPoll ? errorId : taskId);
+  return rows.map((value) => {
+    const item = value as Record<string, unknown>;
+    return {
+      operationId: item.operationId, taskId: item.taskId, step: item.step, module: item.module,
+      businessAttemptNo: item.businessAttemptNo, inputRevision: item.inputRevision,
+      createdAt: item.createdAt, updatedAt: item.updatedAt,
+      attemptId: item.attemptId ?? null, transportSeq: item.transportSeq ?? null,
+      terminalState: item.terminalState ?? null,
+      errorCode: videoPoll ? requiredToken(item.errorCode, '') || null : item.errorCode ?? null,
+      model: safeProviderSnapshotModel(item.providerSnapshotJson as string | null),
+    };
+  });
 }
 
 function tableExists(db: Database.Database, table: string): boolean {
@@ -876,6 +955,7 @@ export function listTeamErrors(
   }
   const rows = db.prepare(`
     SELECT e.*, u.employeeId, u.displayName, ${recoveredRemotePoll} AS remotePollRecovered,
+      ${videoPollFailureSql(db)} AS videoPollFailure,
       ${tableExists(db, 'execution_attempts')
         ? '(SELECT providerSnapshotJson FROM execution_attempts a WHERE a.id = e.attemptId)'
         : 'NULL'} AS providerSnapshotJson
@@ -911,7 +991,7 @@ export function getTeamErrorDiagnostic(
 ) {
   const executionAttempts = tableExists(db, 'execution_attempts');
   const row = db.prepare(`SELECT e.*, ${executionAttempts ? 'a.providerSnapshotJson' : 'NULL AS providerSnapshotJson'},
-    ${recoveredRemotePollSql(db)} AS remotePollRecovered FROM team_error_records e
+    ${recoveredRemotePollSql(db)} AS remotePollRecovered, ${videoPollFailureSql(db)} AS videoPollFailure FROM team_error_records e
     ${executionAttempts ? 'LEFT JOIN execution_attempts a ON a.id = e.attemptId' : ''}
     WHERE e.id = ?`).get(errorId) as ErrorRow | undefined;
   if (!row || (viewer.role !== 'admin' && row.actorUserId !== viewer.userId)) {
@@ -936,6 +1016,7 @@ export function getTeamErrorDiagnostic(
     action: error.actionHint,
     origin: error.origin,
     outcome: error.outcome,
+    ...(error.videoPollStatus ? { videoPollStatus: error.videoPollStatus } : {}),
     eventKey: error.eventKey,
     actorUserId: error.actorUserId,
     model: error.model,

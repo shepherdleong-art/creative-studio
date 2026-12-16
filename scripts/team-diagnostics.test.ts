@@ -18,6 +18,7 @@ const { registerRootScope } = await import('../lib/team-service/resource-scopes.
 const { registerTaskPrincipal } = await import('../lib/team-service/task-principals.ts');
 const {
   getTeamErrorDiagnostic,
+  getTeamErrorTask,
   listTeamErrors,
   parseTeamErrorStatsSnapshot,
   recordTeamError,
@@ -390,6 +391,120 @@ try {
   assert.throws(() => getTeamErrorDiagnostic(db, bobView, uploaded.errorId), (error: unknown) => (error as { status?: number }).status === 404);
   assert.equal(getTeamErrorDiagnostic(db, adminView, uploaded.errorId).errorId, uploaded.errorId);
   assert.equal(listTeamErrors(db, adminView).items.length, 25);
+
+  // Exercise real execution receipts and read the corresponding diagnostics.
+  async function acceptVideo(taskId: string, revision: number, mediaTaskId?: string, channelKey?: string) {
+    const operation = runtime.facade.enqueue({
+      operationKey: `video/${taskId}/submit/r${revision}`, actor: { userId: 'alice' },
+      scope: { resourceType: 'test_resource', resourceId: 'alice-project' },
+      module: 'video', taskId, step: 'submit', inputRevision: `r${revision}`,
+      businessAttempt: { id: `${taskId}-${revision}`, number: revision + 1 },
+      inputSnapshot: {}, inputHash: `${taskId}-${revision}`,
+      continuationKey: 'video.submit', providerSnapshot: { requestModel: 'kling-2.5' },
+      requiredPools: ['shared'], quote: { kind: 'unpriced' }, mediaTaskId, channelKey,
+    });
+    const admitted = runtime.facade.admit({ ...identity, operationId: operation.operation.id });
+    assert.equal(admitted.kind, 'admitted');
+    if (admitted.kind !== 'admitted') throw new Error('grant expected');
+    const attempt = await runtime.facade.markSubmitting({ grant: admitted.grant, requestSnapshot: {} });
+    await runtime.facade.transmit(attempt, async () => ({ remoteId: `fixture-${taskId}-${revision}` }));
+    return { attemptId: attempt.attemptId, operationId: operation.operation.id };
+  }
+
+  function videoDiagnostic(attemptId: string, code: string) {
+    const item = listTeamErrors(db, aliceView).items.find(item => item.attemptId === attemptId && item.code === code);
+    assert.ok(item);
+    const detail = getTeamErrorDiagnostic(db, aliceView, item.errorId);
+    assert.equal(detail.message, item.safeMessage);
+    assert.equal(detail.action, item.actionHint);
+    assert.equal(detail.outcome, item.outcome);
+    return detail;
+  }
+
+  const videoAttempt = await acceptVideo('terminal-video', 0);
+  await runtime.facade.settle({
+    attemptId: videoAttempt.attemptId, outcome: 'failed', actualCost: null,
+    remoteTerminal: true, errorStage: 'remote_poll', errorCode: 'provider_failed',
+  });
+  const terminalVideo = videoDiagnostic(videoAttempt.attemptId, 'provider_failed');
+  assert.equal(terminalVideo.safeMessage, '上游已判定视频生成失败。');
+  assert.equal(terminalVideo.videoPollStatus, 'failed');
+  assert.match(terminalVideo.actionHint, /单条重做/);
+
+  const pollAttempt = await acceptVideo('interrupted-video', 0);
+  await runtime.facade.captureError({
+    attemptId: pollAttempt.attemptId, stage: 'remote_poll', errorCode: 'provider_poll_failed', outcome: 'failed',
+  });
+  const interrupted = videoDiagnostic(pollAttempt.attemptId, 'provider_poll_failed');
+  const oldFailureCode = recordTeamError(db, {
+    actorUserId: 'alice', module: 'video', attemptId: pollAttempt.attemptId, stage: 'remote_poll', code: 'provider_failed',
+  });
+  assert.equal(oldFailureCode.videoPollStatus, 'checking', '已受理但无终态时，关联的旧错误码仍不足以确认失败');
+  assert.equal(interrupted.videoPollStatus, 'checking');
+  assert.match(interrupted.actionHint, /继续核查/);
+  await runtime.facade.settle({ attemptId: pollAttempt.attemptId, outcome: 'succeeded', actualCost: null, remoteTerminal: true });
+  assert.equal(videoDiagnostic(pollAttempt.attemptId, 'provider_poll_failed').outcome, 'recovered');
+  assert.equal(videoDiagnostic(pollAttempt.attemptId, 'provider_failed').outcome, 'recovered');
+  assert.equal(listTeamErrors(db, aliceView, { actionableOnly: true, errorId: interrupted.errorId }).items.length, 0);
+
+  // An old or inconsistent record sharing a successful attempt cannot inherit its recovery.
+  const changePollAssociation = db.prepare('UPDATE team_error_records SET actorUserId = ?, taskId = ?, operationId = ? WHERE id = ?');
+  for (const [actorId, taskId, operationId] of [
+    ['bob', 'interrupted-video', pollAttempt.operationId],
+    ['alice', 'different-video', pollAttempt.operationId],
+    ['alice', 'interrupted-video', videoAttempt.operationId],
+  ]) {
+    changePollAssociation.run(actorId, taskId, operationId, interrupted.errorId);
+    const inconsistent = getTeamErrorDiagnostic(db, adminView, interrupted.errorId);
+    assert.equal(inconsistent.videoPollStatus, 'checking');
+    assert.equal(inconsistent.outcome, 'final');
+  }
+  changePollAssociation.run('alice', 'interrupted-video', pollAttempt.operationId, interrupted.errorId);
+
+  const unlinked = recordTeamError(db, {
+    actorUserId: 'alice', module: 'video', taskId: 'terminal-video', stage: 'remote_poll', code: 'provider_failed',
+  });
+  assert.equal(unlinked.videoPollStatus, 'checking', '历史错误码本身不足以确认生成失败');
+  assert.match(unlinked.actionHint, /继续核查/);
+  assert.deepEqual(getTeamErrorTask(db, aliceView, unlinked.errorId), []);
+
+  // Persist two unified generation rounds for the same business job.
+  function videoRound(id: string) {
+    db.prepare(`INSERT INTO execution_media_tasks (id, taskKey, actorId, scopeType, scopeId, module, taskId,
+      unifiedModel, ruleVersion, inputHash, inputSnapshotJson, outputContractJson, sourceType, sourceMetaJson,
+      status, createdAt, updatedAt)
+      VALUES (?, ?, 'alice', 'test_resource', 'alice-project', 'video', 'unified-video',
+      'kling-3.0', 'fixture-v1', 'hash', '{}', '{}', 'fixture', '{}', 'running', ?, ?)`)
+      .run(id, `video:unified-video:${id}`, now.toISOString(), now.toISOString());
+  }
+  const roundStatus = db.prepare('UPDATE execution_media_tasks SET status = ? WHERE id = ?');
+  videoRound('old-round');
+  const oldChannel = await acceptVideo('unified-video', 0, 'old-round', 'primary');
+  await runtime.facade.settle({
+    attemptId: oldChannel.attemptId, outcome: 'failed', actualCost: null,
+    remoteTerminal: true, errorStage: 'remote_poll', errorCode: 'provider_failed',
+  });
+  const backupChannel = await acceptVideo('unified-video', 1, 'old-round', 'backup');
+  for (const status of ['running', 'waiting', 'needs_check']) {
+    roundStatus.run(status, 'old-round');
+    const checking = videoDiagnostic(oldChannel.attemptId, 'provider_failed');
+    assert.equal(checking.videoPollStatus, 'checking');
+    assert.match(checking.actionHint, /继续核查/);
+  }
+  await runtime.facade.settle({ attemptId: backupChannel.attemptId, outcome: 'failed', actualCost: null, remoteTerminal: true });
+  roundStatus.run('failed', 'old-round');
+  const oldFailure = videoDiagnostic(oldChannel.attemptId, 'provider_failed');
+  assert.equal(oldFailure.videoPollStatus, 'failed');
+
+  videoRound('new-round');
+  const manualRun = await acceptVideo('unified-video', 2, 'new-round', 'primary');
+  await runtime.facade.settle({ attemptId: manualRun.attemptId, outcome: 'succeeded', actualCost: null, remoteTerminal: true });
+  roundStatus.run('succeeded', 'new-round');
+  assert.equal(videoDiagnostic(oldChannel.attemptId, 'provider_failed').videoPollStatus, 'failed',
+    '同一业务任务的下一次人工生成成功不能覆盖旧轮次');
+  assert.deepEqual(getTeamErrorTask(db, aliceView, oldFailure.errorId).map(item => item.attemptId), [oldChannel.attemptId]);
+  assert.throws(() => getTeamErrorTask(db, bobView, oldFailure.errorId), (error: unknown) =>
+    (error as { status?: number }).status === 404);
 
   const maliciousMetadata = {
     clientVersion: 'Bearer SECRET',

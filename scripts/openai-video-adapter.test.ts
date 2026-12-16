@@ -999,25 +999,29 @@ try {
     code: 'E_POLL', retry: false,
   }), { status: 429, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
   const rejectedPoll = await openaiVideoAdapter.poll('video_secret', secretApiKey, 'https://llm-gateway.example.com');
+  assert.equal(rejectedPoll.status, 'unknown');
+  assert.equal(rejectedPoll.videoUrl, undefined);
   assertSecretFree(rejectedPoll.errorMessage);
   assertSecretFree(rejectedPoll.rawResponse);
   assert.equal((rejectedPoll.rawResponse as Record<string, unknown>).code, 'E_POLL');
   assert.equal((rejectedPoll.rawResponse as Record<string, unknown>).retry, false);
 
   globalThis.fetch = (async () => new Response(JSON.stringify({
-    id: 'video_secret', status: 'failed',
-    error: { message: `raw=${secretApiKey}; encoded=${encodedApiKey}; url=${sasUrl}` },
+    id: 'video_secret', status: 'failed', progress: 100,
+    error: { message: `get meta data failed, status code:302; raw=${secretApiKey}; encoded=${encodedApiKey}; url=${sasUrl}` },
     code: 'E_TASK', retry: false,
   }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
   const failedPoll = await openaiVideoAdapter.poll('video_secret', secretApiKey, 'https://llm-gateway.example.com');
   assert.equal(failedPoll.status, 'failed');
+  assert.equal(failedPoll.videoUrl, undefined);
+  assert.match(failedPoll.errorMessage ?? '', /get meta data failed/);
   assertSecretFree(failedPoll.errorMessage);
   assertSecretFree(failedPoll.rawResponse);
   assert.equal((failedPoll.rawResponse as Record<string, unknown>).code, 'E_TASK');
   assert.equal((failedPoll.rawResponse as Record<string, unknown>).retry, false);
   for (const [upstream, expected] of [
     ['initializing', 'pending'], ['queued', 'pending'], ['in_progress', 'processing'],
-    ['downloading', 'processing'], ['uploading', 'processing'],
+    ['downloading', 'processing'], ['uploading', 'processing'], ['unreported_status', 'unknown'],
   ]) {
     globalThis.fetch = async () => new Response(JSON.stringify({id:'poll-id-without-model',status:upstream}));
     const result = await openaiVideoAdapter.poll('original-submit-id', 'gateway-key', 'http://127.0.0.1:4000');

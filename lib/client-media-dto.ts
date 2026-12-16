@@ -1,4 +1,5 @@
 import { resolveStorageRelativePath, toStorageImageUrl, toStorageVideoUrl } from './storage-url.ts';
+import { videoPollFailureCode, videoPollFailureMessage } from './video-poll-failure.ts';
 
 type Row = Record<string, unknown>;
 
@@ -124,6 +125,11 @@ export function imageJobForClient(row: Row): Row {
 /** Safe video-job projection: physical paths become booleans and API media URLs. */
 export function videoJobForClient(row: Row): Row {
   const output = pick(row, VIDEO_JOB_FIELDS);
+  // Old queue records can contain the provider's message verbatim.
+  if (row.providerStatus === 'failed' && typeof row.errorMessage === 'string'
+    && row.errorMessage.startsWith('Video generation failed: ')) {
+    output.errorMessage = videoPollFailureMessage(videoPollFailureCode(row.errorMessage));
+  }
   const localVideoPath = typeof row.localVideoPath === 'string' ? row.localVideoPath : null;
   const posterImagePath = typeof row.posterImagePath === 'string' ? row.posterImagePath : null;
   output.hasLocalVideo = Boolean(localVideoPath);
