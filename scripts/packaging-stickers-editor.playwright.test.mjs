@@ -1,4 +1,4 @@
-// 运行：node scripts/packaging-stickers-editor.playwright.test.mjs
+// 运行：node scripts/packaging-stickers-editor.playwright.test.mjs（仅批量封面加 --batch-cover-only）
 // 使用临时 CREATIVE_STUDIO_DATA_ROOT、真实 Next API 与真实项目 fixture；不读写开发数据库。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,6 +15,7 @@ import { stickerTestServerLaunch, setupStickerTeamBrowser, verifySingleStickerPr
 const fixturePath = 'scripts/final-edit-mixcut-real-project.fixture.ts';
 const loaderPath = pathToFileURL(path.resolve('scripts/typescript-extension-loader.mjs')).href;
 const chrome = path.resolve('packaging/runtime/chrome-headless-shell', process.platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell');
+const batchCoverOnly = process.argv.includes('--batch-cover-only');
 const testDataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-sticker-editor-'));
 const testEnv = { ...process.env, CREATIVE_STUDIO_DATA_ROOT: testDataRoot, NEXT_TELEMETRY_DISABLED: '1',
   STICKER_FIXTURE_VARIANTS: '2',
@@ -37,7 +38,10 @@ async function getFreePort() {
 
 async function startServer() {
   const port = await getFreePort();
-  const launch = stickerTestServerLaunch(testEnv, port);
+  const launch = batchCoverOnly ? {
+    args: ['--no-warnings', '--experimental-loader', loaderPath, 'scripts/batch-packaging-cover.fixture.ts', String(port)],
+    options: { cwd: process.cwd(), env: { ...testEnv, CREATIVE_STUDIO_DEPLOYMENT_MODE: 'local' }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+  } : stickerTestServerLaunch(testEnv, port);
   const child = spawn(process.execPath, launch.args, launch.options);
   let output = '';
   child.stdout.on('data', (chunk) => { output = `${output}${chunk}`.slice(-20_000); });
@@ -48,20 +52,20 @@ async function startServer() {
     if (child.exitCode !== null) throw new Error(`Next dev 启动失败：${output}`);
     let ready = false;
     try {
-      const response = await fetch(baseUrl, { redirect: 'manual' });
+      const response = await fetch(batchCoverOnly ? baseUrl + '/__fixture' : baseUrl, { redirect: 'manual' });
       ready = response.status < 500;
     } catch { /* 等待启动 */ }
     if (ready) {
       try {
-        if (!process.env.STICKER_TEST_STANDALONE) await ensureDevApiRoutes(process.cwd());
+        if (!batchCoverOnly && !process.env.STICKER_TEST_STANDALONE) await ensureDevApiRoutes(process.cwd());
         return { child, baseUrl, output: () => output, browserOptions: await setupStickerTeamBrowser(baseUrl, launch) };
       }
       catch (error) { await stopServer(child); throw error; }
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  child.kill('SIGTERM');
-  throw new Error(`Next dev 启动超时：${output}`);
+  await stopServer(child);
+  throw new Error(`测试服务启动超时：${output}`);
 }
 
 async function stopServer(child) {
@@ -86,16 +90,106 @@ async function eventually(check, message, timeoutMs = 10_000) {
   assert.fail(message);
 }
 
-try {
-  server = await startServer();
+async function verifyBatchCoverTitles(baseUrl, page) {
+  let fixture;
+  if (batchCoverOnly) {
+    const response = await page.request.get(baseUrl + '/__fixture');
+    assert.equal(response.status(), 200);
+    fixture = await response.json();
+  } else {
+    const seeded = spawnSync(process.execPath, ['--no-warnings', '--experimental-loader', loaderPath, 'scripts/batch-packaging-cover.fixture.ts'], {
+      cwd: process.cwd(), env: testEnv, encoding: 'utf8', timeout: 120_000,
+    });
+    assert.equal(seeded.status, 0, '批量封面 fixture 初始化失败：' + seeded.stderr);
+    fixture = JSON.parse(seeded.stdout.trim().split(/\r?\n/).at(-1));
+  }
+  const { projectId, batchId, planIds } = fixture;
+  const url = (planId, route) => baseUrl + '/api/batch-production/batches/' + batchId + '/outputs/' + planId + '/' + route + '?projectId=' + projectId;
+  const read = async (planId, route = 'arrangement') => {
+    const response = await page.request.get(url(planId, route));
+    assert.equal(response.status(), 200, await response.text());
+    return response.json();
+  };
+  const save = async (planId, view, edit) => {
+    const response = await page.request.post(url(planId, 'clips'), { data: {
+      ...edit, expectedOutputVersionId: view.outputVersionId, expectedEditRevision: view.editRevision,
+    } });
+    assert.equal(response.status(), 200, await response.text());
+    const result = await response.json();
+    const current = await read(planId);
+    assert.equal(current.editRevision, result.editRevision);
+    return current;
+  };
+  const [firstId, secondId] = planIds;
+  const expectTitle = async (planId, expected, enabled) => {
+    const { vars, config } = await read(planId, 'packaging-preview');
+    assert.deepEqual([vars.title, vars.subtitle], expected);
+    assert.equal(config.enabled, enabled);
+  };
+  const firstTitle = ['桌边好收纳', '取放更方便'];
+  const secondTitle = ['沙发旁留白', '走动更轻松'];
+  const first = await read(firstId);
+  assert.equal(first.coverTitle?.primary || '', '', '普通封面默认无主标题');
+  assert.equal(first.coverTitle?.secondary || '', '', '普通封面默认无副标题');
+  await expectTitle(firstId, firstTitle, true);
+  await expectTitle(secondId, secondTitle, true);
+  const second = await read(secondId);
+  const expectPreview = async (planId, view, expected) => {
+    const response = await page.request.post(url(planId, 'packaging-preview'), {
+      data: { config: view.packaging, assetId: view.coverAssetId },
+    });
+    assert.equal(response.status(), 200, await response.text());
+    const preview = await response.json();
+    await page.goto(batchCoverOnly ? baseUrl + '/__fixture' : baseUrl + '/api/batch-production/readiness');
+    await page.setContent(preview.html);
+    await page.waitForFunction(() => Boolean(window.__timelines?.overlay));
+    await page.evaluate(() => window.__timelines.overlay.seek(10 / 24));
+    for (const [index, part] of ['title', 'subtitle'].entries()) {
+      const title = page.locator('[data-point-id="cover:' + part + '"]');
+      await eventually(async () => await title.count() === 1 && await title.isVisible() && (await title.textContent()).trim() === expected[index],
+        '包装模板只呈现一份所属' + part);
+    }
+  };
+  await expectPreview(firstId, first, firstTitle);
+  await expectPreview(secondId, second, secondTitle);
+
+  const reframed = await save(firstId, first, { type: 'set_cover', assetId: first.coverAssetId, timeUs: 1_000_000 });
+  assert.equal(reframed.coverTimeUs, 1_000_000);
+  assert.deepEqual(reframed.packaging, first.packaging, '换帧完整保留已保存的包装');
+  const disabled = await save(firstId, reframed, {
+    type: 'set_cover', assetId: first.coverAssetId, timeUs: reframed.coverTimeUs,
+    packaging: { ...reframed.packaging, enabled: false },
+  });
+  assert.equal(disabled.coverTitleOverride, false);
+  await expectTitle(firstId, firstTitle, false);
+  const enabled = await save(firstId, disabled, { type: 'set_packaging', config: { ...disabled.packaging, enabled: true } });
+  await expectTitle(firstId, firstTitle, true);
+  await save(firstId, enabled, { type: 'set_packaging',
+    config: { ...enabled.packaging, varsOverrides: { ...enabled.packaging.varsOverrides, title: '' } } });
+  await expectTitle(secondId, secondTitle, true);
+  await expectTitle(firstId, ['', firstTitle[1]], true);
+  const cleared = await read(firstId);
+  const closedWithClear = await save(firstId, cleared, {
+    type: 'set_packaging', config: { ...cleared.packaging, enabled: false },
+  });
+  const reallocation = await page.request.post(url(firstId, 'reallocate'), { data: { reason: '验收重分配' } });
+  assert.equal(reallocation.status(), 200, await reallocation.text());
+  const reallocated = await read(firstId);
+  assert.notEqual(reallocated.outputVersionId, closedWithClear.outputVersionId);
+  await expectTitle(firstId, ['', firstTitle[1]], false);
+  const secondAfter = await read(secondId);
+  for (const field of ['outputVersionId', 'editRevision', 'clips', 'packaging', 'coverAssetId', 'coverTimeUs', 'coverTitle']) {
+    assert.deepEqual(secondAfter[field], second[field], '重新分配第一条不得改变第二条的 ' + field);
+  }
+  console.log('批量封面真实 API：两份手动脚本、单层标题、换帧、关闭/开启重读、显式留空及跨片隔离通过');
+}
+
+async function verifySingleStickerEditor() {
   const seeded = spawnSync(process.execPath, ['--no-warnings', '--experimental-loader', loaderPath, fixturePath], {
     cwd: process.cwd(), env: testEnv, encoding: 'utf8', timeout: 120_000, maxBuffer: 10 * 1024 * 1024,
   });
   assert.equal(seeded.status, 0, `fixture 初始化失败：\n${seeded.stderr}\n${seeded.stdout}`);
   const fixture = JSON.parse(seeded.stdout.trim().split(/\r?\n/).at(-1));
-  browser = await chromium.launch({ headless: true, executablePath: chrome });
-  page = await browser.newPage({ ...server.browserOptions, viewport: { width: 1600, height: 1100 }, deviceScaleFactor: 1 });
-  page.setDefaultTimeout(30_000);
   const groupPath = `/api/final-edit-groups/${fixture.groupId}`;
   const groupUrl = new URL(groupPath, server.baseUrl).href;
   const overlayUrl = `${groupUrl}/packaging-preview?variantId=${encodeURIComponent(fixture.variantId)}&format=html&sync=1&edit=1`;
@@ -916,8 +1010,18 @@ try {
 
   await verifySingleStickerProductionExport(page, fixture.groupId);
   if (process.env.STICKER_TEST_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.STICKER_TEST_EVIDENCE_DIR, 'single-editor.png') });
-  passed = true;
   console.log('贴纸编辑器真实 E2E 通过：素材目录、空间编辑、时间轴与历史、六卡动效浮窗、统一/单张/全部设置、自动 6 张与换一组、实际播放、包装开关与刷新恢复。');
+}
+
+try {
+  assert.ok(!batchCoverOnly || process.env.STICKER_TEST_TEAM !== '1', '批量封面单独验收使用本地隔离实例');
+  server = await startServer();
+  browser = await chromium.launch({ headless: true, executablePath: chrome });
+  page = await browser.newPage({ ...server.browserOptions, viewport: { width: 1600, height: 1100 }, deviceScaleFactor: 1 });
+  page.setDefaultTimeout(30_000);
+  if (process.env.STICKER_TEST_TEAM !== '1') await verifyBatchCoverTitles(server.baseUrl, page);
+  if (!batchCoverOnly) await verifySingleStickerEditor();
+  passed = true;
 } catch (error) {
   if (server) console.error(server.output());
   if (page) {

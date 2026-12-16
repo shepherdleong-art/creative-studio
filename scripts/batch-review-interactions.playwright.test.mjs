@@ -103,6 +103,8 @@ function App() {
   const [view, setView] = React.useState(makeView);
   const [selection, setSelection] = React.useState(null);
   const [tab, setTab] = React.useState('packaging');
+  const [coverEditorOpen, setCoverEditorOpen] = React.useState(false);
+  const openCoverEditor = () => { setTab('cover'); setCoverEditorOpen(true); };
   const [filter, setFilter] = React.useState('all');
   const [selectedPlanIds, setSelectedPlanIds] = React.useState([]);
   const [coverStatus, setCoverStatus] = React.useState('succeeded');
@@ -112,6 +114,7 @@ function App() {
   window.setArrangementStatus = setArrangementStatus;
   window.retryArrangement = 0;
   window.getView = () => view;
+  window.setView = setView;
 
   const film = {
     planId: 'one', seq: 1, scriptTitle: '交互回归', status: coverStatus === 'failed' ? 'retryable_failed' : 'needs_attention', approved: false,
@@ -121,6 +124,9 @@ function App() {
   const save = async (planId, edit) => {
     window.edits.push({ planId, ...edit });
     if (edit.type === 'set_packaging') setView(v => ({ ...v, packaging: edit.config, editRevision: v.editRevision + 1 }));
+    if (edit.type === 'set_cover') setView(v => ({
+      ...v, coverTimeUs: edit.timeUs, packaging: edit.packaging ?? v.packaging, editRevision: v.editRevision + 1,
+    }));
     if (edit.type === 'set_subtitle_style') setView(v => ({ ...v, subtitleStyle: edit.style, subtitleStyleOverride: true }));
     if (edit.type === 'set_music') setView(v => ({ ...v, music: { trackId: edit.trackId, gainDb: edit.gainDb, fadeInSec: edit.fadeInSec, fadeOutSec: edit.fadeOutSec } }));
     if (edit.type === 'set_narration_gain') setView(v => ({ ...v, narration: { ...v.narration, gainDb: edit.gainDb } }));
@@ -144,7 +150,7 @@ function App() {
     onReview: decision => window.reviews.push({ kind: 'bulk', decision, plans: selectedPlanIds }),
     onRowFilterChange: setFilter, onShowAll: () => {},
     onReallocate: () => {}, onRetryNarration: () => {}, onRetryRender: () => {},
-    onMediaEdit: save, onRefreshFilm: async () => {}, onOpenCoverEditor: () => {},
+    onMediaEdit: save, onRefreshFilm: async () => {}, onOpenCoverEditor: openCoverEditor,
   };
   return React.createElement('div', { style: { display: 'grid', gridTemplateColumns: '260px minmax(0,1fr) 320px', gridTemplateRows: '320px 520px', gap: 8, height: 860 } },
     React.createElement('div', { style: { gridColumn: 1, gridRow: 1, minHeight: 0, minWidth: 0 } },
@@ -167,7 +173,7 @@ function App() {
         projectId: 'test', batchId: 'test', outputPreset: '3x4', film, selection,
         inspectorTab: tab, onTabChange: setTab, poolAssets, onMediaEdit: save,
         onJumpToCover: () => {}, onRefreshFilm: async () => {},
-        coverEditorOpen: false, onOpenCoverEditor: () => {}, onCloseCoverEditor: () => {},
+        coverEditorOpen, onOpenCoverEditor: openCoverEditor, onCloseCoverEditor: () => setCoverEditorOpen(false),
       })),
   );
 }
@@ -371,9 +377,61 @@ try {
   await page.getByRole('button', { name: '应用 BGM 更改', exact: true }).click();
   await page.waitForFunction(() => window.edits.some(e => e.type === 'set_music' && e.trackId === 'bgm-1'));
 
-  // 5.5 封面：走「封面精调」抽屉（「应用封面」在 review-packaging-source 里覆盖）
-  await page.evaluate(() => window.setTab('cover'));
-  await page.getByRole('button', { name: '封面精调', exact: true }).waitFor();
+  // 5.5 从时间轴与右栏走同一个精调抽屉。
+  const coverDrawer = page.getByTestId('batch-cover-editor-drawer');
+  const coverSwitch = coverDrawer.getByRole('switch', { name: '启用视频包装' });
+  const beforeCover = await page.evaluate(() => window.edits.length);
+  await page.getByTitle('点击精调封面', { exact: true }).click();
+  await coverDrawer.waitFor();
+  await coverSwitch.click();
+  await coverDrawer.getByRole('button', { name: '取消', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.edits.length), beforeCover, '取消不提交包装开关');
+
+  await page.getByRole('button', { name: '封面精调', exact: true }).click();
+  await coverDrawer.waitFor();
+  await page.waitForFunction(() => document.querySelector('[data-testid="batch-cover-editor-drawer"] [role="switch"]')?.getAttribute('aria-checked') === 'true');
+  await coverSwitch.click();
+  await coverDrawer.getByRole('button', { name: '应用封面', exact: true }).click();
+  await page.waitForFunction(() => window.edits.at(-1)?.type === 'set_cover');
+  const disabledCover = await lastEdit();
+  assert.equal(disabledCover.packaging.enabled, false, '应用立即记录显式关闭');
+  assert.equal(disabledCover.title, undefined, '关闭包装不应把未编辑的普通空标题写成覆盖');
+
+  await page.getByRole('button', { name: '封面精调', exact: true }).click();
+  await coverDrawer.waitFor();
+  const waitForCoverSwitch = enabled => page.waitForFunction(value =>
+    document.querySelector('[data-testid="batch-cover-editor-drawer"] [role="switch"]')?.getAttribute('aria-checked') === String(value), enabled);
+  await waitForCoverSwitch(false);
+  await coverSwitch.click();
+  await coverDrawer.getByRole('button', { name: '应用封面', exact: true }).click();
+  await page.waitForFunction(n => window.edits.length > n, beforeCover + 1);
+  assert.equal((await lastEdit()).packaging.enabled, true, '关闭后重开仍关，可显式再开启');
+
+  await page.getByTitle('点击精调封面', { exact: true }).click();
+  await waitForCoverSwitch(true);
+  const frozenRevision = await page.evaluate(() => window.getView().editRevision);
+  const frameInput = coverDrawer.getByLabel('封面截帧时间');
+  await frameInput.fill('1');
+  await page.evaluate(() => window.setView(v => ({
+    ...v, coverTimeUs: 2_000_000, packaging: { ...v.packaging, enabled: false }, editRevision: v.editRevision + 1,
+  })));
+  await page.waitForFunction(n => window.getView().editRevision > n, frozenRevision);
+  assert.equal(await coverSwitch.getAttribute('aria-checked'), 'true', '迟到刷新不改当前草稿的包装开关');
+  await coverDrawer.getByRole('button', { name: '应用封面', exact: true }).click();
+  await page.waitForFunction(n => window.edits.length > n, beforeCover + 2);
+  const frameEdit = await lastEdit();
+  assert.equal(frameEdit.timeUs, 1_000_000);
+  assert.equal(frameEdit.expectedEditRevision, frozenRevision, '保存沿用打开时的修订门禁');
+  assert.equal(frameEdit.packaging, undefined, '只换截帧不应重新保存包装配置');
+
+  await page.evaluate(() => {
+    window.setView(v => ({ ...v, packaging: undefined }));
+    window.setTab('packaging');
+  });
+  await page.getByRole('status').filter({ hasText: '正在读取包装设置' }).waitFor();
+  assert.equal(await page.getByRole('switch', { name: '启用视频包装' }).count(), 0, '包装配置未到达时没有可保存的临时值');
+  await page.evaluate(() => window.setView(v => ({ ...v, packaging: { enabled: true, template: 'overlay-poster', varsOverrides: {}, pointCues: [] } })));
+  await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="启用视频包装"]')?.getAttribute('aria-checked') === 'true');
 
   // ---- 6. 筛选与审核操作 ----
   for (const label of ['全部 1', '待检查 1', '已确认 0']) {
