@@ -15,13 +15,6 @@ interface StickerTaskScope {
   outputVersionId: string;
 }
 
-const REQUEST_KEY = /^initial_stickers:([^:]+):([0-9a-f]{64}):([12])$/u;
-
-export function parseInitialStickerTaskKey(key: string | null) {
-  const match = REQUEST_KEY.exec(key ?? '');
-  return match ? { outputVersionId: match[1], inputHash: match[2], slot: match[3] === '1' ? 1 as const : 2 as const } : null;
-}
-
 function requestKey(outputVersionId: string, inputHash: string, slot: 1 | 2): string {
   return ['initial_stickers', outputVersionId, inputHash, slot].join(':');
 }
@@ -38,7 +31,9 @@ function countStickerSolves(db: Database.Database, outputVersionId: string, inpu
   const row = db.prepare(
     'SELECT COUNT(*) AS count FROM batch_task_attempts a JOIN batch_tasks t ON t.id = a.taskId '
     + "WHERE t.targetId = ? AND t.targetKind IN ('output_version_cover', 'output_version_stickers') "
-    + "AND (json_extract(a.progressJson, '$.initialStickerInputHash') = ? "
+    + "AND ((json_extract(a.progressJson, '$.initialStickerInputHash') = ? "
+    + "AND NOT (COALESCE(json_extract(a.progressJson, '$.initialStickerCoverSuperseded'), 0) = 1 "
+    + "AND COALESCE(json_extract(a.progressJson, '$.initialStickerSolveOutcome'), '') = 'resolved')) "
     + "OR (a.status = 'succeeded' AND json_extract(a.resultJson, '$.initialStickers.status') = 'failed' "
     + "AND json_extract(a.resultJson, '$.initialStickers.inputHash') = ?))",
   ).get(outputVersionId, inputHash, inputHash) as { count: number };
@@ -57,12 +52,18 @@ export function reserveInitialStickerSolve(
 
 function readCoverFailure(db: Database.Database, outputVersionId: string, inputHash: string): boolean | undefined {
   const row = db.prepare(
-    "SELECT MIN(json_extract(a.resultJson, '$.initialStickers.retryable')) AS retryable "
-    + 'FROM batch_tasks t JOIN batch_task_attempts a ON a.taskId = t.id '
-    + "WHERE t.targetId = ? AND t.targetKind = 'output_version_cover' AND a.status = 'succeeded' "
-    + "AND json_extract(a.resultJson, '$.initialStickers.status') = 'failed' "
-    + "AND json_extract(a.resultJson, '$.initialStickers.inputHash') = ?",
-  ).get(outputVersionId, inputHash) as { retryable: number | null };
+    `SELECT MIN(CASE
+      WHEN a.status = 'succeeded' AND json_extract(a.resultJson, '$.initialStickers.status') = 'failed'
+        AND json_extract(a.resultJson, '$.initialStickers.inputHash') = @inputHash
+        THEN json_extract(a.resultJson, '$.initialStickers.retryable')
+      WHEN a.status = 'interrupted' AND json_extract(a.progressJson, '$.initialStickerCoverSuperseded') = 1
+        AND json_extract(a.progressJson, '$.initialStickerInputHash') = @inputHash
+        THEN CASE json_extract(a.progressJson, '$.initialStickerSolveOutcome')
+          WHEN 'retryable_failure' THEN 1 WHEN 'infeasible' THEN 0 END
+      END) AS retryable
+    FROM batch_tasks t JOIN batch_task_attempts a ON a.taskId = t.id
+    WHERE t.targetId = @outputVersionId AND t.targetKind = 'output_version_cover'`,
+  ).get({ outputVersionId, inputHash }) as { retryable: number | null };
   return row.retryable === null ? undefined : row.retryable === 1;
 }
 
@@ -103,7 +104,8 @@ export function readBatchStickerRecovery(
   }
   const rawPackaging = arrangement.packaging as { stickers?: unknown } | undefined;
   const handled = rawPackaging?.stickers !== undefined || arrangement.initialStickerIntent === 'handled';
-  if ((config.stickers?.length || (handled && config.pointCues?.length)) && config.layoutRuntimeBundleVersion === 2
+  const short = Math.floor((input.totalSec - input.coverSec) * FINAL_EDIT_FPS + 1e-6) < STICKER_AUTO_MIN_BODY_FRAMES;
+  if ((config.stickers?.length || ((handled || short) && config.pointCues?.length)) && config.layoutRuntimeBundleVersion === 2
     && (config.layoutResolution?.status !== 'resolved'
       || config.layoutResolution.inputHash !== packagingAutoLayoutInputHash(input))) {
     return { status: 'manual', reason: 'stale',
@@ -111,9 +113,7 @@ export function readBatchStickerRecovery(
   }
   if (config.stickers?.length) return { status: 'completed' };
   if (handled) return { status: 'unneeded', reason: 'handled' };
-  if (Math.floor((input.totalSec - input.coverSec) * FINAL_EDIT_FPS + 1e-6) < STICKER_AUTO_MIN_BODY_FRAMES) {
-    return { status: 'unneeded', reason: 'short' };
-  }
+  if (short) return { status: 'unneeded', reason: 'short' };
   if (controlState === 'paused') return { status: 'waiting', reason: 'paused' };
   const decision = (arrangement.review as { decision?: unknown } | undefined)?.decision;
   if (decision === 'approved' || decision === 'cancelled') return { status: 'manual', reason: 'reviewed' };
@@ -130,15 +130,16 @@ export function readBatchStickerRecovery(
   if (tasks.length || coverFailure === true || countStickerSolves(db, outputVersionId, state.inputHash) >= 2) {
     return { ...manual, reason: 'failed' };
   }
-  let currentCoverKey: string | null = null;
+  return hasActiveCurrentCover(db, outputVersionId) ? { status: 'waiting' } : manual;
+}
+
+export function hasActiveCurrentCover(db: Database.Database, outputVersionId: string): boolean {
+  let currentCoverKey: string;
   try { currentCoverKey = buildCoverRenderTaskRequestKey(outputVersionId, resolveCoverContractHash(db, outputVersionId)); }
-  catch { /* 老成片没有可复用的封面契约，仍可显式恢复。 */ }
-  if (currentCoverKey && db.prepare(
-    "SELECT 1 FROM batch_tasks WHERE requestKey = ? AND status IN ('queued','running') AND expectedState <> 'stopped'",
-  ).get(currentCoverKey)) {
-    return { status: 'waiting' };
-  }
-  return manual;
+  catch { return false; /* 老成片没有可复用的封面契约，仍可显式恢复。 */ }
+  return !!db.prepare(
+    "SELECT 1 FROM batch_tasks WHERE targetId = ? AND requestKey = ? AND status IN ('queued','running') AND expectedState <> 'stopped'",
+  ).get(outputVersionId, currentCoverKey);
 }
 
 /** 仅由生产写入或任务成功事务调用。封面和布局记录各自保留，预算与工作进程无关。 */

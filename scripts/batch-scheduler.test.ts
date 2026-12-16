@@ -707,8 +707,14 @@ try {
     now: () => new Date('2026-08-02T18:31:00.000Z'),
   });
 
-  const layoutTaskId = createBatchTask(db, 'project-1', {
+  const layoutTask = {
     batchId: batch8, workType: 'render', targetKind: 'output_version_stickers', targetId: 'ov-b8-a',
+  } as const;
+  for (const requestKey of [undefined, 'not-a-stable-layout-key', `initial_stickers:other-output:${'a'.repeat(64)}:1`]) {
+    assert.throws(() => createBatchTask(db, 'project-1', { ...layoutTask, requestKey: requestKey! }), /贴纸任务/);
+  }
+  const layoutTaskId = createBatchTask(db, 'project-1', {
+    ...layoutTask, requestKey: `initial_stickers:ov-b8-a:${'a'.repeat(64)}:1`,
   });
   const layoutClaim = claimNextTask(db, { workerId: 'layout-lane', lane: 'general', excludeTaskIds: manyTaskIds });
   assert.equal(layoutClaim?.task.id, layoutTaskId, '独立布局进入现有通用执行位');

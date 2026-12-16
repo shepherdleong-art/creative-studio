@@ -52,6 +52,8 @@ export interface BatchTaskProgress {
   skipped?: string;
   /** 布置开始前落盘，封面与独立布局使用同一份求解预算。 */
   initialStickerInputHash?: string;
+  initialStickerSolveOutcome?: 'resolved' | 'retryable_failure' | 'infeasible';
+  initialStickerCoverSuperseded?: true;
 }
 
 export interface BatchTaskExecutionContext {

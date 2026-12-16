@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { register } from 'node:module';
-import { closeDb, getDb } from '../lib/db.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createAsset, createAnalysisVersion } from '../lib/batch-production/assets.ts';
 import { persistBatchAllocation } from '../lib/batch-production/allocation-store.ts';
 import { setBatchPlanReviews } from '../lib/batch-production/review.ts';
@@ -10,7 +12,16 @@ import { assertBatchApiReady } from '../lib/batch-production/runtime-readiness.t
 import { createManualProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
 import { addAssetToPool, createBatchProduction, createBatchProductionVersion } from '../lib/batch-production/versions.ts';
 
-assert.ok(process.env.CREATIVE_STUDIO_DATA_ROOT, '批量封面 fixture 需要临时数据根');
+const root = process.env.CREATIVE_STUDIO_DATA_ROOT;
+const token = process.env.STICKER_BATCH_COVER_FIXTURE_TOKEN;
+const marker = root && path.join(root, '.batch-cover-fixture');
+const isolationMessage = '批量封面 fixture 需要测试启动器创建的临时数据根';
+assert.ok(root && marker && token && path.isAbsolute(root) && fs.existsSync(marker), isolationMessage);
+const realRoot = fs.realpathSync(root);
+assert.ok(path.dirname(realRoot) === fs.realpathSync(os.tmpdir())
+  && path.basename(realRoot).startsWith('creative-sticker-editor-')
+  && fs.readFileSync(marker, 'utf8') === token, isolationMessage);
+const { closeDb, getDb } = await import('../lib/db.ts');
 await assertBatchApiReady();
 const db = getDb();
 function seed(projectId = 'batch-cover-title-fixture', targetDurationSec = 5, controlState = 'paused') {
@@ -49,6 +60,12 @@ if (!port) {
   closeDb();
   console.log(JSON.stringify(fixture));
 } else {
+  const short = seed('batch-short-packaging-fixture', 5, 'running');
+  db.prepare(`UPDATE batch_output_versions SET arrangementJson = json_set(arrangementJson,
+    '$.narration', json('{"productionReady":true,"durationUs":5958334}'),
+    '$.packaging.layoutRuntimeBundleVersion', 2, '$.packaging.pointCues',
+    json('[{"id":"short-point","text":"取放便利","startSec":1,"endSec":3}]'))
+    WHERE id = ?`).run(short.outputVersionIds[short.planIds[0]]);
   const recovery = seed('batch-sticker-recovery-fixture', 8, 'running');
   db.prepare("UPDATE batch_output_versions SET arrangementJson=json_remove(json_set(arrangementJson, '$.editRevision', 1), '$.initialStickerIntent') WHERE id=?")
     .run(recovery.outputVersionIds[recovery.planIds[0]]);
@@ -76,6 +93,10 @@ if (!port) {
         response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(fixture));
         return;
       }
+      if (url.pathname === '/__short_fixture') {
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(short));
+        return;
+      }
       if (url.pathname === '/__recovery_fixture') {
         response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(recovery));
         return;
@@ -94,7 +115,7 @@ if (!port) {
       }
       const parts = /^\/api\/batch-production\/batches\/([^/]+)\/outputs\/([^/]+)\/([^/]+)$/.exec(url.pathname);
       const action = parts && actions.get(request.method + ' ' + parts[3]);
-      if (!parts || !action || ![fixture, recovery].some(batch => parts[1] === batch.batchId && batch.planIds.includes(parts[2]))) {
+      if (!parts || !action || ![fixture, recovery, short].some(batch => parts[1] === batch.batchId && batch.planIds.includes(parts[2]))) {
         response.writeHead(404).end();
         return;
       }

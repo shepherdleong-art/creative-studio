@@ -5,8 +5,8 @@ import { getBatchOutputArrangementView } from '@/lib/batch-production/output-arr
 import { batchPackagingLayoutInput, prepareBatchPackagingConfig } from '@/lib/batch-production/packaging';
 import { assertStickerContentCanChange } from '@/lib/batch-production/initial-sticker-work';
 import { BatchDomainError } from '@/lib/batch-production/errors';
-import { planPackagingStickerAutoLayout, replaceAutomaticPackagingStickers, type PackagingStickerPlanningAsset } from '@/lib/media-core/packaging-sticker-planner';
-import { validatePackagingStickers, type PackagingStickerInstance } from '@/lib/media-core/packaging-stickers';
+import { PACKAGING_STICKER_AUTO_SLOTS, planPackagingStickerAutoLayout, replaceAutomaticPackagingStickers, type PackagingStickerPlanningAsset } from '@/lib/media-core/packaging-sticker-planner';
+import { STICKER_AUTO_MIN_BODY_FRAMES, validatePackagingStickers, type PackagingStickerInstance } from '@/lib/media-core/packaging-stickers';
 import { resolvePackagingAutoLayout } from '@/lib/media-core/packaging-auto-layout-service';
 import { resolvePackagingDir } from '@/lib/media-core/packaging-runtime';
 import { FINAL_EDIT_FPS } from '@/lib/media-core/render-contract';
@@ -55,6 +55,7 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
       packaging?: unknown;
       reextract?: unknown;
       expectedOutputVersionId?: unknown;
+      expectedCoverEditBasis?: unknown;
       clipId?: unknown;
       sourceStartUs?: unknown;
       sourceEndUs?: unknown;
@@ -126,8 +127,11 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
         let generated: PackagingStickerInstance[];
         if (layoutCandidatePayload) {
           generated = validatePackagingStickers(layoutCandidatePayload.stickers, bodyFrames);
-          if (!generated.every((sticker) => sticker.origin.kind === 'auto' && sticker.origin.layoutVersion === 2)) {
-            throw new BatchDomainError('invalid_input', '自动布局候选版本无效');
+          if (bodyFrames < STICKER_AUTO_MIN_BODY_FRAMES
+            || generated.length !== PACKAGING_STICKER_AUTO_SLOTS[current.template].length
+            || !generated.every(sticker => sticker.origin.kind === 'auto' && sticker.origin.layoutVersion === 2
+              && sticker.origin.autoGroupId === layoutCandidatePayload?.autoGroupId)) {
+            throw new BatchDomainError('invalid_input', '自动布局需要同组的六张有效候选');
           }
         } else {
           const { assets } = JSON.parse(fs.readFileSync(path.join(resolvePackagingDir(), 'stickers', 'catalog.json'), 'utf8')) as { assets: PackagingStickerPlanningAsset[] };
@@ -315,10 +319,15 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
       if (body.title !== undefined && (body.title === null || typeof body.title !== 'object' || Array.isArray(body.title))) {
         return NextResponse.json({ error: 'invalid_clip_edit', message: '封面标题参数无效' }, { status: 400, headers: BATCH_NO_STORE_HEADERS });
       }
+      if (body.expectedCoverEditBasis !== undefined
+        && (typeof body.expectedCoverEditBasis !== 'string' || !/^[0-9a-f]{64}$/u.test(body.expectedCoverEditBasis))) {
+        throw new BatchDomainError('invalid_input', '封面编辑快照无效');
+      }
       edit = {
         type: 'set_cover',
         assetId,
         timeUs: body.timeUs,
+        expectedCoverEditBasis: body.expectedCoverEditBasis as string | undefined,
         ...(body.framing === undefined ? {} : { framing: body.framing as CoverFraming | null }),
         ...(body.title === undefined ? {} : { title: body.title }),
         expectedEditRevision: body.expectedEditRevision as number | undefined,

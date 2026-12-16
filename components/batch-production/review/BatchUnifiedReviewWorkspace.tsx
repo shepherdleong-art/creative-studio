@@ -5,7 +5,7 @@ import type { BatchWorkspaceView } from '@/lib/batch-production/batch-workspace'
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '@/lib/media-core/render-contract';
 import { audioClips } from '@/lib/media-core/audio-edit';
 import type { OutputPresetId } from '@/lib/media-core/cover-types';
-import type { BatchOutputClipEditView, BatchOutputPoolAssetView } from '@/lib/batch-production/output-arrangement';
+import type { BatchOutputClipEditResult, BatchOutputClipEditView, BatchOutputPoolAssetView } from '@/lib/batch-production/output-arrangement';
 import type { SourceMonitorSession } from './BatchSourceMonitor';
 import BatchReviewPoolDock from './BatchReviewPoolDock';
 import BatchReviewPreviewDock from './BatchReviewPreviewDock';
@@ -343,8 +343,13 @@ export default function BatchUnifiedReviewWorkspace({
           if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
           throw new Error(data.message || '编辑失败');
         }
-        if (beforeView) advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
-          beforeEditRevision: beforeView.editRevision, afterEditRevision: data.editRevision }]);
+        const coverRebase = (data as BatchOutputClipEditResult).coverRebase;
+        if (coverRebase && !data.changed) {
+          await refreshFilmArrangement(planId);
+          return true;
+        }
+        advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
+          beforeEditRevision: coverRebase?.beforeEditRevision ?? beforeView.editRevision, afterEditRevision: data.editRevision }]);
         const afterView = await refreshFilmArrangement(planId);
         if (afterView && afterView.outputVersionId === data.outputVersionId && afterView.editRevision === data.editRevision) {
           setUndoStack((stack) => [
@@ -352,7 +357,10 @@ export default function BatchUnifiedReviewWorkspace({
             {
               kind: 'edit',
               planId, outputVersionId: data.outputVersionId, currentEditRevision: data.editRevision,
-              before: buildRestoreSnapshot(beforeView),
+              before: {
+                ...buildRestoreSnapshot(beforeView),
+                ...(coverRebase ? { packaging: coverRebase.packaging } : {}),
+              },
               after: buildRestoreSnapshot(afterView),
             },
           ]);

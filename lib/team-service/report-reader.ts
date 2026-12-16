@@ -30,7 +30,7 @@ export class TeamReportCanceled extends Error {
   }
 }
 
-function checkCanceled(signal?: AbortSignal) {
+export function assertTeamReportNotCanceled(signal?: AbortSignal) {
   if (signal?.aborted) throw new TeamReportCanceled(signal);
 }
 
@@ -99,7 +99,7 @@ function target(kind: ReportKind) {
 export async function readTeamReport<K extends ReportKind>(
   db: Database.Database, actor: TeamViewer, kind: K, input: ReportInput<K>, signal?: AbortSignal,
 ): Promise<ReportResult<K>> {
-  checkCanceled(signal);
+  assertTeamReportNotCanceled(signal);
 
   // 团队发布包在 app/lib 中附带和服务同版本的运维源码，Node 22 原生加载。
   // 个人版、内存库和调用方已有事务必须使用原连接和同一视图。
@@ -108,7 +108,7 @@ export async function readTeamReport<K extends ReportKind>(
     || process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE !== 'server'
     || db.memory || db.inTransaction || !existsSync(filename)) {
     const result = await executeReport(db, actor, kind, input);
-    checkCanceled(signal);
+    assertTeamReportNotCanceled(signal);
     return result;
   }
   const file = path.resolve(db.name);
@@ -131,7 +131,7 @@ export async function readTeamReport<K extends ReportKind>(
     pump(lane);
   });
   assertReportActor(db, viewer);
-  checkCanceled(signal);
+  assertTeamReportNotCanceled(signal);
   return result as ReportResult<K>;
 }
 
