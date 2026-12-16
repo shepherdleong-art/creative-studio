@@ -1,8 +1,9 @@
 import type Database from 'better-sqlite3';
 import { runWithTaskAccessContext } from '../media-core/access-context.ts';
-import { isExecutionControlError, isExecutionDeferredError } from '../media-core/execution/waiting.ts';
+import { isExecutionControlError, isExecutionDeferredError, isExecutionUnknownError } from '../media-core/execution/waiting.ts';
 import { getExecutionModuleRuntime } from '../media-core/execution/module-runtime.ts';
 import { PAIN_SOLVING_VERSION, painPlanningFingerprint, parsePainPlanning, painPlan, painBrief, parsePainReview } from './pain-solving.ts';
+import { IncompleteVisionExtraction } from './adapters/direct-vision.ts';
 import type { EvidenceReprobe } from './adapters/reprobe.ts';
 import type { VisionExtractor } from './adapters/vision-extract.ts';
 import {
@@ -18,7 +19,7 @@ import {
   type LibraryRevisionView,
 } from './libraries.ts';
 import { addProjectScriptRevision, createProjectScript, listRecentProjectScriptTitles } from './scripts.ts';
-import { ScriptStudioError } from './errors.ts';
+import { isVisionRequestTimeout, ScriptStudioError, VISION_FAILURE_MESSAGE, VISION_TIMEOUT, VISION_TIMEOUT_MESSAGE } from './errors.ts';
 import {
   evidenceGateSummary,
   runEvidenceGate,
@@ -669,7 +670,6 @@ async function executeAuthorizedScriptStudioTask(
         })),
       }, signal);
       const extracted = dedupeSellingPoints(extraction.sellingPoints);
-      if (extracted.length === 0) throw new ScriptStudioError('invalid_input', '详情页中没有提取到可识别的卖点');
       // 本地来源集已把页与项目绑定；详情文件完整主干可辅助识别系列/组合，
       // 不用文件名推断项目归属，不同品牌/大类及无系列依据的不同型号仍拦截。
       const sourcePages = tileResult!.pages.map((page) => ({
@@ -695,6 +695,10 @@ async function executeAuthorizedScriptStudioTask(
         sourcePages,
         identityComparisons,
       };
+      if (extracted.length === 0) {
+        finishStage(db, projectId, taskId, 'extract', 'failed', extractStagePayload, 'invalid_input', now);
+        throw new ScriptStudioError('invalid_input', '详情页中没有提取到可识别的卖点');
+      }
       if (conflict) {
         const [first, second] = conflict;
         finishStage(db, projectId, taskId, 'extract', 'failed', {
@@ -1298,8 +1302,8 @@ async function executeAuthorizedScriptStudioTask(
       scriptIds,
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const code = error instanceof ScriptStudioError ? error.code : 'script_studio_task_failed';
+    let message = error instanceof Error ? error.message : String(error);
+    let code = error instanceof ScriptStudioError ? error.code : 'script_studio_task_failed';
     if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
       // 手动停止落库为 cancelled（不再领取）；进程停机中断落库为 queued（下轮租约恢复）。
       const cancelled = isScriptStudioTaskCancelRequested(taskId);
@@ -1341,7 +1345,25 @@ async function executeAuthorizedScriptStudioTask(
     const runningStage = failedTask?.currentStage || '';
     const runningStageRow = failedTask?.stages.find((stage) => stage.stage === runningStage);
     if (runningStage && runningStageRow?.status === 'running') {
-      finishStage(db, projectId, taskId, runningStage, 'failed', {}, code, now);
+      const payload = runningStage === 'extract' ? readStagePayload(db, taskId, runningStage) : {};
+      if (runningStage === 'extract') {
+        const cause = error instanceof IncompleteVisionExtraction ? error.cause : error;
+        if (error instanceof IncompleteVisionExtraction) {
+          payload.candidateCount = dedupeSellingPoints(error.completedPoints).length;
+        }
+        const count = payload.candidateCount;
+        const hasCandidates = typeof count === 'number' && count > 0;
+        if (isVisionRequestTimeout(cause)) {
+          message = hasCandidates ? `部分识图请求超时，已取得 ${count} 条候选卖点` : VISION_TIMEOUT_MESSAGE;
+          code = VISION_TIMEOUT;
+        } else if (isExecutionUnknownError(cause)) {
+          message = '识图结果尚未核清，未自动重提';
+          code = 'llm_execution_unknown';
+        } else {
+          message = hasCandidates ? `识图未完成，已取得 ${count} 条候选卖点` : VISION_FAILURE_MESSAGE;
+        }
+      }
+      finishStage(db, projectId, taskId, runningStage, 'failed', payload, code, now);
     }
     await updateTask(db, projectId, taskId, {
       status: 'failed',
