@@ -1,6 +1,6 @@
 'use client';
 import BatchPackagingEditor from '../BatchPackagingEditor';
-import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult } from '../BatchStickerPanel';
+import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult, BatchPackagingLayoutCommand } from '../BatchStickerPanel';
 
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
@@ -30,7 +30,7 @@ export interface BatchReviewInspectorDockProps {
   onTabChange: (tab: InspectorTab) => void;
   poolAssets: BatchOutputPoolAssetView[];
   onMediaEdit: (planId: string, edit: Record<string, unknown>) => Promise<boolean>;
-  onLayoutCommand: (planId: string, type: 'auto_layout_stickers' | 'revalidate_packaging_layout' | 'reextract_points_layout', candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
+  onLayoutCommand: (planId: string, type: BatchPackagingLayoutCommand, candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
   onJumpToCover: (planId: string) => void;
   onRefreshFilm: (planId: string) => Promise<void>;
   coverEditorOpen: boolean;

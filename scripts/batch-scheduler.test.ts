@@ -707,6 +707,16 @@ try {
     now: () => new Date('2026-08-02T18:31:00.000Z'),
   });
 
+  const layoutTaskId = createBatchTask(db, 'project-1', {
+    batchId: batch8, workType: 'render', targetKind: 'output_version_stickers', targetId: 'ov-b8-a',
+  });
+  const layoutClaim = claimNextTask(db, { workerId: 'layout-lane', lane: 'general', excludeTaskIds: manyTaskIds });
+  assert.equal(layoutClaim?.task.id, layoutTaskId, '独立布局进入现有通用执行位');
+  assert.equal(layoutClaim?.task.targetKind, 'output_version_stickers');
+  completeTaskAttempt(db, layoutClaim!.attempt.id, {
+    workerId: 'layout-lane', status: 'succeeded', resultJson: { initialStickers: { status: 'completed' } },
+  });
+
   // 先入队的一人有 24 条，后面还有 11 人。轮转只改变团队素材分析的跨人顺序。
   db.exec(`CREATE TABLE team_task_principals (
     module TEXT, taskId TEXT, actorUserId TEXT NOT NULL, PRIMARY KEY(module,taskId)

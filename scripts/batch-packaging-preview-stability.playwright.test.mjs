@@ -43,6 +43,7 @@ function bundle(filename) {
 }
 
 const dockId = bundle(path.join(root, 'components/batch-production/review/BatchReviewPreviewDock.tsx'));
+const editorId = bundle(path.join(root, 'components/batch-production/BatchPackagingEditor.tsx'));
 const require = createRequire(import.meta.url);
 const reactId = bundle(require.resolve('react'));
 const domId = bundle(require.resolve('react-dom/client'));
@@ -59,6 +60,7 @@ let placeholderResponses = 0;
 let placeholderTest = false;
 const requests = [];
 const edits = [];
+const recoveryCommands = [];
 const script = `
 const process={env:{NODE_ENV:'production'}};
 const modules={${[...modules.values()].map(m => `${m.id}:[function(require,module,exports){${m.source}\n},${JSON.stringify(m.deps)}]`).join(',')}};
@@ -87,7 +89,26 @@ function App(){
     selectedStickerId:stickerId,onSelectSticker:(_plan,id)=>setStickerId(id),onStickerExit:()=>setStickerId('')
   }));
 }
-load(${domId}).createRoot(document.getElementById('root')).render(React.createElement(App));
+function Recovery(){
+  const [selected,setSelected]=React.useState(0);
+  const [states,setStates]=React.useState([
+    {status:'manual',reason:'failed',action:'recover_initial_stickers'},
+    {status:'manual',reason:'stale',action:'revalidate_packaging_layout'}
+  ]);
+  const command=async(type)=>{
+    const response=await fetch('/recovery-command',{method:'POST',body:JSON.stringify({selected,type})});
+    if(!response.ok) throw new Error('unexpected recovery command');
+    setStates(previous=>previous.map((state,index)=>index===selected?{status:'completed'}:state));
+    return {status:'resolved'};
+  };
+  return React.createElement('main',null,
+    React.createElement('button',{onClick:()=>setSelected(0)},'选择成片一'),
+    React.createElement('button',{onClick:()=>setSelected(1)},'选择成片二'),
+    React.createElement(load(${editorId}).default,{
+      key:selected,view:{...initialView,stickerRecovery:states[selected]},onSave:async()=>true,onLayoutCommand:command
+    }));
+}
+load(${domId}).createRoot(document.getElementById('root')).render(React.createElement(location.pathname==='/recovery-ui'?Recovery:App));
 `;
 
 let server;
@@ -99,6 +120,11 @@ try {
   const media = fs.readFileSync(mediaFile);
   server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/recovery-command') {
+      let body = ''; for await (const chunk of req) body += chunk;
+      recoveryCommands.push(JSON.parse(body));
+      res.writeHead(204).end(); return;
+    }
     if (url.pathname === '/fixture.js') { res.setHeader('Content-Type', 'text/javascript; charset=utf-8'); res.end(script.replace('__INITIAL_VIEW__', JSON.stringify(savedView))); return; }
     if (url.pathname === '/save') {
       let body = ''; for await (const chunk of req) body += chunk;
@@ -149,11 +175,14 @@ try {
     res.end(`<html><head><meta charset="utf-8"><style>${styles.join('\n')}body{margin:0}.relative{position:relative}.absolute{position:absolute}.inset-0{inset:0}.h-full{height:100%}.w-full{width:100%}.h-px{height:1px}.w-px{width:1px}.opacity-0{opacity:0}.border-0{border:0}.sr-only{display:none}</style></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  browser = await chromium.launch({ headless: true });
+  const bundledChrome = path.resolve('packaging/runtime/chrome-headless-shell', process.platform === 'win32' ? 'chrome-headless-shell.exe' : 'chrome-headless-shell');
+  browser = await chromium.launch({ headless: true, ...(fs.existsSync(bundledChrome) ? { executablePath: bundledChrome } : {}),
+    args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
   const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const origin = `http://127.0.0.1:${server.address().port}`;
+  await page.route(url => ['http:', 'https:'].includes(url.protocol) && url.origin !== origin, route => route.abort());
   const overlay = page.frameLocator('iframe');
   const point = overlay.locator('[data-point-id="cue:point"]');
   const ready = () => page.waitForFunction(() => {
@@ -373,6 +402,21 @@ try {
   assert.equal(requests.length, recoveredRequests, '真实文档的 stale→resolved 不得补载');
   assert.deepEqual(await frameState(), { sameFrame: true, sameDocument: true, sameVideo: true });
   console.log('PASS: late placeholder recovery, bounded retry and ready document identity');
+  await page.goto(origin + '/recovery-ui');
+  await page.getByRole('button', { name: '补齐贴纸' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '重试布局' }).count(), 0);
+  await page.getByRole('button', { name: '选择成片二' }).click();
+  await page.getByRole('button', { name: '重试布局' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '补齐贴纸' }).count(), 0);
+  assert.deepEqual(recoveryCommands, [], '打开、切换面板不能提交任何布局命令');
+  await page.getByRole('button', { name: '重试布局' }).click();
+  await page.getByText('贴纸布局已就绪').waitFor();
+  await page.getByRole('button', { name: '选择成片一' }).click();
+  await page.getByRole('button', { name: '补齐贴纸' }).click();
+  await page.getByText('贴纸布局已就绪').waitFor();
+  assert.deepEqual(recoveryCommands, [
+    { selected: 1, type: 'revalidate_packaging_layout' }, { selected: 0, type: 'recover_initial_stickers' },
+  ]);
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

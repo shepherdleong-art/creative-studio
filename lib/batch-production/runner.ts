@@ -383,7 +383,7 @@ async function executeOne(
     interruptionReason ??= reason;
     controller.abort();
   };
-  const reportProgress = (progress: BatchTaskProgress): void => {
+  const reportProgress = (progress: BatchTaskProgress, reportOptions?: { persistImmediately?: boolean }): void => {
     Object.assign(lastProgress, progress);
     // 只记录分析阶段切换，不把百分比更新/心跳刷进项目日志。
     if (analysisLabel && progress.phase !== lastLoggedPhase) {
@@ -393,7 +393,7 @@ async function executeOne(
         message: `[批量生产] ${analysisLabel}：${progress.description || '开始处理'}` });
     }
     const nowMs = Date.now();
-    if (nowMs - lastProgressWrite < progressThrottleMs) {
+    if (!reportOptions?.persistImmediately && nowMs - lastProgressWrite < progressThrottleMs) {
       return;
     }
     lastProgressWrite = nowMs;
@@ -419,7 +419,7 @@ async function executeOne(
     const control = db.prepare(`
       SELECT COALESCE(p.controlState, 'running') AS controlState, t.expectedState,
         CASE
-          WHEN t.workType <> 'render' OR (t.targetKind <> 'output_version' AND t.targetKind <> 'output_version_cover') THEN 1
+          WHEN t.workType <> 'render' OR t.targetKind NOT IN ('output_version', 'output_version_cover', 'output_version_stickers') THEN 1
           WHEN EXISTS (
             SELECT 1 FROM batch_output_versions o
             JOIN batch_output_plans plan ON plan.id = o.planId
@@ -473,7 +473,7 @@ async function executeOne(
       const completionState = db.prepare(`
         SELECT t.expectedState, COALESCE(p.controlState, 'running') AS controlState,
           CASE
-            WHEN t.workType <> 'render' OR (t.targetKind <> 'output_version' AND t.targetKind <> 'output_version_cover') THEN 1
+            WHEN t.workType <> 'render' OR t.targetKind NOT IN ('output_version', 'output_version_cover', 'output_version_stickers') THEN 1
             WHEN EXISTS (
               SELECT 1 FROM batch_output_versions o
               JOIN batch_output_plans plan ON plan.id = o.planId

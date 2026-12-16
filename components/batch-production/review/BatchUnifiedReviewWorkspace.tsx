@@ -21,7 +21,7 @@ import type { BatchStickerPlaybackRequest } from '../BatchPackagingOverlay';
 import BatchStickerCopyDialog, { type BatchStickerCopyDialogTarget } from './BatchStickerCopyDialog';
 import type { BatchStickerMutationResult } from '@/lib/batch-production/sticker-copy';
 import { advanceStickerCopyHistory, type EditHistoryEntry, type LocalRevisionChange, type ReviewHistoryEntry, type StickerCopyHistoryEntry } from './sticker-copy-history';
-import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult } from '../BatchStickerPanel';
+import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult, BatchPackagingLayoutCommand } from '../BatchStickerPanel';
 import {
   MAX_STICKER_INSTANCES,
   createManualPackagingSticker,
@@ -373,7 +373,7 @@ export default function BatchUnifiedReviewWorkspace({
   // 自动布局命令：服务端生成候选并经 CLS 预检后才落库；失败返回同一候选供不重抽重试。
   const handlePackagingLayoutCommand = useCallback(async (
     planId: string,
-    type: 'auto_layout_stickers' | 'revalidate_packaging_layout' | 'reextract_points_layout',
+    type: BatchPackagingLayoutCommand,
     candidatePayload?: BatchAutoLayoutCandidatePayload,
   ): Promise<BatchAutoLayoutCommandResult> => {
     if (historyPendingRef.current) throw new Error('正在保存编辑，请稍后重试布局。');

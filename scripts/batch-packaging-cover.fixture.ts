@@ -4,6 +4,7 @@ import { register } from 'node:module';
 import { closeDb, getDb } from '../lib/db.ts';
 import { createAsset, createAnalysisVersion } from '../lib/batch-production/assets.ts';
 import { persistBatchAllocation } from '../lib/batch-production/allocation-store.ts';
+import { setBatchPlanReviews } from '../lib/batch-production/review.ts';
 import { createOutputPlansForSnapshot } from '../lib/batch-production/plans.ts';
 import { assertBatchApiReady } from '../lib/batch-production/runtime-readiness.ts';
 import { createManualProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
@@ -12,23 +13,23 @@ import { addAssetToPool, createBatchProduction, createBatchProductionVersion } f
 assert.ok(process.env.CREATIVE_STUDIO_DATA_ROOT, '批量封面 fixture 需要临时数据根');
 await assertBatchApiReady();
 const db = getDb();
-function seed() {
-  const projectId = 'batch-cover-title-fixture';
+function seed(projectId = 'batch-cover-title-fixture', targetDurationSec = 5, controlState = 'paused') {
   db.exec(`
-    INSERT INTO providers (id, name, baseUrl, model, type)
+    INSERT OR IGNORE INTO providers (id, name, baseUrl, model, type)
     VALUES ('batch-cover-fixture-provider', '封面验收', 'http://127.0.0.1:1', 'fixture', 'openai-compatible');
-    INSERT INTO projects (id, name, providerId, model, prompt, workflowType, productCode)
-    VALUES ('batch-cover-title-fixture', '封面验收项目', 'batch-cover-fixture-provider', 'fixture', '', 'complex_product', 'COVER');
+
   `);
+  db.prepare("INSERT INTO projects (id, name, providerId, model, prompt, workflowType, productCode) VALUES (?, '封面验收项目', 'batch-cover-fixture-provider', 'fixture', '', 'complex_product', 'COVER')")
+    .run(projectId);
   const batchId = createBatchProduction(db, projectId, '两条脚本封面');
   const batchVersionId = createBatchProductionVersion(db, batchId, { copyCount: 2 });
   const planIds = ['桌边好收纳，取放更方便', '沙发旁留白，走动更轻松'].map(title => {
-    const scriptId = createManualProjectScript(db, projectId, { title, bodyText: '轻松收好日常物品，空间宽敞又舒适。', targetDurationSec: 5 });
+    const scriptId = createManualProjectScript(db, projectId, { title, bodyText: '轻松收好日常物品，空间宽敞又舒适。', targetDurationSec });
     const snapshotId = snapshotScriptIntoBatch(db, batchVersionId, { scriptId, copyCount: 1 });
     return createOutputPlansForSnapshot(db, batchVersionId, snapshotId)[0];
   });
   for (const key of ['a', 'b', 'c', 'd']) {
-    const assetId = createAsset(db, { projectId, sourceKind: 'managed', locationJson: { key }, contentFingerprint: 'sha256:cover-fixture-' + key, mediaKind: 'video' });
+    const assetId = createAsset(db, { projectId, sourceKind: 'managed', locationJson: { key }, contentFingerprint: 'sha256:' + projectId + '-' + key, mediaKind: 'video' });
     const analysisId = createAnalysisVersion(db, { assetId, analyzerVersion: 'test', providerId: 'local', model: 'none',
       analysisJson: { durationUs: 8_000_000, usableRanges: [{ startUs: 0, endUs: 8_000_000, qualityScore: 1 }] },
     });
@@ -36,10 +37,10 @@ function seed() {
   }
   // 冻结供分配入口读取；暂停任务消费，封面请求仍走真实保存逻辑。
   db.prepare("UPDATE batch_production_versions SET inputState='frozen', frozenAt=datetime('now') WHERE id=?").run(batchVersionId);
-  db.prepare("UPDATE batch_productions SET status='running', controlState='paused', currentVersionId=? WHERE id=?").run(batchVersionId, batchId);
+  db.prepare("UPDATE batch_productions SET status='running', controlState=?, currentVersionId=? WHERE id=?").run(controlState, batchVersionId, batchId);
   const allocation = persistBatchAllocation(db, projectId, batchVersionId, { seed: 'cover-title-fixture' });
   assert.equal(Object.keys(allocation.outputVersionIds).length, 2, '两条脚本各分配一条成片');
-  return { projectId, batchId, planIds };
+  return { projectId, batchId, planIds, outputVersionIds: allocation.outputVersionIds };
 }
 
 const fixture = seed();
@@ -48,6 +49,12 @@ if (!port) {
   closeDb();
   console.log(JSON.stringify(fixture));
 } else {
+  const recovery = seed('batch-sticker-recovery-fixture', 8, 'running');
+  db.prepare("UPDATE batch_output_versions SET arrangementJson=json_remove(json_set(arrangementJson, '$.editRevision', 1), '$.initialStickerIntent') WHERE id=?")
+    .run(recovery.outputVersionIds[recovery.planIds[0]]);
+  db.prepare("UPDATE batch_output_versions SET arrangementJson=json_set(arrangementJson, '$.packaging.stickers', json('[]'), '$.initialStickerIntent', 'handled') WHERE id=?")
+    .run(recovery.outputVersionIds[recovery.planIds[1]]);
+  setBatchPlanReviews(db, recovery.projectId, recovery.batchId, { planIds: [recovery.planIds[0]], decision: 'approved' });
   // 只给浏览器连到测试用的真实路由处理器，不需要编译无关的页面。
   const resolveNextServer = "export const resolve = (specifier, context, next) => next(specifier === 'next/server' ? 'next/server.js' : specifier, context);";
   register('data:text/javascript,' + encodeURIComponent(resolveNextServer));
@@ -69,6 +76,15 @@ if (!port) {
         response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(fixture));
         return;
       }
+      if (url.pathname === '/__recovery_fixture') {
+        response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(recovery));
+        return;
+      }
+      if (url.pathname === '/__recovery_fixture/rework' && request.method === 'POST') {
+        setBatchPlanReviews(db, recovery.projectId, recovery.batchId, { planIds: [recovery.planIds[0]], decision: 'rework' });
+        response.writeHead(204).end();
+        return;
+      }
       const templatePrefix = '/api/packaging/templates/';
       if (request.method === 'GET' && url.pathname.startsWith(templatePrefix)) {
         const path = url.pathname.slice(templatePrefix.length).split('/').map(decodeURIComponent);
@@ -78,7 +94,7 @@ if (!port) {
       }
       const parts = /^\/api\/batch-production\/batches\/([^/]+)\/outputs\/([^/]+)\/([^/]+)$/.exec(url.pathname);
       const action = parts && actions.get(request.method + ' ' + parts[3]);
-      if (!parts || !action || parts[1] !== fixture.batchId || !fixture.planIds.includes(parts[2])) {
+      if (!parts || !action || ![fixture, recovery].some(batch => parts[1] === batch.batchId && batch.planIds.includes(parts[2]))) {
         response.writeHead(404).end();
         return;
       }

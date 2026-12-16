@@ -529,9 +529,10 @@ function persistResult(
     const view = { planId: output.planId, coverTitle: null, coverTitleOverride: false,
       subtitleCues: output.arrangement.subtitle.cues, narration: output.arrangement.narration,
       visualDurationUs: Math.max(0, ...output.arrangement.clips.map(clip => clip.timelineEndUs)) };
-    const previous = plan.previousArrangementJson ? asRecord(parseJson(plan.previousArrangementJson)).packaging : undefined;
-    const packaging = initialBatchPackagingConfig(db, scope.projectId, view, previous);
-    const firstStickerIntent = versionNumber === 1 ? { initialStickerIntent: 'pending' } : {};
+    const previous = plan.previousArrangementJson ? asRecord(parseJson(plan.previousArrangementJson)) : undefined;
+    const packaging = initialBatchPackagingConfig(db, scope.projectId, view, previous?.packaging);
+    const firstStickerIntent = versionNumber === 1 ? { initialStickerIntent: 'pending' }
+      : previous?.initialStickerIntent === 'handled' ? { initialStickerIntent: 'handled' } : {};
     db.prepare(`
       INSERT INTO batch_output_versions
         (id, planId, versionNumber, arrangementJson, createdAt, allocationRunId)

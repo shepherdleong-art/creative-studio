@@ -38,7 +38,7 @@ const { runPendingOnce } = await import('../lib/batch-production/runner.ts');
 const { listBatchTasks, listTaskAttempts } = await import('../lib/batch-production/tasks.ts');
 const { setBatchPlanReviews } = await import('../lib/batch-production/review.ts');
 const { restoreBatchOutputStickers } = await import('../lib/batch-production/sticker-copy.ts');
-const { cancelTask, stopBatch } = await import('../lib/batch-production/scheduler.ts');
+const { cancelTask, recoverInterruptedWork, stopBatch } = await import('../lib/batch-production/scheduler.ts');
 const { createLocalAccessContext, runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const db = new Database(path.join(root, 'workbench.db'));
 db.pragma('foreign_keys = ON');
@@ -399,6 +399,192 @@ try {
     }, { wakeScheduler: () => {} });
     return { batchId: fixtureBatch, planId, outputVersionId, read, savePackaging };
   };
+  const recovery = freshOutput('cover-failure-recovery');
+  const recoveryCover = scheduleRenderAfterCoverChange(db, 'project-1', recovery.batchId, recovery.planId);
+  assert.ok(recoveryCover);
+  let recoveryCalls = 0;
+  const recoveryExecutor = createBatchRenderExecutor({
+    async resolveStickerLayout(input) {
+      if (++recoveryCalls === 1) throw new Error('fixture layout timeout');
+      return resolveLayout(input);
+    },
+  });
+  const recoveryWorker = { ...worker, executors: [recoveryExecutor] };
+  const exitAfterCover = new AbortController();
+  const coverOnlyExecutor: typeof recoveryExecutor = {
+    ...recoveryExecutor,
+    async execute(context) {
+      const result = await recoveryExecutor.execute(context);
+      assert.equal(context.claim.task.targetKind, 'output_version_cover');
+      return { ...result, afterSucceeded: () => { exitAfterCover.abort(); } };
+    },
+  };
+  assert.equal(await runPendingOnce({ ...recoveryWorker, executors: [coverOnlyExecutor],
+    signal: exitAfterCover.signal, workerId: 'cover-before-restart' }), 1);
+  const originalCoverResult = listTaskAttempts(db, recoveryCover)[0];
+  assert.equal(originalCoverResult.status, 'succeeded');
+  assert.equal(JSON.parse(originalCoverResult.resultJson!).initialStickers.status, 'failed');
+  assert.equal(recovery.read().packaging?.stickers, undefined);
+  const coverFiles = fs.readdirSync(path.join(root, 'storage', 'batch-renders')).sort();
+  assert.equal(scheduleRenderAfterCoverChange(db, 'project-1', recovery.batchId, recovery.planId), recoveryCover);
+  assert.equal(await runPendingOnce({ ...recoveryWorker, workerId: 'layout-after-restart' }), 1,
+    '封面成功后应有独立的持久布局工作');
+  assert.equal(recoveryCalls, 2);
+  assert.equal(recovery.read().packaging?.stickers?.length, 6);
+  assert.deepEqual(listTaskAttempts(db, recoveryCover), [originalCoverResult]);
+  assert.deepEqual(fs.readdirSync(path.join(root, 'storage', 'batch-renders')).sort(), coverFiles,
+    '布局补试复用封面产物，不抽帧或渲染整片');
+
+  const packagingOnly = freshOutput('packaging-only-recovery');
+  await packagingOnly.savePackaging({ enabled: false });
+  const disabledCover = scheduleRenderAfterCoverChange(db, 'project-1', packagingOnly.batchId, packagingOnly.planId);
+  assert.ok(disabledCover);
+  assert.equal(await runPendingOnce({ ...recoveryWorker, workerId: 'disabled-cover' }), 1);
+  assert.equal(recoveryCalls, 2, '包装关闭时只产生普通封面');
+  const disabledCoverAttempts = listTaskAttempts(db, disabledCover);
+  assert.equal(disabledCoverAttempts[0].status, 'succeeded');
+  const enabledPackaging = await packagingOnly.savePackaging({ enabled: true });
+  assert.equal(enabledPackaging.coverTaskId, null, '只开启包装不应抽取新封面');
+  assert.equal(await runPendingOnce({ ...recoveryWorker, workerId: 'packaging-only' }), 1,
+    '已保存封面且只改包装时也应排入首次布局');
+  assert.equal(recoveryCalls, 3);
+  assert.equal(packagingOnly.read().packaging?.stickers?.length, 6);
+  assert.deepEqual(listTaskAttempts(db, disabledCover), disabledCoverAttempts);
+
+  const exhausted = freshOutput('exhausted-layout');
+  let exhaustedCalls = 0;
+  const failingWorker = { ...worker, executors: [createBatchRenderExecutor({
+    async resolveStickerLayout() {
+      exhaustedCalls += 1;
+      return { status: 'budget_exceeded' };
+    },
+  })] };
+  await exhausted.savePackaging({ varsOverrides: { ...exhausted.read().packaging!.varsOverrides, title: '自定义标题' } });
+  assert.equal(await runPendingOnce({ ...failingWorker, workerId: 'two-layout-attempts' }), 2);
+  assert.equal(exhaustedCalls, 2);
+  assert.equal(exhausted.read().stickerRecovery?.status, 'manual');
+  assert.equal(exhausted.read().stickerRecovery?.action, 'recover_initial_stickers');
+  assert.equal(recovery.read().stickerRecovery?.status, 'completed', '两个成片各自展示当前状态');
+  const exhaustedCover = scheduleRenderAfterCoverChange(db, 'project-1', exhausted.batchId, exhausted.planId);
+  assert.ok(exhaustedCover);
+  const reopened = new Database(path.join(root, 'workbench.db'));
+  try {
+    assert.equal(await runPendingOnce({ ...failingWorker, db: reopened, workerId: 'layout-budget-after-restart' }), 1);
+    assert.equal(exhaustedCalls, 2, '持久预算耗尽后，换 worker 和再生成一次合法封面均不重复求解');
+    assert.equal(await runPendingOnce({ ...failingWorker, db: reopened, workerId: 'empty-after-restart' }), 0);
+  } finally { reopened.close(); }
+  assert.equal(exhausted.read().packaging?.stickers, undefined);
+  assert.equal(exhausted.read().packaging?.varsOverrides.title, '自定义标题');
+
+  const infeasibleWork = freshOutput('infeasible-layout');
+  let infeasibleCalls = 0;
+  const infeasibleWorker = { ...worker, executors: [createBatchRenderExecutor({
+    async resolveStickerLayout() {
+      infeasibleCalls += 1;
+      return { status: 'infeasible' };
+    },
+  })] };
+  await infeasibleWork.savePackaging({ varsOverrides: { ...infeasibleWork.read().packaging!.varsOverrides, title: '空间已满' } });
+  assert.equal(await runPendingOnce({ ...infeasibleWorker, workerId: 'infeasible-layout' }), 1);
+  assert.equal(infeasibleCalls, 1);
+  assert.equal(infeasibleWork.read().stickerRecovery?.reason, 'infeasible');
+
+  const atomic = freshOutput('atomic-layout-edit');
+  const beforeAtomicEdit = atomic.read();
+  db.exec(`CREATE TEMP TRIGGER reject_layout_enqueue BEFORE INSERT ON batch_tasks
+    WHEN NEW.targetKind='output_version_stickers' BEGIN SELECT RAISE(ABORT, 'fixture queue rollback'); END`);
+  try {
+    await assert.rejects(atomic.savePackaging({ varsOverrides: { ...beforeAtomicEdit.packaging!.varsOverrides, title: '还未提交' } }),
+      /fixture queue rollback/);
+  } finally { db.exec('DROP TRIGGER reject_layout_enqueue'); }
+  assert.deepEqual(atomic.read(), beforeAtomicEdit, '排队写入失败时编辑未提交');
+  await assert.rejects(editBatchOutput(db, 'project-1', atomic.batchId, atomic.planId, {
+    type: 'set_packaging', config: { ...beforeAtomicEdit.packaging!, varsOverrides: { title: '已提交' } },
+    expectedOutputVersionId: atomic.outputVersionId, expectedEditRevision: beforeAtomicEdit.editRevision,
+  }, { wakeScheduler() { throw new Error('fixture worker exits before wake'); }, log() {} }), /已保存/);
+  assert.equal(atomic.read().stickerRecovery?.status, 'waiting');
+  const nextProcess = new Database(path.join(root, 'workbench.db'));
+  try {
+    assert.equal(await runPendingOnce({ ...recoveryWorker, db: nextProcess, workerId: 'worker-after-edit-commit' }), 1);
+  } finally { nextProcess.close(); }
+  assert.equal(atomic.read().packaging?.stickers?.length, 6, '提交后未能唤醒的任务由下一 worker 恢复');
+
+  for (const action of ['disable', 'clear', 'manual', 'review', 'title', 'reallocate'] as const) {
+    const controlled = freshOutput('controlled-layout-' + action);
+    const enteredRetry = Promise.withResolvers<void>();
+    const finishRetry = Promise.withResolvers<void>();
+    let calls = 0;
+    const controlledWorker = { ...worker, executors: [createBatchRenderExecutor({
+      async resolveStickerLayout(input) {
+        if (++calls === 1) return { status: 'budget_exceeded' };
+        if (calls === 2) { enteredRetry.resolve(); await finishRetry.promise; }
+        return resolveLayout(input);
+      },
+    })] };
+    const title = '等待补试';
+    await controlled.savePackaging({ varsOverrides: { ...controlled.read().packaging!.varsOverrides, title } });
+    const running = runPendingOnce({ ...controlledWorker, workerId: 'layout-control-' + action });
+    try {
+      await Promise.race([enteredRetry.promise, running.then(() => assert.fail('补试没有启动'))]);
+      if (action === 'disable') await controlled.savePackaging({ enabled: false });
+      if (action === 'clear') await controlled.savePackaging({ stickers: [] });
+      if (action === 'manual') {
+        const sticker = { ...readPackaging(firstVersion).stickers![0], origin: { kind: 'manual' } as const, centerXPct: 20 };
+        await controlled.savePackaging({ stickers: [sticker] });
+      }
+      if (action === 'review') setBatchPlanReviews(db, 'project-1', controlled.batchId, {
+        planIds: [controlled.planId], decision: 'approved',
+      });
+      if (action === 'title') await controlled.savePackaging({ varsOverrides: { title: '最新标题' } });
+      if (action === 'reallocate') persistOutputReallocation(db, 'project-1', controlled.read().batchVersionId, controlled.planId, '测试换片');
+    } finally {
+      finishRetry.resolve();
+      await running;
+    }
+    const current = controlled.read();
+    assert.equal(calls, action === 'title' ? 3 : 2, '只对最新有效包装输入求解');
+    assert.equal(current.packaging?.stickers?.length, action === 'title' ? 6 : action === 'clear' ? 0 : action === 'manual' ? 1 : undefined);
+    if (action === 'title') assert.equal(current.packaging?.varsOverrides.title, '最新标题');
+    if (action === 'manual') assert.equal(current.packaging?.stickers?.[0].centerXPct, 20);
+    if (action === 'review') assert.equal(current.stickerRecovery?.reason, 'reviewed');
+    if (action === 'disable') {
+      assert.equal(current.packaging?.enabled, false);
+      await controlled.savePackaging({ enabled: true });
+      assert.equal(await runPendingOnce({ ...controlledWorker, workerId: 'same-input-after-toggle' }), 0);
+      assert.equal(calls, 2, '重新启用相同配置不会重置已用完的预算');
+    }
+    if (action === 'reallocate') assert.notEqual(current.outputVersionId, controlled.outputVersionId);
+  }
+
+  const interrupted = freshOutput('restart-during-layout-retry');
+  const retryStarted = Promise.withResolvers<void>();
+  const releaseRetry = Promise.withResolvers<void>();
+  let interruptedCalls = 0;
+  await interrupted.savePackaging({ varsOverrides: { title: '重启时已经开始补试' } });
+  const retryWorker = { ...worker, executors: [createBatchRenderExecutor({
+    async resolveStickerLayout(input) {
+      if (++interruptedCalls === 1) return { status: 'budget_exceeded' };
+      retryStarted.resolve();
+      await releaseRetry.promise;
+      return resolveLayout(input);
+    },
+  })] };
+  const interruptedRun = runPendingOnce({ ...retryWorker, workerId: 'interrupted-mid-solve' });
+  try {
+    await Promise.race([retryStarted.promise, interruptedRun.then(() => assert.fail('未进入补试'))]);
+    const restarted = new Database(path.join(root, 'workbench.db'));
+    try {
+      assert.equal(recoverInterruptedWork(restarted), 1);
+      assert.equal(await runPendingOnce({ ...retryWorker, db: restarted, workerId: 'claim-after-interruption' }), 1);
+    } finally { restarted.close(); }
+  } finally {
+    releaseRetry.resolve();
+    await interruptedRun;
+  }
+  assert.equal(interruptedCalls, 2, '求解已经启动的补试在进程恢复后不能再次计算');
+  assert.equal(interrupted.read().stickerRecovery?.action, 'recover_initial_stickers');
+  assert.equal(interrupted.read().packaging?.stickers, undefined, '已丢失租约的旧求解不能提交');
+
   const unexpectedLayout = () => assert.fail('明确跳过时不得求解');
   const short = freshOutput('143-frames', 5_958_334);
   assert.equal(Math.floor(short.read().visualDurationUs * FINAL_EDIT_FPS / 1e6), 143);

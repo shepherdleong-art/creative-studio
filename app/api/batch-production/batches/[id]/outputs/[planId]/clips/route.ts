@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getBatchOutputArrangementView } from '@/lib/batch-production/output-arrangement';
-import { batchPackagingDefaults, prepareBatchPackagingConfig } from '@/lib/batch-production/packaging';
+import { batchPackagingLayoutInput, prepareBatchPackagingConfig } from '@/lib/batch-production/packaging';
+import { assertStickerContentCanChange } from '@/lib/batch-production/initial-sticker-work';
 import { BatchDomainError } from '@/lib/batch-production/errors';
 import { planPackagingStickerAutoLayout, replaceAutomaticPackagingStickers, type PackagingStickerPlanningAsset } from '@/lib/media-core/packaging-sticker-planner';
 import { validatePackagingStickers, type PackagingStickerInstance } from '@/lib/media-core/packaging-stickers';
 import { resolvePackagingAutoLayout } from '@/lib/media-core/packaging-auto-layout-service';
 import { resolvePackagingDir } from '@/lib/media-core/packaging-runtime';
-import { FINAL_EDIT_INTRO_DURATION_US } from '@/lib/media-core/render-contract';
+import { FINAL_EDIT_FPS } from '@/lib/media-core/render-contract';
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
@@ -35,7 +36,7 @@ export const dynamic = 'force-dynamic';
  *
  * 只有影响封面契约的编辑（换封面素材/时间/构图/标题，或替换掉封面引用的第一条
  * 片段）会让封面渲染任务重跑：封面任务 requestKey 是统一的 coverContractHash，
- * 同一契约重复触发幂等命中既有任务；与封面无关的编辑不会产生任何新任务。
+ * 同一契约重复触发幂等命中既有任务。包装编辑可单独接续贴纸布局。
  */
 async function __teamRoutePOST(request: NextRequest, context: { params: Promise<{ id: string; planId: string }> }) {
   const { id, planId } = await context.params;
@@ -96,18 +97,31 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
     let edit: BatchOutputClipEdit;
     let layoutCandidatePayload: { autoGroupId: string; stickers: PackagingStickerInstance[] } | undefined;
 
+    const isInitialRecovery = body.type === 'recover_initial_stickers';
+    const placesStickers = isInitialRecovery || body.type === 'auto_layout_stickers';
     if (body.type === 'set_packaging') {
       const view = getBatchOutputArrangementView(getDb(), projectId, id, planId);
       edit = { type: 'set_packaging', config: await prepareBatchPackagingConfig(getDb(), projectId, view, body.config, body.reextract === true), expectedEditRevision: body.expectedEditRevision as number, expectedOutputVersionId: body.expectedOutputVersionId as string };
-    } else if (body.type === 'auto_layout_stickers' || body.type === 'revalidate_packaging_layout' || body.type === 'reextract_points_layout') {
+    } else if (placesStickers || body.type === 'revalidate_packaging_layout' || body.type === 'reextract_points_layout') {
       const db = getDb();
       const view = getBatchOutputArrangementView(db, projectId, id, planId);
       if (!view.editable || !view.outputVersionId) throw new BatchDomainError('conflict', '当前成片不可编辑');
       const current = view.packaging;
       if (!current?.enabled) throw new BatchDomainError('conflict', '开启视频包装后才能更新自动布局');
-      const bodyFrames = Math.floor(Math.max(view.visualDurationUs, view.narration.durationUs ?? 0) / 1e6 * 24 + 1e-6);
-      let stickers = current.stickers ?? [];
-      if (body.type === 'auto_layout_stickers') {
+      if (body.expectedOutputVersionId !== view.outputVersionId || body.expectedEditRevision !== view.editRevision) {
+        throw new BatchDomainError('conflict', '成片已被修改，请刷新后再更新布局');
+      }
+      const row = db.prepare('SELECT arrangementJson FROM batch_output_versions WHERE id = ?')
+        .get(view.outputVersionId) as { arrangementJson: string };
+      const arrangement = JSON.parse(row.arrangementJson) as Record<string, unknown>;
+      if (placesStickers) assertStickerContentCanChange(arrangement, isInitialRecovery);
+      if (isInitialRecovery && view.stickerRecovery?.action !== 'recover_initial_stickers') {
+        throw new BatchDomainError('conflict', '当前成片无需补齐贴纸，请刷新检查布局状态');
+      }
+      const input = batchPackagingLayoutInput(arrangement, current);
+      const bodyFrames = Math.floor((input.totalSec - input.coverSec) * FINAL_EDIT_FPS + 1e-6);
+      let stickers = current.stickers;
+      if (placesStickers) {
         layoutCandidatePayload = body.candidatePayload;
         let generated: PackagingStickerInstance[];
         if (layoutCandidatePayload) {
@@ -133,7 +147,7 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
           if (!planned) throw new BatchDomainError('conflict', '当前正文或画幅无法生成基础贴纸');
           generated = planned;
         }
-        stickers = replaceAutomaticPackagingStickers(stickers, generated);
+        stickers = replaceAutomaticPackagingStickers(stickers ?? [], generated);
       } else if (body.type === 'revalidate_packaging_layout' && current.layoutRuntimeBundleVersion !== 2) {
         edit = { type: 'set_packaging', config: current, expectedEditRevision: body.expectedEditRevision as number, expectedOutputVersionId: body.expectedOutputVersionId as string };
         const unchanged = await editBatchOutput(db, projectId, id, planId, edit);
@@ -144,27 +158,17 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
         : current;
       const candidateConfig = { ...candidateBase };
       delete candidateConfig.layoutResolution;
-      const resolvedInput = {
-        ...candidateConfig,
-        stickers,
-        layoutRuntimeBundleVersion: 2 as const,
-      };
-      const coverSec = FINAL_EDIT_INTRO_DURATION_US / 1e6;
+      const resolvedInput = { ...candidateConfig, stickers, layoutRuntimeBundleVersion: 2 as const };
       const resolution = await resolvePackagingAutoLayout({
-        config: resolvedInput,
-        vars: { ...batchPackagingDefaults(db, projectId, view), ...resolvedInput.varsOverrides },
-        totalSec: Math.max(view.visualDurationUs, view.narration.durationUs ?? 0) / 1e6 + coverSec,
-        coverSec,
-        outputWidth: view.outputSize.width,
-        outputHeight: view.outputSize.height,
-        signal: request.signal,
+        ...batchPackagingLayoutInput(arrangement, resolvedInput), signal: request.signal,
       });
+      request.signal.throwIfAborted();
       if (resolution.status !== 'resolved') {
         return NextResponse.json({
           status: resolution.status,
           message: resolution.status === 'budget_exceeded' ? '自动布局计算未完成，请重试' : '上 40% 空间不足，请移开手动元素后重试',
           conflicts: 'conflicts' in resolution ? resolution.conflicts ?? [] : [],
-          candidatePayload: body.type === 'auto_layout_stickers' ? layoutCandidatePayload ?? null : null,
+          candidatePayload: placesStickers ? layoutCandidatePayload ?? null : null,
         }, { headers: BATCH_NO_STORE_HEADERS });
       }
       // resolvedInput 已由当前持久化配置和严格校验的候选组成；求解后不再经过普通保存的失效逻辑。
@@ -173,6 +177,7 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
         type: 'set_packaging',
         config: prepared,
         ...(body.type === 'revalidate_packaging_layout' ? { layoutResolutionOnly: true } : {}),
+        ...(placesStickers ? { stickerPlacement: isInitialRecovery ? 'initial' : 'replace' } : {}),
         expectedEditRevision: body.expectedEditRevision as number,
         expectedOutputVersionId: body.expectedOutputVersionId as string,
       };
@@ -482,8 +487,8 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
     }
     const result = await editBatchOutput(db, projectId, id, planId, edit);
     return NextResponse.json({ ...result,
-      ...(body.type === 'auto_layout_stickers' || body.type === 'revalidate_packaging_layout' || body.type === 'reextract_points_layout'
-        ? { status: 'resolved', candidatePayload: body.type === 'auto_layout_stickers' ? layoutCandidatePayload ?? null : null }
+      ...(placesStickers || body.type === 'revalidate_packaging_layout' || body.type === 'reextract_points_layout'
+        ? { status: 'resolved', candidatePayload: placesStickers ? layoutCandidatePayload ?? null : null }
         : {}),
     }, { headers: BATCH_NO_STORE_HEADERS });
   } catch (error) {

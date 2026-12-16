@@ -1,6 +1,8 @@
 import { parsePackagingConfig, type FinalEditPackagingConfig } from '../media-core/packaging-vars.ts';
 import { writeServiceLog } from '../logger.ts';
-import { validateBatchPackagingStickers } from './packaging.ts';
+import { batchPackagingLayoutInput, validateBatchPackagingStickers } from './packaging.ts';
+import { assertStickerContentCanChange, readBatchStickerRecovery, type BatchStickerRecovery } from './initial-sticker-work.ts';
+import { packagingAutoLayoutInputHash } from '../media-core/packaging-auto-layout-service.ts';
 import { sourceClipRange } from '../media-core/source-clip-range.ts';
 import { resolveBatchOutputSize } from './output-presets.ts';
 import { planClipPosition } from '../media-core/clip-position.ts';
@@ -100,6 +102,7 @@ export interface BatchOutputMusicTrackView {
 
 export interface BatchOutputClipEditView {
   packaging?: FinalEditPackagingConfig;
+  stickerRecovery?: BatchStickerRecovery;
   outputSize: { width: number; height: number };
   planId: string;
   batchVersionId: string;
@@ -142,7 +145,7 @@ export type BatchOutputClipEdit = BatchClipCommand & {
 
 type BatchClipCommand =
   | { type: 'set_source_range'; clipId: string; sourceStartUs: number; sourceEndUs: number; expectedEditRevision: number; expectedOutputVersionId: string }
-  | { type: 'set_packaging'; config: FinalEditPackagingConfig; expectedEditRevision: number; expectedOutputVersionId: string; layoutResolutionOnly?: boolean }
+  | { type: 'set_packaging'; config: FinalEditPackagingConfig; expectedEditRevision: number; expectedOutputVersionId: string; layoutResolutionOnly?: boolean; stickerPlacement?: 'initial' | 'replace' }
   | { type: 'move_clip'; clipId: string; startUs: number }
   | { type: 'trim'; clipId: string; sourceStartUs: number; sourceEndUs: number; expectedEditRevision?: number; expectedOutputVersionId?: string }
   | { type: 'replace'; clipId: string; assetId: string }
@@ -764,6 +767,9 @@ export function getBatchOutputArrangementView(
     subtitleCues,
     outputSize,
     packaging: parsePackagingConfig(arrangement?.packaging),
+    ...(lineage.currentVersionId && arrangement && lineage.inputState === 'frozen' && lineage.batchVersionId === lineage.batchCurrentVersionId
+      ? { stickerRecovery: readBatchStickerRecovery(db, lineage.currentVersionId, arrangement, lineage.controlState) }
+      : {}),
     subtitleOverride: hasManualSubtitleOverride(arrangement),
     subtitleStyle: resolveBatchSubtitleStyleOverride(frozenSubtitleStyle, arrangement?.subtitle),
     subtitleStyleDefault: frozenSubtitleStyle,
@@ -800,6 +806,7 @@ export function applyBatchOutputClipEdit(
   batchId: string,
   planId: string,
   edit: BatchOutputClipEdit,
+  afterCommit: (notify: () => void) => void = notify => notify(),
 ): BatchOutputClipEditResult {
   if (!edit || typeof edit !== 'object') {
     throw new BatchDomainError('invalid_input', '不支持的片段编辑类型');
@@ -1023,13 +1030,21 @@ export function applyBatchOutputClipEdit(
 
     if (edit.type === 'set_packaging') {
       if (edit.expectedEditRevision !== editRevision || edit.expectedOutputVersionId !== outputVersionId) throw new BatchDomainError('conflict', '成片已被修改，请刷新后再保存包装');
+      if (edit.stickerPlacement || edit.layoutResolutionOnly) {
+        if (lineage.controlState !== 'running') throw new BatchDomainError('conflict', '请先恢复批次，再更新布局');
+        if (edit.stickerPlacement) assertStickerContentCanChange(arrangement, edit.stickerPlacement === 'initial');
+      }
       validateBatchPackagingStickers(edit.config, Math.floor(Math.max(visualDurationUs(clips), finiteNumber(asRecord(arrangement.narration)?.durationUs) ?? 0) / 1e6 * FPS + 1e-6));
       if (edit.layoutResolutionOnly) {
-        if (!edit.config.layoutResolution) throw new BatchDomainError('invalid_input', '派生布局更新缺少解析结果');
+        const resolution = edit.config.layoutResolution;
         const current = parsePackagingConfig(arrangement.packaging);
+        if (!current.enabled || resolution?.status !== 'resolved'
+          || resolution.inputHash !== packagingAutoLayoutInputHash(batchPackagingLayoutInput(arrangement, current))) {
+          throw new BatchDomainError('conflict', '当前包装与布局结果不匹配，请刷新后重试');
+        }
         if (JSON.stringify(current.layoutResolution) === JSON.stringify(edit.config.layoutResolution)) return unchanged;
         // 后台重解析是派生缓存：不递增编辑修订、不清审核、不进入撤销历史。
-        arrangement.packaging = { ...current, layoutResolution: edit.config.layoutResolution };
+        arrangement.packaging = { ...asRecord(arrangement.packaging), layoutResolution: resolution };
         splitChanged = true;
       } else {
         const next = parsePackagingConfig(edit.config);
@@ -1760,9 +1775,10 @@ export function applyBatchOutputClipEdit(
     return unchanged;
   })();
   if (packagingSwitch) {
-    writeServiceLog('info', 'batch-packaging-switch', JSON.stringify({
+    const event = JSON.stringify({
       command: edit.type, outputVersionId: result.outputVersionId, editRevision: result.editRevision, ...packagingSwitch,
-    }));
+    });
+    afterCommit(() => writeServiceLog('info', 'batch-packaging-switch', event));
   }
   return result;
 }

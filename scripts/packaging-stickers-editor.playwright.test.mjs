@@ -90,6 +90,55 @@ async function eventually(check, message, timeoutMs = 10_000) {
   assert.fail(message);
 }
 
+async function verifyBatchStickerRecovery(baseUrl, page) {
+  const fixture = await (await page.request.get(baseUrl + '/__recovery_fixture')).json();
+  const outputUrl = (planId, action) => baseUrl + '/api/batch-production/batches/'
+    + fixture.batchId + '/outputs/' + planId + '/' + action + '?projectId=' + fixture.projectId;
+  async function read(planId) {
+    const response = await page.request.get(outputUrl(planId, 'arrangement'));
+    assert.equal(response.status(), 200);
+    return response.json();
+  }
+  const [first, second] = fixture.planIds;
+  const reviewed = await read(first);
+  const cleared = await read(second);
+  assert.deepEqual(reviewed.stickerRecovery, { status: 'manual', reason: 'reviewed' });
+  assert.deepEqual(cleared.stickerRecovery, { status: 'unneeded', reason: 'handled' });
+  async function post(planId, view, type, details = {}) {
+    return page.request.post(outputUrl(planId, 'clips'), { timeout: 150_000, data: {
+      type, expectedEditRevision: view.editRevision, expectedOutputVersionId: view.outputVersionId, ...details,
+    } });
+  }
+  assert.equal((await post(first, reviewed, 'recover_initial_stickers')).status(), 409);
+  assert.equal((await post(second, cleared, 'recover_initial_stickers')).status(), 409);
+  assert.equal((await page.request.post(baseUrl + '/__recovery_fixture/rework')).status(), 204);
+  const rework = await read(first);
+  assert.equal(rework.stickerRecovery.action, 'recover_initial_stickers');
+  const placement = await post(first, rework, 'recover_initial_stickers');
+  const result = await placement.json();
+  assert.equal(result.status, 'resolved', JSON.stringify(result));
+  const completed = await read(first);
+  assert.equal(completed.stickerRecovery.status, 'completed');
+  assert.equal(completed.packaging.stickers.length, 6);
+  assert.equal(completed.editRevision, rework.editRevision + 1);
+  assert.equal(completed.packaging.varsOverrides.title, rework.packaging.varsOverrides.title);
+  const manual = { ...completed.packaging.stickers[0], origin: { kind: 'manual' }, centerXPct: 7, centerYPct: 78 };
+  assert.ok((await post(first, completed, 'set_packaging', { config: {
+    ...completed.packaging, stickers: [manual, ...completed.packaging.stickers.slice(1)],
+  } })).ok());
+  const stale = await read(first);
+  assert.equal(stale.stickerRecovery.action, 'revalidate_packaging_layout');
+  const relayout = await post(first, stale, 'revalidate_packaging_layout');
+  const relayoutResult = await relayout.json();
+  assert.equal(relayoutResult.status, 'resolved', JSON.stringify(relayoutResult));
+  const revalidated = await read(first);
+  assert.equal(revalidated.editRevision, stale.editRevision);
+  assert.deepEqual(revalidated.packaging.stickers, stale.packaging.stickers, '仅更新派生布局，保留贴纸及手动坐标');
+  assert.equal(revalidated.stickerRecovery.status, 'completed');
+  assert.deepEqual(await read(second), cleared, '其他成片的明确清空与内容保持原样');
+  console.log('批量真实布局恢复通过：审核先返工、旧成片显式补齐、持久布局重算、手动位置与清空保护。');
+}
+
 async function verifyBatchCoverTitles(baseUrl, page) {
   let fixture;
   if (batchCoverOnly) {
@@ -1016,10 +1065,12 @@ async function verifySingleStickerEditor() {
 try {
   assert.ok(!batchCoverOnly || process.env.STICKER_TEST_TEAM !== '1', '批量封面单独验收使用本地隔离实例');
   server = await startServer();
-  browser = await chromium.launch({ headless: true, executablePath: chrome });
+  browser = await chromium.launch({ headless: true, executablePath: chrome, args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
   page = await browser.newPage({ ...server.browserOptions, viewport: { width: 1600, height: 1100 }, deviceScaleFactor: 1 });
+  await page.route(url => ['http:', 'https:'].includes(url.protocol) && url.origin !== server.baseUrl, route => route.abort());
   page.setDefaultTimeout(30_000);
   if (process.env.STICKER_TEST_TEAM !== '1') await verifyBatchCoverTitles(server.baseUrl, page);
+  if (batchCoverOnly) await verifyBatchStickerRecovery(server.baseUrl, page);
   if (!batchCoverOnly) await verifySingleStickerEditor();
   passed = true;
 } catch (error) {

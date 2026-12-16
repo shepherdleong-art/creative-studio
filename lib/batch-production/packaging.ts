@@ -168,9 +168,10 @@ type InitialStickerOptions = {
   outputVersionId: string;
   signal?: AbortSignal;
   resolveLayout?: typeof resolvePackagingAutoLayout;
+  reserveSolve?: (inputHash: string) => boolean;
 };
 
-function readInitialStickerWork(db: Database.Database, outputVersionId: string, action: 'read' | 'write') {
+function readInitialStickerWork(db: Database.Database, outputVersionId: string, action: 'read' | 'write', allowPaused = false) {
   const skipped = (reason: Extract<BatchInitialStickerState, { status: 'skipped' }>['reason']) =>
     ({ status: 'skipped', reason }) as const;
   const row = db.prepare(`
@@ -179,8 +180,8 @@ function readInitialStickerWork(db: Database.Database, outputVersionId: string, 
     JOIN batch_output_plans p ON p.id = o.planId AND p.currentVersionId = o.id
     JOIN batch_production_versions v ON v.id = p.batchVersionId AND v.inputState = 'frozen'
     JOIN batch_productions b ON b.id = v.batchId AND b.currentVersionId = v.id
-    WHERE o.id = ? AND b.controlState = 'running' AND b.deletedAt IS NULL
-  `).get(outputVersionId) as {
+    WHERE o.id = ? AND (b.controlState = 'running' OR (? AND b.controlState = 'paused')) AND b.deletedAt IS NULL
+  `).get(outputVersionId, Number(allowPaused)) as {
     arrangementJson: string; versionNumber: number; allocationRunId: string | null; planId: string;
   } | undefined;
   if (!row) return skipped('inactive');
@@ -201,7 +202,12 @@ function readInitialStickerWork(db: Database.Database, outputVersionId: string, 
   if (typeof editRevision !== 'number' || !Number.isSafeInteger(editRevision) || editRevision < 0) return skipped('legacy');
   // 未标记的历史成片只有在分配后从未改动时，才有证据排除贴纸选择。
   if (arrangement.initialStickerIntent !== 'pending' && editRevision !== 0) return skipped('legacy');
-  const input = batchPackagingLayoutInput(arrangement, config);
+  let input: ReturnType<typeof batchPackagingLayoutInput>;
+  try { input = batchPackagingLayoutInput(arrangement, config); }
+  catch (error) {
+    if (error instanceof BatchDomainError) return skipped('legacy');
+    throw error;
+  }
   const bodyFrames = Math.floor((input.totalSec - input.coverSec) * FINAL_EDIT_FPS + 1e-6);
   if (bodyFrames < STICKER_AUTO_MIN_BODY_FRAMES) return skipped('short');
   return {
@@ -211,8 +217,10 @@ function readInitialStickerWork(db: Database.Database, outputVersionId: string, 
 }
 
 /** 07 可按持久候选读取当前有效输入。读取不求解、不排队。 */
-export function readBatchInitialStickerState(db: Database.Database, outputVersionId: string): BatchInitialStickerState {
-  const work = readInitialStickerWork(db, outputVersionId, 'read');
+export function readBatchInitialStickerState(
+  db: Database.Database, outputVersionId: string, options?: { allowPaused?: boolean },
+): BatchInitialStickerState {
+  const work = readInitialStickerWork(db, outputVersionId, 'read', options?.allowPaused);
   return work.status === 'pending' ? { status: 'pending', inputHash: work.inputHash } : work;
 }
 
@@ -230,6 +238,9 @@ export async function prepareBatchOutputStickers(options: InitialStickerOptions)
     } };
   }
   const pending = { status: 'pending', inputHash: work.inputHash } as const;
+  if (options.reserveSolve && !options.reserveSolve(work.inputHash)) {
+    return { commit: () => readBatchInitialStickerState(db, outputVersionId) };
+  }
 
   let retryable = true;
   let resolved: FinalEditPackagingConfig | undefined;
@@ -241,7 +252,9 @@ export async function prepareBatchOutputStickers(options: InitialStickerOptions)
     });
   } catch (error) {
     signal?.throwIfAborted();
-    if ((error instanceof PackagingError || error instanceof PackagingStickerError) && error.code === 'sticker_auto_pool_invalid') retryable = false;
+    if ((error instanceof PackagingError || error instanceof PackagingStickerError)
+      && ['sticker_auto_pool_invalid', 'sticker_template_unsupported', 'sticker_layout_version_unsupported', 'layout_output_invalid']
+        .includes(error.code)) retryable = false;
   }
 
   return {
