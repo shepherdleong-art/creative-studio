@@ -2,25 +2,44 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { register } from 'node:module';
 import Database from 'better-sqlite3';
-import { ensureBatchSchemaReady } from '../lib/batch-production/schema.ts';
-import { createAsset, createAnalysisVersion } from '../lib/batch-production/assets.ts';
-import { createBatchProduction, createBatchProductionVersion, addAssetToPool } from '../lib/batch-production/versions.ts';
-import { createProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
-import { createOutputPlansForSnapshot } from '../lib/batch-production/plans.ts';
-import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } from '../lib/media-core/render-contract.ts';
 import type { FinalEditPackagingConfig } from '../lib/media-core/packaging-vars.ts';
-import { initializeBatchOutputStickers } from '../lib/batch-production/packaging.ts';
-import { packagingAutoLayoutInputHash, type resolvePackagingAutoLayout } from '../lib/media-core/packaging-auto-layout-service.ts';
-import {
+import type { resolvePackagingAutoLayout } from '../lib/media-core/packaging-auto-layout-service.ts';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-batch-allocation-store-'));
+process.env.CREATIVE_STUDIO_DATA_ROOT = root;
+process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = 'local';
+process.env.CREATIVE_STUDIO_MEDIA_CONCURRENCY = '2';
+register('./typescript-extension-loader.mjs', import.meta.url);
+const { ensureBatchSchemaReady } = await import('../lib/batch-production/schema.ts');
+const { createAsset, createAnalysisVersion } = await import('../lib/batch-production/assets.ts');
+const { createBatchProduction, createBatchProductionVersion, addAssetToPool } = await import('../lib/batch-production/versions.ts');
+const { createProjectScript, snapshotScriptIntoBatch } = await import('../lib/batch-production/scripts.ts');
+const { createOutputPlansForSnapshot } = await import('../lib/batch-production/plans.ts');
+const { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_FRAMES } = await import('../lib/media-core/render-contract.ts');
+const {
   clearBatchAssetExclusion,
   listBatchAssetExclusions,
   persistBatchAllocation,
   persistOutputReallocation,
   setBatchAssetExclusion,
-} from '../lib/batch-production/allocation-store.ts';
+} = await import('../lib/batch-production/allocation-store.ts');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-batch-allocation-store-'));
+const { initializeBatchOutputStickers, prepareBatchOutputStickers, readBatchInitialStickerState } = await import('../lib/batch-production/packaging.ts');
+const { packagingAutoLayoutInputHash } = await import('../lib/media-core/packaging-auto-layout-service.ts');
+const { editBatchOutput } = await import('../lib/batch-production/output-editing.ts');
+const { getBatchOutputArrangementView } = await import('../lib/batch-production/output-arrangement.ts');
+const { scheduleRenderAfterCoverChange } = await import('../lib/batch-production/phase-e.ts');
+const { createBatchRenderExecutor } = await import('../lib/batch-production/batch-render-executor.ts');
+const { registerManagedCopy } = await import('../lib/batch-production/media-catalog.ts');
+const { runFfmpeg } = await import('../lib/ffmpeg.ts');
+const { runPendingOnce } = await import('../lib/batch-production/runner.ts');
+const { listBatchTasks, listTaskAttempts } = await import('../lib/batch-production/tasks.ts');
+const { setBatchPlanReviews } = await import('../lib/batch-production/review.ts');
+const { restoreBatchOutputStickers } = await import('../lib/batch-production/sticker-copy.ts');
+const { cancelTask, stopBatch } = await import('../lib/batch-production/scheduler.ts');
+const { createLocalAccessContext, runWithAccessContext } = await import('../lib/media-core/access-context.ts');
 const db = new Database(path.join(root, 'workbench.db'));
 db.pragma('foreign_keys = ON');
 db.exec(`CREATE TABLE projects (id TEXT PRIMARY KEY, productName TEXT, sellingPointsJson TEXT, name TEXT NOT NULL); INSERT INTO projects (id, name) VALUES ('project-1', '测试项目');`);
@@ -42,9 +61,15 @@ try {
   });
   const snapshotId = snapshotScriptIntoBatch(db, versionId, { scriptId, copyCount: 2 });
   const plans = createOutputPlansForSnapshot(db, versionId, snapshotId);
-  const asset1 = createAsset(db, { projectId: 'project-1', sourceKind: 'managed', locationJson: { key: 'asset-1' }, contentFingerprint: 'sha256:asset-1', mediaKind: 'video' });
+  const testSource = async (color: string) => {
+    const sourcePath = path.join(root, color + '.mp4');
+    await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=' + color + ':s=96x128:r=24:d=8',
+      '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', sourcePath]);
+    return registerManagedCopy(db, 'project-1', { sourcePath, warmupSignal: AbortSignal.abort() });
+  };
+  const asset1 = await testSource('red');
   const analysis1 = createAnalysisVersion(db, { assetId: asset1, analyzerVersion: 'test', providerId: 'test', model: 'test', analysisJson: { durationUs: 8_000_000, usableRanges: [{ startUs: 0, endUs: 8_000_000, qualityScore: 1 }] } });
-  const asset2 = createAsset(db, { projectId: 'project-1', sourceKind: 'managed', locationJson: { key: 'asset-2' }, contentFingerprint: 'sha256:asset-2', mediaKind: 'video' });
+  const asset2 = await testSource('blue');
   const analysis2 = createAnalysisVersion(db, { assetId: asset2, analyzerVersion: 'test', providerId: 'test', model: 'test', analysisJson: { durationUs: 8_000_000, usableRanges: [{ startUs: 0, endUs: 8_000_000, qualityScore: 1 }] } });
   addAssetToPool(db, versionId, { assetId: asset1, analysisId: analysis1 });
   addAssetToPool(db, versionId, { assetId: asset2, analysisId: analysis2 });
@@ -65,8 +90,13 @@ try {
   assert.equal(initial.varsOverrides.subtitle, '标题', '包装副标题联动');
   assert.ok(Array.isArray(initial.pointCues), '默认包装卖点已持久化，预览和导出共用');
   assert.equal(initial.stickers, undefined, '求解完成前不能写入自动贴纸');
-  await assert.rejects(initializeBatchOutputStickers({ db, outputVersionId: firstVersion,
-    resolveLayout: async () => ({ status: 'infeasible' }), }), /基础贴纸自动布置未完成/);
+  const infeasible = await initializeBatchOutputStickers({ db, outputVersionId: firstVersion,
+    resolveLayout: async () => ({ status: 'infeasible' }), });
+  assert.equal(infeasible.status, 'failed');
+  assert.equal(infeasible.retryable, false, '确定无解不应自动重试');
+  const recoverable = await initializeBatchOutputStickers({ db, outputVersionId: firstVersion,
+    resolveLayout: async () => { throw new Error('fixture layout timeout'); }, });
+  assert.deepEqual(recoverable, { ...infeasible, retryable: true }, '同一有效输入报告可恢复故障');
   assert.deepEqual(readPackaging(firstVersion), initial, '求解失败时保留基础包装配置');
   const resolveLayout: typeof resolvePackagingAutoLayout = async (input) => ({
     schemaVersion: 1, status: 'resolved', runtimeBundleVersion: 2,
@@ -75,26 +105,87 @@ try {
     validation: { frameCount: 1, digest: 'fixture' },
   });
   const secondVersion = first.outputVersionIds[plans[1]];
-  assert.equal(await initializeBatchOutputStickers({ db, outputVersionId: secondVersion, async resolveLayout(input) {
+  assert.deepEqual(await initializeBatchOutputStickers({ db, outputVersionId: secondVersion, async resolveLayout(input) {
     db.prepare(`UPDATE batch_output_versions SET arrangementJson=json_set(arrangementJson, '$.review', json('{"decision":"approved"}')) WHERE id=?`)
       .run(secondVersion);
     return resolveLayout(input);
-  } }), false, '审核先提交时不得写入迟到的贴纸');
+  } }), { status: 'skipped', reason: 'reviewed' }, '审核先提交时不得写入迟到的贴纸');
   assert.equal(readPackaging(secondVersion).stickers, undefined);
   db.prepare(`UPDATE batch_output_versions SET arrangementJson=json_remove(arrangementJson, '$.review') WHERE id=?`).run(secondVersion);
+  assert.deepEqual(await initializeBatchOutputStickers({ db, outputVersionId: secondVersion, async resolveLayout(input) {
+    const resolution = await resolveLayout(input);
+    db.prepare(`UPDATE batch_output_versions SET arrangementJson=json_set(arrangementJson, '$.packaging.layoutResolution', json(?)) WHERE id=?`)
+      .run(JSON.stringify({ ...resolution, status: 'stale' }), secondVersion);
+    return resolution;
+  } }), { status: 'completed' }, '同内容的派生缓存更新不得拒绝已验证贴纸');
+
+  const readView = (planId: string) => getBatchOutputArrangementView(db, 'project-1', batchId, planId);
+  const otherBeforeEdit = readView(plans[1]);
+  const beforeEdit = readView(plans[0]);
+  const originalTask = scheduleRenderAfterCoverChange(db, 'project-1', batchId, plans[0]);
+  assert.ok(originalTask && beforeEdit.coverAssetId);
+  const oldSolveEntered = Promise.withResolvers<void>();
+  const releaseOldSolve = Promise.withResolvers<void>();
+  const framing = { scale: 1.2, offsetX: 0.1, offsetY: -0.1 };
+  const titlePosition = { x: 47, y: 18, scale: 0.9 };
+  let latestResolutionInput: Parameters<typeof resolvePackagingAutoLayout>[0] | undefined;
+  let solverCalls = 0;
+  const testCoverExecutor = createBatchRenderExecutor({
+    async resolveStickerLayout(input) {
+      solverCalls += 1;
+      if (solverCalls === 1) {
+        oldSolveEntered.resolve();
+        await releaseOldSolve.promise;
+      } else {
+        latestResolutionInput = input;
+      }
+      return resolveLayout(input);
+    },
+  });
+  const worker = { db, executors: [testCoverExecutor], concurrency: 1, log: () => {} };
+  const oldWork = runPendingOnce({ ...worker, workerId: 'old-cover' });
+  try {
+    await Promise.race([oldSolveEntered.promise, oldWork.then(() => assert.fail('旧封面任务没有进入求解'))]);
+    const edited = await editBatchOutput(db, 'project-1', batchId, plans[0], {
+      type: 'set_cover', assetId: beforeEdit.coverAssetId, timeUs: beforeEdit.coverTimeUs + 250_000, framing,
+      packaging: { ...initial, layouts: { [initial.template]: { cover: { title: titlePosition } } } },
+      expectedOutputVersionId: firstVersion, expectedEditRevision: beforeEdit.editRevision,
+    }, { wakeScheduler: () => {} });
+    assert.ok(edited.coverTaskId && edited.coverTaskId !== originalTask, '真实编辑入口应排入新契约任务');
+    assert.equal(await runPendingOnce({ ...worker, workerId: 'new-cover' }), 1);
+    assert.equal(listBatchTasks(db, batchId).find(task => task.id === edited.coverTaskId)?.status, 'succeeded');
+    const accepted = JSON.parse(listTaskAttempts(db, edited.coverTaskId)[0].resultJson!);
+    assert.deepEqual(accepted.initialStickers, { status: 'completed' });
+    assert.ok(fs.statSync(path.join(root, 'storage', accepted.coverRelativePath)).size > 0, '当前封面候选真实落盘');
+  } finally {
+    releaseOldSolve.resolve();
+    await oldWork;
+  }
+  assert.equal(listBatchTasks(db, batchId).find(task => task.id === originalTask)?.status, 'cancelled');
+  assert.equal(listTaskAttempts(db, originalTask)[0].resultJson, null, '旧封面不能落成成功结果');
+  assert.equal(fs.readdirSync(path.join(root, 'storage', 'batch-renders')).length, 1, '旧封面候选必须丢弃');
+  assert.equal(solverCalls, 2, '只求解旧、新各一次');
+  const afterEdit = readView(plans[0]);
+  assert.equal(afterEdit.coverTimeUs, beforeEdit.coverTimeUs + 250_000);
+  assert.equal(afterEdit.packaging?.enabled, true, '精调后包装仍开启');
+  assert.equal(afterEdit.packaging?.varsOverrides.title, initial.varsOverrides.title, '精调后标题仍在');
+  assert.deepEqual(afterEdit.coverFraming, framing);
+  assert.deepEqual(afterEdit.packaging?.layouts?.[initial.template]?.cover?.title, titlePosition, '保留手动标题位置');
+  assert.equal(afterEdit.packaging?.stickers?.length, 6, '新封面任务成功后应补齐六张首次贴纸');
+  assert.ok(latestResolutionInput && afterEdit.packaging);
+  assert.equal(afterEdit.packaging.layoutResolution?.inputHash,
+    packagingAutoLayoutInputHash({ ...latestResolutionInput, config: afterEdit.packaging }), '布局必须匹配当前有效输入');
+  assert.equal(afterEdit.editRevision, beforeEdit.editRevision + 2, '封面与贴纸各前进一次修订');
+  assert.deepEqual(readView(plans[1]), otherBeforeEdit, '同批另一条的内容与修订不受影响');
+
   const stickerIds = new Set<string>();
   for (const plan of plans) {
     const outputVersionId = first.outputVersionIds[plan];
-    assert.equal(await initializeBatchOutputStickers({ db, outputVersionId, async resolveLayout(input) {
-      const resolution = await resolveLayout(input);
-      db.prepare(`UPDATE batch_output_versions SET arrangementJson=json_set(arrangementJson, '$.packaging.layoutResolution', json(?)) WHERE id=?`)
-        .run(JSON.stringify({ ...resolution, status: 'stale' }), outputVersionId);
-      return resolution;
-    } }), true, '同内容的派生缓存更新不得拒绝已验证贴纸');
     const { stickers, layoutResolution } = readPackaging(outputVersionId);
     assert.equal(layoutResolution?.status, 'resolved');
     assert.equal(stickers?.length, 6, '首次封面任务应原子保存六张贴纸与规范布局');
-    assert.equal(await initializeBatchOutputStickers({ db, outputVersionId, resolveLayout }), false);
+    assert.deepEqual(await initializeBatchOutputStickers({ db, outputVersionId, resolveLayout: () => assert.fail('已完成不得重复求解') }),
+      { status: 'completed' });
     const output = first.result.outputs.find((item) => item.planId === plan)!;
     const bodyFrames = Math.floor(output.arrangement.targetDurationUs / 1e6 * FINAL_EDIT_FPS + 1e-6);
     for (const sticker of stickers) {
@@ -104,6 +195,22 @@ try {
       stickerIds.add(sticker.id);
     }
   }
+  // 布置先完成后连续精调：已保存的贴纸不能重抽。
+  const secondEdit = await editBatchOutput(db, 'project-1', batchId, plans[0], {
+    type: 'set_cover', assetId: beforeEdit.coverAssetId, timeUs: beforeEdit.coverTimeUs + 300_000,
+  }, { wakeScheduler: () => {} });
+  const thirdEdit = await editBatchOutput(db, 'project-1', batchId, plans[0], {
+    type: 'set_cover', assetId: beforeEdit.coverAssetId, timeUs: beforeEdit.coverTimeUs + 350_000,
+  }, { wakeScheduler: () => {} });
+  assert.ok(secondEdit.coverTaskId && thirdEdit.coverTaskId);
+  await runPendingOnce({ ...worker, workerId: 'second-edit' });
+  await runPendingOnce({ ...worker, workerId: 'third-edit' });
+  assert.equal(listBatchTasks(db, batchId).find(task => task.id === thirdEdit.coverTaskId)?.status, 'succeeded');
+  assert.equal(solverCalls, 2, '已经布置完成的成片不重复求解');
+  assert.deepEqual(readView(plans[0]).packaging?.stickers, afterEdit.packaging.stickers);
+  assert.equal(readView(plans[0]).editRevision, afterEdit.editRevision + 2);
+
+
   const packaged = readPackaging(firstVersion);
   assert.equal(Object.keys(first.outputVersionIds).length, 2);
   assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM batch_output_versions`).get() as { n: number }).n, 2);
@@ -131,6 +238,7 @@ try {
   const beforeOtherPointer = (db.prepare(`SELECT currentVersionId FROM batch_output_plans WHERE id = ?`).get(plans[1]) as { currentVersionId: string | null }).currentVersionId;
   const reallocated = persistOutputReallocation(db, 'project-1', versionId, plans[0], '换一种分配', { seed: 'reallocate-seed', now: () => new Date('2026-08-03T04:00:00.000Z') });
   assert.ok(reallocated.runId);
+  assert.deepEqual(readBatchInitialStickerState(db, firstVersion), { status: 'skipped', reason: 'inactive' });
   assert.deepEqual(readPackaging(reallocated.outputVersionIds[plans[0]]).stickers, packaged.stickers, '换画面沿用已有贴纸');
   assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM batch_output_versions WHERE planId = ?`).get(plans[1]) as { n: number }).n, beforeOther, '单条重分配不得增加其他计划版本');
   assert.equal((db.prepare(`SELECT currentVersionId FROM batch_output_plans WHERE id = ?`).get(plans[1]) as { currentVersionId: string | null }).currentVersionId, beforeOtherPointer, '单条重分配不得改变其他计划当前指针');
@@ -268,6 +376,142 @@ try {
     '自动排不满时保留用户原有成片');
   assert.equal((db.prepare('SELECT count(*) AS n FROM batch_output_versions WHERE planId = ?')
     .get(histPlans[0]) as { n: number }).n, countBeforeShortage, '不得保存缺画面的半成品');
+
+  const freshOutput = (label: string, endUs = 6_000_000) => {
+    const fixtureBatch = createBatchProduction(db, 'project-1', label);
+    const fixtureVersion = createBatchProductionVersion(db, fixtureBatch, { copyCount: 1 });
+    const fixtureScript = createProjectScript(db, 'project-1', {
+      sourceKind: 'script_draft', sourceId: label, sourceVersion: 'v1', title: '首次贴纸保护',
+      bodyText: JSON.stringify({ segments: [{ id: 'body', text: '正文', startUs: 0, endUs }] }),
+    });
+    const fixtureSnapshot = snapshotScriptIntoBatch(db, fixtureVersion, { scriptId: fixtureScript, copyCount: 1 });
+    const [planId] = createOutputPlansForSnapshot(db, fixtureVersion, fixtureSnapshot);
+    addAssetToPool(db, fixtureVersion, { assetId: asset1, analysisId: analysis1 });
+    addAssetToPool(db, fixtureVersion, { assetId: asset2, analysisId: analysis2 });
+    db.prepare("UPDATE batch_production_versions SET inputState='frozen', frozenAt='2026-08-03' WHERE id=?").run(fixtureVersion);
+    db.prepare("UPDATE batch_productions SET status='running', currentVersionId=? WHERE id=?").run(fixtureVersion, fixtureBatch);
+    const outputVersionId = persistBatchAllocation(db, 'project-1', fixtureVersion, { seed: label }).outputVersionIds[planId];
+    assert.ok(outputVersionId);
+    const read = () => getBatchOutputArrangementView(db, 'project-1', fixtureBatch, planId);
+    const savePackaging = (patch: Partial<FinalEditPackagingConfig>) => editBatchOutput(db, 'project-1', fixtureBatch, planId, {
+      type: 'set_packaging', config: { ...read().packaging!, ...patch },
+      expectedOutputVersionId: outputVersionId, expectedEditRevision: read().editRevision,
+    }, { wakeScheduler: () => {} });
+    return { batchId: fixtureBatch, planId, outputVersionId, read, savePackaging };
+  };
+  const unexpectedLayout = () => assert.fail('明确跳过时不得求解');
+  const short = freshOutput('143-frames', 5_958_334);
+  assert.equal(Math.floor(short.read().visualDurationUs * FINAL_EDIT_FPS / 1e6), 143);
+  assert.deepEqual(await initializeBatchOutputStickers({ db, outputVersionId: short.outputVersionId, resolveLayout: unexpectedLayout }),
+    { status: 'skipped', reason: 'short' });
+
+  const simultaneous = freshOutput('144-frames');
+  assert.equal(simultaneous.read().visualDurationUs * FINAL_EDIT_FPS / 1e6, 144);
+  const concurrentOptions = { db, outputVersionId: simultaneous.outputVersionId, resolveLayout };
+  const [left, right] = await Promise.all([
+    prepareBatchOutputStickers(concurrentOptions), prepareBatchOutputStickers(concurrentOptions),
+  ]);
+  await editBatchOutput(db, 'project-1', simultaneous.batchId, simultaneous.planId,
+    { type: 'set_narration_gain', gainDb: 3 }, { wakeScheduler: () => {} });
+  assert.deepEqual(right.commit(), { status: 'completed' });
+  const afterOneCommit = simultaneous.read();
+  assert.deepEqual(left.commit(), { status: 'completed' });
+  assert.deepEqual(simultaneous.read(), afterOneCommit, '两个已求解候选只提交一次');
+  assert.equal(afterOneCommit.narration.gainDb, 3);
+  assert.equal(afterOneCommit.editRevision, 2);
+
+  const manualFixture = freshOutput('changed-input-and-manual');
+  const prepared = await prepareBatchOutputStickers({ db, outputVersionId: manualFixture.outputVersionId, resolveLayout });
+  await manualFixture.savePackaging({ varsOverrides: { ...manualFixture.read().packaging!.varsOverrides, title: '手动标题' } });
+  const changedInput = prepared.commit();
+  assert.equal(changedInput.status, 'pending', '输入变化应留下按当前身份重新求解的机会');
+  assert.equal(manualFixture.read().packaging?.stickers, undefined);
+  const pendingManual = await prepareBatchOutputStickers({
+    db, outputVersionId: manualFixture.outputVersionId, resolveLayout,
+  });
+  const manual = { ...afterOneCommit.packaging!.stickers![0], origin: { kind: 'manual' as const } };
+  await manualFixture.savePackaging({ stickers: [manual] });
+  assert.deepEqual(pendingManual.commit(), { status: 'skipped', reason: 'handled' });
+  assert.deepEqual(manualFixture.read().packaging?.stickers, [manual]);
+  await manualFixture.savePackaging({ stickers: [] });
+  assert.deepEqual(await initializeBatchOutputStickers({ db, outputVersionId: manualFixture.outputVersionId, resolveLayout: unexpectedLayout }),
+    { status: 'skipped', reason: 'handled' });
+  assert.deepEqual(manualFixture.read().packaging?.stickers, []);
+
+  const restoredStickers = freshOutput('restore-sticker-snapshot');
+  const beforeRestore = await prepareBatchOutputStickers({ db, outputVersionId: restoredStickers.outputVersionId, resolveLayout });
+  const restoreStickers = (snapshot: { stickers?: FinalEditPackagingConfig['stickers'] }) => restoreBatchOutputStickers(
+    db, 'project-1', restoredStickers.batchId, { targets: [{
+      planId: restoredStickers.planId, expectedOutputVersionId: restoredStickers.outputVersionId,
+      expectedEditRevision: restoredStickers.read().editRevision, snapshot,
+    }] },
+  );
+  const saved = restoreStickers({ stickers: [manual] });
+  restoreStickers(saved.targets[0].before);
+  assert.equal(restoredStickers.read().packaging?.stickers, undefined);
+  assert.deepEqual(beforeRestore.commit(), { status: 'skipped', reason: 'handled' }, '复制撤销恢复无字段时保留已处理意图');
+
+  const disabled = freshOutput('explicit-disable');
+  const disabledWork = await prepareBatchOutputStickers({ db, outputVersionId: disabled.outputVersionId, resolveLayout });
+  await disabled.savePackaging({ enabled: false });
+  assert.deepEqual(disabledWork.commit(), { status: 'skipped', reason: 'disabled' });
+  assert.equal(disabled.read().packaging?.stickers, undefined);
+
+  const reviewed = freshOutput('reviewed-before-result');
+  const reviewedWork = await prepareBatchOutputStickers({ db, outputVersionId: reviewed.outputVersionId, resolveLayout });
+  for (const decision of ['approved', null, 'rework'] as const) {
+    setBatchPlanReviews(db, 'project-1', reviewed.batchId, { planIds: [reviewed.planId], decision });
+    assert.deepEqual(reviewedWork.commit(), { status: 'skipped', reason: 'reviewed' });
+    assert.equal(reviewed.read().packaging?.stickers, undefined);
+  }
+
+  const stopped = freshOutput('stopped-before-result');
+  const stoppedWork = await prepareBatchOutputStickers({ db, outputVersionId: stopped.outputVersionId, resolveLayout });
+  stopBatch(db, 'project-1', stopped.batchId);
+  assert.deepEqual(stoppedWork.commit(), { status: 'skipped', reason: 'inactive' });
+  assert.equal(stopped.read().packaging?.stickers, undefined);
+
+  const revoked = freshOutput('permission-revoked');
+  let hasAccess = true;
+  const access = { ...createLocalAccessContext(), assertAccess() {
+    if (!hasAccess) throw new Error('fixture access revoked');
+  } };
+  await runWithAccessContext(access, async () => {
+    const work = await prepareBatchOutputStickers({ db, outputVersionId: revoked.outputVersionId, resolveLayout });
+    hasAccess = false;
+    assert.throws(work.commit, /fixture access revoked/);
+  });
+  assert.equal(revoked.read().packaging?.stickers, undefined);
+
+  // 真实封面任务的取消和成功落账回滚均不能留下贴纸、文件或完成结果。
+  for (const failure of ['cancel', 'rollback'] as const) {
+    const guarded = freshOutput(failure + '-cover');
+    const taskId = scheduleRenderAfterCoverChange(db, 'project-1', guarded.batchId, guarded.planId);
+    assert.ok(taskId);
+    const renderRoot = path.join(root, 'storage', 'batch-renders');
+    const filesBefore = fs.readdirSync(renderRoot).sort();
+    const executor = createBatchRenderExecutor({
+      async resolveStickerLayout(input) {
+        if (failure === 'cancel') cancelTask(db, 'project-1', taskId);
+        return resolveLayout(input);
+      },
+    });
+    if (failure === 'rollback') {
+      db.exec(`CREATE TEMP TRIGGER reject_sticker_cover_commit BEFORE UPDATE OF status ON batch_task_attempts
+        WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT, 'fixture success rollback'); END`);
+    }
+    await runPendingOnce({ ...worker, workerId: failure, executors: [executor] });
+    if (failure === 'rollback') db.exec('DROP TRIGGER reject_sticker_cover_commit');
+    const attempt = listTaskAttempts(db, taskId)[0];
+    assert.equal(attempt.status, failure === 'cancel' ? 'interrupted' : 'failed');
+    assert.equal(listBatchTasks(db, guarded.batchId).find(task => task.id === taskId)?.status,
+      failure === 'cancel' ? 'cancelled' : 'failed');
+    if (failure === 'rollback') assert.match(attempt.errorMessage ?? '', /fixture success rollback/);
+    assert.equal(attempt.resultJson, null);
+    assert.equal(guarded.read().packaging?.stickers, undefined);
+    assert.equal(guarded.read().editRevision, 0);
+    assert.deepEqual(fs.readdirSync(renderRoot).sort(), filesBefore);
+  }
 
   console.log('batch allocation store tests passed');
 } finally {
