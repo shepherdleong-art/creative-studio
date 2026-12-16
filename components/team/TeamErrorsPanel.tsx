@@ -45,6 +45,7 @@ type ErrorItem = {
   statusCode: number | null;
   safeMessage: string;
   actionHint: string;
+  videoPollStatus?: 'checking' | 'failed' | 'recovered';
   origin: 'server' | 'server_api' | 'worker' | 'client';
   outcome: 'final' | 'recovered';
   resolvedAt: string | null;
@@ -316,9 +317,11 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                       <Tag tone="idle">{item.pageLabel}</Tag>
                     )}
                     <Tag tone="idle">{ORIGIN_LABELS[item.origin]}</Tag>
-                    <Tag tone={item.outcome === 'recovered' ? 'ok' : 'fail'}>
-                      {item.outcome === 'recovered' ? '已自动恢复' : '最终失败'}
-                    </Tag>
+                    {item.videoPollStatus === 'checking' ? <Tag tone="warn">待核查</Tag> : (
+                      <Tag tone={item.outcome === 'recovered' ? 'ok' : 'fail'}>
+                        {item.outcome === 'recovered' ? '已自动恢复' : '最终失败'}
+                      </Tag>
+                    )}
                     {item.resolvedAt && <Tag tone="ok">已处理</Tag>}
                   </div>
                   <p className="mt-2.5 break-words text-[13px] text-ink">{summary}</p>
