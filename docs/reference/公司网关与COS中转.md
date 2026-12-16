@@ -13,7 +13,7 @@
 
 macOS 启动器只对 LiteLLM 子进程清除大小写两套 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，避免 Codex 或终端的公网代理接管公司网关请求；这不会改变 Codex、Next 或父 shell 的代理环境。若代理客户端启用 TUN/全局路由，还必须在客户端把公司网关域名及所需私网网段置于高优先级 `DIRECT` 规则，因为进程环境变量无法绕过系统路由层截流。
 
-`config.yaml` 的请求可靠性参数必须放在 `router_settings`，不能写成顶层字段：当前生产值为 `num_retries: 0`、`timeout: 110` 秒。应用侧超时是 120 秒；代理必须先终止上游并返回，避免客户端先断开后 LiteLLM 仍占用公司并发。应用可按业务语义做一次顺序重试，LiteLLM 内部不得再叠加不可见重试。`scripts/litellm-router-timeout.test.mjs` 用本机假上游验证单次请求及超时断连，不访问公司网络。
+常规请求沿用 `router_settings` 的 `num_retries: 0` 与 `timeout: 110` 秒。详情页中公司 DeepSeek V4.1 Flash 的 240 秒识图与脚本正文长请求通过回环代理逐次使用 `timeout: 230`，同别名的普通请求和历史短快照仍用既有时限。应用可按业务规则顺序重试。隔离验收及正式服核验和回退见[详情页识图代理时限变更与回滚](../2026-12-16-详情页识图代理超时变更与回滚.md)。
 
 ## `company-gateway-size.ts` — size 白名单、吸附与裁切映射
 

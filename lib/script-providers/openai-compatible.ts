@@ -23,6 +23,12 @@ import {
   safeProviderErrorHint,
 } from './error-diagnostics.ts';
 import { runLlmTransport, type LlmExecutionTransport } from './transport-execution.ts';
+import { isLoopbackLiteLlmUrl } from '../provider-execution-gate.ts';
+import {
+  COMPANY_DEEPSEEK_SCRIPT_LIMITS,
+  COMPANY_DEEPSEEK_SCRIPT_MODEL,
+  COMPANY_DEEPSEEK_SCRIPT_PROXY_TIMEOUT_SECONDS,
+} from './company-deepseek.ts';
 
 const DEFAULT_CHAT_TIMEOUT_MS = 120_000;
 
@@ -124,6 +130,13 @@ export async function chatCompletion(
     ],
     ...(defaults.maxTokens !== undefined ? { max_tokens: defaults.maxTokens } : {}),
   };
+  // 按实际执行的超时选择代理预算。旧快照会在调用适配器之前恢复自己的预算。
+  const refType = options.usageContext?.refType;
+  if ((refType === 'script-studio-vision' || refType === 'script-studio-generate')
+    && runtime?.executionScope === 'company' && model === COMPANY_DEEPSEEK_SCRIPT_MODEL
+    && options.timeoutMs === COMPANY_DEEPSEEK_SCRIPT_LIMITS.timeoutMs && isLoopbackLiteLlmUrl(baseUrl)) {
+    body.timeout = COMPANY_DEEPSEEK_SCRIPT_PROXY_TIMEOUT_SECONDS;
+  }
   if (defaults.reasoning && supportsHighEffort(model)) body.reasoning_effort = 'high';
   if (isDefaultTemperatureOnlyModel(model) || defaultTemperatureOnlyModels.has(modelKey)) {
     body.temperature = 1;
@@ -215,7 +228,7 @@ export async function chatCompletion(
       if (!rawText.trim()) {
         // 只有完整、明确结束的分析响应才可结算。拒答、工具调用和响应中断仍走原保护。
         if (options.thinking === 'disabled' && options.usageContext?.refType === 'video-analysis'
-          && runtime?.executionScope === 'company' && model === 'DeepSeek-V4-1-Flash-OpenAi'
+          && runtime?.executionScope === 'company' && model === COMPANY_DEEPSEEK_SCRIPT_MODEL
           && choice?.message && typeof choice.message === 'object' && !Array.isArray(choice.message)
           && !choice.message.refusal && !choice.message.tool_calls
           && (content == null || typeof content === 'string')
