@@ -2,7 +2,8 @@ import type Database from 'better-sqlite3';
 import type { BatchTaskExecutor } from './executors.ts';
 import { registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
 import { withMediaResource } from '../media-core/media-resource-gate.ts';
-import { initializeBatchOutputStickers } from './packaging.ts';
+import { prepareBatchOutputStickers } from './packaging.ts';
+import type { resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
 import { publishSelectedBatchOutputs } from './phase-e.ts';
 import {
   discardBatchCoverRenderResult,
@@ -21,6 +22,7 @@ export interface BatchRenderExecutorOptions {
   renderRoot?: string;
   /** 整片渲染完成后是否自动发布为正式产物（默认开启；测试可显式关闭）。 */
   autoPublish?: boolean;
+  resolveStickerLayout?: typeof resolvePackagingAutoLayout;
   /** Optional local narration seam. It must return an already prepared path + full fingerprint. */
   resolveNarration?: (input: {
     db: Database.Database;
@@ -96,16 +98,14 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
             percent: progress.percent,
           }),
         };
-        const result = await withMediaResource(
+        const { stickers, result } = await withMediaResource(
           { taskId: claim.task.id, step: 'render-cover', wait: false, signal },
           async () => {
-            try {
-              await initializeBatchOutputStickers({ db, outputVersionId: lineage.outputVersionId, signal });
-            } catch {
-              signal?.throwIfAborted();
-              console.warn('[batch-packaging] 基础贴纸布置未完成，可在审片中重试');
-            }
-            return renderBatchOutputCover(coverInput);
+            const stickers = await prepareBatchOutputStickers({
+              db, outputVersionId: lineage.outputVersionId, signal, resolveLayout: options.resolveStickerLayout,
+            });
+            const result = await renderBatchOutputCover(coverInput);
+            return { stickers, result };
           },
         );
         const resultJson = { ...result, coverAbsolutePath: undefined };
@@ -113,7 +113,8 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
           resultJson,
           commit() {
             registerOutput(result.coverAbsolutePath, 'image/png');
-            return { resultJson };
+            const initialStickers = stickers.commit();
+            return { resultJson: { ...resultJson, initialStickers } };
           },
           discard: () => discardBatchCoverRenderResult(result),
         };

@@ -255,6 +255,9 @@ function writeTarget(
   const reviewCleared = context.arrangement.review !== undefined && context.arrangement.review !== null;
   applySnapshot(context.packaging, after);
   context.arrangement.packaging = context.packaging;
+  if (context.arrangement.initialStickerIntent === 'pending' && (before.stickers !== undefined || after.stickers !== undefined)) {
+    context.arrangement.initialStickerIntent = 'handled';
+  }
   context.arrangement.editRevision = context.editRevision + 1;
   delete context.arrangement.review;
   const updated = db.prepare(`UPDATE batch_output_versions SET arrangementJson = ? WHERE id = ? AND planId = ?`)
