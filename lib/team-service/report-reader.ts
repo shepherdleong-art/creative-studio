@@ -20,6 +20,20 @@ function readers(): Map<string, Lane> {
   return scope[key] ??= new Map();
 }
 
+export class TeamReportCanceled extends Error {
+  readonly signal: AbortSignal;
+
+  constructor(signal: AbortSignal) {
+    super('报表读取已取消。', { cause: signal.reason });
+    this.signal = signal;
+    this.name = 'AbortError';
+  }
+}
+
+function checkCanceled(signal?: AbortSignal) {
+  if (signal?.aborted) throw new TeamReportCanceled(signal);
+}
+
 function unavailable() {
   return new TeamUsageError(503, 'report_unavailable', '统计暂不可用，请稍后重试。');
 }
@@ -30,12 +44,14 @@ function pump(lane: Lane) {
   const job = lane.queue.shift();
   if (!job) { lane.worker.unref(); return; }
   lane.current = job;
+  // 已投递的只读查询自行收尾，成功回包仍会检查取消。
+  // 查询故障先于取消检查返回，避免断连掩盖真正的异常。
+  job.signal?.removeEventListener('abort', job.cancel);
   lane.worker.ref();
   const { id, actor, kind, input } = job;
   try {
     lane.worker.postMessage({ id, actor, kind, input });
   } catch (error) {
-    job.signal?.removeEventListener('abort', job.cancel);
     job.reject(error);
     lane.current = undefined;
     pump(lane);
@@ -58,7 +74,6 @@ function openLane(name: string, filename: string, file: string): Lane {
     const job = lane.current;
     if (!job || job.id !== id) return;
     lane.current = undefined;
-    job.signal?.removeEventListener('abort', job.cancel);
     if (error) job.reject(new TeamUsageError(error.status, error.code, error.message));
     else job.resolve(value);
     pump(lane);
@@ -84,7 +99,7 @@ function target(kind: ReportKind) {
 export async function readTeamReport<K extends ReportKind>(
   db: Database.Database, actor: TeamViewer, kind: K, input: ReportInput<K>, signal?: AbortSignal,
 ): Promise<ReportResult<K>> {
-  signal?.throwIfAborted();
+  checkCanceled(signal);
 
   // 团队发布包在 app/lib 中附带和服务同版本的运维源码，Node 22 原生加载。
   // 个人版、内存库和调用方已有事务必须使用原连接和同一视图。
@@ -92,7 +107,9 @@ export async function readTeamReport<K extends ReportKind>(
   if (!isMainThread || process.env.NODE_ENV !== 'production'
     || process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE !== 'server'
     || db.memory || db.inTransaction || !existsSync(filename)) {
-    return await executeReport(db, actor, kind, input);
+    const result = await executeReport(db, actor, kind, input);
+    checkCanceled(signal);
+    return result;
   }
   const file = path.resolve(db.name);
   if (file !== path.resolve(dataRoot(), 'data', 'workbench.db')) throw unavailable();
@@ -106,15 +123,15 @@ export async function readTeamReport<K extends ReportKind>(
       cancel: () => {
         const index = lane.queue.indexOf(job);
         if (index >= 0) lane.queue.splice(index, 1);
-        reject(signal?.reason);
+        if (signal) reject(new TeamReportCanceled(signal));
       },
     };
     lane.queue.push(job);
     signal?.addEventListener('abort', job.cancel, { once: true });
     pump(lane);
   });
-  signal?.throwIfAborted();
   assertReportActor(db, viewer);
+  checkCanceled(signal);
   return result as ReportResult<K>;
 }
 
