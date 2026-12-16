@@ -274,7 +274,8 @@ function formatClock(seconds: number): string {
 function stageMessage(stage: StageView, task: ScriptStudioTaskSnapshot): string {
   const payload = stage.payload || {};
   if (stage.stage === 'extract') {
-    const { candidateCount, productName, running, reason } = extractionProgress(stage, task);
+    const { candidateCount, productName, queued, running, reason } = extractionProgress(stage, task);
+    if (queued) return '等待识图名额';
     if (running) return '正在识别图片中的商品信息与卖点文案';
     const identity = [productName, payload.brand, payload.category].map(asText).filter(Boolean).join(' · ');
     const count = candidateCount === undefined ? '' : `归并后得到候选卖点 ${candidateCount} 条`;
@@ -377,6 +378,7 @@ function stageArtifact(stage: StageView | undefined, task: ScriptStudioTaskSnaps
     case 'extract': {
       const extraction = extractionProgress(stage, task);
       const { candidateCount, productName, reason, stopped, failed } = extraction;
+      if (extraction.queued) return { ...base, title: '等待识图名额', status: '排队中', copy: '有可用名额后会自动继续。', items: [] };
       const knownCount = candidateCount !== undefined;
       return {
         ...base,
@@ -1203,6 +1205,13 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     }
   }, [advanceStartedTask, projectId, task, updateTask]);
 
+  // 仅在用户主动选择复用时退出终态详情。保留历史记录和原任务的停止状态。
+  const chooseTemplates = useCallback(() => {
+    setTask(current => current?.status === 'cancelled' || current?.status === 'failed' ? null : current);
+    setError('');
+    setStep(2);
+  }, []);
+
   const regenerateGroup = useCallback(() => {
     if (!libraryRevisionId) {
       setError('当前项目没有可复用的卖点库');
@@ -1212,7 +1221,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
     if (!pendingRegenerationRef.current && regenerateMode === 'template_rewrite') {
       setProductionMode('template_rewrite');
       setTargetDurationSec(regenerateDuration);
-      setStep(2);
+      chooseTemplates();
       return;
     }
     if (!providerId) {
@@ -1238,7 +1247,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
       setRegeneratePending(true);
     }
     void runRegenerateAction(pendingRegenerationRef.current);
-  }, [libraryRevisionId, regenerateMode, regenerateDuration, regenerateCount, creativeBrief, providerId, runRegenerateAction]);
+  }, [libraryRevisionId, regenerateMode, regenerateDuration, regenerateCount, creativeBrief, providerId, runRegenerateAction, chooseTemplates]);
 
   const cancelTask = useCallback(async () => {
     if (!task || !['queued', 'running'].includes(task.status)) return;
@@ -1656,7 +1665,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                 type="button"
                 onClick={() => {
                   if (productionMode === 'template_rewrite' && libraryReady && !pendingDirectory) {
-                    setStep(2);
+                    chooseTemplates();
                     return;
                   }
                   void handleAnalyze();
@@ -1720,7 +1729,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
               <div>
                 <h3 className="text-base font-semibold">
                   {taskRunning
-                    ? (extractOnlyTask ? 'AI 正在提取详情页卖点' : task.mode === 'reuse' ? 'AI 正在生成新一组脚本' : 'AI 正在处理这组任务')
+                    ? (task.status === 'queued' ? '任务排队中' : extractOnlyTask ? 'AI 正在提取详情页卖点' : task.mode === 'reuse' ? 'AI 正在生成新一组脚本' : 'AI 正在处理这组任务')
                     : task.status === 'failed'
                       ? '任务未通过'
                       : task.status === 'cancelled'
@@ -1804,7 +1813,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                       {artifact.copy && <p className="mt-1.5 text-xs leading-5 text-ink-secondary">{artifact.copy}</p>}
                     </div>
                     <span className={`flex-none rounded-full px-2.5 py-1 text-[0.68rem] font-semibold ${
-                      artifact.status === '进行中' ? 'bg-accent-tint text-accent' : artifact.status === '未通过' ? 'bg-warn-tint text-warn' : artifact.status === '已停止' ? 'bg-surface-subtle text-ink-secondary' : 'bg-ok-tint text-ok'
+                      (artifact.status === '进行中' || artifact.status === '排队中') ? 'bg-accent-tint text-accent' : artifact.status === '未通过' ? 'bg-warn-tint text-warn' : artifact.status === '已停止' ? 'bg-surface-subtle text-ink-secondary' : 'bg-ok-tint text-ok'
                     }`}
                     >
                       {artifact.status}

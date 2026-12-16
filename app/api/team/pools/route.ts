@@ -9,7 +9,7 @@ import {
   updateUnifiedImageCongestion,
 } from '@/lib/team-service/pools';
 import { readRuntimeConfig } from '@/lib/team-service/config';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { canceledTeamReportResponse, readTeamReport } from '@/lib/team-service/report-reader';
 import type { PoolChange } from '@/lib/team-service/pools';
 
 function viewer() {
@@ -24,7 +24,7 @@ async function __teamRouteGET(request: Request) {
       headers: { 'Cache-Control': 'private, no-store' },
     });
   } catch (error) {
-    return teamServiceError(error, '资源池状态读取失败。');
+    return canceledTeamReportResponse(error, request.signal) ?? teamServiceError(error, '资源池状态读取失败。');
   }
 }
 

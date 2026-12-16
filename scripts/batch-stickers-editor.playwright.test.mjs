@@ -26,7 +26,8 @@ import { registerReadyTeamFile } from '../lib/team-service/files/registry.ts';
 const reviewExportOnly = process.argv.includes('--review-export-only');
 const coverRebaseOnly = process.argv.includes('--cover-rebase-only');
 const copyHistoryOnly = process.argv.includes('--copy-history-only');
-const firstStickerFixture = reviewExportOnly || coverRebaseOnly;
+const coverFirstOnly = process.argv.includes('--cover-first-only');
+const firstStickerFixture = reviewExportOnly || coverRebaseOnly || coverFirstOnly;
 if (reviewExportOnly) {
   assert.ok(process.env.STICKER_TEST_STANDALONE && process.env.STICKER_TEST_TEAM === '1',
     '--review-export-only 需要团队 standalone 隔离实例');
@@ -494,6 +495,55 @@ async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arran
   const drawer = page.getByRole('dialog', { name: '精调封面' });
   const time = drawer.getByRole('slider', { name: '封面截帧时间' });
   await time.press('ArrowRight');
+  if (coverFirstOnly) {
+    const saved = page.waitForResponse(response => response.url() === server.baseUrl + clipsPath(spec) + query
+      && response.request().postDataJSON()?.type === 'set_cover');
+    await drawer.getByRole('button', { name: '应用封面', exact: true }).click();
+    const receipt = await (await saved).json();
+    assert.equal(receipt.editRevision, before.editRevision + 1);
+    await drawer.waitFor({ state: 'hidden' });
+    await eventually(async () => (await fetchArrangement(spec)).packaging.stickers?.length === 6, '精调后等待首次贴纸', 120_000);
+    const withStickers = await fetchArrangement(spec);
+    assert.notEqual(withStickers.coverTimeUs, before.coverTimeUs);
+    assert.equal(withStickers.editRevision, receipt.editRevision + 1);
+    const undo = page.getByTitle('撤销 (⌘Z)');
+    await eventually(() => undo.isEnabled(), '先精调、后自动布置时仍能撤销');
+    await undo.click();
+    await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === before.coverTimeUs, '撤销只恢复截帧');
+    const undone = await fetchArrangement(spec);
+    assert.deepEqual(undone.packaging, withStickers.packaging);
+    const redo = page.getByTitle('重做 (⌘⇧Z)');
+    await eventually(() => redo.isEnabled(), '精调撤销后可重做');
+    await inspector.getByRole('button', { name: '包装', exact: true }).click();
+    await page.getByRole('tab', { name: '贴纸', exact: true }).click();
+    const panel = page.locator('#batch-packaging-stickers-panel');
+    await panel.getByRole('button', { name: /^添加贴纸 / }).first().waitFor();
+    const trigger = panel.getByRole('button', { name: /^预览动效 / });
+    await eventually(async () => await trigger.isEnabled() && await redo.isEnabled(), '贴纸面板和历史须就绪');
+    await trigger.press('Enter');
+    const popover = page.getByRole('dialog', { name: '选择贴纸动效' });
+    const option = popover.getByRole('button', { name: '关闭动效选择' });
+    await option.focus();
+    const writes = [];
+    const recordHistory = request => {
+      if (request.method() === 'POST' && request.url() === server.baseUrl + clipsPath(spec) + query) writes.push(request);
+    };
+    page.on('request', recordHistory);
+    await page.keyboard.press('Control+Shift+Z');
+    assert.equal(await popover.isVisible(), true);
+    await page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'hidden' });
+    assert.deepEqual(await fetchArrangement(spec), undone, '动效弹窗内部不能误触重做');
+    page.off('request', recordHistory);
+    assert.equal(writes.length, 0);
+    await eventually(() => redo.isEnabled(), '退出弹窗后可以重做');
+    await redo.click();
+    await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === withStickers.coverTimeUs, '重做恢复精调截帧');
+    assert.deepEqual((await fetchArrangement(spec)).packaging, withStickers.packaging);
+    assert.deepEqual(pageErrors, []);
+    console.log('先精调、后布置贴纸，撤销、动效弹窗快捷键隔离和重做通过');
+    return;
+  }
   const workspaceUrl = batch + '/workspace' + query;
   const arrangementUrl = server.baseUrl + arrangementPath(spec) + query;
   const beforeWorkspace = await (await page.request.get(workspaceUrl)).json();
@@ -624,7 +674,7 @@ async function run() {
     await verifyReviewExport(fixture, fetchArrangement, clipsPath);
     return;
   }
-  if (coverRebaseOnly) {
+  if (coverRebaseOnly || coverFirstOnly) {
     await verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arrangementPath);
     return;
   }

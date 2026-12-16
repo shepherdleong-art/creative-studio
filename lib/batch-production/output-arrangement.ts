@@ -216,7 +216,9 @@ export interface BatchOutputClipEditResult {
   /** 这次有效编辑是否真的清除了既有审核态（reviewCleared=true 时前端应提示重新审核）。 */
   reviewCleared: boolean;
   warnings: string[];
-  /** 当前封面-only 变更与后台首次贴纸合并时，撤销应使用的已提交包装。 */
+  /** 仅精调截帧或构图时，记录保存后快照，用于精确回放封面。 */
+  savedCoverBasis?: string;
+  /** 当前封面变更与后台首次贴纸合并时，撤销应使用的已提交包装。 */
   coverRebase?: { beforeEditRevision: number; packaging: FinalEditPackagingConfig };
 }
 
@@ -1778,6 +1780,8 @@ export function applyBatchOutputClipEdit(
         visualChanged: true,
         reviewCleared: reviewPresentBefore,
         warnings,
+        ...(edit.type === 'set_cover' && edit.title === undefined && edit.packaging === undefined
+          ? { savedCoverBasis: batchCoverEditBasis(arrangement) } : {}),
         ...(coverRebase ? { coverRebase } : {}),
       };
     }

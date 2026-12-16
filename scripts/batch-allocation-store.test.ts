@@ -479,6 +479,42 @@ try {
     assert.equal(failedAcrossCover.read().stickerRecovery?.reason, status === 'infeasible' ? 'infeasible' : 'failed');
   }
 
+  // 两个 worker 同时处理同一成片的不同截帧。布局输入相同时，首轮没结束前不能抢用补试。
+  for (const outcome of ['infeasible', 'budget_exceeded', 'resolved'] as const) {
+    const f = freshOutput('parallel-covers-' + outcome);
+    scheduleRenderAfterCoverChange(db, 'project-1', f.batchId, f.planId);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let calls = 0;
+    const executors = [createBatchRenderExecutor({
+      async resolveStickerLayout(input) {
+        if (++calls === 1) {
+          entered.resolve();
+          await release.promise;
+          if (outcome !== 'resolved') return { status: outcome };
+        }
+        return resolveLayout(input);
+      },
+    })];
+    const original = runPendingOnce({ ...worker, workerId: 'first-' + outcome, executors });
+    try {
+      await Promise.race([entered.promise, original.then(() => assert.fail('首次布局没有开始'))]);
+      const view = f.read();
+      await editBatchOutput(db, 'project-1', f.batchId, f.planId, {
+        type: 'set_cover', assetId: view.coverAssetId!, timeUs: view.coverTimeUs + 250_000,
+        expectedOutputVersionId: f.outputVersionId, expectedEditRevision: view.editRevision,
+      }, { wakeScheduler() {} });
+      await runPendingOnce({ ...worker, workerId: 'next-' + outcome, executors });
+      assert.equal(calls, 1, '同一输入只能有一次在途求解');
+      assert.equal(f.read().stickerRecovery?.status, 'waiting');
+    } finally {
+      release.resolve();
+      await original;
+    }
+    assert.equal(calls, outcome === 'infeasible' ? 1 : 2);
+    assert.equal(f.read().packaging?.stickers?.length, outcome === 'infeasible' ? undefined : 6);
+  }
+
   const packagingOnly = freshOutput('packaging-only-recovery');
   await packagingOnly.savePackaging({ enabled: false });
   const disabledCover = scheduleRenderAfterCoverChange(db, 'project-1', packagingOnly.batchId, packagingOnly.planId);
@@ -536,6 +572,30 @@ try {
   assert.equal(await runPendingOnce({ ...infeasibleWorker, workerId: 'infeasible-layout' }), 1);
   assert.equal(infeasibleCalls, 1);
   assert.equal(infeasibleWork.read().stickerRecovery?.reason, 'infeasible');
+
+  // 无解已持久化，随后在封面抽帧前停机。重启只需继续封面任务。
+  const noRoom = freshOutput('shutdown-after-infeasible');
+  const noRoomCover = scheduleRenderAfterCoverChange(db, 'project-1', noRoom.batchId, noRoom.planId)!;
+  const shutdown = new AbortController();
+  const stopAfterSolve: typeof recoveryExecutor = {
+    ...infeasibleWorker.executors[0],
+    execute(context) {
+      return infeasibleWorker.executors[0].execute({
+        ...context,
+        reportProgress(progress, options) {
+          context.reportProgress(progress, options);
+          if (progress.initialStickerSolveOutcome === 'infeasible') shutdown.abort();
+        },
+      });
+    },
+  };
+  await runPendingOnce({ ...worker, executors: [stopAfterSolve], workerId: 'stop-before-cover', shutdownSignal: shutdown.signal });
+  assert.equal(listTaskAttempts(db, noRoomCover)[0].status, 'interrupted');
+  const callsAtShutdown = infeasibleCalls;
+  await runPendingOnce({ ...infeasibleWorker, workerId: 'resume-cover-only' });
+  assert.equal(infeasibleCalls, callsAtShutdown, '同一输入已判无解，重启不能再求解');
+  assert.equal(noRoom.read().stickerRecovery?.reason, 'infeasible');
+  assert.ok(listTaskAttempts(db, noRoomCover).some(attempt => attempt.status === 'succeeded'));
 
   const atomic = freshOutput('atomic-layout-edit');
   const beforeAtomicEdit = atomic.read();

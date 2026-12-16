@@ -109,8 +109,32 @@ async function eventually(check, message, timeoutMs = 10_000) {
   assert.fail(message);
 }
 
+async function verifyTitleOnlyPreview(baseUrl, page, fixture, planId) {
+  const url = action => `${baseUrl}/api/batch-production/batches/${fixture.batchId}/outputs/${planId}/${action}?projectId=${fixture.projectId}`;
+  const read = async () => (await page.request.get(url('arrangement'))).json();
+  const before = await read();
+  assert.equal(before.packaging.pointCues?.length ?? 0, 0);
+  assert.equal(before.packaging.stickers?.length ?? 0, 0);
+  assert.equal(before.stickerRecovery?.action, 'revalidate_packaging_layout', '只有标题时仍需提供布局入口');
+  const response = await page.request.post(url('clips'), { data: {
+    type: before.stickerRecovery.action, expectedOutputVersionId: before.outputVersionId,
+    expectedEditRevision: before.editRevision,
+  } });
+  assert.equal((await response.json()).status, 'resolved');
+  const after = await read();
+  assert.equal(after.editRevision, before.editRevision);
+  assert.deepEqual(after.packaging.varsOverrides, before.packaging.varsOverrides);
+  assert.deepEqual(after.packaging.stickers, before.packaging.stickers);
+  const preview = await page.request.get(url('packaging-preview') + '&format=html');
+  assert.equal(preview.status(), 200);
+  const html = await preview.text();
+  assert.doesNotMatch(html, /data-packaging-layout-pending/);
+  assert.ok(html.includes(before.packaging.varsOverrides.title));
+}
+
 async function verifyShortBatchPackaging(baseUrl, page) {
   const fixture = await (await page.request.get(baseUrl + '/__short_fixture')).json();
+  await verifyTitleOnlyPreview(baseUrl, page, fixture, fixture.planIds[1]);
   const output = `${baseUrl}/api/batch-production/batches/${fixture.batchId}/outputs/${fixture.planIds[0]}`;
   const scope = `?projectId=${fixture.projectId}`;
   const read = async () => (await page.request.get(`${output}/arrangement${scope}`)).json();
@@ -142,6 +166,7 @@ async function verifyBatchStickerRecovery(baseUrl, page) {
     return response.json();
   }
   const [first, second] = fixture.planIds;
+  for (const id of [first, second]) await verifyTitleOnlyPreview(baseUrl, page, fixture, id);
   const reviewed = await read(first);
   const cleared = await read(second);
   assert.deepEqual(reviewed.stickerRecovery, { status: 'manual', reason: 'reviewed' });

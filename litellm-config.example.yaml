@@ -100,12 +100,16 @@ model_list:
   - model_name: doubao-seedream-5-0-pro-image
     litellm_params:
       model: openai/doubao-seedream-5-0-pro-image
+      # 同步生图等待完整结果，沿用 10 分钟预算。
+      timeout: 600
       api_base: https://your-company-gateway.com/v1
       api_key: your-company-key
 
   - model_name: doubao-seedream-5-5-261028
     litellm_params:
       model: openai/doubao-seedream-5-5-261028
+      # 同步生图等待完整结果，沿用 10 分钟预算。
+      timeout: 600
       api_base: https://your-company-gateway.com/v1
       api_key: your-company-key
 

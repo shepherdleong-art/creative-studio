@@ -34,6 +34,13 @@ export function assertTeamReportNotCanceled(signal?: AbortSignal) {
   if (signal?.aborted) throw new TeamReportCanceled(signal);
 }
 
+/** 只认本次读取主动抛出的取消。断连同时发生的数据库及权限错误仍按原路径处理。 */
+export function canceledTeamReportResponse(error: unknown, signal: AbortSignal): Response | undefined {
+  if (error instanceof TeamReportCanceled && error.signal === signal && signal.aborted) {
+    return new Response(null, { status: 499, headers: { 'Cache-Control': 'no-store' } });
+  }
+}
+
 function unavailable() {
   return new TeamUsageError(503, 'report_unavailable', '统计暂不可用，请稍后重试。');
 }

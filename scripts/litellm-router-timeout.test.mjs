@@ -86,6 +86,12 @@ const upstream = http.createServer(async (request, response) => {
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     attempt.body = body;
+    if (request.url === '/v1/images/generations') {
+      await delay(1_700, undefined, { signal: timer.signal });
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ created: 1234567890, data: [{ url: 'http://127.0.0.1/fixture.png' }] }));
+      return;
+    }
     const content = body.messages.at(-1).content;
     const prompt = typeof content === 'string' ? content : content[0].text;
     if (prompt !== 'warmup') {
@@ -112,6 +118,11 @@ try {
   const routerBlock = example.replaceAll('\r', '').match(/^router_settings:\n((?:^[ \t]+.*\n?)*)/m)?.[1] ?? '';
   assert.match(routerBlock, /^  timeout: 110$/m);
   assert.match(routerBlock, /^  num_retries: 0$/m);
+  const synchronousImages = ['doubao-seedream-5-0-pro-image', 'doubao-seedream-5-5-261028'];
+  for (const name of synchronousImages) {
+    const block = example.replaceAll('\r', '').split('  - model_name: ' + name + '\n')[1]?.split('\n  - model_name:')[0] ?? '';
+    assert.match(block, /^      timeout: 600$/m, name + ' 同步生成不应继承 110 秒时限');
+  }
   const version = execFileSync(python, ['-B', '-c', "from importlib.metadata import version; print(version('litellm'))"], {
     cwd: tempRoot, env: childEnv, encoding: 'utf8', windowsHide: true,
   }).trim();
@@ -128,6 +139,13 @@ try {
       model: openai/${model}
       api_base: http://127.0.0.1:${upstreamPort}/v1
       api_key: sk-local-fake-upstream
+
+${synchronousImages.map(name => `  - model_name: ${name}
+    litellm_params:
+      model: openai/${name}
+      api_base: http://127.0.0.1:${upstreamPort}/v1
+      api_key: fixture-image
+      timeout: 4`).join('\n')}
 
 router_settings:
   routing_strategy: simple-shuffle
@@ -216,11 +234,21 @@ litellm_settings:
     assert.equal(request.body.model, model);
     assert.equal(Object.hasOwn(request.body, 'timeout'), false, 'timeout 由代理消费，无需透传给上游');
   }
-  console.log('litellm-router-timeout.test.mjs: ok (upstream requests=5, excluding warmup)');
+  for (const name of synchronousImages) {
+    const prior = requests.length;
+    const image = await fetch(`${baseUrl}/v1/images/generations`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: name, prompt: 'fixture' }), signal: AbortSignal.timeout(12_000),
+    });
+    await image.text();
+    assert.equal(image.status, 200, name);
+    assert.equal(requests.length, prior + 1, name + ' 超过聊天默认时限后仍只生成一次');
+  }
+  console.log('litellm-router-timeout.test.mjs: ok (5 chat + 2 image requests, excluding warmup)');
 } finally {
   await stopChild(child);
   if (upstream.listening) await new Promise(resolve => upstream.close(resolve));
   assert.equal(path.dirname(path.resolve(tempRoot)), path.resolve(os.tmpdir()));
   assert.ok(path.basename(tempRoot).startsWith('creative-studio-litellm-timeout-') && !fs.lstatSync(tempRoot).isSymbolicLink());
-  fs.rmSync(tempRoot, { recursive: true, force: true });
+  fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

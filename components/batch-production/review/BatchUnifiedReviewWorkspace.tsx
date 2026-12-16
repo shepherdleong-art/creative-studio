@@ -343,7 +343,10 @@ export default function BatchUnifiedReviewWorkspace({
           if ([401, 403, 404].includes(response.status)) accessDeniedRef.current?.();
           throw new Error(data.message || '编辑失败');
         }
-        const coverRebase = (data as BatchOutputClipEditResult).coverRebase;
+        const { coverRebase, savedCoverBasis } = data as BatchOutputClipEditResult;
+        const coverOnly = savedCoverBasis && !coverRebase && beforeView.packaging?.enabled
+          && beforeView.packaging.stickers === undefined && beforeView.coverAssetId
+          ? { basis: savedCoverBasis, revision: data.editRevision } : undefined;
         if (coverRebase && !data.changed) {
           await refreshFilmArrangement(planId);
           return true;
@@ -351,17 +354,22 @@ export default function BatchUnifiedReviewWorkspace({
         advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
           beforeEditRevision: coverRebase?.beforeEditRevision ?? beforeView.editRevision, afterEditRevision: data.editRevision }]);
         const afterView = await refreshFilmArrangement(planId);
-        if (afterView && afterView.outputVersionId === data.outputVersionId && afterView.editRevision === data.editRevision) {
+        // 首次贴纸也可能先于此次刷新返回。回放只提交本次保存的封面和原始修订，
+        // 由服务端核对自动写入前后快照；其他窗口的编辑仍会得到 409。
+        if (afterView && afterView.outputVersionId === data.outputVersionId
+          && (afterView.editRevision === data.editRevision || (coverOnly && afterView.editRevision === data.editRevision + 1))) {
           setUndoStack((stack) => [
             ...stack.slice(-20),
             {
               kind: 'edit',
               planId, outputVersionId: data.outputVersionId, currentEditRevision: data.editRevision,
+              ...(coverOnly ? { coverOnly } : {}),
               before: {
                 ...buildRestoreSnapshot(beforeView),
                 ...(coverRebase ? { packaging: coverRebase.packaging } : {}),
               },
-              after: buildRestoreSnapshot(afterView),
+              after: coverOnly ? { coverAssetId: edit.assetId, coverTimeUs: edit.timeUs,
+                coverFraming: edit.framing ?? beforeView.coverFraming } : buildRestoreSnapshot(afterView),
             },
           ]);
           setRedoStack([]);
@@ -436,7 +444,9 @@ export default function BatchUnifiedReviewWorkspace({
       const { planId, outputVersionId, currentEditRevision } = entry;
       const current = editableView(planId);
       if (!current) return 'error';
-      if (current.outputVersionId !== outputVersionId || current.editRevision !== currentEditRevision) return 'conflict';
+      const proof = entry.coverOnly?.revision === currentEditRevision ? entry.coverOnly.basis : undefined;
+      if (current.outputVersionId !== outputVersionId
+        || (current.editRevision !== currentEditRevision && !(proof && current.editRevision === currentEditRevision + 1))) return 'conflict';
       try {
         const response = await fetch(
           `/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(planId)}/clips?projectId=${encodeURIComponent(projectId)}`,
@@ -445,8 +455,10 @@ export default function BatchUnifiedReviewWorkspace({
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               projectId,
-              type: 'restore_arrangement',
-              snapshot,
+              ...(entry.coverOnly ? {
+                type: 'set_cover', assetId: snapshot.coverAssetId, timeUs: snapshot.coverTimeUs,
+                framing: snapshot.coverFraming, expectedCoverEditBasis: proof,
+              } : { type: 'restore_arrangement', snapshot }),
               expectedOutputVersionId: outputVersionId,
               expectedEditRevision: currentEditRevision,
             }),
@@ -461,7 +473,9 @@ export default function BatchUnifiedReviewWorkspace({
         if (current) advanceLocalHistory([{ planId, outputVersionId: data.outputVersionId,
           beforeEditRevision: current.editRevision, afterEditRevision: data.editRevision }]);
         await refreshFilmArrangement(planId);
-        return { ...entry, currentEditRevision: data.editRevision };
+        return { ...entry, currentEditRevision: data.editRevision,
+          ...(entry.coverOnly && data.savedCoverBasis
+            ? { coverOnly: { basis: data.savedCoverBasis, revision: data.editRevision } } : {}) };
       } catch (err) {
         alert(err instanceof Error ? err.message : '操作失败');
         return 'error';
@@ -897,10 +911,11 @@ export default function BatchUnifiedReviewWorkspace({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (coverEditorOpen || sourceSession || stickerCopySourceId || e.defaultPrevented || e.isComposing) return;
       // Ignore if focus is in input / textarea
-      const target = e.target as HTMLElement | null;
+      const target = e.target instanceof HTMLElement ? e.target : null;
       if (
         target &&
-        (target.tagName === 'INPUT' ||
+        (target.closest('[role="dialog"], dialog') ||
+          target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable)

@@ -2,6 +2,8 @@ import type { BatchPackagingStickerSnapshot } from '../../../lib/batch-productio
 
 export interface EditHistoryEntry {
   kind: 'edit';
+  /** 纯截帧/构图回放只改封面，不能用历史包装覆盖稍后完成的首次贴纸。 */
+  coverOnly?: { basis: string; revision: number };
   outputVersionId: string;
   currentEditRevision: number;
   planId: string;

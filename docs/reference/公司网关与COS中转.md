@@ -21,7 +21,7 @@ LiteLLM 1.89.2 的隔离实测使用临时 YAML 和回环假上游。普通调�
 
 ## `company-gateway-size.ts` — size 白名单、吸附与裁切映射
 
-Seedream 5.0 Pro 同步生图的应用超时单独沿用项目 `timeoutMs`，默认 600 秒（2026-09-29 修正）；上文脚本调用的 110/120 秒约定不适用于这个同步生图分支。调整代理时须同时核对该模型的 `litellm_params.timeout`，避免较短代理超时截断长耗时生图。
+Seedream 5.0 Pro 同步生图的应用超时单独沿用项目 `timeoutMs`，默认 600 秒（2026-09-29 修正）；上文脚本调用的 110/120 秒约定不适用于这个同步生图分支。示例中 Seedream 5.0 Pro 和 5.5 各自设置 `litellm_params.timeout: 600`。调整代理时须同时核对这两条同步生图配置，避免继承聊天的 110 秒时限。示例不会更新已部署的外置 YAML。
 
 2026-09-29 新增：Kling 2.5 单首帧与首尾帧均显式 `OutputConfig.Resolution=1080P`；首尾帧按腾讯文档开放精确别名，首帧 `images[0]`、尾帧 `LastFrameUrl`，两帧必须经 COS（公司链路末帧收束未新增实测）；Nano Banana 3.0/3.1 走腾讯原生 `OutputConfig` 的 1K/2K/4K；Seedream 5.0 Pro 走同步 `/v1/images/generations`，`size` 必须传 `1K`/`2K` 档位并在提示词指定画幅（具体像素在公司链路实测落默认 2K）。三款图片均采用原生像素交付。官方文档、支持范围与实测记录见 [公司模型接入与验证](../2026-09-29-公司模型接入与验证.md)。下文旧 seedream 规则不适用于精确别名 `doubao-seedream-5-0-pro-image`。
 

@@ -219,7 +219,10 @@ export async function verifyBatchStickerProductionExport(page, fixture, spec, { 
     const { layoutResolution, ...packaging } = after.packaging;
     assert.equal(layoutResolution?.status, 'resolved');
     const afterContent = { ...after, packaging };
-    const approvedContent = { ...approved };
+    assert.equal(approved.stickerRecovery.action, 'revalidate_packaging_layout');
+    assert.equal(after.stickerRecovery.action, undefined, '导出补齐布局后应移除重试入口');
+    const approvedContent = { ...approved, stickerRecovery: { ...approved.stickerRecovery } };
+    delete approvedContent.stickerRecovery.action;
     delete afterContent.coverEditBasis;
     delete approvedContent.coverEditBasis;
     assert.deepEqual(afterContent, approvedContent, '正式导出只可补派生布局');

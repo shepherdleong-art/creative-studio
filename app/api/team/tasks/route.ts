@@ -1,7 +1,7 @@
 import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { canceledTeamReportResponse, readTeamReport } from '@/lib/team-service/report-reader';
 import { parseTeamPage } from '@/lib/team-service/pagination';
 import { teamServiceError } from '@/lib/team-service/http-error';
 
@@ -27,7 +27,7 @@ async function __teamRouteGET(request: Request): Promise<Response> {
     const result = await readTeamReport(getDb(), access.actor, 'tasks', { filters, page }, request.signal);
     return Response.json(result, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
-    return teamServiceError(error, '团队任务读取失败。');
+    return canceledTeamReportResponse(error, request.signal) ?? teamServiceError(error, '团队任务读取失败。');
   }
 }
 

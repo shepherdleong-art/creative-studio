@@ -81,13 +81,19 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
       });
 
       const stickerScope = { projectId: task.projectId, batchId: task.batchId, outputVersionId: lineage.outputVersionId };
-      const prepareStickers = () => prepareBatchOutputStickers({
-        db, outputVersionId: lineage.outputVersionId, signal, resolveLayout: options.resolveStickerLayout,
-        reserveSolve: inputHash => reserveInitialStickerSolve(db, lineage.outputVersionId, inputHash, () => {
-          context.reportProgress({ phase: 'initial_stickers', initialStickerInputHash: inputHash }, { persistImmediately: true });
-          signal.throwIfAborted();
-        }),
-      });
+      const prepareStickers = async () => {
+        const stickers = await prepareBatchOutputStickers({
+          db, outputVersionId: lineage.outputVersionId, signal, resolveLayout: options.resolveStickerLayout,
+          reserveSolve: inputHash => reserveInitialStickerSolve(db, lineage.outputVersionId, inputHash, () => {
+            context.reportProgress({ phase: 'initial_stickers', initialStickerInputHash: inputHash }, { persistImmediately: true });
+            signal.throwIfAborted();
+          }),
+        });
+        if (stickers.solveOutcome) context.reportProgress({
+          phase: 'initial_stickers', initialStickerSolveOutcome: stickers.solveOutcome,
+        }, { persistImmediately: true });
+        return stickers;
+      };
       if (claim.task.targetKind === 'output_version_stickers') {
         const key = parseInitialStickerTaskKey(task.requestKey);
         if (!key || key.outputVersionId !== lineage.outputVersionId) throw new Error('贴纸任务身份与成片不匹配');
@@ -136,9 +142,6 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
             const stickers = coverCanInitializeStickers(db, lineage.outputVersionId)
               ? await prepareStickers()
               : undefined;
-            if (stickers?.solveOutcome) context.reportProgress({
-              phase: 'initial_stickers', initialStickerSolveOutcome: stickers.solveOutcome,
-            }, { persistImmediately: true });
             const result = await renderBatchOutputCover(coverInput);
             return { stickers, result };
           },

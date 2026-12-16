@@ -334,6 +334,17 @@ try {
   await page.reload();
   await expect(page.getByText('识图已停止', { exact: true }).first()).toBeVisible();
 
+  await page.getByRole('button', { name: '返回素材', exact: true }).click();
+  await page.getByRole('button', { name: '下一步：挑选爆文模板', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '挑选爆文模板', exact: true })).toBeVisible();
+  assert.equal(extractionRetries, 0, '复用已有卖点库不能重发已取消的任务');
+
+  extraction = { status: 'queued', stageStatus: 'running', errorCode: 'execution_deferred', payload: {} };
+  await page.reload();
+  await expect(page.getByText('任务状态：排队中', { exact: true })).toBeVisible();
+  await expect(page.getByText('等待识图名额', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/^(已完成|未取得结果|未记录候选卖点结果)$/)).toHaveCount(0);
+
   extraction = failedExtraction;
   await page.reload();
   await checkTimeout();

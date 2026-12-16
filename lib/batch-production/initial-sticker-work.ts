@@ -27,42 +27,45 @@ function readStickerTasks(db: Database.Database, outputVersionId: string, inputH
   ).all(outputVersionId, requestKey(outputVersionId, inputHash, 1), requestKey(outputVersionId, inputHash, 2)) as Array<{ status: BatchTaskStatus; expectedState: string; retryable: number | null }>;
 }
 
-function countStickerSolves(db: Database.Database, outputVersionId: string, inputHash: string): number {
-  const row = db.prepare(
-    'SELECT COUNT(*) AS count FROM batch_task_attempts a JOIN batch_tasks t ON t.id = a.taskId '
+function stickerSolveBudget(db: Database.Database, outputVersionId: string, inputHash: string) {
+  return db.prepare(
+    "SELECT COUNT(*) AS count, COUNT(*) FILTER (WHERE a.status = 'running') AS active "
+    + 'FROM batch_task_attempts a JOIN batch_tasks t ON t.id = a.taskId '
     + "WHERE t.targetId = ? AND t.targetKind IN ('output_version_cover', 'output_version_stickers') "
     + "AND ((json_extract(a.progressJson, '$.initialStickerInputHash') = ? "
     + "AND NOT (COALESCE(json_extract(a.progressJson, '$.initialStickerCoverSuperseded'), 0) = 1 "
     + "AND COALESCE(json_extract(a.progressJson, '$.initialStickerSolveOutcome'), '') = 'resolved')) "
     + "OR (a.status = 'succeeded' AND json_extract(a.resultJson, '$.initialStickers.status') = 'failed' "
     + "AND json_extract(a.resultJson, '$.initialStickers.inputHash') = ?))",
-  ).get(outputVersionId, inputHash, inputHash) as { count: number };
-  return row.count;
+  ).get(outputVersionId, inputHash, inputHash) as { count: number; active: number };
 }
 
 export function reserveInitialStickerSolve(
   db: Database.Database, outputVersionId: string, inputHash: string, checkpoint: () => void,
 ): boolean {
   return db.transaction(() => {
-    if (countStickerSolves(db, outputVersionId, inputHash) >= 2) return false;
+    // 检查和落盘在同一写锁内，换帧的新封面不能抢占同一输入的补试名额。
+    const budget = stickerSolveBudget(db, outputVersionId, inputHash);
+    if (budget.active || budget.count >= 2 || readPriorSolveFailure(db, outputVersionId, inputHash) === false) return false;
     checkpoint();
     return true;
   }).immediate();
 }
 
-function readCoverFailure(db: Database.Database, outputVersionId: string, inputHash: string): boolean | undefined {
+function readPriorSolveFailure(db: Database.Database, outputVersionId: string, inputHash: string): boolean | undefined {
   const row = db.prepare(
     `SELECT MIN(CASE
       WHEN a.status = 'succeeded' AND json_extract(a.resultJson, '$.initialStickers.status') = 'failed'
         AND json_extract(a.resultJson, '$.initialStickers.inputHash') = @inputHash
         THEN json_extract(a.resultJson, '$.initialStickers.retryable')
-      WHEN a.status = 'interrupted' AND json_extract(a.progressJson, '$.initialStickerCoverSuperseded') = 1
+      WHEN a.status = 'interrupted'
         AND json_extract(a.progressJson, '$.initialStickerInputHash') = @inputHash
         THEN CASE json_extract(a.progressJson, '$.initialStickerSolveOutcome')
           WHEN 'retryable_failure' THEN 1 WHEN 'infeasible' THEN 0 END
       END) AS retryable
     FROM batch_tasks t JOIN batch_task_attempts a ON a.taskId = t.id
-    WHERE t.targetId = @outputVersionId AND t.targetKind = 'output_version_cover'`,
+    WHERE t.targetId = @outputVersionId AND (t.targetKind = 'output_version_cover'
+      OR (t.targetKind = 'output_version_stickers' AND a.status = 'interrupted'))`,
   ).get({ outputVersionId, inputHash }) as { retryable: number | null };
   return row.retryable === null ? undefined : row.retryable === 1;
 }
@@ -71,7 +74,7 @@ export function coverCanInitializeStickers(db: Database.Database, outputVersionI
   const state = readBatchInitialStickerState(db, outputVersionId);
   return state.status === 'pending'
     && readStickerTasks(db, outputVersionId, state.inputHash).length === 0
-    && readCoverFailure(db, outputVersionId, state.inputHash) === undefined;
+    && readPriorSolveFailure(db, outputVersionId, state.inputHash) === undefined;
 }
 
 export type BatchStickerRecovery = {
@@ -105,18 +108,20 @@ export function readBatchStickerRecovery(
   const rawPackaging = arrangement.packaging as { stickers?: unknown } | undefined;
   const handled = rawPackaging?.stickers !== undefined || arrangement.initialStickerIntent === 'handled';
   const short = Math.floor((input.totalSec - input.coverSec) * FINAL_EDIT_FPS + 1e-6) < STICKER_AUTO_MIN_BODY_FRAMES;
-  if ((config.stickers?.length || ((handled || short) && config.pointCues?.length)) && config.layoutRuntimeBundleVersion === 2
+  const decision = (arrangement.review as { decision?: unknown } | undefined)?.decision;
+  const reviewed = decision === 'approved' || decision === 'cancelled';
+  // v2 标题也依赖冻结资源。无需首次贴纸的成片可单独补布局，不改变内容或审核。
+  if ((config.stickers?.length || handled || short || reviewed) && config.layoutRuntimeBundleVersion === 2
     && (config.layoutResolution?.status !== 'resolved'
       || config.layoutResolution.inputHash !== packagingAutoLayoutInputHash(input))) {
-    return { status: 'manual', reason: 'stale',
+    return { status: 'manual', reason: reviewed && !config.stickers?.length ? 'reviewed' : 'stale',
       ...(controlState === 'running' ? { action: 'revalidate_packaging_layout' } : {}) };
   }
   if (config.stickers?.length) return { status: 'completed' };
   if (handled) return { status: 'unneeded', reason: 'handled' };
   if (short) return { status: 'unneeded', reason: 'short' };
   if (controlState === 'paused') return { status: 'waiting', reason: 'paused' };
-  const decision = (arrangement.review as { decision?: unknown } | undefined)?.decision;
-  if (decision === 'approved' || decision === 'cancelled') return { status: 'manual', reason: 'reviewed' };
+  if (reviewed) return { status: 'manual', reason: 'reviewed' };
   const state = readBatchInitialStickerState(db, outputVersionId);
   const manual = { status: 'manual', action: 'recover_initial_stickers', reason: 'missing' } as const;
   if (state.status !== 'pending') return manual;
@@ -125,9 +130,11 @@ export function readBatchStickerRecovery(
   if (tasks.some(task => (task.status === 'queued' || task.status === 'running') && task.expectedState !== 'stopped')) {
     return { status: 'waiting', ...(tasks.every(task => task.expectedState !== 'running') ? { reason: 'paused' } : {}) };
   }
-  const coverFailure = readCoverFailure(db, outputVersionId, state.inputHash);
-  if (tasks.some(task => task.retryable === 0) || coverFailure === false) return { ...manual, reason: 'infeasible' };
-  if (tasks.length || coverFailure === true || countStickerSolves(db, outputVersionId, state.inputHash) >= 2) {
+  const budget = stickerSolveBudget(db, outputVersionId, state.inputHash);
+  if (budget.active) return { status: 'waiting' };
+  const priorFailure = readPriorSolveFailure(db, outputVersionId, state.inputHash);
+  if (tasks.some(task => task.retryable === 0) || priorFailure === false) return { ...manual, reason: 'infeasible' };
+  if (tasks.length || priorFailure === true || budget.count >= 2) {
     return { ...manual, reason: 'failed' };
   }
   return hasActiveCurrentCover(db, outputVersionId) ? { status: 'waiting' } : manual;
@@ -150,16 +157,20 @@ export function scheduleInitialStickerWork(
 ): string | null {
   return db.transaction(() => {
     const state = readBatchInitialStickerState(db, scope.outputVersionId, { allowPaused: true });
-    if (state.status !== 'pending' || countStickerSolves(db, scope.outputVersionId, state.inputHash) >= 2) return null;
+    if (state.status !== 'pending') return null;
+    const budget = stickerSolveBudget(db, scope.outputVersionId, state.inputHash);
+    if (budget.count >= 2) return null;
     const result = finished?.result;
     const currentFailure = result?.status === 'failed' && result.inputHash === state.inputHash ? result : undefined;
     const tasks = readStickerTasks(db, scope.outputVersionId, state.inputHash);
-    const coverFailure = readCoverFailure(db, scope.outputVersionId, state.inputHash);
+    const priorFailure = readPriorSolveFailure(db, scope.outputVersionId, state.inputHash);
 
+    // 失败回执在任务提交事务中接续补试，此时当前尝试仍是 running。
+    if (budget.active && !currentFailure) return null;
     if (currentFailure && (!currentFailure.retryable || finished?.slot === 2)) return null;
-    if (coverFailure === false || tasks.some(task => task.status === 'cancelled')) return null;
+    if (priorFailure === false || tasks.some(task => task.status === 'cancelled')) return null;
     if (tasks.length && !(currentFailure && finished?.slot === 1)) return null;
-    const slot = currentFailure || coverFailure === true ? 2 : 1;
+    const slot = currentFailure || priorFailure === true ? 2 : 1;
     return createBatchTask(db, scope.projectId, {
       batchId: scope.batchId,
       workType: 'render',

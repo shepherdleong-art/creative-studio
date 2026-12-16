@@ -19,7 +19,7 @@ const RECOVERY_MESSAGE = {
   missing: '尚未布置首次贴纸。',
   failed: '首次贴纸布置未完成，可单条补齐。',
   infeasible: '当前空间无法完成首次布置，请调整后补齐贴纸。',
-  stale: '贴纸布局需要更新，现有贴纸和手动位置会保留。',
+  stale: '包装预览需要更新，现有内容和手动位置会保留。',
 };
 
 export default function BatchPackagingEditor({
@@ -94,7 +94,9 @@ export default function BatchPackagingEditor({
     }
   }
 
-  const recoveryMessage = recovery?.status === 'completed' ? '贴纸布局已就绪'
+  const recoveryMessage = recovery?.reason === 'reviewed' && recovery.action === 'revalidate_packaging_layout'
+    ? '已通过审核，可更新预览。更新不会添加贴纸或撤销审核。'
+    : recovery?.status === 'completed' ? '贴纸布局已就绪'
     : recovery?.reason ? RECOVERY_MESSAGE[recovery.reason]
       : recovery?.status === 'waiting' ? '正在布置首次贴纸…' : undefined;
   return <section className="space-y-3 text-xs text-ink" aria-label="视频包装设置">

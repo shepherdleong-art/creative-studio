@@ -71,6 +71,7 @@ export function extractionProgress(stage: ExtractionStage, task: ScriptStudioTas
   const productName = typeof payload.productName === 'string' ? payload.productName.trim() : '';
   const failed = stage.status === 'failed' || (stage.status === 'running' && task.status === 'failed');
   const stopped = (stage.status === 'running' || stage.status === 'pending') && task.status === 'cancelled';
+  const queued = (stage.status === 'running' || stage.status === 'pending') && task.status === 'queued';
   const running = stage.status === 'running' && task.status === 'running';
   let reason = '';
   if (stopped) {
@@ -88,7 +89,7 @@ export function extractionProgress(stage: ExtractionStage, task: ScriptStudioTas
       reason = candidateCount === undefined ? VISION_FAILURE_MESSAGE : '识图未完成';
     }
   }
-  return { candidateCount, productName, failed, stopped, running, reason };
+  return { candidateCount, productName, failed, stopped, queued, running, reason };
 }
 
 export function scriptTaskFailureMessage(task: ScriptStudioTaskSnapshot): string {
