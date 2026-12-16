@@ -46,7 +46,7 @@ import {
 // v32：公司 DeepSeek 默认保留推理，提高识图及正文请求的输出上限与超时。
 // v33：恢复升级前冻结的调用，普通正文修复沿用首稿额度。
 // v34：后台领取遇到写锁留待下一轮，避免阻塞请求线程。
-const SCRIPT_STUDIO_SCHEDULER_EXECUTOR_VERSION = 34;
+const SCRIPT_STUDIO_SCHEDULER_EXECUTOR_VERSION = 35;
 const SCRIPT_STUDIO_SCHEDULER_VERSION_KEY = Symbol.for('creative-studio.script-studio-scheduler-version');
 const SCRIPT_STUDIO_SCHEDULER_START_KEY = Symbol.for('creative-studio.script-studio-scheduler-start');
 

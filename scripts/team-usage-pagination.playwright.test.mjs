@@ -707,30 +707,37 @@ async function runAdminChecks(page, credentials) {
   await page.getByRole('button', { name: /返回全团队/ }).click();
   await waitForTotal(page, `共 ${SEED.admin.tasks + SEED.employee.tasks} 个制作任务`);
   controls.delaySelfMs = 1500;
-  const selfSummary = waitForUsage(page, (params) => params.get('scope') === 'self' && !params.has('section'));
-  const selfScope = waitForUsage(page, (params) => params.get('scope') === 'self' && params.get('section') === 'tasks');
-  await page.evaluate((expected) => {
+  const selfRequests = Promise.all([
+    waitForUsage(page, (params) => params.get('scope') === 'self' && !params.has('section')),
+    waitForUsage(page, (params) => params.get('scope') === 'self' && params.get('section') === 'tasks'),
+  ]);
+  // 如果快照断言先失败，保留它的原始错误，避免关闭页面时的等待异常抢先退出。
+  void selfRequests.catch(() => undefined);
+  const selfTab = page.getByRole('tablist', { name: '用量统计范围' }).getByRole('tab', { name: '仅看自己' });
+  await selfTab.evaluate((tab, expected) => {
     window.__usageSelfCacheProbe = new Promise((resolve) => {
-      const started = performance.now();
-      const finish = () => resolve({
-        elapsed: performance.now() - started,
-        total: document.querySelector('[data-testid="pagination-total"]')?.textContent?.trim() ?? '',
-        loading: /读取额度与汇总…|读取用量明细…/.test(document.querySelector('main')?.innerText ?? ''),
-      });
-      const inspect = () => {
-        const total = document.querySelector('[data-testid="pagination-total"]')?.textContent?.trim();
-        if (total === expected || performance.now() - started > 1_000) finish();
-        else requestAnimationFrame(inspect);
-      };
-      requestAnimationFrame(inspect);
+      // 在浏览器收到点击时计时，排除 Playwright 的可操作性检查和进程往返。
+      tab.addEventListener('click', () => {
+        const started = performance.now();
+        const inspect = () => {
+          const total = document.querySelector('[data-testid="pagination-total"]')?.textContent?.trim() ?? '';
+          const elapsed = performance.now() - started;
+          if (total === expected || elapsed > 1_000) {
+            resolve({ elapsed, total, loading: /读取额度与汇总…|读取用量明细…/.test(document.querySelector('main')?.innerText ?? '') });
+          } else {
+            requestAnimationFrame(inspect);
+          }
+        };
+        requestAnimationFrame(inspect);
+      }, { once: true });
     });
   }, `共 ${SEED.admin.tasks} 个制作任务`);
-  await page.getByRole('tablist', { name: '用量统计范围' }).getByRole('tab', { name: '仅看自己' }).click();
+  await selfTab.click();
   const cachedSwitch = await page.evaluate(() => window.__usageSelfCacheProbe);
   assert.equal(cachedSwitch.total, `共 ${SEED.admin.tasks} 个制作任务`);
   assert.equal(cachedSwitch.loading, false, '切回已看过的本人视角不得出现汇总/明细空白加载态');
   assert.ok(cachedSwitch.elapsed <= 100, `切回已看过的本人视角必须在 100 ms 内显示快照，实际 ${cachedSwitch.elapsed.toFixed(1)} ms`);
-  await Promise.all([selfSummary, selfScope]);
+  await selfRequests;
   controls.delaySelfMs = 0;
   await waitForTotal(page, `共 ${SEED.admin.tasks} 个制作任务`);
   result.assertions.push(`管理员范围切换正确（全团队 ${SEED.admin.tasks + SEED.employee.tasks} → 仅看自己 ${SEED.admin.tasks}），切回已看视角在 100 ms 内复用快照并后台刷新`);
@@ -748,7 +755,60 @@ async function runAdminChecks(page, credentials) {
   // 员工专用字段边界：管理员响应里可以有 channels；员工响应里不能有（下面单独验）。
   assert.ok(responses.some((entry) => entry.section === 'tasks' && Array.isArray(entry.body?.items)
     && entry.body.items.some((item) => Array.isArray(item.channels))), '管理员任务明细必须带通道尝试（用于详情）');
+  await runUsageCancellationChecks(page);
   void credentials;
+}
+
+async function runUsageCancellationChecks(page) {
+  const usageUrl = '**/api/team/usage?**';
+  const pending = Promise.withResolvers();
+  const heldOutcome = (request) => new URL(request.url()).searchParams.get('outcome') === 'succeeded';
+  const hold = async (route) => {
+    if (heldOutcome(route.request())) await pending.promise;
+    try { await route.fallback(); } catch { /* 已取消的请求无法继续 */ }
+  };
+  await page.route(usageUrl, hold);
+  const waitForHeldPair = (event) => Promise.all([null, 'tasks'].map((section) => page.waitForEvent(event, {
+    predicate: (request) => {
+      const url = new URL(request.url());
+      return url.pathname === '/api/team/usage' && heldOutcome(request) && url.searchParams.get('section') === section;
+    },
+    timeout: 30_000,
+  })));
+  const filter = page.getByLabel('结果筛选');
+
+  try {
+    const started = waitForHeldPair('request');
+    const canceled = waitForHeldPair('requestfailed');
+    await filter.selectOption('succeeded');
+    await started;
+    await filter.selectOption('failed');
+    await canceled;
+    await waitForTotal(page, '共 0 个制作任务');
+    await page.getByRole('region', { name: '模型消耗排行与趋势' }).getByText(/0 个制作任务/).waitFor();
+    assert.equal(await page.getByTestId('usage-summary-error').count(), 0);
+    assert.equal(await page.getByTestId('usage-list-error').count(), 0);
+    const file = 'usage-admin-latest-filter.png';
+    await page.screenshot({ path: path.join(evidenceDirectory, file), fullPage: true });
+    result.evidence.push(file);
+
+    const startedBeforeLeaving = waitForHeldPair('request');
+    const canceledOnLeave = waitForHeldPair('requestfailed');
+    await filter.selectOption('succeeded');
+    await startedBeforeLeaving;
+    await page.getByRole('link', { name: '项目空间', exact: true }).first().click();
+    await page.waitForURL('**/projects');
+    await canceledOnLeave;
+  } finally {
+    pending.resolve();
+    await page.unroute(usageUrl, hold);
+  }
+
+  await page.getByRole('link', { name: '团队用量', exact: true }).first().click();
+  await waitForTotal(page, `共 ${SEED.admin.tasks} 个制作任务`);
+  assert.equal(await page.getByTestId('usage-summary-error').count(), 0);
+  assert.equal(await page.getByTestId('usage-list-error').count(), 0);
+  result.assertions.push('快速切换结果筛选和离开用量页均取消旧摘要及明细，最新筛选和重新进入无错误');
 }
 
 async function runEmployeeChecks(page) {

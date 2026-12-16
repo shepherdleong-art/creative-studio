@@ -23,11 +23,13 @@ import SellingPointEvidence from './SellingPointEvidence';
 import { diffMarkWords } from '@/lib/script-studio/diff-mark';
 import {
   describeTemplateSelection,
+  extractionProgress,
   extractionResultMessage,
   hasLibraryRevisionReceipt,
   initialPanelProviderId,
   providerStorageKey,
   scriptLiveMetrics,
+  scriptTaskFailureMessage,
   summarizeSellingPoints,
 } from '@/lib/script-studio/panel-rules';
 import { readTeamModels } from '@/lib/team-session-config';
@@ -269,12 +271,18 @@ function formatClock(seconds: number): string {
 }
 
 // 时间线阶段名下的一句说明：进行中给动作提示，完成后给真实结果。
-function stageMessage(stage: StageView): string {
+function stageMessage(stage: StageView, task: ScriptStudioTaskSnapshot): string {
   const payload = stage.payload || {};
+  if (stage.stage === 'extract') {
+    const { candidateCount, productName, running, reason } = extractionProgress(stage, task);
+    if (running) return '正在识别图片中的商品信息与卖点文案';
+    const identity = [productName, payload.brand, payload.category].map(asText).filter(Boolean).join(' · ');
+    const count = candidateCount === undefined ? '' : `归并后得到候选卖点 ${candidateCount} 条`;
+    return [identity && `识别商品：${identity}`, count, reason].filter(Boolean).join(' · ') || '未记录候选卖点结果';
+  }
   if (stage.status === 'running') {
     const runningHints: Record<string, string> = {
       read_pages: '正在读取图片，长图会自动分段',
-      extract: '正在识别图片中的商品信息与卖点文案',
       evidence_gate: '正在检查卖点内容和来源位置',
       organize: '正在把参数、结构和使用意义组织成完整卖点',
       generate: '正在按创意方向撰写口播脚本',
@@ -290,10 +298,6 @@ function stageMessage(stage: StageView): string {
     }
     case 'read_pages':
       return `读取 ${payload.imageCount ?? 0} 张详情页，切分为 ${payload.totalTiles ?? 0} 个可读区域${payload.degraded ? '（超长图已自动压缩）' : ''}`;
-    case 'extract': {
-      const product = [payload.productName, payload.brand, payload.category].map(asText).filter(Boolean).join(' · ');
-      return `${product ? `识别商品：${product}；` : ''}归并后得到候选卖点 ${payload.candidateCount ?? 0} 条`;
-    }
     case 'evidence_gate':
       if (payload.manualReview === true) return `候选 ${payload.total ?? 0} 条：可用 ${payload.usable ?? 0} 条，排除 ${payload.failed ?? 0} 条 · 来源复核按需手动进行`;
       return `候选 ${payload.total ?? 0} 条：可用 ${payload.usable ?? 0} 条，排除 ${payload.failed ?? 0} 条，其中 ${payload.highRiskVerified ?? 0} 条高风险卖点通过二次证据检查`;
@@ -370,15 +374,22 @@ function stageArtifact(stage: StageView | undefined, task: ScriptStudioTaskSnaps
           { label: '可读区域', title: `${payload.totalTiles ?? '-'} 个切片`, copy: payload.degraded ? '超长图已自动压缩分条' : '按阅读顺序排列' },
         ],
       };
-    case 'extract':
+    case 'extract': {
+      const extraction = extractionProgress(stage, task);
+      const { candidateCount, productName, reason, stopped, failed } = extraction;
+      const knownCount = candidateCount !== undefined;
       return {
         ...base,
-        title: running ? '正在提取并归并卖点' : `已找到 ${payload.candidateCount ?? 0} 条候选卖点`,
+        status: stopped ? '已停止' : failed ? '未通过' : extraction.running ? '进行中' : '已完成',
+        title: extraction.running ? '正在提取并归并卖点' : reason || (knownCount ? `已找到 ${candidateCount} 条候选卖点` : '未记录候选卖点结果'),
+        copy: reason ? '' : base.copy,
         items: [
-          { label: '商品初判', title: asText(payload.productName) || '识别中', copy: [payload.brand, payload.category].map(asText).filter(Boolean).join(' · ') || '品牌与品类以图片为准' },
-          { label: '候选卖点', title: `${payload.candidateCount ?? '-'} 条`, copy: '相同意思已合并，保留证据来源' },
+          { label: '商品初判', title: productName || (extraction.running ? '识别中' : '未取得结果'), copy: [payload.brand, payload.category].map(asText).filter(Boolean).join(' · ') },
+          { label: '候选卖点', title: knownCount ? `${candidateCount} 条` : extraction.running ? '提取中' : '未取得结果',
+            copy: candidateCount ? (failed ? '仅显示已取得的候选' : '相同意思已合并，保留证据来源') : '' },
         ],
       };
+    }
     case 'evidence_gate':
       return {
         ...base,
@@ -610,7 +621,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
       setStep(3);
     } else if (latest?.status === 'failed') {
       setTask(latest);
-      setError(latest.errorMessage || '生成失败，请返回检查素材后重试');
+      setError(latest.inputSnapshot.extractOnly === true ? '' : scriptTaskFailureMessage(latest));
       setStep(2);
     } else if (latest?.status === 'cancelled') {
       setTask(latest);
@@ -688,7 +699,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
             setStep(3);
           }
         } else if (next.status === 'failed') {
-          setError(next.errorMessage || '生成失败');
+          setError(next.inputSnapshot.extractOnly === true ? '' : scriptTaskFailureMessage(next));
         } else if (next.status === 'cancelled') {
           setNotice('任务已停止；已保存的脚本仍可使用');
           window.setTimeout(() => setNotice(''), 3000);
@@ -1324,6 +1335,8 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
       || task.stages[task.stages.length - 1])
     : undefined;
   const artifact = task ? stageArtifact(currentStageView, task) : null;
+  const canChooseTemplates = productionMode === 'template_rewrite' && libraryReady && !taskRunning && task?.status !== 'failed' && task?.status !== 'cancelled';
+  const failureMessage = task?.status === 'failed' ? scriptTaskFailureMessage(task) : '';
   const taskStart = task?.stages[0]?.startedAt || task?.startedAt || null;
   const lastFinished = task ? [...task.stages].reverse().find((stage) => stage.finishedAt)?.finishedAt : null;
   const taskEnd = taskRunning ? null : (lastFinished || task?.updatedAt || null);
@@ -1661,7 +1674,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
           </div>
         )}
 
-        {step === 2 && productionMode === 'template_rewrite' && libraryReady && !taskRunning && task?.status !== 'failed' && (
+        {step === 2 && canChooseTemplates && (
           <div className="space-y-5">
             {libraryPanel}
             <section className="rounded-[18px] border border-hairline p-4">
@@ -1701,7 +1714,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
           </div>
         )}
 
-        {step === 2 && !(productionMode === 'template_rewrite' && libraryReady && !taskRunning && task?.status !== 'failed') && task && (
+        {step === 2 && !canChooseTemplates && task && (
           <div className="space-y-5">
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -1754,11 +1767,12 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                 <div className="mb-3 text-[0.7rem] font-bold tracking-wide text-ink-tertiary">真实处理阶段</div>
                 <div>
                   {task.stages.map((stage, index) => {
-                    const message = stageMessage(stage);
+                    const message = stageMessage(stage, task);
+                    const stageRunning = taskRunning && stage.status === 'running';
                     return (
                       <div key={`${stage.seq}-${stage.stage}`} className={`relative flex gap-3 pb-4 ${index === task.stages.length - 1 ? '' : 'before:absolute before:bottom-1 before:left-[9px] before:top-6 before:w-px before:bg-hairline before:content-[""]'}`}>
                         <span className={`z-[1] flex h-[19px] w-[19px] flex-none items-center justify-center rounded-full border text-[0.62rem] font-bold ${
-                          stage.status === 'running'
+                          stageRunning
                             ? 'border-accent bg-accent text-white'
                             : stage.status === 'succeeded'
                               ? 'border-ok bg-ok text-white'
@@ -1770,7 +1784,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                           {stage.status === 'succeeded' ? '✓' : stage.seq}
                         </span>
                         <div className="min-w-0 pt-px">
-                          <div className={`text-xs font-semibold ${stage.status === 'running' ? 'text-accent' : stage.status === 'failed' ? 'text-fail' : 'text-ink-secondary'}`}>
+                          <div className={`text-xs font-semibold ${stageRunning ? 'text-accent' : stage.status === 'failed' ? 'text-fail' : 'text-ink-secondary'}`}>
                             {STAGE_LABELS[stage.stage] || stage.stage}
                           </div>
                           {message && <div className="mt-1 text-[0.68rem] leading-4 text-ink-tertiary">{message}</div>}
@@ -1787,10 +1801,10 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                     <div className="min-w-0">
                       <div className="text-[0.7rem] font-bold text-accent">{artifact.kicker}</div>
                       <div className="mt-1 text-base font-semibold">{artifact.title}</div>
-                      <p className="mt-1.5 text-xs leading-5 text-ink-secondary">{artifact.copy}</p>
+                      {artifact.copy && <p className="mt-1.5 text-xs leading-5 text-ink-secondary">{artifact.copy}</p>}
                     </div>
                     <span className={`flex-none rounded-full px-2.5 py-1 text-[0.68rem] font-semibold ${
-                      artifact.status === '进行中' ? 'bg-accent-tint text-accent' : artifact.status === '未通过' ? 'bg-warn-tint text-warn' : 'bg-ok-tint text-ok'
+                      artifact.status === '进行中' ? 'bg-accent-tint text-accent' : artifact.status === '未通过' ? 'bg-warn-tint text-warn' : artifact.status === '已停止' ? 'bg-surface-subtle text-ink-secondary' : 'bg-ok-tint text-ok'
                     }`}
                     >
                       {artifact.status}
@@ -1802,7 +1816,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
                         <div key={item.label} className="rounded-[14px] border border-hairline bg-surface-subtle p-3">
                           <div className="text-[0.65rem] text-ink-tertiary">{item.label}</div>
                           <div className="mt-1 truncate text-[0.8rem] font-semibold">{item.title}</div>
-                          <div className="mt-1 text-[0.65rem] leading-4 text-ink-secondary">{item.copy}</div>
+                          {item.copy && <div className="mt-1 text-[0.65rem] leading-4 text-ink-secondary">{item.copy}</div>}
                         </div>
                       ))}
                     </div>
@@ -1819,8 +1833,8 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
               )}
             </div>
 
-            {task.status === 'failed' && (
-              <div className="rounded-[18px] border border-warn/30 bg-warn-tint p-4 text-sm">{task.errorMessage || '生成失败，请返回检查素材后重试'}</div>
+            {failureMessage && failureMessage !== artifact?.title && (
+              <div className="rounded-[18px] border border-warn/30 bg-warn-tint p-4 text-sm">{failureMessage}</div>
             )}
             {task.status === 'cancelled' && (
               <div className="rounded-[18px] border border-hairline bg-surface-subtle p-4 text-sm text-ink-secondary">任务已手动停止；已保存的脚本仍可使用，未完成方案可稍后重新生成。</div>
@@ -1856,7 +1870,7 @@ export default function ScriptStudioPanel({ projectId, active = true, hideTechni
             {task && ['partial', 'failed'].includes(task.status) && (
               <div className="rounded-[18px] border border-warn/30 bg-warn-tint p-4 text-sm">
                 <p className="font-semibold">{task.failedCount > 0 ? `${task.failedCount} 条生成或校验失败，已保存方案可以使用` : "任务未完成，已保存方案可以使用"}</p>
-                {task.errorMessage && <p className="mt-1 break-words text-xs">{task.errorMessage}</p>}
+                {(task.status === 'failed' || task.errorMessage) && <p className="mt-1 break-words text-xs">{task.status === 'failed' ? scriptTaskFailureMessage(task) : task.errorMessage}</p>}
                 {(task.stages.find((stage) => stage.stage === 'generate')?.payload.errors as string[] | undefined)?.map((message, index) => (
                   <p key={index} className="mt-1 break-words text-xs">{message}</p>
                 ))}

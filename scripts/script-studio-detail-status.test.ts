@@ -2,12 +2,26 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createServer } from 'node:http';
+import { register } from 'node:module';
 import Database from 'better-sqlite3';
-import { ensureScriptStudioSchemaReady } from '../lib/script-studio/schema.ts';
-import { computeDetailStatus } from '../lib/script-studio/selling-point-normalize.ts';
-import { createLibraryRevision, getLibraryRevision, manualEditLibraryRevision } from '../lib/script-studio/libraries.ts';
-import { dedupeSellingPoints } from '../lib/script-studio/dedupe.ts';
-import { createVisionExtractor } from '../lib/script-studio/adapters/vision-extract.ts';
+import sharp from 'sharp';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-detail-'));
+process.env.CREATIVE_STUDIO_DATA_ROOT = root;
+register('./typescript-extension-loader.mjs', import.meta.url);
+
+const { ensureScriptStudioSchemaReady } = await import('../lib/script-studio/schema.ts');
+const { computeDetailStatus } = await import('../lib/script-studio/selling-point-normalize.ts');
+const { createLibraryRevision, getCurrentLibraryRevision, getLibraryRevision, manualEditLibraryRevision } = await import('../lib/script-studio/libraries.ts');
+const { dedupeSellingPoints } = await import('../lib/script-studio/dedupe.ts');
+const { createVisionExtractor } = await import('../lib/script-studio/adapters/vision-extract.ts');
+const { createDirectVisionExtractor } = await import('../lib/script-studio/adapters/direct-vision.ts');
+const { executeScriptStudioTask } = await import('../lib/script-studio/runner.ts');
+const { createTask, getTask } = await import('../lib/script-studio/tasks.ts');
+const { toTaskSnapshot } = await import('../lib/script-studio/snapshot.ts');
+const { requestScriptStudioTaskCancel } = await import('../lib/script-studio/scheduler.ts');
+const { completeOpenAiCompatibleJson } = await import('../lib/script-providers/openai-compatible.ts');
 
 /**
  * 卖点详解（爆文模板改写迁移方案 §4.1 / A04 / A05）：
@@ -24,7 +38,6 @@ function createDb(root: string): Database.Database {
   return db;
 }
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-detail-'));
 fs.mkdirSync(path.join(root, 'backups'), { recursive: true });
 const db = createDb(root);
 const migration = await ensureScriptStudioSchemaReady({ db, backupRoot: path.join(root, 'backups') });
@@ -169,5 +182,147 @@ assert.equal(extraction.sellingPoints[1]!.detailText, '', '老响应缺 detail �
 const outputDecl = JSON.stringify(JSON.parse(visionCalls[0]!.userPrompt).output);
 assert.ok(outputDecl.includes('detail'), 'output 声明含 detail 字段');
 assert.ok(visionCalls[0]!.userPrompt.includes('详解'), '提示词包含详解要求');
+
+// 实际切片、识图适配器及落库任务快照。只有回环模型代理是夹具。
+const imagePath = path.join(root, 'long-detail.png');
+await sharp({ create: { width: 760, height: 37_000, channels: 3, background: '#ececec' } }).png().toFile(imagePath);
+db.exec(`CREATE TABLE image_assets (
+  id TEXT PRIMARY KEY, projectId TEXT, role TEXT, filename TEXT,
+  path TEXT, originalPath TEXT, mimeType TEXT, originalWidth INTEGER, originalHeight INTEGER
+);`);
+db.prepare(`INSERT INTO image_assets VALUES ('img-1', 'p1', 'input', 'long-detail.png', ?, ?, 'image/png', 760, 37000)`).run(imagePath, imagePath);
+
+const readyPoint = {
+  title: '层板可调', detail: '层板可调整位置，便于放下不同高度的物品。',
+  factText: '层板可调整位置', evidenceQuote: '层板可调整位置', imageRefs: [1], pointType: 'structure',
+};
+const successfulVision = { productName: '回环识图柜', category: '柜类', sellingPoints: [readyPoint] };
+
+const requestImages: number[] = [];
+const upstreamResponses: Array<408 | 500 | Record<string, unknown>> = [];
+let failSecondBatch = false;
+let onRequest: (() => void) | undefined;
+const upstream = createServer(async (request, response) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk);
+  const body = JSON.parse(Buffer.concat(chunks).toString());
+  requestImages.push(body.messages[1].content.filter((part: { type: string }) => part.type === 'image_url').length);
+  const firstPageIndex = JSON.parse(body.messages[1].content[0].text).images[0].sourcePageIndex;
+  const next = failSecondBatch ? (firstPageIndex === 0 ? successfulVision : 408) : upstreamResponses.shift();
+  const headers = { 'content-type': 'application/json' };
+  onRequest?.();
+  if (typeof next === 'number') {
+    response.writeHead(next, headers).end(JSON.stringify({
+      error: { message: next === 408 ? 'Request timed out; fixture-secret upstream body' : 'fixture-secret upstream body' },
+    }));
+  } else {
+    response.writeHead(200, headers).end(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify(next ?? {}) } }],
+    }));
+  }
+});
+await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+
+try {
+  const address = upstream.address();
+  assert.ok(address && typeof address !== 'string');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const provider = { id: 'fixture-provider', name: '假视觉模型', model: 'fixture-vision', apiStyle: 'openai-compatible' as const, maxTokens: 8000 };
+  const inputSnapshot = { extractOnly: true, requestedCount: 1, targetDurationSec: 15, providerId: provider.id, providerModel: provider.model };
+  const visionExtractor = createDirectVisionExtractor((input) => completeOpenAiCompatibleJson(
+    { ...provider, defaultBaseUrl: baseUrl, defaultModel: provider.model,
+      keyEnv: 'FIXTURE_KEY', baseUrlEnv: 'FIXTURE_BASE_URL', modelEnv: 'FIXTURE_MODEL' },
+    input, { ...provider, baseUrl, apiKey: 'fixture-placeholder', enabled: true, configured: true, missing: [],
+      hasApiKey: true, supportsVision: true, visionCostPerRequest: 0, executionScope: 'external' },
+  ), provider);
+  async function extract(requestKey: string, responses: typeof upstreamResponses, sourceSetId = 'source-1', cancelOnRequest = false) {
+    requestImages.length = 0;
+    upstreamResponses.push(...responses);
+    const task = createTask(db, { projectId: 'p1', requestKey, mode: 'first_extraction',
+      sourceSetId, requestedCount: 1, inputSnapshot }).task;
+    const controller = new AbortController();
+    if (cancelOnRequest) {
+      onRequest = () => {
+        requestScriptStudioTaskCancel(task.id);
+        controller.abort();
+        onRequest = undefined;
+      };
+    }
+    await executeScriptStudioTask({
+      db, projectId: 'p1', taskId: task.id, sourceSetId, inputSnapshot, directVision: true,
+      visionExtractor, signal: controller.signal,
+      reprobe: { kind: 'vision_closed_question', async verify() { throw new Error('本流程按需手动核对'); } },
+      generator: { async generate() { throw new Error('仅提取任务不生成脚本'); } },
+    });
+    return toTaskSnapshot(getTask(db, 'p1', task.id)!);
+  }
+
+  const finished = await extract('timeout', [408, 408]);
+  const stage = finished.stages.find(({ stage }) => stage === 'extract');
+  assert.deepEqual(requestImages, [10, 10], '一张长图十切片，只发起原有两次顺序请求');
+  assert.equal(finished.status, 'failed');
+  assert.equal(stage?.status, 'failed');
+  assert.equal(stage?.payload.candidateCount, undefined, '没有回执就没有可报告的候选数');
+  assert.equal(getCurrentLibraryRevision(db, 'p1')?.id, editedAgain.id);
+  assert.equal(finished.errorCode, 'vision_timeout');
+  assert.equal(finished.errorMessage, '识图请求超时，未取得候选卖点');
+  assert.ok(!JSON.stringify(finished).includes('fixture-secret'));
+
+  const empty = { productName: '测试柜', category: '柜类', sellingPoints: [] };
+  const zero = await extract('zero', [empty, empty]);
+  assert.deepEqual(requestImages, [10, 10]);
+  assert.equal(zero.status, 'failed', '真实零候选不能写入新卖点库');
+  assert.equal(zero.stages.find(({ stage }) => stage === 'extract')?.payload.candidateCount, 0);
+  assert.equal(zero.errorMessage, '详情页中没有提取到可识别的卖点');
+  assert.equal(getCurrentLibraryRevision(db, 'p1')?.id, editedAgain.id);
+
+  const multiPageIds = ['img-1'];
+  for (let page = 2; page <= 6; page++) {
+    const id = `img-${page}`;
+    db.prepare(`INSERT INTO image_assets VALUES (?, 'p1', 'input', ?, ?, ?, 'image/png', 760, 37000)`).run(id, `page-${page}.png`, imagePath, imagePath);
+    multiPageIds.push(id);
+  }
+  db.prepare(`INSERT INTO script_studio_source_sets (id, projectId, contentFingerprint, imageAssetIdsJson, createdAt)
+    VALUES ('source-multi', 'p1', 'multi-fingerprint', ?, '2026-12-16T04:00:00.000Z')`).run(JSON.stringify(multiPageIds));
+  failSecondBatch = true;
+  const partial = await extract('partial', [], 'source-multi');
+  assert.deepEqual(requestImages, [30, 30, 30], '只重试超时的第二批');
+  assert.equal(partial.status, 'failed');
+  assert.equal(partial.stages.find(({ stage }) => stage === 'extract')?.payload.candidateCount, 1);
+  assert.match(partial.errorMessage ?? '', /部分识图请求超时/);
+  assert.equal(getCurrentLibraryRevision(db, 'p1')?.id, editedAgain.id, '部分候选不替换当前库');
+  failSecondBatch = false;
+
+  const invalid = await extract('invalid', [{}, {}]);
+  assert.deepEqual(requestImages, [10, 10]);
+  assert.equal(invalid.status, 'failed');
+  assert.equal(invalid.stages.find(({ stage }) => stage === 'extract')?.payload.candidateCount, undefined);
+  assert.doesNotMatch(invalid.errorMessage ?? '', /超时/);
+  const unavailable = await extract('unavailable', [500, 500]);
+  assert.deepEqual(requestImages, [10, 10]);
+  assert.equal(unavailable.status, 'failed');
+  assert.equal(unavailable.errorMessage, '识图未完成，未取得候选卖点');
+
+  const cancelled = await extract('cancelled', [408], 'source-1', true);
+  assert.deepEqual(requestImages, [10], '用户停止后不再发起第二次识图');
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.errorCode, 'cancelled');
+  assert.equal(cancelled.stages.find(({ stage }) => stage === 'extract')?.payload.candidateCount, undefined);
+  assert.equal(getCurrentLibraryRevision(db, 'p1')?.id, editedAgain.id);
+
+  const retried = await extract('retry-success', [408, successfulVision]);
+  assert.deepEqual(requestImages, [10, 10]);
+  assert.equal(retried.status, 'succeeded');
+  assert.equal(retried.errorCode, null);
+  assert.equal(retried.errorMessage, null);
+  assert.equal(retried.stages.find(({ stage }) => stage === 'extract')?.payload.candidateCount, 1);
+  const saved = getCurrentLibraryRevision(db, 'p1');
+  assert.equal(saved?.productName, '回环识图柜');
+  assert.notEqual(saved?.id, editedAgain.id);
+  assert.ok(getLibraryRevision(db, 'p1', editedAgain.id), '旧卖点库修订仍可读取');
+} finally {
+  await new Promise<void>((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve()));
+  db.close();
+}
 
 console.log('script-studio-detail-status tests passed');

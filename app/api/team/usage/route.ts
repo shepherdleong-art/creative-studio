@@ -2,7 +2,7 @@ import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { teamServiceError } from '@/lib/team-service/http-error';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { readTeamReport, TeamReportCanceled } from '@/lib/team-service/report-reader';
 import { readTeamUsageQuery, teamUsageResponseScope } from '@/lib/team-service/usage-request';
 
 /**
@@ -30,6 +30,9 @@ async function __teamRouteGET(request: Request): Promise<Response> {
       section, items: result.items, pagination: result.pagination, ...teamUsageResponseScope(viewer, query),
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
+    if (error instanceof TeamReportCanceled && error.signal === request.signal) {
+      return new Response(null, { status: 499, headers: { 'Cache-Control': 'no-store' } });
+    }
     return teamServiceError(error, '团队用量读取失败。');
   }
 }
