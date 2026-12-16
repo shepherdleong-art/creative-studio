@@ -1,14 +1,26 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FinalEditPackagingConfig } from '@/lib/media-core/packaging-vars';
 import { PackagingAppearanceControls } from '@/components/packaging/PackagingAppearanceControls';
 import type { StickerAssetChoice } from '@/components/mixcut/StickerPanel';
-import BatchStickerPanel, { type BatchAutoLayoutCandidatePayload, type BatchAutoLayoutCommandResult, type BatchStickerPanelView } from './BatchStickerPanel';
+import BatchStickerPanel, { type BatchAutoLayoutCandidatePayload, type BatchAutoLayoutCommandResult, type BatchStickerPanelView, type BatchPackagingLayoutCommand } from './BatchStickerPanel';
 import styles from '@/components/mixcut/mixcut-content.module.css';
 
-const fallback: FinalEditPackagingConfig = { enabled: false, template: 'overlay-poster', varsOverrides: {} };
 type PackagingTab = 'settings' | 'stickers';
+
+const RECOVERY_MESSAGE = {
+  disabled: undefined,
+  short: '正文不足 6 秒，无需自动布置贴纸。',
+  handled: '已保留当前贴纸设置。',
+  stopped: '批次已停止。',
+  paused: '贴纸布置已暂停。',
+  reviewed: '已通过审核。如需补齐贴纸，请先标为返工。',
+  missing: '尚未布置首次贴纸。',
+  failed: '首次贴纸布置未完成，可单条补齐。',
+  infeasible: '当前空间无法完成首次布置，请调整后补齐贴纸。',
+  stale: '包装预览需要更新，现有内容和手动位置会保留。',
+};
 
 export default function BatchPackagingEditor({
   view,
@@ -37,46 +49,23 @@ export default function BatchPackagingEditor({
   onStickerDragEnd?: () => void;
   onPlaySticker?: (stickerId: string) => void;
   onCopyStickers?: () => void;
-  onLayoutCommand?: (type: 'auto_layout_stickers' | 'revalidate_packaging_layout' | 'reextract_points_layout', candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
+  onLayoutCommand?: (type: BatchPackagingLayoutCommand, candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
 }) {
-  const config = view.packaging ?? fallback;
+  const config = view.packaging;
   const [busy, setBusy] = useState(false);
   const saving = useRef(false);
   const [message, setMessage] = useState('');
   const disabled = busy || commandPending || !view.editable;
   const [activeTab, setActiveTab] = useState<PackagingTab>('settings');
   const [previousStickerSelection, setPreviousStickerSelection] = useState<typeof stickerSelection>(null);
-  const revalidateKeyRef = useRef('');
-  const [layoutRetry, setLayoutRetry] = useState(0);
-  const [layoutRetryNeeded, setLayoutRetryNeeded] = useState(false);
-  const layoutCommandRef = useRef(onLayoutCommand);
-  useEffect(() => { layoutCommandRef.current = onLayoutCommand; });
-  const planId = 'planId' in view && typeof view.planId === 'string' ? view.planId : '';
-  const editRevision = 'editRevision' in view && typeof view.editRevision === 'number' ? view.editRevision : 0;
-  const hasLayoutCommand = Boolean(onLayoutCommand);
-  useEffect(() => {
-    if (commandPending || draft || !planId || !hasLayoutCommand || !config.enabled || config.layoutRuntimeBundleVersion !== 2
-      || config.layoutResolution?.status === 'resolved') return;
-    const key = JSON.stringify([planId, editRevision, layoutRetry, { ...config, layoutResolution: undefined }]);
-    if (revalidateKeyRef.current === key) return;
-    revalidateKeyRef.current = key;
-    setLayoutRetryNeeded(false);
-    setMessage('正在更新自动布局…');
-    void layoutCommandRef.current?.('revalidate_packaging_layout').then((result) => {
-      if (result.status === 'resolved') setMessage('自动布局已更新');
-      else {
-        setLayoutRetryNeeded(true);
-        setMessage(result.message || '自动布局未完成，请调整后重试');
-      }
-    }).catch((error) => {
-      setLayoutRetryNeeded(true);
-      setMessage(error instanceof Error ? error.message : '自动布局更新失败');
-    });
-  }, [config, commandPending, draft, editRevision, hasLayoutCommand, layoutRetry, planId]);
+  const recovery = draft ? undefined : view.stickerRecovery;
+  const lastCandidate = useRef<{ revision: number | undefined; value: BatchAutoLayoutCandidatePayload } | null>(null);
   if (stickerSelection?.stickerId && stickerSelection !== previousStickerSelection) {
     setPreviousStickerSelection(stickerSelection);
     setActiveTab('stickers');
   }
+  if (!config) return <p role="status" className="text-xs text-ink-tertiary">正在读取包装设置…</p>;
+
   const save = async (next: FinalEditPackagingConfig, reextract = false) => {
     if (saving.current || !view.editable) return;
     saving.current = true; setBusy(true); setMessage('');
@@ -84,6 +73,32 @@ export default function BatchPackagingEditor({
     catch (error) { setMessage(error instanceof Error ? error.message : '保存失败'); }
     finally { saving.current = false; setBusy(false); }
   };
+  async function recoverLayout() {
+    if (!recovery?.action || !onLayoutCommand || disabled || saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    setMessage('');
+    try {
+      const previous = lastCandidate.current;
+      const candidate = previous && previous.revision === view.editRevision ? previous.value : undefined;
+      const result = await onLayoutCommand(recovery.action, candidate);
+      lastCandidate.current = result.status !== 'resolved' && result.candidatePayload
+        ? { revision: view.editRevision, value: result.candidatePayload }
+        : null;
+      if (result.status !== 'resolved') setMessage(result.message || '布局未完成，请调整后重试');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '布局恢复失败');
+    } finally {
+      saving.current = false;
+      setBusy(false);
+    }
+  }
+
+  const recoveryMessage = recovery?.reason === 'reviewed' && recovery.action === 'revalidate_packaging_layout'
+    ? '已通过审核，可更新预览。更新不会添加贴纸或撤销审核。'
+    : recovery?.status === 'completed' ? '贴纸布局已就绪'
+    : recovery?.reason ? RECOVERY_MESSAGE[recovery.reason]
+      : recovery?.status === 'waiting' ? '正在布置首次贴纸…' : undefined;
   return <section className="space-y-3 text-xs text-ink" aria-label="视频包装设置">
     <div className="flex items-center justify-between gap-2">
       <strong>视频包装</strong>
@@ -91,6 +106,11 @@ export default function BatchPackagingEditor({
         <span className={styles.pkSwitchLabel}>{config.enabled ? '已开启' : '已关闭'}</span><span className={styles.pkSwitchKnob} />
       </button>
     </div>
+    {recoveryMessage && <p role="status" className="text-ink-tertiary">{recoveryMessage}</p>}
+    {recovery?.action && onLayoutCommand && <button type="button" className="btn-secondary px-2 py-1" disabled={disabled}
+      onClick={() => void recoverLayout()}>
+      {recovery.action === 'recover_initial_stickers' ? '补齐贴纸' : '重试布局'}
+    </button>}
     {!draft && <>
       <div
         className={`${styles.previewModeTabs} ${styles.packagingTabs}`}
@@ -148,7 +168,5 @@ export default function BatchPackagingEditor({
     </>}
     </div>}
     {message && <p role="alert" className="text-fail">{message}</p>}
-    {layoutRetryNeeded && <button type="button" className="btn-secondary px-2 py-1" disabled={disabled}
-      onClick={() => setLayoutRetry(value => value + 1)}>重试布局</button>}
   </section>;
 }

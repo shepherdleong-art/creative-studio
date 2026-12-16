@@ -281,12 +281,16 @@ assert.equal(queueModule.providerConcurrencyLimit('jimeng'), null, '未列出的
   insertProvider('autoresume-provider', 'kling');
   insertVideoJob('autoresume-job', 'project-autoresume', { providerId: 'autoresume-provider' });
   let pollCalls = 0;
+  let submitCalls = 0;
   providersModule.registerTestVideoAdapter('kling', {
-    submit: async () => ({ providerTaskId: 'remote-auto-1', rawResponse: null }),
+    submit: async () => {
+      submitCalls += 1;
+      return { providerTaskId: 'remote-auto-1', rawResponse: null };
+    },
     poll: async () => {
       pollCalls += 1;
       if (pollCalls >= 3) return { status: 'succeeded', videoUrl: 'https://cdn.example/v.mp4', rawResponse: null };
-      throw new Error('temporary poll failure');
+      throw new Error('network interruption: submit error 503; fixture-private-source.png');
     },
     minimumPollingTimeoutMs: () => 0,
   });
@@ -307,6 +311,9 @@ assert.equal(queueModule.providerConcurrencyLimit('jimeng'), null, '未列出的
     const finalStatus = await waitForStatus('autoresume-job', ['succeeded', 'failed', 'needs_check'], 30_000);
     assert.equal(finalStatus, 'succeeded', '轮询失败掉出窗口后必须自动续跑,直至取回结果');
     assert.ok(pollCalls >= 3, `预期发生多轮续跑轮询,实际 ${pollCalls} 次`);
+    assert.equal(submitCalls, 1, '查询错误即使包含提交限流字样，也只能续查原已受理任务');
+    const logs = db.prepare("SELECT message FROM job_logs WHERE jobId = 'autoresume-job'").pluck().all();
+    assert.doesNotMatch(JSON.stringify(logs), /fixture-private-source/);
     assert.ok(videoJobAttempt('autoresume-job') >= 2, '续跑后尝试次数大于 1');
     const savedVideo = db.prepare('SELECT filename, localVideoPath FROM video_jobs WHERE id = ?').get('autoresume-job') as { filename: string; localVideoPath: string };
     assert.doesNotMatch(savedVideo.filename, /^video-autores/);

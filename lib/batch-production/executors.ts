@@ -50,6 +50,10 @@ export interface BatchTaskProgress {
   percent?: number | null;
   /** 任务以成功收场但实际跳过执行时给出机器可读原因(如 no-content-analysis) */
   skipped?: string;
+  /** 布置开始前落盘，封面与独立布局使用同一份求解预算。 */
+  initialStickerInputHash?: string;
+  initialStickerSolveOutcome?: 'resolved' | 'retryable_failure' | 'infeasible';
+  initialStickerCoverSuperseded?: true;
 }
 
 export interface BatchTaskExecutionContext {
@@ -57,7 +61,7 @@ export interface BatchTaskExecutionContext {
   claim: ClaimedBatchTask;
   signal: AbortSignal;
   /** 报告当前阶段与真实进度(调度器负责节流落库) */
-  reportProgress(progress: BatchTaskProgress): void;
+  reportProgress(progress: BatchTaskProgress, options?: { persistImmediately?: boolean }): void;
 }
 
 export interface BatchTaskExecutor {

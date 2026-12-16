@@ -529,13 +529,15 @@ function persistResult(
     const view = { planId: output.planId, coverTitle: null, coverTitleOverride: false,
       subtitleCues: output.arrangement.subtitle.cues, narration: output.arrangement.narration,
       visualDurationUs: Math.max(0, ...output.arrangement.clips.map(clip => clip.timelineEndUs)) };
-    const previous = plan.previousArrangementJson ? asRecord(parseJson(plan.previousArrangementJson)).packaging : undefined;
-    const packaging = initialBatchPackagingConfig(db, scope.projectId, view, previous);
+    const previous = plan.previousArrangementJson ? asRecord(parseJson(plan.previousArrangementJson)) : undefined;
+    const packaging = initialBatchPackagingConfig(db, scope.projectId, view, previous?.packaging);
+    const firstStickerIntent = versionNumber === 1 ? { initialStickerIntent: 'pending' }
+      : previous?.initialStickerIntent === 'handled' ? { initialStickerIntent: 'handled' } : {};
     db.prepare(`
       INSERT INTO batch_output_versions
         (id, planId, versionNumber, arrangementJson, createdAt, allocationRunId)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, output.planId, versionNumber, JSON.stringify({ ...output.arrangement, packaging }), createdAt, runId);
+    `).run(id, output.planId, versionNumber, JSON.stringify({ ...output.arrangement, packaging, ...firstStickerIntent }), createdAt, runId);
     access.registerInheritedScope({
       resourceType: 'batch_output_version', resourceId: id,
       parent: { resourceType: 'batch_plan', resourceId: output.planId },

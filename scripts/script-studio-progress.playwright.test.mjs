@@ -40,6 +40,10 @@ try {
   const startedAt = new Date(Date.now() - 20_000).toISOString();
   let state = { status: 'running', succeededCount: 0, failedCount: 0 };
   let painMode = false;
+  let extraction;
+  let extractionRetries = 0;
+  const evidenceDir = path.resolve('outputs/04-测试与验收/2026-12-16-团队生产超时与批量视频包装修复');
+  fs.mkdirSync(evidenceDir, { recursive: true });
   let submitted;
   const painOpportunity = { version: 'pain-solving-v1', path: 'direct', audience: '靠坐看剧的人', scenario: '晚上看剧', problem: '头颈缺少承托',
     main: { label: '高靠背承托', factIds: ['point-1'] }, support: null, proposition: '靠坐看剧时高靠背承托头颈', matchReason: '高靠背事实对应承托需求' };
@@ -52,7 +56,21 @@ try {
     { id: 'point-2', title: '柔软扶手', factText: '扶手包覆面料', usable: 1, disabledByUser: 0, evidenceGate: 'passed' },
     { id: 'point-3', title: '未核验参数', factText: '未核验的内容', usable: 0, disabledByUser: 0, evidenceGate: 'failed' },
   ] };
-  const snapshot = () => ({
+  const snapshot = () => extraction ? {
+    id: extraction.id ?? 'task-fixture', projectId: 'p1', requestedCount: 1, mode: 'first_extraction',
+    status: extraction.status, currentStage: extraction.status === 'failed' ? 'failed' : 'extract',
+    succeededCount: 0, failedCount: 0, errorCode: extraction.errorCode, errorMessage: extraction.errorMessage,
+    inputSnapshot: { extractOnly: true, targetDurationSec: 15, providerId: 'fixture-provider', providerModel: 'DeepSeek-V4-1-Flash-OpenAi' },
+    startedAt, updatedAt: startedAt, createdAt: startedAt,
+    stages: [
+      { seq: 1, stage: 'input_check', status: 'succeeded', payload: { extractOnly: true, targetDurationSec: 15 } },
+      { seq: 2, stage: 'read_pages', status: 'succeeded', payload: { imageCount: 1, totalTiles: 10 } },
+      { seq: 3, stage: 'extract', status: extraction.stageStatus, startedAt,
+        finishedAt: extraction.stageStatus === 'running' ? null : new Date().toISOString(),
+        payload: extraction.payload, errorCode: extraction.errorCode },
+      ...(extraction.stages ?? []),
+    ],
+  } : ({
     id: 'task-fixture', projectId: 'p1', requestedCount: 3, mode: 'reuse',
     ...state, currentStage: 'generate', inputSnapshot: { targetDurationSec: 15, requestedCount: 3, providerModel: 'fixture', ...(painMode ? { productionMode: 'pain_solving_15s' } : {}) },
     startedAt, updatedAt: startedAt, createdAt: startedAt,
@@ -79,8 +97,16 @@ try {
       status: 'draft', concurrency: 2, maxAttempts: 1, prompt: '',
     };
     else if (pathname.endsWith('/script-studio/tasks/task-fixture/cancel')) {
-      state = { ...state, status: 'cancelled' }; body = { task: snapshot() };
-    } else if (pathname.endsWith('/script-studio/tasks/task-fixture')) {
+      if (extraction) extraction = { ...extraction, status: 'cancelled' };
+      else state = { ...state, status: 'cancelled' };
+      body = { task: snapshot() };
+    } else if (pathname.endsWith('/script-studio/tasks/task-fixture/retry')) {
+      assert.equal(route.request().method(), 'POST');
+      assert.deepEqual(route.request().postDataJSON(), {}, '以原任务作为重试依据');
+      extractionRetries++;
+      extraction = { id: 'task-fixture-retry', status: 'running', stageStatus: 'running', payload: {} };
+      body = { task: snapshot(), created: true };
+    } else if (/\/script-studio\/tasks\/task-fixture(?:-retry)?$/.test(pathname)) {
       polls++; body = { task: snapshot() };
       if (pauseTaskRead) await pauseTaskRead;
     } else if (pathname.endsWith('/script-studio/tasks')) {
@@ -219,18 +245,133 @@ try {
   await page.getByRole('button', { name: '返回第 1 页', exact: true }).click();
   await page.getByLabel('生产模式', { exact: true }).selectOption('pain_solving_15s');
   await expect(page.getByText('先筛选有依据的内容机会，再生成脚本；机会不足时少产，不凑数量。')).toBeVisible();
-  await page.screenshot({ path: path.resolve('outputs/script-pain-mode-form.png'), fullPage: true });
+  await page.screenshot({ path: path.join(evidenceDir, 'script-pain-mode-form.png'), fullPage: true });
   submitted = undefined;
   await page.getByRole('button', { name: '分析并生成脚本', exact: true }).click();
   await expect.poll(() => submitted?.productionMode).toBe('pain_solving_15s');
   assert.equal(submitted.targetDurationSec, 15);
   await page.reload();
   await page.getByText('查看内容策划依据 · 直接解决').click();
-  await page.screenshot({ path: path.resolve('outputs/script-pain-mode-results.png'), fullPage: true });
+  await page.screenshot({ path: path.join(evidenceDir, 'script-pain-mode-results.png'), fullPage: true });
   await page.getByRole('button', { name: '下一步：去生成视频 →', exact: true }).click();
   await expect(page).toHaveURL(/\?tab=video$/);
+  const failedExtraction = {
+    status: 'failed', stageStatus: 'failed', payload: {},
+    errorCode: 'script_studio_task_failed',
+    errorMessage: '公司 DeepSeek (openai-compatible) 请求失败（HTTP 408）：上游请求超时',
+  };
+  extraction = failedExtraction;
+  state = { status: 'failed', succeededCount: 0, failedCount: 0 };
+  await page.goto(`${baseUrl}/projects/p1?tab=script`);
+  await expect(page.getByRole('heading', { name: '任务未通过' })).toBeVisible();
+  await expect(page.getByText('读取 1 张详情页，切分为 10 个可读区域', { exact: true })).toBeVisible();
+  const timeoutCopy = '识图请求超时，未取得候选卖点';
+  const checkTimeout = async () => {
+    await expect(page.getByText(timeoutCopy, { exact: true }).first()).toBeVisible();
+    assert.ok(await page.getByText(timeoutCopy, { exact: true }).count() >= 2, '时间线与右栏都解释超时');
+    await expect(page.getByText('任务状态：失败', { exact: true })).toBeVisible();
+    await expect(page.getByText(/HTTP 408|上游请求超时/)).toHaveCount(0);
+    await expect(page.getByText(/候选卖点\s*0 条|已找到 0 条候选卖点|^识别中$/)).toHaveCount(0);
+    await expect(page.getByText('未取得结果', { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: '使用本次模型重试', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '返回素材', exact: true })).toBeVisible();
+  };
+  await checkTimeout();
+  await page.screenshot({ path: path.join(evidenceDir, '02-识图超时-浅色.png'), fullPage: true });
+
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await page.evaluate(() => localStorage.setItem('creative-studio-theme', 'dark'));
+  await page.reload();
+  await checkTimeout();
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), '窄屏没有横向滚动');
+  await page.screenshot({ path: path.join(evidenceDir, '02-识图超时-深色窄屏.png'), fullPage: true });
+
+  await page.getByRole('button', { name: '返回素材', exact: true }).click();
+  await expect(page.getByText('当前项目已有可复用卖点库，未上传新素材时也可直接生成。', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /^2 / }).click();
+
+  extraction = { ...failedExtraction, errorCode: 'invalid_input',
+    errorMessage: '详情页中没有提取到可识别的卖点', payload: { candidateCount: 0, productName: '测试沙发' } };
+  await page.reload();
+  await expect(page.getByText(/归并后得到候选卖点 0 条/)).toBeVisible();
+  await expect(page.getByText('0 条', { exact: true })).toBeVisible();
+  await expect(page.getByText(timeoutCopy, { exact: true })).toHaveCount(0);
+
+  const conflict = '检测到疑似多个不同商品（第 1 页识别为「测试沙发」，第 2 页识别为「测试柜」），请确认所有详情页属于同一商品后再生成';
+  extraction = { ...failedExtraction, errorCode: 'invalid_input', errorMessage: conflict,
+    payload: { candidateCount: 2, productName: '测试沙发', conflict: { pageIndexes: [0, 1] } } };
+  await page.reload();
+  await expect(page.getByText('2 条', { exact: true })).toBeVisible();
+  await expect(page.getByText(conflict, { exact: true }).first()).toBeVisible();
+
+  extraction = { ...failedExtraction, errorCode: 'vision_timeout', errorMessage: '部分识图请求超时，已取得 1 条候选卖点',
+    payload: { candidateCount: 1 } };
+  await page.reload();
+  await expect(page.getByText('1 条', { exact: true })).toBeVisible();
+  await expect(page.getByText('部分识图请求超时', { exact: true }).first()).toBeVisible();
+
+  extraction = { ...failedExtraction, errorMessage: '无效模型 JSON：fixture-private-fragment', payload: undefined };
+  await page.reload();
+  await expect(page.getByText('识图未完成，未取得候选卖点', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/fixture-private-fragment|超时|^识别中$/)).toHaveCount(0);
+
+  extraction = { ...failedExtraction, stageStatus: 'succeeded', errorMessage: '卖点库写入失败，旧版本仍可使用',
+    payload: { candidateCount: 2, productName: '测试沙发' },
+    stages: [{ seq: 4, stage: 'save_library', status: 'failed', payload: {} }],
+  };
+  await page.reload();
+  await expect(page.getByText('卖点库写入失败，旧版本仍可使用', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/归并后得到候选卖点 2 条/)).toBeVisible();
+
+  extraction = { status: 'running', stageStatus: 'running', payload: {} };
+  await page.reload();
+  await expect(page.getByText('识别中', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '停止任务', exact: true }).click();
+  await expect(page.getByText('任务状态：已停止', { exact: true })).toBeVisible();
+  await expect(page.getByText('识图已停止', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/^(识别中|进行中|提取中)$/)).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByText('识图已停止', { exact: true }).first()).toBeVisible();
+
+  await page.getByRole('button', { name: '返回素材', exact: true }).click();
+  await page.getByRole('button', { name: '下一步：挑选爆文模板', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '挑选爆文模板', exact: true })).toBeVisible();
+  assert.equal(extractionRetries, 0, '复用已有卖点库不能重发已取消的任务');
+
+  extraction = { status: 'queued', stageStatus: 'running', errorCode: 'execution_deferred', payload: {} };
+  await page.reload();
+  await expect(page.getByText('任务状态：排队中', { exact: true })).toBeVisible();
+  await expect(page.getByText('等待识图名额', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/^(已完成|未取得结果|未记录候选卖点结果)$/)).toHaveCount(0);
+
+  extraction = failedExtraction;
+  await page.reload();
+  await checkTimeout();
+  await page.getByRole('button', { name: '使用本次模型重试', exact: true }).click();
+  await expect(page.getByText('AI 正在提取详情页卖点', { exact: true })).toBeVisible();
+  await expect(page.getByText('本次模型：DeepSeek-V4-1-Flash-OpenAi', { exact: true })).toBeVisible();
+  assert.equal(extractionRetries, 1);
+  library = { id: 'library-retry', revisionNumber: library.revisionNumber + 1, productName: '重试柜', sellingPoints: [
+    { id: 'retry-point', title: '层板可调', factText: '层板可调节', detailText: '可调整层板位置，容纳不同高度的物品。',
+      detailStatus: 'verified', usable: 1, disabledByUser: 0, evidenceGate: 'skipped' },
+  ] };
+  extraction = { ...extraction, status: 'succeeded', stageStatus: 'succeeded',
+    payload: { candidateCount: 1, productName: '重试柜' },
+    stages: [{ seq: 4, stage: 'save_library', status: 'succeeded',
+      payload: { libraryRevisionId: library.id, revisionNumber: library.revisionNumber } }],
+  };
+  await expect(page.getByText(/卖点库已就绪/).first()).toBeVisible();
+  await expect(page.getByTestId('selling-point-summary')).toContainText('1 个有效卖点');
+  await expect(page.getByText(/识图请求超时|已找到 0 条候选卖点|^识别中$/)).toHaveCount(0);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const toggle = page.getByRole('button', { name: '展开卖点', exact: true });
+  if (await toggle.isVisible()) await toggle.click();
+  await expect(page.getByText('层板可调', { exact: true })).toBeVisible();
+  await page.screenshot({ path: path.join(evidenceDir, '02-识图重试成功.png'), fullPage: true });
+
   assert.deepEqual(pageErrors, [], '页面不应出现运行时异常');
-  console.log('script-studio-progress.playwright.test.mjs: ok (early results, continued polling, cancellation, actual error, pain mode submit/regeneration/shortage/details)');
+  console.log('script-studio-progress.playwright.test.mjs: ok (early results, continued polling, cancellation, actual error, pain mode submit/regeneration/shortage/details, extraction terminal states and retry)');
 } finally {
   await browser?.close();
   const exited = new Promise((resolve) => server.once('exit', resolve));

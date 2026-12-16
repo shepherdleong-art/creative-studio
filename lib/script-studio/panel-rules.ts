@@ -22,6 +22,7 @@ import { SCRIPT_GENERATION_MAX_COUNT } from './generation-contract.ts';
 import type { ProviderMeta } from '../script-providers/types.ts';
 import { COMPANY_DEEPSEEK_SCRIPT_MODEL, preferredScriptStudioCompanyProvider } from './provider-selection.ts';
 import type { ScriptStudioTaskSnapshot } from './types.ts';
+import { isStoredVisionTimeoutMessage, VISION_FAILURE_MESSAGE, VISION_TIMEOUT, VISION_TIMEOUT_MESSAGE } from './errors.ts';
 
 type PanelProvider = Pick<ProviderMeta, 'id' | 'name' | 'model' | 'configured' | 'supportsVision' | 'executionScope'>;
 
@@ -59,6 +60,42 @@ export function hasLibraryRevisionReceipt(stage: LibraryStage): boolean {
     && stage.status === 'succeeded'
     && typeof stage.payload.libraryRevisionId === 'string'
     && stage.payload.libraryRevisionId.trim().length > 0;
+}
+
+type ExtractionStage = ScriptStudioTaskSnapshot['stages'][number];
+
+export function extractionProgress(stage: ExtractionStage, task: ScriptStudioTaskSnapshot) {
+  const payload = stage.payload ?? {};
+  const count = payload.candidateCount;
+  const candidateCount = typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : undefined;
+  const productName = typeof payload.productName === 'string' ? payload.productName.trim() : '';
+  const failed = stage.status === 'failed' || (stage.status === 'running' && task.status === 'failed');
+  const stopped = (stage.status === 'running' || stage.status === 'pending') && task.status === 'cancelled';
+  const queued = (stage.status === 'running' || stage.status === 'pending') && task.status === 'queued';
+  const running = stage.status === 'running' && task.status === 'running';
+  let reason = '';
+  if (stopped) {
+    reason = '识图已停止';
+  } else if (failed) {
+    if (stage.errorCode === VISION_TIMEOUT || task.errorCode === VISION_TIMEOUT || isStoredVisionTimeoutMessage(task.errorMessage)) {
+      reason = candidateCount ? '部分识图请求超时' : VISION_TIMEOUT_MESSAGE;
+    } else if (stage.errorCode === 'llm_execution_unknown') {
+      reason = '识图结果尚未核清，未自动重提';
+    } else if (payload.conflict && task.errorMessage?.startsWith('检测到疑似多个不同商品（')) {
+      reason = task.errorMessage;
+    } else if (candidateCount === 0) {
+      reason = '详情页中没有提取到可识别的卖点';
+    } else {
+      reason = candidateCount === undefined ? VISION_FAILURE_MESSAGE : '识图未完成';
+    }
+  }
+  return { candidateCount, productName, failed, stopped, queued, running, reason };
+}
+
+export function scriptTaskFailureMessage(task: ScriptStudioTaskSnapshot): string {
+  const extraction = task.stages.find((stage) => stage.stage === 'extract' && (stage.status === 'failed' || stage.status === 'running'));
+  return (extraction ? extractionProgress(extraction, task).reason : task.errorMessage)
+    || '生成失败，请返回检查素材后重试';
 }
 
 export function extractionResultMessage(stages: readonly LibraryStage[]): string {

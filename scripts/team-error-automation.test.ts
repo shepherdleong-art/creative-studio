@@ -13,6 +13,7 @@ const { registerHooks } = module as unknown as {
 };
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === 'next/server') return nextResolve('next/server.js', context);
     if (specifier.startsWith('@/')) {
       const base = path.join(repoRoot, specifier.slice(2));
       const candidate = fs.existsSync(base) && fs.statSync(base).isFile()
@@ -284,6 +285,146 @@ try {
   assert.equal(submitErrors[0]?.model, 'fixture-image-v3');
   assert.equal(submitErrors[0]?.stage, 'remote_poll', '真实轮询失败必须关联 remote_poll 而非仅修改任务状态');
   assert.equal(submitErrors[0]?.outcome, 'final');
+
+  // Real video adapter and worker, with every outbound request intercepted.
+  const { runVideoQueue } = await import('../lib/video-queue.ts');
+  const { configureLegacyMediaProviderPool, setLegacyMediaExecutionRuntime } = await import('../lib/legacy-media-execution.ts');
+  const { _resetCosMediaCacheForTest } = await import('../lib/cos-media.ts');
+  const videoJobRoute = await import('../app/api/video-jobs/[id]/route.ts');
+  const taskDetailsRoute = await import('../app/api/team/errors/[id]/task/route.ts');
+  const { decideVideoJobRetry } = await import('../lib/legacy-media-submission.ts');
+  const sharp = (await import('sharp')).default;
+  const frame = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#336699' } }).png().toBuffer();
+  const framePath = path.join(root, 'video-fixture.png');
+  fs.writeFileSync(framePath, frame);
+  const gateway = 'http://127.0.0.1:4400';
+  const fakeKey = 'fixture-provider-key';
+  const jobId = 'video-metadata-failed';
+  const atVideo = new Date().toISOString();
+  db.prepare(`INSERT INTO video_providers (id, name, type, baseUrlEnv, apiKeyEnv, modelEnv, defaultModel, enabled, baseUrl, apiKey)
+    VALUES ('video-fixture', '可灵夹具', 'openai-video', '', '', '', 'kling-2.5', 1, ?, ?)`).run(gateway, fakeKey);
+  db.prepare(`INSERT INTO image_assets (id, projectId, role, filename, path, mimeType)
+    VALUES ('video-fixture-frame', 'project-alice', 'input', 'video-fixture.png', ?, 'image/png')`).run(framePath);
+  db.prepare(`INSERT INTO video_jobs (id, projectId, sourceImageId, providerId, model, prompt, durationSec, status)
+    VALUES (?, 'project-alice', 'video-fixture-frame', 'video-fixture', 'kling-2.5', '夹具', 5, 'pending')`).run(jobId);
+  db.prepare(`INSERT INTO team_resource_scopes (resourceType, resourceId, ownerUserId, visibility, parentType, parentId, rootType, rootId, createdAt, updatedAt)
+    VALUES ('video_job', ?, ?, 'private', 'project', 'project-alice', 'project', 'project-alice', ?, ?)`)
+    .run(jobId, alice.principal.userId, atVideo, atVideo);
+  db.prepare(`INSERT INTO team_task_principals (module, taskId, actorUserId, scopeType, scopeId, creationSnapshot, roleAtAcceptance, createdAt)
+    VALUES ('video', ?, ?, 'project', 'project-alice', '{}', 'employee', ?)`).run(jobId, alice.principal.userId, atVideo);
+  configureLegacyMediaProviderPool({ baseUrl: gateway, apiKey: fakeKey });
+  setLegacyMediaExecutionRuntime({ facade: runtime.facade, instance: identity });
+
+  const fetchBeforeVideo = globalThis.fetch;
+  const envBeforeVideo = { ...process.env };
+  Object.assign(process.env, {
+    CREATIVE_STUDIO_COS_DOMAIN: 'fixture-cos.example.test',
+    CREATIVE_STUDIO_COS_SECRET_ID: 'fixture-cos-id',
+    CREATIVE_STUDIO_COS_SECRET_KEY: 'fixture-cos-key',
+    CREATIVE_STUDIO_COS_SIGN_HOST: 'fixture-cos.example.test',
+    CREATIVE_STUDIO_COS_VIDEO_MAX_BYTES: '4800000',
+  });
+  _resetCosMediaCacheForTest();
+  const requests: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? 'GET';
+    requests.push(`${method} ${url.hostname === 'fixture-cos.example.test' ? 'COS' : url.pathname}`);
+    if (url.hostname === 'fixture-cos.example.test') {
+      if (method === 'GET' && new Headers(init?.headers).has('Range')) return new Response(null, { status: 404 });
+      assert.equal(method, 'PUT');
+      assert.deepEqual(Buffer.from(init?.body as Uint8Array), frame);
+      return new Response(null, { status: 200 });
+    }
+    assert.equal(url.origin, gateway);
+    if (method === 'POST' && url.pathname === '/v1/videos') {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.model, 'kling-2.5');
+      assert.equal(body.seconds, '5');
+      assert.equal(body.OutputConfig?.Resolution, '1080P');
+      assert.equal(body.images.length, 1);
+      const sourceUrl = new URL(body.images[0]);
+      assert.equal(sourceUrl.hostname, 'fixture-cos.example.test');
+      assert.ok(sourceUrl.searchParams.has('q-signature'));
+      return Response.json({ id: 'fixture-video-remote', status: 'queued' });
+    }
+    assert.equal(method, 'GET');
+    assert.equal(url.pathname, '/v1/videos/fixture-video-remote');
+    return Response.json({
+      id: 'fixture-video-remote', status: 'failed', progress: 100,
+      error: { message: `get meta data failed, status code:302; Invalid data found when processing input
+      https://fixture-private.example.test/source.png?q-signature=signature-fixture Authorization: Bearer ${fakeKey}
+      private-source-name.png` },
+    });
+  };
+  try {
+    await runVideoQueue({ projectId: 'project-alice', jobId, concurrency: 1, timeoutMs: 60_000 });
+  } finally {
+    globalThis.fetch = fetchBeforeVideo;
+    process.env = envBeforeVideo;
+    _resetCosMediaCacheForTest();
+    setLegacyMediaExecutionRuntime(null);
+  }
+  assert.deepEqual(requests, ['GET COS', 'PUT COS', 'POST /v1/videos', 'GET /v1/videos/fixture-video-remote']);
+  const terminalVideoError = listTeamErrors(db, { userId: alice.principal.userId, role: 'employee' }).items
+    .find(item => item.taskId === jobId && item.stage === 'remote_poll');
+  assert.ok(terminalVideoError);
+  const videoErrorId = terminalVideoError.errorId;
+  const videoList = await errorsRoute.GET(request(`/api/team/errors?errorId=${videoErrorId}`, alice.cookie));
+  const videoListItem = (await videoList.json()).items[0];
+  assert.equal(videoListItem.safeMessage, '上游已判定视频生成失败。上游报告媒体元数据读取失败。');
+  assert.match(videoListItem.actionHint, /单条重做/);
+  assert.equal(videoListItem.model, 'kling-2.5');
+  assert.equal(videoListItem.stage, 'remote_poll');
+  const videoDiagPath = `/api/team/errors/${videoErrorId}/diagnostics`;
+  const videoDiagParams = { params: Promise.resolve({ id: videoErrorId }) };
+  const videoDiag = await diagnosticRoute.GET(request(videoDiagPath, alice.cookie), videoDiagParams);
+  assert.equal(videoDiag.status, 200);
+  assert.match(videoDiag.headers.get('cache-control') ?? '', /no-store/);
+  const videoCopy = await videoDiag.json();
+  assert.equal(videoCopy.errorId, videoErrorId);
+  assert.equal(videoCopy.message, videoListItem.safeMessage);
+  assert.equal(videoCopy.action, videoListItem.actionHint);
+  assert.equal(videoCopy.code, 'provider_failed');
+  assert.equal(videoCopy.videoPollStatus, 'failed');
+  const taskDetailPath = `/api/team/errors/${videoErrorId}/task`;
+  const taskDetail = await taskDetailsRoute.GET(request(taskDetailPath, alice.cookie), videoDiagParams);
+  assert.equal(taskDetail.status, 200);
+  const taskDetails = (await taskDetail.json()).items;
+  assert.equal(taskDetails.length, 1);
+  assert.equal(taskDetails[0].attemptId, videoCopy.attemptId);
+  assert.equal(taskDetails[0].model, videoCopy.model);
+  assert.equal((await taskDetailsRoute.GET(request(taskDetailPath, bob.cookie), videoDiagParams)).status, 404);
+  assert.equal((await diagnosticRoute.GET(request(videoDiagPath, bob.cookie), videoDiagParams)).status, 404);
+
+  const videoDetails = await videoJobRoute.GET(request(`/api/video-jobs/${jobId}`, alice.cookie), { params: Promise.resolve({ id: jobId }) });
+  assert.equal(videoDetails.status, 200);
+  const videoJob = await videoDetails.json();
+  assert.equal(videoJob.status, 'failed');
+  assert.equal(videoJob.hasLocalVideo, false);
+  assert.equal(videoJob.errorMessage, videoListItem.safeMessage);
+  const persistedVideo = db.prepare('SELECT * FROM video_jobs WHERE id = ?').get(jobId) as
+    Parameters<typeof decideVideoJobRetry>[1];
+  assert.deepEqual(decideVideoJobRetry(db, persistedVideo), { kind: 'resubmit' });
+  const attemptCost = db.prepare('SELECT costState, actualMinor FROM execution_attempts WHERE id = ?')
+    .get(terminalVideoError.attemptId);
+  assert.deepEqual(attemptCost, { costState: 'unknown', actualMinor: null });
+  const videoLogs = db.prepare('SELECT level, message FROM job_logs WHERE jobId = ?').all(jobId);
+  assert.ok(videoLogs.some(log => (log as { level: string }).level === 'error'));
+  assert.doesNotMatch(JSON.stringify([videoListItem, videoCopy, videoJob, videoLogs]),
+    /private-source-name|fixture-private|signature-fixture|fixture-provider-key|Invalid data|status code:302/i);
+
+  const legacyFailureText = 'get meta data failed, status code:302; Invalid data found when processing input private-source-name.png';
+  db.prepare("UPDATE execution_attempts SET errorCode = 'provider_failed' WHERE id = ?").run(terminalVideoError.attemptId);
+  db.prepare("UPDATE team_error_records SET code = 'provider_failed' WHERE id = ?").run(videoErrorId);
+  db.prepare('UPDATE video_jobs SET providerRawResponse = ?, errorMessage = ? WHERE id = ?').run(
+    JSON.stringify({ status: 'failed', error: { message: legacyFailureText } }),
+    `Video generation failed: ${legacyFailureText}`, jobId,
+  );
+  const legacyDiag = await (await diagnosticRoute.GET(request(videoDiagPath, alice.cookie), videoDiagParams)).json();
+  assert.equal(legacyDiag.safeMessage, videoListItem.safeMessage, '同一视频修订和远端身份可识别历史元数据失败');
+  const legacyDetails = await videoJobRoute.GET(request(`/api/video-jobs/${jobId}`, alice.cookie), { params: Promise.resolve({ id: jobId }) });
+  assert.equal((await legacyDetails.json()).errorMessage, legacyDiag.safeMessage, '历史业务错误正文也须在出口脱敏');
 
   const beforeCancelCount = listTeamErrors(db, { userId: alice.principal.userId, role: 'employee' }).items.length;
   const cancelledTaskId = runWithAccessContext(access, () => startCanvasRun({

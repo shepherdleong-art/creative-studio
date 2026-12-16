@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import module from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const extensions = ['.ts', '.tsx', '/index.ts', '/index.tsx'];
@@ -393,6 +396,208 @@ try {
   const taskItems = (await tasks.json()).items;
   assert.equal(taskItems.length, 1);
   assert.equal(taskItems[0].taskId, 'unified-visible');
+
+  // Exercise the published GET with a real report worker and an isolated SQLite database.
+  // Interrupt the request at the worker boundary so dispatch is observable without a timer.
+  const { stopTeamReportWorkers } = await import('../lib/team-service/report-reader.ts');
+  const usageUrl = 'https://studio.example.test/api/team/usage';
+  async function usageFailures() {
+    const response = await errorsRoute.GET(request('https://studio.example.test/api/team/errors', bob.cookie));
+    assert.equal(response.status, 200);
+    const { items } = await response.json();
+    return items.filter((item: { stage: string }) => item.stage === 'server_api');
+  }
+
+  async function assertCanceled(response: Response, phase: string) {
+    assert.equal(response.status, 499, phase);
+    assert.equal(await response.text(), '');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-creative-studio-error-id'), null);
+  }
+
+  async function atSql(pattern: RegExp, interrupt: () => void, run: () => Promise<Response>) {
+    const prepare = db.prepare;
+    let reached = false;
+    db.prepare = ((sql: string) => {
+      if (!reached && pattern.test(sql)) {
+        reached = true;
+        interrupt();
+      }
+      return prepare.call(db, sql);
+    }) as typeof db.prepare;
+    try {
+      const response = await run();
+      assert.ok(reached, '必须命中真实 SQL 边界');
+      return response;
+    } finally {
+      db.prepare = prepare;
+    }
+  }
+
+  const priorMode = process.env.NODE_ENV;
+  const priorRelease = process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID;
+  const postMessage = Worker.prototype.postMessage;
+  try {
+    Object.assign(process.env, { NODE_ENV: 'production', CREATIVE_STUDIO_SERVER_RELEASE_ID: 'usage-cancel-in-flight' });
+    const before = await usageFailures();
+    const controller = new AbortController();
+    let dispatched = false;
+    Worker.prototype.postMessage = function (this: Worker, message, transferList) {
+      postMessage.call(this, message, transferList);
+      if (message?.kind === 'usageTasks' && !dispatched) {
+        dispatched = true;
+        controller.abort();
+      }
+    };
+    const canceled = await usageRoute.GET(request(`${usageUrl}?section=tasks`, bob.cookie, { signal: controller.signal }));
+    const after = await usageFailures();
+    assert.ok(dispatched, '取消发生在真实用量工作线程接收查询之后');
+    assert.equal(after.length, before.length, `执行中取消不应记故障，实际 HTTP ${canceled.status}，诊断 ${before.length} → ${after.length}`);
+    await assertCanceled(canceled, '工作线程执行中取消');
+    const next = await usageRoute.GET(request(usageUrl, bob.cookie));
+    assert.equal(next.status, 200);
+    assert.equal((await next.json()).section, 'summary', '旧任务回包不得落到下一请求');
+
+    process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID = 'usage-cancel-before-queue';
+    const early = new AbortController();
+    early.abort();
+    await assertCanceled(await usageRoute.GET(request(usageUrl, bob.cookie, { signal: early.signal })), '入前台读队列前取消');
+    const authorizing = new AbortController();
+    const sessionSql = /FROM team_sessions WHERE tokenHash/;
+    await assertCanceled(await atSql(sessionSql, () => authorizing.abort(),
+      () => usageRoute.GET(request(usageUrl, bob.cookie, { signal: authorizing.signal }))), '已通过读队列，进入报表队列前取消');
+    assert.equal((await usageFailures()).length, after.length);
+    assert.equal((await usageRoute.GET(request(usageUrl, bob.cookie))).status, 200);
+
+    process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID = 'usage-cancel-queued';
+    const dispatchedFirst = Promise.withResolvers<() => void>();
+    let dispatchCount = 0;
+    Worker.prototype.postMessage = function (this: Worker, message, transferList) {
+      dispatchCount += 1;
+      if (dispatchCount === 1) dispatchedFirst.resolve(() => postMessage.call(this, message, transferList));
+      else postMessage.call(this, message, transferList);
+    };
+    const first = usageRoute.GET(request(usageUrl, bob.cookie));
+    const release = await Promise.race([
+      dispatchedFirst.promise,
+      first.then((response) => { throw new Error(`首个查询在投递前返回 HTTP ${response.status}`); }),
+    ]);
+    try {
+      const queued = new AbortController();
+      const pending = request(`${usageUrl}?section=tasks`, bob.cookie, { signal: queued.signal });
+      const waiting = usageRoute.GET(pending);
+      const [foregroundListener] = getEventListeners(pending.signal, 'abort');
+      await nextTurn();
+      const listeners = getEventListeners(pending.signal, 'abort');
+      assert.equal(listeners.length, 1);
+      assert.notEqual(listeners[0], foregroundListener, '请求已进入报表队列');
+      queued.abort();
+      await assertCanceled(await waiting, '报表队列中取消');
+      assert.equal(getEventListeners(pending.signal, 'abort').length, 0);
+      assert.equal(dispatchCount, 1, '被取消的排队请求不投递');
+      assert.equal((await usageFailures()).length, after.length);
+    } finally {
+      release();
+    }
+    assert.equal((await first).status, 200);
+    const nextTasks = await usageRoute.GET(request(`${usageUrl}?section=tasks`, bob.cookie));
+    assert.equal((await nextTasks.json()).section, 'tasks');
+    assert.equal(dispatchCount, 2, '恢复后只投递了仍有效的两项报表');
+
+    // If the worker dies after accepting the slot, a coincident abort must not
+    // erase that failure. The next request should recreate the worker.
+    process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID = 'usage-worker-unavailable';
+    const disconnect = new AbortController();
+    Worker.prototype.postMessage = function (this: Worker) {
+      void this.terminate();
+      disconnect.abort();
+    };
+    const unavailable = await usageRoute.GET(request(usageUrl, bob.cookie, { signal: disconnect.signal }));
+    assert.equal(unavailable.status, 503, '断连同时只读线程退出，仍应记录真实故障');
+    assert.equal((await unavailable.json()).error, 'report_unavailable');
+    assert.equal(unavailable.headers.get('cache-control'), 'no-store');
+    assert.ok(unavailable.headers.get('x-creative-studio-error-id'));
+    assert.equal((await usageFailures()).length, after.length + 1);
+    Worker.prototype.postMessage = postMessage;
+    const recovered = await usageRoute.GET(request(usageUrl, bob.cookie));
+    assert.equal(recovered.status, 200);
+    assert.equal((await recovered.json()).section, 'summary');
+
+    const denied = new AbortController();
+    Worker.prototype.postMessage = function (this: Worker, message, transferList) {
+      postMessage.call(this, message, transferList);
+      denied.abort();
+    };
+    const forbidden = await usageRoute.GET(request(`${usageUrl}?section=channels`, bob.cookie, { signal: denied.signal }));
+    Worker.prototype.postMessage = postMessage;
+    assert.ok(denied.signal.aborted);
+    assert.equal(forbidden.status, 403, '工作线程已确认无权时须保留权限分类');
+    assert.equal((await forbidden.json()).error, 'usage_section_forbidden');
+    assert.equal(forbidden.headers.get('cache-control'), 'no-store');
+    assert.equal(forbidden.headers.get('x-creative-studio-error-id'), null);
+
+    // The fallback queries SQLite on the calling thread. Abort at its storage
+    // boundary, once report work has started and before a response is built.
+    Object.assign(process.env, { NODE_ENV: 'test' });
+    process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID = 'usage-cancel-before-return';
+    const inline = new AbortController();
+    const reportSql = /^SELECT status FROM team_users WHERE id = \?$/;
+    await assertCanceled(await atSql(reportSql, () => inline.abort(new Error('private-fixture-cancellation')),
+      () => usageRoute.GET(request(usageUrl, bob.cookie, { signal: inline.signal }))), '主线程报表回包前取消');
+    assert.equal((await usageFailures()).length, after.length + 1);
+    assert.equal((await usageRoute.GET(request(usageUrl, bob.cookie))).status, 200);
+
+    const beforeResponse = new AbortController();
+    await assertCanceled(await atSql(reportSql,
+      () => queueMicrotask(() => queueMicrotask(() => beforeResponse.abort())),
+      () => usageRoute.GET(request(usageUrl, bob.cookie, { signal: beforeResponse.signal }))),
+    '读取器末检后、路由构建成功响应前取消');
+    assert.equal((await usageFailures()).length, after.length + 1);
+
+    for (const abort of [false, true]) {
+      process.env.CREATIVE_STUDIO_SERVER_RELEASE_ID = `usage-real-sql-fault-${abort}`;
+      const fault = new AbortController();
+      const oldFailures = (await usageFailures()).length;
+      const failed = await atSql(reportSql, () => {
+        if (abort) {
+          fault.abort();
+          db.exec('SELECT * FROM private_fixture_missing_table');
+        }
+        throw new DOMException('private-fixture-sql-error', 'AbortError');
+      }, () => usageRoute.GET(request(usageUrl, bob.cookie, { signal: fault.signal })));
+      const errorId = failed.headers.get('x-creative-studio-error-id');
+      assert.ok(errorId, '同名异常和真实取消拥有不同来源，仍须给故障编号');
+      assert.equal(failed.status, 500);
+      assert.equal(failed.headers.get('cache-control'), 'no-store');
+      const body = await failed.text();
+      assert.equal(JSON.parse(body).error, 'internal_error');
+      assert.doesNotMatch(body, /private[-_]fixture/);
+      assert.equal((await usageFailures()).length, oldFailures + 1, '每种故障使用独立去重键');
+      const diagnosticPath = `https://studio.example.test/api/team/errors/${errorId}/diagnostics`;
+      const params = { params: Promise.resolve({ id: errorId }) };
+      const owned = await diagnosticRoute.GET(request(diagnosticPath, bob.cookie), params);
+      assert.equal(owned.status, 200);
+      const download = await owned.text();
+      assert.match(download, /internal_error/);
+      assert.doesNotMatch(download, /private[-_]fixture/);
+      assert.equal((await diagnosticRoute.GET(request(diagnosticPath, alice.cookie), params)).status, 404);
+    }
+
+    const rejected = new AbortController();
+    const invalid = await atSql(sessionSql, () => rejected.abort(),
+      () => usageRoute.GET(request(`${usageUrl}?period=invalid`, bob.cookie, { signal: rejected.signal })));
+    assert.equal(invalid.status, 400);
+    assert.equal((await invalid.json()).error, 'invalid_usage_query');
+    assert.equal(invalid.headers.get('cache-control'), 'no-store');
+    assert.equal(invalid.headers.get('x-creative-studio-error-id'), null);
+    assert.equal((await usageFailures()).length, after.length + 3);
+  } finally {
+    Worker.prototype.postMessage = postMessage;
+    if (priorMode === undefined) Reflect.deleteProperty(process.env, 'NODE_ENV');
+    else Object.assign(process.env, { NODE_ENV: priorMode });
+    Object.assign(process.env, { CREATIVE_STUDIO_SERVER_RELEASE_ID: priorRelease });
+    await stopTeamReportWorkers();
+  }
 
   console.log('PASS: authenticated team usage, admin policy/CSV, task center and diagnostic routes');
 } finally {

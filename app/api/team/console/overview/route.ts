@@ -4,7 +4,7 @@ import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { teamServiceError } from '@/lib/team-service/http-error';
 import { readConsoleRuntimeHealth, refreshConsoleRuntimeHealth } from '@/lib/team-service/runtime/console-health';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { canceledTeamReportResponse, readTeamReport } from '@/lib/team-service/report-reader';
 import { readProductionDefaults } from '@/lib/team-service/console-defaults';
 
 /**
@@ -29,7 +29,7 @@ async function __teamRouteGET(request: Request): Promise<Response> {
       productionDefaults: readProductionDefaults(),
     }, request.signal), { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
-    return teamServiceError(error, '运行总览读取失败。');
+    return canceledTeamReportResponse(error, request.signal) ?? teamServiceError(error, '运行总览读取失败。');
   }
 }
 

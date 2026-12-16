@@ -5,14 +5,23 @@ import { buildPointCues, buildLocalPointCues, generatePointCueId, parseStoredWor
 import { buildPackagingVars, loadProjectPackagingData, parsePackagingConfig, type FinalEditPackagingConfig } from '../media-core/packaging-vars.ts';
 import { resolveLayoutRuntimeBundleVersion, resolvePointCuesLayoutVersion } from '../media-core/packaging-auto-layout.ts';
 import { FINAL_EDIT_FPS, FINAL_EDIT_INTRO_DURATION_US } from '../media-core/render-contract.ts';
-import { PackagingStickerError, validatePackagingStickerDefaults, validatePackagingStickers } from '../media-core/packaging-stickers.ts';
-import { resolveInitialPackagingStickers, type resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
+import { STICKER_AUTO_MIN_BODY_FRAMES, PackagingStickerError, validatePackagingStickerDefaults, validatePackagingStickers } from '../media-core/packaging-stickers.ts';
+import { packagingAutoLayoutInputHash, resolveInitialPackagingStickers, resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
+import { PackagingError } from '../media-core/packaging-runtime.ts';
+import { requireAccessContext } from '../media-core/access-context.ts';
 import type { BatchOutputClipEditView } from './output-arrangement.ts';
 import { BatchDomainError } from './errors.ts';
 import { resolveBatchOutputSize } from './output-presets.ts';
 import { safeFontFilename, userFontDir } from '../media-core/packaging-font.ts';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+
+export function batchCoverEditBasis(arrangement: Record<string, unknown>): string {
+  const content = { ...arrangement };
+  delete content.initialStickerAutoWrite;
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex');
+}
 
 type PackagingSource = Pick<BatchOutputClipEditView, 'planId' | 'coverTitle' | 'coverTitleOverride' | 'visualDurationUs'> & {
   subtitleCues: Array<{ text: string; startUs: number; endUs: number }>;
@@ -153,34 +162,142 @@ export function batchPackagingLayoutInput(arrangement: Record<string, unknown>, 
   };
 }
 
-/** 封面任务在分配提交后求解首次贴纸。候选、规范几何和修订一起写入当前版本。 */
-export async function initializeBatchOutputStickers(options: {
-  db: Database.Database; outputVersionId: string; signal?: AbortSignal; resolveLayout?: typeof resolvePackagingAutoLayout;
-}): Promise<boolean> {
-  const { db, outputVersionId, signal } = options;
-  const currentVersion = `EXISTS (SELECT 1 FROM batch_output_plans p
-    JOIN batch_production_versions v ON v.id = p.batchVersionId
-    JOIN batch_productions b ON b.id = v.batchId
-    WHERE p.id = batch_output_versions.planId AND p.currentVersionId = batch_output_versions.id
-      AND v.inputState = 'frozen' AND b.currentVersionId = v.id AND b.controlState <> 'stopped' AND b.deletedAt IS NULL)`;
-  const row = db.prepare(`SELECT arrangementJson FROM batch_output_versions
-    WHERE id = ? AND versionNumber = 1 AND ${currentVersion}`).get(outputVersionId) as { arrangementJson: string } | undefined;
-  if (!row) return false;
+export type BatchInitialStickerState =
+  | { status: 'pending'; inputHash: string }
+  | { status: 'completed' }
+  | { status: 'skipped'; reason: 'inactive' | 'derived' | 'reviewed' | 'disabled' | 'handled' | 'legacy' | 'short' };
+
+export type BatchInitialStickerResult = BatchInitialStickerState
+  | { status: 'failed'; inputHash: string; retryable: boolean };
+
+type InitialStickerOptions = {
+  db: Database.Database;
+  outputVersionId: string;
+  signal?: AbortSignal;
+  resolveLayout?: typeof resolvePackagingAutoLayout;
+  reserveSolve?: (inputHash: string) => boolean;
+};
+
+function readInitialStickerWork(db: Database.Database, outputVersionId: string, action: 'read' | 'write', allowPaused = false) {
+  const skipped = (reason: Extract<BatchInitialStickerState, { status: 'skipped' }>['reason']) =>
+    ({ status: 'skipped', reason }) as const;
+  const row = db.prepare(`
+    SELECT o.arrangementJson, o.versionNumber, o.allocationRunId, p.id AS planId
+    FROM batch_output_versions o
+    JOIN batch_output_plans p ON p.id = o.planId AND p.currentVersionId = o.id
+    JOIN batch_production_versions v ON v.id = p.batchVersionId AND v.inputState = 'frozen'
+    JOIN batch_productions b ON b.id = v.batchId AND b.currentVersionId = v.id
+    WHERE o.id = ? AND (b.controlState = 'running' OR (? AND b.controlState = 'paused')) AND b.deletedAt IS NULL
+  `).get(outputVersionId, Number(allowPaused)) as {
+    arrangementJson: string; versionNumber: number; allocationRunId: string | null; planId: string;
+  } | undefined;
+  if (!row) return skipped('inactive');
+  requireAccessContext().assertAccess('batch_plan', row.planId, action);
+
   const arrangement = JSON.parse(row.arrangementJson) as Record<string, unknown>;
-  if ((arrangement.editRevision ?? 0) !== 0 || arrangement.review != null) return false;
-  const config = parsePackagingConfig(arrangement.packaging);
-  if (!config.enabled || config.stickers !== undefined) return false;
-  const layoutInput = batchPackagingLayoutInput(arrangement, config);
-  const resolved = await resolveInitialPackagingStickers({
-    ...layoutInput, signal,
-    bodyFrames: Math.floor((layoutInput.totalSec - layoutInput.coverSec) * FINAL_EDIT_FPS + 1e-6),
-  }, options.resolveLayout);
+  const rawPackaging = arrangement.packaging as Record<string, unknown> | undefined;
+  const config = parsePackagingConfig(rawPackaging);
+  if (!config.enabled) return skipped('disabled');
+  if (config.stickers?.length && config.stickers.every(sticker => sticker.origin.kind === 'auto')) {
+    return { status: 'completed' } as const;
+  }
+  if (rawPackaging?.stickers !== undefined || arrangement.initialStickerIntent === 'handled') return skipped('handled');
+  if (row.versionNumber !== 1 || !row.allocationRunId) return skipped('derived');
+  if (arrangement.review != null || arrangement.initialStickerReviewBlocked === true) return skipped('reviewed');
+
+  const editRevision = arrangement.editRevision === undefined ? 0 : arrangement.editRevision;
+  if (typeof editRevision !== 'number' || !Number.isSafeInteger(editRevision) || editRevision < 0) return skipped('legacy');
+  // 未标记的历史成片只有在分配后从未改动时，才有证据排除贴纸选择。
+  if (arrangement.initialStickerIntent !== 'pending' && editRevision !== 0) return skipped('legacy');
+  let input: ReturnType<typeof batchPackagingLayoutInput>;
+  try { input = batchPackagingLayoutInput(arrangement, config); }
+  catch (error) {
+    if (error instanceof BatchDomainError) return skipped('legacy');
+    throw error;
+  }
+  const bodyFrames = Math.floor((input.totalSec - input.coverSec) * FINAL_EDIT_FPS + 1e-6);
+  if (bodyFrames < STICKER_AUTO_MIN_BODY_FRAMES) return skipped('short');
+  return {
+    status: 'pending', inputHash: packagingAutoLayoutInputHash(input),
+    input, bodyFrames, editRevision, arrangement, rawPackaging, arrangementJson: row.arrangementJson,
+  } as const;
+}
+
+/** 07 可按持久候选读取当前有效输入。读取不求解、不排队。 */
+export function readBatchInitialStickerState(
+  db: Database.Database, outputVersionId: string, options?: { allowPaused?: boolean },
+): BatchInitialStickerState {
+  const work = readInitialStickerWork(db, outputVersionId, 'read', options?.allowPaused);
+  return work.status === 'pending' ? { status: 'pending', inputHash: work.inputHash } : work;
+}
+
+/** 求解置于事务外。任务执行器须在现有租约、契约和产物提交事务中调用 commit。 */
+export async function prepareBatchOutputStickers(options: InitialStickerOptions): Promise<{
+  solveOutcome?: 'resolved' | 'retryable_failure' | 'infeasible';
+  commit: () => BatchInitialStickerResult;
+}> {
+  const { db, outputVersionId, signal } = options;
   signal?.throwIfAborted();
-  if (!resolved) return false;
-  // 审片可能已经补齐旧配置的派生布局，仍可采用同输入下解出的首次贴纸。
-  return db.prepare(`UPDATE batch_output_versions
-    SET arrangementJson = json_set(arrangementJson, '$.packaging', json(?), '$.editRevision', 1)
-    WHERE id = ? AND ${currentVersion}
-      AND json_remove(arrangementJson, '$.packaging.layoutResolution') = json_remove(?, '$.packaging.layoutResolution')`)
-    .run(JSON.stringify(resolved), outputVersionId, row.arrangementJson).changes === 1;
+  const work = readInitialStickerWork(db, outputVersionId, 'write');
+  if (work.status !== 'pending') {
+    return { commit() {
+      signal?.throwIfAborted();
+      return readBatchInitialStickerState(db, outputVersionId);
+    } };
+  }
+  const pending = { status: 'pending', inputHash: work.inputHash } as const;
+  if (options.reserveSolve && !options.reserveSolve(work.inputHash)) {
+    return { commit: () => readBatchInitialStickerState(db, outputVersionId) };
+  }
+
+  let retryable = true;
+  let resolved: FinalEditPackagingConfig | undefined;
+  try {
+    resolved = await resolveInitialPackagingStickers({ ...work.input, bodyFrames: work.bodyFrames, signal }, async input => {
+      const result = await (options.resolveLayout ?? resolvePackagingAutoLayout)(input);
+      retryable = result.status !== 'infeasible';
+      return result;
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if ((error instanceof PackagingError || error instanceof PackagingStickerError)
+      && ['sticker_auto_pool_invalid', 'sticker_template_unsupported', 'sticker_layout_version_unsupported', 'layout_output_invalid']
+        .includes(error.code)) retryable = false;
+  }
+
+  return {
+    solveOutcome: resolved?.stickers && resolved.layoutResolution ? 'resolved' : retryable ? 'retryable_failure' : 'infeasible',
+    commit: () => db.transaction((): BatchInitialStickerResult => {
+      signal?.throwIfAborted();
+      const latest = readInitialStickerWork(db, outputVersionId, 'write');
+      if (latest.status !== 'pending') return latest;
+      if (latest.inputHash !== work.inputHash) return { status: 'pending', inputHash: latest.inputHash };
+      if (!resolved?.stickers || !resolved.layoutResolution) return { ...pending, status: 'failed', retryable };
+
+      const patch = {
+        stickers: resolved.stickers,
+        layoutRuntimeBundleVersion: resolved.layoutRuntimeBundleVersion,
+        layoutResolution: resolved.layoutResolution,
+      };
+      const verifiedInputHash = packagingAutoLayoutInputHash({ ...latest.input, config: { ...latest.input.config, ...patch } });
+      if (verifiedInputHash !== resolved.layoutResolution.inputHash) return { ...pending, status: 'failed', retryable: true };
+
+      // 等价的无关编辑可复用求解结果。在最新安排上只更新贴纸及其派生缓存。
+      const next = {
+        ...latest.arrangement,
+        packaging: { ...latest.rawPackaging, ...patch },
+        editRevision: latest.editRevision + 1,
+        initialStickerIntent: 'handled',
+      };
+      const initialStickerAutoWrite = { before: batchCoverEditBasis(latest.arrangement), after: batchCoverEditBasis(next) };
+      const updated = db.prepare('UPDATE batch_output_versions SET arrangementJson = ? WHERE id = ? AND arrangementJson = ?')
+        .run(JSON.stringify({ ...next, initialStickerAutoWrite }), outputVersionId, latest.arrangementJson);
+      return updated.changes === 1 ? { status: 'completed' } : pending;
+    }).immediate(),
+  };
+}
+
+/** 独立布局工作可用同一合并契约，队列工作应使用 prepare + commit。 */
+export async function initializeBatchOutputStickers(options: InitialStickerOptions): Promise<BatchInitialStickerResult> {
+  return (await prepareBatchOutputStickers(options)).commit();
 }

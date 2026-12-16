@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { requireAccessContext } from '../media-core/access-context.ts';
 import { BatchDomainError } from './errors.ts';
+import { parseInitialStickerTaskKey } from './render-task-key.ts';
 import type { BatchProductionStatus } from './versions.ts';
 
 /**
@@ -12,7 +13,7 @@ import type { BatchProductionStatus } from './versions.ts';
 export type BatchTaskWorkType = 'asset_prepare' | 'render' | 'proxy_generate' | 'narration' | 'semantic_score';
 // legacy_proxy_cache 只可能由 v15 把无法回溯谱系的 v14 异常任务隔离成 cancelled
 // 历史记录；createBatchTask 的判别联合不接受它，运行时不能创建或调度这种目标。
-export type BatchTaskTargetKind = 'asset' | 'output_version' | 'output_version_cover' | 'proxy_request' | 'script_snapshot' | 'legacy_proxy_cache';
+export type BatchTaskTargetKind = 'asset' | 'output_version' | 'output_version_cover' | 'output_version_stickers' | 'proxy_request' | 'script_snapshot' | 'legacy_proxy_cache';
 export type BatchTaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 export type BatchTaskAttemptStatus = 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
 export type BatchTaskExpectedState = 'running' | 'paused' | 'stopped';
@@ -115,6 +116,13 @@ export function createBatchTask(
     now?: () => Date;
   } | {
     batchId: string;
+    workType: 'render';
+    targetKind: 'output_version_stickers';
+    targetId: string;
+    requestKey: string;
+    now?: () => Date;
+  } | {
+    batchId: string;
     workType: 'asset_prepare';
     targetKind: 'asset';
     targetId: string;
@@ -152,6 +160,10 @@ export function createBatchTask(
 ): string {
   const access = requireAccessContext();
   if (access.kind === 'team') access.assertAccess('project', projectId, 'write');
+  if (input.targetKind === 'output_version_stickers'
+    && parseInitialStickerTaskKey(input.requestKey)?.outputVersionId !== input.targetId) {
+    throw new BatchDomainError('invalid_input', '贴纸任务缺少与成片匹配的稳定请求键');
+  }
   const createdAt = nowIso(input.now);
   const batchId = input.batchId ?? null;
   return db.transaction(() => {
@@ -223,8 +235,8 @@ export function createBatchTask(
       }
     }
     if (input.workType === 'render') {
-      if (input.targetKind !== 'output_version' && input.targetKind !== 'output_version_cover') {
-        throw new Error('render 任务的目标类型必须是 output_version 或 output_version_cover');
+      if (input.targetKind !== 'output_version' && input.targetKind !== 'output_version_cover' && input.targetKind !== 'output_version_stickers') {
+        throw new Error('render 任务的成片目标类型无效');
       }
       const version = db.prepare(`
         SELECT v.batchId

@@ -1,3 +1,10 @@
+const INITIAL_STICKER_REQUEST_KEY = /^initial_stickers:([^:]+):([0-9a-f]{64}):([12])$/u;
+
+export function parseInitialStickerTaskKey(key: string | null | undefined) {
+  const match = INITIAL_STICKER_REQUEST_KEY.exec(key ?? '');
+  return match ? { outputVersionId: match[1], inputHash: match[2], slot: match[3] === '1' ? 1 as const : 2 as const } : null;
+}
+
 export type RenderTaskContractKind = 'full' | 'cover';
 
 export interface ParsedRenderTaskRequestKey {

@@ -13,11 +13,15 @@
 
 macOS 启动器只对 LiteLLM 子进程清除大小写两套 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，避免 Codex 或终端的公网代理接管公司网关请求；这不会改变 Codex、Next 或父 shell 的代理环境。若代理客户端启用 TUN/全局路由，还必须在客户端把公司网关域名及所需私网网段置于高优先级 `DIRECT` 规则，因为进程环境变量无法绕过系统路由层截流。
 
-`config.yaml` 的请求可靠性参数必须放在 `router_settings`，不能写成顶层字段：当前生产值为 `num_retries: 0`、`timeout: 110` 秒。应用侧超时是 120 秒；代理必须先终止上游并返回，避免客户端先断开后 LiteLLM 仍占用公司并发。应用可按业务语义做一次顺序重试，LiteLLM 内部不得再叠加不可见重试。`scripts/litellm-router-timeout.test.mjs` 用本机假上游验证单次请求及超时断连，不访问公司网络。
+常规请求沿用 `router_settings` 的 `num_retries: 0` 与 `timeout: 110` 秒。详情页中公司 DeepSeek V4.1 Flash 的 240 秒识图与脚本正文长请求通过回环代理逐次使用 `timeout: 230`，同别名的普通请求和历史短快照仍用既有时限。应用可按业务规则顺序重试。隔离验收及正式服核验和回退见[详情页识图代理时限变更与回滚](../2026-12-16-详情页识图代理超时变更与回滚.md)。
+
+LiteLLM 1.89.2 的隔离实测使用临时 YAML 和回环假上游。普通调用到达默认时限返回 408，带请求级时限的调用可继续并成功，长时限到期则关闭上游连接。LiteLLM 消费请求体顶层的 `timeout`，传给上游的模型及请求身份保持原值。
+
+本次应用发版可沿用通过核验的外置 YAML。正式服待应用与核验，先从实际 WinSW 服务定义确认 Python、版本及 `--config` 指向，按交付说明校验别名、默认 110 秒和零重试。应用可独立回退。如另有批准的配置漂移修正，按原 YAML 与 ACL 的备份独立恢复。
 
 ## `company-gateway-size.ts` — size 白名单、吸附与裁切映射
 
-Seedream 5.0 Pro 同步生图的应用超时单独沿用项目 `timeoutMs`，默认 600 秒（2026-09-29 修正）；上文脚本调用的 110/120 秒约定不适用于这个同步生图分支。调整代理时须同时核对该模型的 `litellm_params.timeout`，避免较短代理超时截断长耗时生图。
+Seedream 5.0 Pro 同步生图的应用超时单独沿用项目 `timeoutMs`，默认 600 秒（2026-09-29 修正）；上文脚本调用的 110/120 秒约定不适用于这个同步生图分支。示例中 Seedream 5.0 Pro 和 5.5 各自设置 `litellm_params.timeout: 600`。调整代理时须同时核对这两条同步生图配置，避免继承聊天的 110 秒时限。示例不会更新已部署的外置 YAML。
 
 2026-09-29 新增：Kling 2.5 单首帧与首尾帧均显式 `OutputConfig.Resolution=1080P`；首尾帧按腾讯文档开放精确别名，首帧 `images[0]`、尾帧 `LastFrameUrl`，两帧必须经 COS（公司链路末帧收束未新增实测）；Nano Banana 3.0/3.1 走腾讯原生 `OutputConfig` 的 1K/2K/4K；Seedream 5.0 Pro 走同步 `/v1/images/generations`，`size` 必须传 `1K`/`2K` 档位并在提示词指定画幅（具体像素在公司链路实测落默认 2K）。三款图片均采用原生像素交付。官方文档、支持范围与实测记录见 [公司模型接入与验证](../2026-09-29-公司模型接入与验证.md)。下文旧 seedream 规则不适用于精确别名 `doubao-seedream-5-0-pro-image`。
 

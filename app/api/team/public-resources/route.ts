@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { canceledTeamReportResponse, readTeamReport } from '@/lib/team-service/report-reader';
 import { readRuntimeConfig } from '@/lib/team-service/config';
 import { requirePrincipal } from '@/lib/team-service/auth/request';
 import { publishTeamResource, withdrawTeamResource } from '@/lib/team-service/files/publication';
@@ -17,10 +17,16 @@ const VERSIONED = new Set([
 async function __teamRouteGET(request: Request) {
   if (readRuntimeConfig().mode !== 'server') return NextResponse.json({ error: 'not_found' }, { status: 404 });
   const principal = requirePrincipal(request, { admin: true });
-  const candidates = await readTeamReport(getDb(), principal, 'resources', undefined, request.signal);
-  return NextResponse.json({ candidates }, {
-    headers: { 'Cache-Control': 'no-store' },
-  });
+  try {
+    const candidates = await readTeamReport(getDb(), principal, 'resources', undefined, request.signal);
+    return NextResponse.json({ candidates }, {
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  } catch (error) {
+    const canceled = canceledTeamReportResponse(error, request.signal);
+    if (canceled) return canceled;
+    throw error;
+  }
 }
 
 async function __teamRoutePOST(request: Request) {

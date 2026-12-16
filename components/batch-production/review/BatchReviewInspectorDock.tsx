@@ -1,6 +1,6 @@
 'use client';
 import BatchPackagingEditor from '../BatchPackagingEditor';
-import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult } from '../BatchStickerPanel';
+import type { BatchAutoLayoutCandidatePayload, BatchAutoLayoutCommandResult, BatchPackagingLayoutCommand } from '../BatchStickerPanel';
 
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from '@/components/ui/Icon';
@@ -30,7 +30,7 @@ export interface BatchReviewInspectorDockProps {
   onTabChange: (tab: InspectorTab) => void;
   poolAssets: BatchOutputPoolAssetView[];
   onMediaEdit: (planId: string, edit: Record<string, unknown>) => Promise<boolean>;
-  onLayoutCommand: (planId: string, type: 'auto_layout_stickers' | 'revalidate_packaging_layout' | 'reextract_points_layout', candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
+  onLayoutCommand: (planId: string, type: BatchPackagingLayoutCommand, candidatePayload?: BatchAutoLayoutCandidatePayload) => Promise<BatchAutoLayoutCommandResult>;
   onJumpToCover: (planId: string) => void;
   onRefreshFilm: (planId: string) => Promise<void>;
   coverEditorOpen: boolean;
@@ -425,7 +425,9 @@ export default function BatchReviewInspectorDock({
               outputPreset={outputPreset}
               packaging={arrangement.packaging}
               packagingPreviewUrl={`/api/batch-production/batches/${encodeURIComponent(batchId)}/outputs/${encodeURIComponent(film.planId)}/packaging-preview?projectId=${encodeURIComponent(projectId)}`}
-              version={arrangement.outputVersionId ? { editRevision: arrangement.editRevision, outputVersionId: arrangement.outputVersionId } : undefined}
+              version={arrangement.outputVersionId ? {
+                editRevision: arrangement.editRevision, outputVersionId: arrangement.outputVersionId, coverEditBasis: arrangement.coverEditBasis,
+              } : undefined}
               busy={!arrangement.editable}
               onClose={onCloseCoverEditor}
               onApply={async (draft: BatchCoverEditorDraft) => {
@@ -434,10 +436,11 @@ export default function BatchReviewInspectorDock({
                   assetId: draft.assetId,
                   timeUs: draft.timeUs,
                   framing: draft.framing,
-                  title: !draft.packaging?.enabled || draft.titleEdited ? draft.title : undefined,
-                  packaging: draft.packaging,
+                  title: draft.titleEdited ? draft.title : undefined,
+                  packaging: draft.packagingEdited ? draft.packaging : undefined,
                   expectedEditRevision: draft.expectedEditRevision,
                   expectedOutputVersionId: draft.expectedOutputVersionId,
+                  expectedCoverEditBasis: draft.expectedCoverEditBasis,
                 });
                 if (ok) await onRefreshFilm(film.planId);
                 return ok;

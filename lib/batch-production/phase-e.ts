@@ -33,6 +33,7 @@ import { checkFormalExportPreflight } from './export-preflight.ts';
 import { registerArtifact } from './artifacts.ts';
 import { batchArtifactPathsArePaired } from './artifact-pair.ts';
 import { createBatchTask } from './tasks.ts';
+import { scheduleInitialStickerWork } from './initial-sticker-work.ts';
 import { resolveCoverContractHash, resolveFullRenderContractHash } from './cover-contract.ts';
 import {
   buildCoverRenderTaskRequestKey,
@@ -61,14 +62,22 @@ function scheduleCoverForCurrentOutputVersion(
     WHERE p.id = ? AND b.id = ? AND b.projectId = ? AND b.deletedAt IS NULL
   `).get(planId, batchId, projectId) as { outputVersionId: string | null } | undefined;
   if (!plan?.outputVersionId) return null;
-  return createBatchTask(db, projectId, {
-    batchId,
-    workType: 'render',
-    targetKind: 'output_version_cover',
-    targetId: plan.outputVersionId,
-    requestKey: coverTaskRequestKey(db, plan.outputVersionId),
-    now,
-  });
+  return scheduleCoverTask(db, projectId, batchId, plan.outputVersionId, now);
+}
+
+function scheduleCoverTask(
+  db: Database.Database, projectId: string, batchId: string, outputVersionId: string, now?: () => Date,
+): string {
+  return db.transaction(() => {
+    const taskId = createBatchTask(db, projectId, {
+      batchId, workType: 'render', targetKind: 'output_version_cover', targetId: outputVersionId,
+      requestKey: coverTaskRequestKey(db, outputVersionId), now,
+    });
+    if (db.prepare("SELECT 1 FROM batch_tasks WHERE id = ? AND status = 'succeeded'").get(taskId)) {
+      scheduleInitialStickerWork(db, { projectId, batchId, outputVersionId });
+    }
+    return taskId;
+  }).immediate();
 }
 
 /**
@@ -181,7 +190,7 @@ function scheduleAllocationRenderTasks(
     SET status = CASE WHEN status IN ('queued', 'failed') THEN 'cancelled' ELSE status END,
         expectedState = 'stopped', updatedAt = ?
     WHERE projectId = ? AND batchId = ? AND workType = 'render'
-      AND targetKind IN ('output_version', 'output_version_cover')
+      AND targetKind IN ('output_version', 'output_version_cover', 'output_version_stickers')
       AND status IN ('queued', 'running', 'failed')
       AND targetId IN (
         SELECT o.id FROM batch_output_versions o
@@ -196,7 +205,7 @@ function scheduleAllocationRenderTasks(
       SET status = CASE WHEN status IN ('queued', 'failed') THEN 'cancelled' ELSE status END,
           expectedState = 'stopped', updatedAt = ?
       WHERE projectId = ? AND batchId = ? AND workType = 'render'
-        AND targetKind IN ('output_version', 'output_version_cover') AND status IN ('queued', 'running', 'failed')
+        AND targetKind IN ('output_version', 'output_version_cover', 'output_version_stickers') AND status IN ('queued', 'running', 'failed')
         AND targetId IN (SELECT id FROM batch_output_versions WHERE planId = ?)
     `).run((now ?? (() => new Date()))().toISOString(), projectId, batchId, output.planId);
   }
@@ -204,14 +213,7 @@ function scheduleAllocationRenderTasks(
   // 口播任务已在冻结后建立(先于分配)。编辑器优先模型下这里只建封面任务,
   // 整片 mp4 推迟到导出阶段按完整渲染契约排任务。
   for (const [planId, outputVersionId] of Object.entries(allocation.outputVersionIds)) {
-    taskIds[planId] = createBatchTask(db, projectId, {
-      batchId,
-      workType: 'render',
-      targetKind: 'output_version_cover',
-      targetId: outputVersionId,
-      requestKey: coverTaskRequestKey(db, outputVersionId),
-      now,
-    });
+    taskIds[planId] = scheduleCoverTask(db, projectId, batchId, outputVersionId, now);
   }
   return taskIds;
 }

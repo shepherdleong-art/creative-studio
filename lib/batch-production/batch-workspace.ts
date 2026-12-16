@@ -735,6 +735,14 @@ export function getBatchWorkspace(
     ORDER BY t.createdAt DESC, t.id DESC
   `).all(projectId, batchId, ...currentVersionIds) as CoverTaskRow[];
   const coverTasksByTarget = groupByTarget(coverTaskRows);
+  const stickerWorkByTarget = groupByTarget(currentVersionIds.length === 0 ? [] : db.prepare(`
+    SELECT id, targetId, status, expectedState FROM batch_tasks
+    WHERE projectId = ? AND batchId = ? AND targetKind = 'output_version_stickers'
+      AND targetId IN (${currentVersionIds.map(() => '?').join(', ')})
+    ORDER BY id
+  `).all(projectId, batchId, ...currentVersionIds) as Array<{
+    id: string; targetId: string; status: BatchTaskStatus; expectedState: BatchTaskExpectedState;
+  }>);
 
   const fullRenderTaskRows = currentVersionIds.length === 0 ? [] : db.prepare(`
     SELECT t.id, t.targetId, t.requestKey, t.status, t.expectedState, t.attemptCount, t.progressJson,
@@ -980,7 +988,9 @@ export function getBatchWorkspace(
       scriptTitle: plan.scriptTitle,
       versionId: plan.currentVersionId,
       versionNumber: plan.versionNumber,
-      arrangementRevision: createHash('sha256').update(plan.arrangementJson ?? '').update('\0').update(musicLibraryRevision).digest('hex'),
+      arrangementRevision: createHash('sha256').update(plan.arrangementJson ?? '').update('\0')
+        .update(musicLibraryRevision).update(JSON.stringify([batch.controlState, coverStatus,
+          stickerWorkByTarget.get(plan.currentVersionId ?? '') ?? []])).digest('hex'),
       status: state.status,
       nextAction: state.nextAction,
       reviewable,

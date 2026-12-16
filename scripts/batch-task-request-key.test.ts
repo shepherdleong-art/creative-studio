@@ -133,6 +133,17 @@ try {
   });
   assert.notEqual(different, results[0], '不同 requestKey 必须建立不同任务');
 
+  const initialLayoutRequest = {
+    batchId, workType: 'render', targetKind: 'output_version_stickers', targetId: 'ov-1',
+    requestKey: 'initial_stickers:ov-1:' + 'a'.repeat(64) + ':1',
+  } as const;
+  const initialLayout = createBatchTask(db, 'project-1', initialLayoutRequest);
+  assert.equal(createBatchTask(db, 'project-1', initialLayoutRequest), initialLayout);
+  assert.notEqual(initialLayout, different, '同一成片的布局和正式渲染是独立工作');
+  assert.notEqual(createBatchTask(db, 'project-1', { ...initialLayoutRequest,
+    requestKey: initialLayoutRequest.requestKey.replace(/:1$/, ':2'),
+  }), initialLayout, '独立补试有自己的持久身份');
+
   db.close();
   console.log('batch task request key tests passed');
 } finally {

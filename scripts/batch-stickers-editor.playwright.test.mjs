@@ -1,5 +1,6 @@
 // 运行：node scripts/batch-stickers-editor.playwright.test.mjs
-// 真实 Next dev + 临时数据根 + 内置 Chrome；核心编辑、跨片复制与整体历史均不走 mock。
+// 真实 Next + 临时数据根 + 内置 Chrome。D5 单独运行 --review-export-only，须设置 STICKER_TEST_STANDALONE、STICKER_TEST_TEAM=1 和 STICKER_TEST_EVIDENCE_DIR。
+// --copy-history-only 只验证真实跨片复制、详情等待和两条历史快捷键。
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,16 +11,27 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import sharp from 'sharp';
 import { chromium } from '@playwright/test';
-import { stickerTestServerLaunch, setupStickerTeamBrowser, verifyBatchStickerProductionExport } from './packaging-sticker-production-test.mjs';
+import { stickerTestServerLaunch, setupStickerTeamBrowser, verifyBatchRollbackDownloads, verifyBatchStickerProductionExport } from './packaging-sticker-production-test.mjs';
 import { createAnalysisVersion, createAsset, setAssetCurrentAnalysis } from '../lib/batch-production/assets.ts';
 import { createProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
 import { addAssetToPool, createBatchProduction, createBatchProductionVersion, updateBatchProductionStatus } from '../lib/batch-production/versions.ts';
+import { initialBatchPackagingConfig } from '../lib/batch-production/packaging.ts';
 import { createOutputPlansForSnapshot, createOutputVersion } from '../lib/batch-production/plans.ts';
 import { resolveCoverContractHash } from '../lib/batch-production/cover-contract.ts';
 import { buildCoverRenderTaskRequestKey } from '../lib/batch-production/render-task-key.ts';
 import { runFfmpeg } from '../lib/ffmpeg.ts';
 import { planPackagingStickerAutoLayout } from '../lib/media-core/packaging-sticker-planner.ts';
 import { registerReadyTeamFile } from '../lib/team-service/files/registry.ts';
+
+const reviewExportOnly = process.argv.includes('--review-export-only');
+const coverRebaseOnly = process.argv.includes('--cover-rebase-only');
+const copyHistoryOnly = process.argv.includes('--copy-history-only');
+const coverFirstOnly = process.argv.includes('--cover-first-only');
+const firstStickerFixture = reviewExportOnly || coverRebaseOnly || coverFirstOnly;
+if (reviewExportOnly) {
+  assert.ok(process.env.STICKER_TEST_STANDALONE && process.env.STICKER_TEST_TEAM === '1',
+    '--review-export-only 需要团队 standalone 隔离实例');
+}
 
 const projectId = 'batch-sticker-e2e-project';
 const batchName = '批量贴纸真实浏览器验收';
@@ -49,9 +61,9 @@ async function getFreePort() {
   return port;
 }
 
-async function startServer() {
-  const port = await getFreePort();
-  const launch = stickerTestServerLaunch(testEnv, port);
+async function startServer({ port: suppliedPort, rollbackStandalone } = {}) {
+  const port = suppliedPort ?? await getFreePort();
+  const launch = stickerTestServerLaunch(testEnv, port, { rollbackStandalone });
   const child = spawn(process.execPath, launch.args, launch.options);
   let output = '';
   child.stdout.on('data', (chunk) => { output = `${output}${chunk}`.slice(-40_000); });
@@ -157,12 +169,13 @@ async function seedFixture() {
   ], { timeoutMs: 60_000 });
   const videoFingerprint = `sha256:${createHash('sha256').update(fs.readFileSync(mediaAbsolute)).digest('hex')}`;
 
-  const specs = [
+  const editorSpecs = [
     { key: 'source', title: '来源十二秒', bodySec: 12, template: 'overlay-poster', defaultAnimation: 'slide', reviewed: false },
     { key: 'target-existing', title: '目标六秒已审', bodySec: 6, template: 'overlay-journal', defaultAnimation: 'soft', reviewed: true },
     { key: 'target-empty', title: '目标九秒空白', bodySec: 9, template: 'overlay-minimal', defaultAnimation: 'zoom', reviewed: false },
     { key: 'target-short', title: '目标一秒无效', bodySec: 1, template: 'overlay-variety', defaultAnimation: 'rise', reviewed: false },
   ];
+  const specs = firstStickerFixture ? [editorSpecs[0], editorSpecs[2]] : editorSpecs;
   const narrations = new Map();
   for (const spec of specs) {
     const relativePath = `batch-stickers-e2e/narration-${spec.bodySec}.wav`;
@@ -254,14 +267,14 @@ async function seedFixture() {
         bodyText: `${spec.title}的真实口播正文。`, sourceVersion: '1',
         metadata: {
           targetDurationSec: spec.bodySec,
-          coverTitleJson: { primary: spec.title, secondary: '贴纸验收' },
+          coverTitleJson: { primary: spec.title, secondary: firstStickerFixture ? '批量成片验收 ' + spec.bodySec : '贴纸验收' },
           contentRevision: `revision-${spec.key}`,
         },
       });
       const snapshotId = snapshotScriptIntoBatch(db, batchVersionId, { scriptId, copyCount: 1 });
       const [planId] = createOutputPlansForSnapshot(db, batchVersionId, snapshotId);
       const stickers = spec.key === 'source'
-        ? [manualSticker('source-manual'), ...sourceAutomatic]
+        ? [manualSticker('source-manual'), ...(copyHistoryOnly ? [] : sourceAutomatic)]
         : spec.key === 'target-existing'
           ? [manualSticker('target-old-sticker', { assetId: 'recommend', startFrame: 20, endFrame: 60, animation: 'none' })]
           : [];
@@ -269,9 +282,13 @@ async function seedFixture() {
       const narration = narrations.get(spec.bodySec);
       const arrangement = {
         schemaVersion: 'batch-allocation-v1', preset: '3:4', fps: 24, targetDurationUs: durationUs,
-        editRevision: index + 1,
+        editRevision: firstStickerFixture ? 0 : index + 1,
         productionReady: true,
-        packaging: packaging(spec, stickers),
+        packaging: firstStickerFixture ? initialBatchPackagingConfig(db, projectId, {
+          planId, coverTitle: null, coverTitleOverride: false, visualDurationUs: durationUs,
+          subtitleCues: [], narration: { durationUs },
+        }) : packaging(spec, stickers),
+        ...(firstStickerFixture ? { initialStickerIntent: 'pending' } : {}),
         clips: [{
           clipId: `${spec.key}:clip`, segmentId: `${spec.key}:segment`, sourceSegmentId: `${spec.key}:segment`,
           assetId, contentFingerprint: videoFingerprint, sourceStartUs: 0, sourceEndUs: durationUs,
@@ -307,6 +324,14 @@ async function seedFixture() {
     );
     db.prepare(`UPDATE batch_production_versions SET currentAllocationRunId = ?, inputState = 'frozen', frozenAt = ? WHERE id = ?`)
       .run(allocationRunId, now(), batchVersionId);
+
+    if (firstStickerFixture) {
+      db.prepare("UPDATE batch_productions SET controlState = 'running' WHERE id = ?").run(batchId);
+      for (const spec of specs) {
+        db.prepare('UPDATE batch_output_versions SET allocationRunId = ? WHERE id = ?').run(allocationRunId, spec.outputVersionId);
+      }
+      return created;
+    }
 
     for (const spec of specs.slice(0, 3)) {
       const coverRelativePath = `batch-stickers-e2e/${spec.key}-cover.jpg`;
@@ -377,17 +402,261 @@ function expectedManualFrames(sticker, sourceFrames, targetFrames) {
   };
 }
 
-try {
+async function verifyReviewExport(fixture, fetchArrangement, clipsPath) {
+  const [edited, reviewFirst] = fixture.specs;
+  const base = '/api/batch-production/batches/' + fixture.batchId;
+  const request = async (route, data) => {
+    const url = server.baseUrl + route + '?projectId=' + fixture.projectId;
+    const response = data === undefined ? await page.request.get(url) : await page.request.post(url, { data });
+    assert.equal(response.status(), 200, await response.text());
+    return response.json();
+  };
+  await page.goto(server.baseUrl);
+  for (const spec of fixture.specs) {
+    const view = await fetchArrangement(spec);
+    assert.equal(view.packaging.enabled, true);
+    assert.equal(view.coverTitle?.mode ?? 'none', 'none');
+    assert.equal(view.packaging.varsOverrides.title, spec.title);
+    assert.equal(view.packaging.varsOverrides.subtitle, '批量成片验收 ' + spec.bodySec);
+    assert.equal(view.packaging.stickers, undefined);
+  }
+  const unapproved = await request(base + '/exports', { planIds: [reviewFirst.planId] });
+  assert.equal(unapproved.items[0].status, 'skipped');
+  assert.match(unapproved.items[0].reason, /尚未审核通过/);
+  const reviewed = await request(base + '/outputs/review', { planIds: [reviewFirst.planId], decision: 'approved' });
+  assert.deepEqual(reviewed.planIds, [reviewFirst.planId]);
+  const approved = await fetchArrangement(reviewFirst);
+  assert.equal(approved.packaging.layoutResolution, undefined);
+
+  // Commit the frame edit before the first sticker solve, as when the original
+  // cover job loses the race. Only the current cover contract can finish.
+  const before = await fetchArrangement(edited);
+  const edit = await request(clipsPath(edited), {
+    type: 'set_cover', assetId: before.coverAssetId, timeUs: 250_000,
+    expectedOutputVersionId: before.outputVersionId, expectedEditRevision: before.editRevision,
+  });
+  assert.ok(edit.coverTaskId);
+  let coverTask;
+  await eventually(async () => {
+    coverTask = (await request(base + '/tasks')).tasks.find(task => task.id === edit.coverTaskId);
+    return ['succeeded', 'failed', 'cancelled'].includes(coverTask?.status);
+  }, '精调封面任务未结束', 120_000);
+  assert.equal(coverTask.status, 'succeeded', JSON.stringify(coverTask));
+  const recovered = await fetchArrangement(edited);
+  assert.equal(recovered.coverTimeUs, 250_000);
+  assert.equal(recovered.packaging.stickers?.length, 6, '只改封面先提交后仍应有六张首次贴纸');
+  assert.equal(recovered.editRevision, before.editRevision + 2);
+  assert.equal(recovered.packaging.enabled, true);
+  assert.deepEqual(recovered.packaging.varsOverrides, before.packaging.varsOverrides);
+  assert.equal(recovered.packaging.layoutResolution.status, 'resolved');
+  assert.equal(new Set(recovered.packaging.stickers.map(sticker => sticker.id)).size, 6);
+  for (const sticker of recovered.packaging.stickers) {
+    assert.equal(sticker.origin.kind, 'auto');
+    assert.ok(sticker.startFrame >= 20 && sticker.endFrame <= edited.bodySec * 24 + 20);
+  }
+  assert.deepEqual(await fetchArrangement(reviewFirst), approved, '审核通过的另一条不得增加贴纸');
+
+  // The two final exports use the same flat source, which makes the presence
+  // or absence of rendered sticker pixels measurable without visual inspection.
+  const solidBody = [24, 40, 56];
+  const titles = spec => ({ title: spec.title, subtitle: '批量成片验收 ' + spec.bodySec });
+  await verifyBatchStickerProductionExport(page, fixture, reviewFirst, {
+    approved, solidBody, introTitles: { expected: titles(reviewFirst), other: titles(edited) },
+  });
+  const manifest = await verifyBatchStickerProductionExport(page, fixture, edited, {
+    solidBody, introTitles: { expected: titles(edited), other: titles(reviewFirst) },
+  });
+  const rollbackStandalone = process.env.STICKER_TEST_ROLLBACK_STANDALONE;
+  if (rollbackStandalone) {
+    assert.notEqual(fs.realpathSync(rollbackStandalone), fs.realpathSync(process.env.STICKER_TEST_STANDALONE));
+    const port = Number(new URL(server.baseUrl).port);
+    await stopServer(server.child);
+    server = await startServer({ port, rollbackStandalone });
+    await verifyBatchRollbackDownloads(page, fixture, manifest, rollbackStandalone);
+  }
+  assert.deepEqual(pageErrors, []);
+  console.log('团队审片与正式导出通过：精调后六张贴纸，另一条审核后只补派生布局。');
+}
+
+async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arrangementPath) {
+  const [spec] = fixture.specs;
+  const batch = `${server.baseUrl}/api/batch-production/batches/${fixture.batchId}`;
+  const output = `${batch}/outputs/${spec.planId}`;
+  const query = `?projectId=${fixture.projectId}`;
+  const before = await fetchArrangement(spec);
+  assert.equal(before.packaging.stickers, undefined);
+  await page.goto(`${server.baseUrl}/projects/${projectId}?tab=final-edit`, { waitUntil: 'domcontentloaded' });
+  const tab = page.getByRole('tab', { name: '批量生产', exact: true });
+  await tab.click();
+  await page.getByRole('button', { name: /检查成片/ }).click();
+  await page.getByRole('heading', { name: '批量剪辑 · 统一审片' }).waitFor();
+  const inspector = page.getByLabel('成片属性');
+  await inspector.getByRole('button', { name: '封面', exact: true }).click();
+  const drawer = page.getByRole('dialog', { name: '精调封面' });
+  const time = drawer.getByRole('slider', { name: '封面截帧时间' });
+  await time.press('ArrowRight');
+  if (coverFirstOnly) {
+    const saved = page.waitForResponse(response => response.url() === server.baseUrl + clipsPath(spec) + query
+      && response.request().postDataJSON()?.type === 'set_cover');
+    await drawer.getByRole('button', { name: '应用封面', exact: true }).click();
+    const receipt = await (await saved).json();
+    assert.equal(receipt.editRevision, before.editRevision + 1);
+    await drawer.waitFor({ state: 'hidden' });
+    await eventually(async () => (await fetchArrangement(spec)).packaging.stickers?.length === 6, '精调后等待首次贴纸', 120_000);
+    const withStickers = await fetchArrangement(spec);
+    assert.notEqual(withStickers.coverTimeUs, before.coverTimeUs);
+    assert.equal(withStickers.editRevision, receipt.editRevision + 1);
+    const undo = page.getByTitle('撤销 (⌘Z)');
+    await eventually(() => undo.isEnabled(), '先精调、后自动布置时仍能撤销');
+    await undo.click();
+    await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === before.coverTimeUs, '撤销只恢复截帧');
+    const undone = await fetchArrangement(spec);
+    assert.deepEqual(undone.packaging, withStickers.packaging);
+    const redo = page.getByTitle('重做 (⌘⇧Z)');
+    await eventually(() => redo.isEnabled(), '精调撤销后可重做');
+    await inspector.getByRole('button', { name: '包装', exact: true }).click();
+    await page.getByRole('tab', { name: '贴纸', exact: true }).click();
+    const panel = page.locator('#batch-packaging-stickers-panel');
+    await panel.getByRole('button', { name: /^添加贴纸 / }).first().waitFor();
+    const trigger = panel.getByRole('button', { name: /^预览动效 / });
+    await eventually(async () => await trigger.isEnabled() && await redo.isEnabled(), '贴纸面板和历史须就绪');
+    await trigger.press('Enter');
+    const popover = page.getByRole('dialog', { name: '选择贴纸动效' });
+    const option = popover.getByRole('button', { name: '关闭动效选择' });
+    await option.focus();
+    const writes = [];
+    const recordHistory = request => {
+      if (request.method() === 'POST' && request.url() === server.baseUrl + clipsPath(spec) + query) writes.push(request);
+    };
+    page.on('request', recordHistory);
+    await page.keyboard.press('Control+Shift+Z');
+    assert.equal(await popover.isVisible(), true);
+    await page.keyboard.press('Escape');
+    await popover.waitFor({ state: 'hidden' });
+    assert.deepEqual(await fetchArrangement(spec), undone, '动效弹窗内部不能误触重做');
+    page.off('request', recordHistory);
+    assert.equal(writes.length, 0);
+    await eventually(() => redo.isEnabled(), '退出弹窗后可以重做');
+    await redo.click();
+    await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === withStickers.coverTimeUs, '重做恢复精调截帧');
+    assert.deepEqual((await fetchArrangement(spec)).packaging, withStickers.packaging);
+    assert.deepEqual(pageErrors, []);
+    console.log('先精调、后布置贴纸，撤销、动效弹窗快捷键隔离和重做通过');
+    return;
+  }
+  const workspaceUrl = batch + '/workspace' + query;
+  const arrangementUrl = server.baseUrl + arrangementPath(spec) + query;
+  const beforeWorkspace = await (await page.request.get(workspaceUrl)).json();
+  let freeze = true;
+  const freezeOn = (data) => route => freeze ? route.fulfill({ json: data }) : route.continue();
+  await page.route(workspaceUrl, freezeOn(beforeWorkspace));
+  await page.route(arrangementUrl, freezeOn(before));
+  const started = await page.request.post(output + '/cover' + query, { data: { timeUs: before.coverTimeUs } });
+  assert.equal(started.status(), 200, await started.text());
+  assert.equal((await started.json()).editRevision, before.editRevision);
+  await eventually(async () => (await fetchArrangement(spec)).packaging.stickers?.length === 6,
+    '后台首次贴纸应在抽屉打开后提交', 120_000);
+  const layout = await fetchArrangement(spec);
+
+  const clipsUrl = server.baseUrl + clipsPath(spec) + query;
+  await page.route(clipsUrl, async route => {
+    if (route.request().postDataJSON()?.type !== 'set_cover') return route.continue();
+    const response = await route.fetch();
+    freeze = false;
+    if (process.env.STICKER_TEST_DROP_REBASE_RECEIPT === '1') {
+      const { coverRebase: ignored, ...withoutReceipt } = await response.json();
+      assert.ok(ignored, '负对照只能移除真实成功回执');
+      return route.fulfill({ response, json: withoutReceipt });
+    }
+    return route.fulfill({ response });
+  });
+  const saved = page.waitForResponse(response => response.url() === clipsUrl
+    && response.request().postDataJSON()?.type === 'set_cover');
+  await drawer.getByRole('button', { name: '应用封面', exact: true }).click();
+  const response = await saved;
+  assert.equal(response.status(), 200, await response.text());
+  assert.equal(response.request().postDataJSON().expectedEditRevision, before.editRevision);
+  const after = await fetchArrangement(spec);
+  assert.notEqual(after.coverTimeUs, before.coverTimeUs);
+  assert.deepEqual(after.packaging, layout.packaging);
+  await drawer.waitFor({ state: 'hidden' });
+  const preUndoWorkspace = await page.request.get(workspaceUrl);
+  assert.equal(preUndoWorkspace.status(), 200);
+  const oldWorkspace = await preUndoWorkspace.json();
+  const holdWorkspace = route => route.fulfill({ json: oldWorkspace });
+  await page.route(workspaceUrl, holdWorkspace);
+  await page.getByTitle('撤销 (⌘Z)').click();
+  await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === before.coverTimeUs, '撤销必须恢复封面帧');
+  const undone = await fetchArrangement(spec);
+  assert.deepEqual(undone.packaging, layout.packaging, '用旧抽屉保存后撤销仍应保留服务端提交的六张贴纸和布局');
+  const redo = page.getByTitle('重做 (⌘⇧Z)');
+  await eventually(() => redo.isEnabled(), '撤销完成后必须可以重做');
+  const isRestore = request => request.url() === clipsUrl && request.method() === 'POST'
+    && request.postDataJSON()?.type === 'restore_arrangement';
+  const lateDetail = Promise.withResolvers();
+  const holdDetail = async route => { await lateDetail.promise; await route.continue().catch(() => {}); };
+  await page.route(arrangementUrl, holdDetail);
+  try {
+    // A real workspace poll reveals the new revision after the explicit undo has finished.
+    await page.unroute(workspaceUrl, holdWorkspace);
+    await page.getByText('正在更新成片安排，播放器保持当前位置…', { exact: true }).waitFor();
+    assert.equal(await redo.isEnabled(), false, '普通成片详情未就绪时不得启用重做');
+    const restoreWhileLoading = page.waitForRequest(isRestore, { timeout: 300 }).then(() => true, error => {
+      if (error.name !== 'TimeoutError') throw error;
+      return false;
+    });
+    await page.keyboard.press('Control+Shift+Z');
+    assert.equal(await restoreWhileLoading, false, '详情刷新期间大写 Ctrl+Shift+Z 不得写入');
+  } finally {
+    lateDetail.resolve();
+    await page.unroute(arrangementUrl, holdDetail);
+  }
+  await eventually(() => redo.isEnabled(), '最新成片详情就绪后才可重做');
+  await page.evaluate(() => {
+    document.addEventListener('keydown', function recordRedo(event) {
+      if (event.code !== 'KeyZ') return;
+      document.removeEventListener('keydown', recordRedo, true);
+      document.documentElement.dataset.redoKey = JSON.stringify({
+        key: event.key, code: event.code, ctrl: event.ctrlKey, shift: event.shiftKey,
+      });
+    }, true);
+  });
+  const [redoResponse] = await Promise.all([
+    page.waitForResponse(response => isRestore(response.request()), { timeout: 8_000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+      return null;
+    }),
+    page.keyboard.press('Control+Shift+Z'),
+  ]);
+  const key = JSON.parse(await page.locator('html').getAttribute('data-redo-key'));
+  assert.deepEqual(key, { key: 'Z', code: 'KeyZ', ctrl: true, shift: true });
+  assert.ok(redoResponse, '大写 Ctrl+Shift+Z 必须提交重做请求');
+  assert.equal(redoResponse.status(), 200, await redoResponse.text());
+  const redoRequest = redoResponse.request().postDataJSON();
+  assert.equal(redoRequest.expectedOutputVersionId, undone.outputVersionId);
+  assert.equal(redoRequest.expectedEditRevision, undone.editRevision);
+  const redone = await fetchArrangement(spec);
+  assert.equal(redone.coverTimeUs, after.coverTimeUs);
+  assert.equal(redone.editRevision, undone.editRevision + 1);
+  assert.deepEqual(redone.packaging, layout.packaging, '重做也必须保留六张贴纸和布局');
+
+  const staleRedo = await page.request.post(clipsUrl, { data: redoRequest });
+  assert.equal(staleRedo.status(), 409, '旧修订的重做请求必须被拒绝');
+  assert.deepEqual(await fetchArrangement(spec), redone);
+  console.log('反向精调与撤销、详情就绪门禁、大写 Ctrl+Shift+Z 重做通过，六张贴纸、布局与旧修订门禁完整保留。');
+}
+
+async function run() {
   assert.ok(fs.existsSync(chrome), `内置 Chrome 不存在：${chrome}`);
   server = await startServer();
   const fixture = await seedFixture();
-  const [source, targetExisting, targetEmpty, targetShort] = fixture.specs;
   const clipsPath = (spec) => `/api/batch-production/batches/${fixture.batchId}/outputs/${spec.planId}/clips`;
   const stickerCopyPath = `/api/batch-production/batches/${fixture.batchId}/outputs/sticker-copy`;
   const arrangementPath = (spec) => `/api/batch-production/batches/${fixture.batchId}/outputs/${spec.planId}/arrangement`;
 
   browser = await chromium.launch({ headless: true, executablePath: chrome });
-  page = await browser.newPage({ ...server.browserOptions, viewport: { width: 1720, height: 1200 }, deviceScaleFactor: 1 });
+  const context = await browser.newContext({ ...server.browserOptions, viewport: { width: 1720, height: 1200 }, deviceScaleFactor: 1 });
+  page = await context.newPage();
   page.setDefaultTimeout(30_000);
   page.on('response', (response) => {
     const url = new URL(response.url());
@@ -401,6 +670,16 @@ try {
     assert.equal(response.status(), 200, `${spec.key} arrangement 读取失败`);
     return response.json();
   };
+  if (reviewExportOnly) {
+    await verifyReviewExport(fixture, fetchArrangement, clipsPath);
+    return;
+  }
+  if (coverRebaseOnly || coverFirstOnly) {
+    await verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arrangementPath);
+    return;
+  }
+
+  const [source, targetExisting, targetEmpty, targetShort] = fixture.specs;
   const savePackaging = async (spec, action) => {
     const pending = page.waitForResponse((response) => {
       if (response.request().method() !== 'POST' || new URL(response.url()).pathname !== clipsPath(spec)) return false;
@@ -446,6 +725,44 @@ try {
     assert.equal(body.targets.length, 2);
     return { request, body };
   };
+  const workspaceUrl = `${server.baseUrl}/api/batch-production/batches/${fixture.batchId}/workspace?projectId=${fixture.projectId}`;
+  const refreshMatcher = url => [arrangementPath(targetExisting), arrangementPath(targetEmpty)].includes(url.pathname);
+  const isRestoreRequest = request => request.method() === 'POST'
+    && new URL(request.url()).pathname === stickerCopyPath && request.postDataJSON()?.type === 'restore';
+
+  async function holdCurrentWorkspace() {
+    const response = await page.request.get(workspaceUrl);
+    assert.equal(response.status(), 200);
+    const workspace = await response.json();
+    const holdRevision = route => route.fulfill({ json: workspace });
+    await page.route(workspaceUrl, holdRevision);
+    return () => page.unroute(workspaceUrl, holdRevision);
+  }
+
+  async function verifyCopyHistoryWait(title, shortcut, resumeWorkspace) {
+    const button = page.getByTitle(title);
+    await eventually(() => button.isEnabled(), `${title} 的历史已可用`);
+    // Deliver the real workspace revision from the write before releasing its target details.
+    const lateDetail = Promise.withResolvers();
+    const holdLateDetail = async route => { await lateDetail.promise; await route.continue().catch(() => {}); };
+    await page.route(refreshMatcher, holdLateDetail);
+    try {
+      await resumeWorkspace();
+      await page.getByText('正在更新成片安排，播放器保持当前位置…', { exact: true }).waitFor();
+      assert.equal(await button.isEnabled(), false, `任一整体历史目标正在刷新详情时，${title}不得启用`);
+      const restoreDuringRefresh = page.waitForRequest(isRestoreRequest, { timeout: 300 }).then(() => true, error => {
+        if (error.name !== 'TimeoutError') throw error;
+        return false;
+      });
+      await page.keyboard.press(shortcut);
+      assert.equal(await restoreDuringRefresh, false, `目标详情刷新期间快捷键不得触发${title}`);
+    } finally {
+      lateDetail.resolve();
+      await page.unroute(refreshMatcher, holdLateDetail);
+    }
+    await eventually(() => button.isEnabled(), `两个目标详情更新完成后才可${title}`);
+  }
+
   const enterReview = async () => {
     const batchTab = page.getByRole('tab', { name: '批量生产', exact: true });
     await batchTab.waitFor();
@@ -474,6 +791,38 @@ try {
   await enterReview();
   await page.locator(`[data-sticker-clip-id="target-old-sticker"]`).waitFor();
   let panel = await openFilmStickers(source);
+  if (copyHistoryOnly) {
+    const before = rawPlans(fixture);
+    await panel.getByRole('button', { name: '复制到其他成片', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: '复制贴纸到其他成片' });
+    await dialog.getByRole('button', { name: '全选有效', exact: true }).click();
+    const resumeAfterCopy = await holdCurrentWorkspace();
+    const copied = await stickerCopyRequest('copy', () => dialog.getByRole('button', { name: '复制并生成变体（2）', exact: true }).click());
+    await dialog.waitFor({ state: 'detached' });
+    const afterCopy = rawPlans(fixture);
+    await openFilmStickers(targetExisting);
+    await verifyCopyHistoryWait('撤销 (⌘Z)', 'Control+z', resumeAfterCopy);
+    const resumeAfterUndo = await holdCurrentWorkspace();
+    await stickerCopyRequest('restore', () => page.keyboard.press('Control+z'));
+    const undone = rawPlans(fixture);
+    for (const spec of [targetExisting, targetEmpty]) {
+      assert.deepEqual(undone[spec.key].arrangement.packaging.stickers, before[spec.key].arrangement.packaging.stickers);
+    }
+    await verifyCopyHistoryWait('重做 (⌘⇧Z)', 'Control+Shift+z', resumeAfterUndo);
+    const redone = await stickerCopyRequest('restore', () => page.keyboard.press('Control+Shift+Z'));
+    for (const target of redone.request.targets) {
+      const original = copied.body.targets.find(item => item.planId === target.planId);
+      assert.ok(original);
+      assert.deepEqual(target.snapshot, original.after);
+    }
+    const afterRedo = rawPlans(fixture);
+    for (const spec of [targetExisting, targetEmpty]) {
+      assert.deepEqual(afterRedo[spec.key].arrangement.packaging.stickers, afterCopy[spec.key].arrangement.packaging.stickers);
+    }
+    assert.equal(afterRedo.source.raw, before.source.raw);
+    console.log('双目标详情等待、真实 Ctrl+z / Ctrl+Shift+Z 与原贴纸快照恢复通过。');
+    return;
+  }
   assert.equal(await page.getByRole('tab', { name: '包装设置', exact: true }).count(), 1);
   assert.equal(await page.getByRole('tab', { name: '贴纸', exact: true }).getAttribute('aria-selected'), 'true');
   const assetButtons = panel.getByRole('button', { name: /^添加贴纸 / });
@@ -483,11 +832,23 @@ try {
   await panel.getByLabel('搜索贴纸名称').fill('');
   assert.equal(await assetButtons.count(), 28);
 
+  const retryLayout = page.getByRole('button', { name: '重试布局', exact: true });
+  const refreshLayout = async editRevision => {
+    await retryLayout.click();
+    let view;
+    await eventually(async () => {
+      view = await fetchArrangement(source);
+      return view.packaging.layoutResolution?.status === 'resolved';
+    }, '用户显式重试必须重新完成布局', 120_000);
+    assert.equal(view.editRevision, editRevision, '派生布局不得增加内容修订');
+  };
+
   const beforeAdd = await fetchArrangement(source);
   const addedResult = await savePackaging(source, () => panel.getByRole('button', { name: '添加贴纸 推荐', exact: true }).click());
   assert.equal(addedResult.view.packaging.stickers.length, 8);
   const added = addedResult.view.packaging.stickers.find((sticker) => !beforeAdd.packaging.stickers.some((item) => item.id === sticker.id));
   assert.ok(added, '点击素材库后必须真实新增贴纸');
+  await refreshLayout(addedResult.view.editRevision);
   const overlay = page.frameLocator('iframe[title="包装版式编辑"]');
   try {
     await overlay.locator(`[data-sticker-id="${added.id}"]`).waitFor({ timeout: 120_000 });
@@ -526,19 +887,22 @@ try {
   const deletedByKeyboardResult = await savePackaging(source, () => page.keyboard.press('Delete'));
   assert.equal(deletedByKeyboardResult.view.packaging.stickers.length, 7, '从预览空白回到时间轴选中后，Delete 必须真实删除贴纸');
   assert.ok(!deletedByKeyboardResult.view.packaging.stickers.some((sticker) => sticker.id === added.id));
-  await page.getByRole('button', { name: '重试布局', exact: true }).waitFor();
+  await retryLayout.waitFor();
+  assert.equal(rejectedRevalidations, 0, '打开面板和普通贴纸编辑不得在后台求解派生布局');
+  await retryLayout.click();
+  await page.getByRole('alert').filter({ hasText: '测试布局空间不足' }).waitFor();
   await page.waitForTimeout(600);
   assert.equal(rejectedRevalidations, 1, '同一修订布局无解时必须停止自动尝试，不能循环锁住编辑区');
   assert.equal(await panel.getByRole('button', { name: '添加贴纸 推荐', exact: true }).isEnabled(), true, '布局无解后必须允许手动调整');
   rejectRevalidation = false;
-  await page.getByRole('button', { name: '重试布局', exact: true }).click();
-  await eventually(async () => (await fetchArrangement(source)).packaging.layoutResolution?.status === 'resolved', '用户显式重试必须重新完成布局', 120_000);
+  await refreshLayout(deletedByKeyboardResult.view.editRevision);
   await page.unroute(sourceClipsUrl, simulateNoSpace);
 
   const previewDeleteAddResult = await savePackaging(source, () => panel.getByRole('button', { name: '添加贴纸 推荐', exact: true }).click());
   assert.equal(previewDeleteAddResult.view.packaging.stickers.length, 8);
   const previewDeleteAdded = previewDeleteAddResult.view.packaging.stickers.find((sticker) => !deletedByKeyboardResult.view.packaging.stickers.some((item) => item.id === sticker.id));
   assert.ok(previewDeleteAdded);
+  await refreshLayout(previewDeleteAddResult.view.editRevision);
   await overlay.locator(`[data-sticker-id="${previewDeleteAdded.id}"]`).waitFor({ timeout: 45_000 });
   await overlay.locator('[data-sticker-delete]').waitFor();
   const deletedResult = await savePackaging(source, () => overlay.locator('[data-sticker-delete]').click({ force: true }));
@@ -711,16 +1075,25 @@ try {
   await eventually(async () => (await fetchArrangement(targetExisting)).packaging.stickers.length === 7, '局部撤销必须恢复复制结果');
   const beforeWholeUndo = rawPlans(fixture);
   await eventually(async () => await page.getByTitle('撤销 (⌘Z)').isEnabled(), '复制完成后整体撤销必须可用');
+  // Keep workspace on its real pre-undo revision until the explicit undo refresh has completed.
+  const resumeAfterUndo = await holdCurrentWorkspace();
+
   // Keep the authoritative refresh pending after the write has completed: history must remain locked.
   let releaseRefresh;
   let reportRefresh;
   const heldRefresh = new Promise(resolve => { releaseRefresh = resolve; });
   const refreshRequested = new Promise(resolve => { reportRefresh = resolve; });
-  const refreshMatcher = url => [arrangementPath(targetExisting), arrangementPath(targetEmpty)].includes(url.pathname);
-  const holdRefresh = async route => { reportRefresh(); await heldRefresh; await route.continue().catch(() => {}); };
+  let restoreStarted = false;
+  const trackRestore = request => { if (isRestoreRequest(request)) restoreStarted = true; };
+  const holdRefresh = async route => {
+    if (restoreStarted) { reportRefresh(); await heldRefresh; }
+    await route.continue().catch(() => {});
+  };
+  page.on('request', trackRestore);
   await page.route(refreshMatcher, holdRefresh);
   let undoneResult;
   try {
+    await eventually(() => page.getByTitle('撤销 (⌘Z)').isEnabled(), '两个目标详情就绪后可整体撤销');
     undoneResult = await stickerCopyRequest('restore', () => page.keyboard.press('Control+z'));
     await refreshRequested;
     assert.equal(await page.getByTitle('撤销 (⌘Z)').isEnabled(), false, '恢复结果刷新完成前必须禁用撤销');
@@ -736,6 +1109,7 @@ try {
     page.off('request', watchWrite);
     assert.deepEqual(duplicateWrites, [], '恢复结果刷新期间快捷键、局部编辑与跨片复制均不得写入或改变历史');
   } finally {
+    page.off('request', trackRestore);
     releaseRefresh();
     await page.unroute(refreshMatcher, holdRefresh);
   }
@@ -749,6 +1123,7 @@ try {
   assert.equal(afterUndo.source.raw, beforeCopy.source.raw, '整体撤销不得改写来源');
 
   await eventually(async () => await page.getByTitle('重做 (⌘⇧Z)').isEnabled(), '整体撤销完成后重做必须可用');
+  await verifyCopyHistoryWait('重做 (⌘⇧Z)', 'Control+Shift+z', resumeAfterUndo);
   const redoneResult = await stickerCopyRequest('restore', () => page.keyboard.press('Control+Shift+z'));
   for (const target of redoneResult.request.targets) {
     const copiedTarget = copiedResult.body.targets.find((item) => item.planId === target.planId);
@@ -762,6 +1137,7 @@ try {
     assert.deepEqual(afterRedo[spec.key].arrangement.packaging.stickerDefaults, afterCopy[spec.key].arrangement.packaging.stickerDefaults);
   }
   assert.equal(afterRedo.source.raw, beforeCopy.source.raw, '整体重做不得改写来源');
+  console.log('Production batch editor: whole-copy undo and lowercase redo restored both saved variants');
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await enterReview();
@@ -863,7 +1239,7 @@ try {
         assert.ok(Math.abs(pointPreview.actualFontSize - pointPreview.rootWidth * 0.034) < 0.05,
           `A 模板卖点必须回到 3.4cqw 响应式基准，不得异常放大：${JSON.stringify(pointPreview)}`);
       } else assert.equal(pointPreview.resolutionFontUnit, 'cqw', 'B 手账必须覆盖 cqw Resolution');
-      // 下一轮直接写 source 前先在 UI 切走，避免选中面板的派生重验证与显式命令竞争。
+      // 先切到另一条，下一轮重新打开来源成片以覆盖已保存布局的读取。
       if (template === 'overlay-poster') panel = await openFilmStickers(targetExisting);
     }
   }
@@ -885,10 +1261,14 @@ try {
   for (const spec of [source, targetExisting, targetEmpty]) await verifyBatchStickerProductionExport(page, fixture, spec);
   assert.deepEqual(pageErrors, [], '包括正式导出在内不得出现未捕获页面异常');
   if (process.env.STICKER_TEST_EVIDENCE_DIR) await page.screenshot({ path: path.join(process.env.STICKER_TEST_EVIDENCE_DIR, 'batch-editor.png') });
-  passed = true;
   console.log(`批量贴纸真实浏览器验收通过：${coreWrites.length} 次核心写入、${apiResponses.length} 条真实 API 响应、0 个页面异常。`);
   console.log('覆盖：当前片素材库/添加/overlay/中文时间轴/选中/空白取消/Delete与预览删除、换一组隔离、跨片选中隔离、时间轴移动、复制弹窗与双目标真实 API、字段与时间比例、自动变体、整体撤销/重做及刷新持久化。');
   console.log(`API 失败响应：${JSON.stringify(coreApiFailures)}；既有管理员端点拒绝：${expectedAdminDenials.length}；console error 记录：${JSON.stringify(consoleErrors)}`);
+}
+
+try {
+  await run();
+  passed = true;
 } catch (error) {
   if (server) console.error(server.output());
   console.error(`真实 API 响应记录：${JSON.stringify(apiResponses)}`);

@@ -1,7 +1,7 @@
 import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { canceledTeamReportResponse, readTeamReport } from '@/lib/team-service/report-reader';
 import { teamServiceError } from '@/lib/team-service/http-error';
 
 async function __teamRouteGET(request: Request): Promise<Response> {
@@ -16,7 +16,7 @@ async function __teamRouteGET(request: Request): Promise<Response> {
     const modelOptions = await readTeamReport(db, access.actor, 'models', undefined, request.signal);
     return Response.json({ ...members, modelOptions }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
-    return teamServiceError(error, '成员用量读取失败。');
+    return canceledTeamReportResponse(error, request.signal) ?? teamServiceError(error, '成员用量读取失败。');
   }
 }
 

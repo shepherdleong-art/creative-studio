@@ -27,7 +27,8 @@ model_list:
       api_key: your-company-key
 
   # ── 聊天模型同理，例如 ──
-  # DeepSeek V4.1 Flash：一键成片素材分析（支持图文输入）
+  # DeepSeek V4.1 Flash：详情页智能脚本和素材分析共享模型别名。
+  # 详情页的 240 秒长请求逐次携带 timeout: 230（秒），此模型块沿用 Router 默认值。
   - model_name: DeepSeek-V4-1-Flash-OpenAi
     litellm_params:
       model: openai/DeepSeek-V4-1-Flash-OpenAi
@@ -99,12 +100,16 @@ model_list:
   - model_name: doubao-seedream-5-0-pro-image
     litellm_params:
       model: openai/doubao-seedream-5-0-pro-image
+      # 同步生图等待完整结果，沿用 10 分钟预算。
+      timeout: 600
       api_base: https://your-company-gateway.com/v1
       api_key: your-company-key
 
   - model_name: doubao-seedream-5-5-261028
     litellm_params:
       model: openai/doubao-seedream-5-5-261028
+      # 同步生图等待完整结果，沿用 10 分钟预算。
+      timeout: 600
       api_base: https://your-company-gateway.com/v1
       api_key: your-company-key
 
@@ -125,6 +130,10 @@ model_list:
   #     model: openai/gpt-4o
   #     api_base: https://your-gateway.com/v1
   #     api_key: sk-xxxx
+
+router_settings:
+  num_retries: 0
+  timeout: 110
 
 general_settings:
   master_key: sk-local-proxy               # 应用侧请求代理时用的 key，可改

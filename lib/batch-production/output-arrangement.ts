@@ -1,5 +1,8 @@
 import { parsePackagingConfig, type FinalEditPackagingConfig } from '../media-core/packaging-vars.ts';
-import { validateBatchPackagingStickers } from './packaging.ts';
+import { writeServiceLog } from '../logger.ts';
+import { batchCoverEditBasis, batchPackagingLayoutInput, validateBatchPackagingStickers } from './packaging.ts';
+import { assertStickerContentCanChange, readBatchStickerRecovery, type BatchStickerRecovery } from './initial-sticker-work.ts';
+import { packagingAutoLayoutInputHash } from '../media-core/packaging-auto-layout-service.ts';
 import { sourceClipRange } from '../media-core/source-clip-range.ts';
 import { resolveBatchOutputSize } from './output-presets.ts';
 import { planClipPosition } from '../media-core/clip-position.ts';
@@ -99,6 +102,7 @@ export interface BatchOutputMusicTrackView {
 
 export interface BatchOutputClipEditView {
   packaging?: FinalEditPackagingConfig;
+  stickerRecovery?: BatchStickerRecovery;
   outputSize: { width: number; height: number };
   planId: string;
   batchVersionId: string;
@@ -107,6 +111,7 @@ export interface BatchOutputClipEditView {
   /** 当前版本存在、批次已冻结且未停止，才允许片段编辑。 */
   editable: boolean;
   editRevision: number;
+  coverEditBasis?: string;
   /** 当前片段的真实画面结尾时间（last clip timelineEndUs）。 */
   visualDurationUs: number;
   preserveGaps?: boolean;
@@ -141,7 +146,7 @@ export type BatchOutputClipEdit = BatchClipCommand & {
 
 type BatchClipCommand =
   | { type: 'set_source_range'; clipId: string; sourceStartUs: number; sourceEndUs: number; expectedEditRevision: number; expectedOutputVersionId: string }
-  | { type: 'set_packaging'; config: FinalEditPackagingConfig; expectedEditRevision: number; expectedOutputVersionId: string; layoutResolutionOnly?: boolean }
+  | { type: 'set_packaging'; config: FinalEditPackagingConfig; expectedEditRevision: number; expectedOutputVersionId: string; layoutResolutionOnly?: boolean; stickerPlacement?: 'initial' | 'replace' }
   | { type: 'move_clip'; clipId: string; startUs: number }
   | { type: 'trim'; clipId: string; sourceStartUs: number; sourceEndUs: number; expectedEditRevision?: number; expectedOutputVersionId?: string }
   | { type: 'replace'; clipId: string; assetId: string }
@@ -155,7 +160,7 @@ type BatchClipCommand =
   | { type: 'move_audio_clip'; track: AudioTrackKind; clipId: string; timelineStartUs: number }
   | { type: 'insert'; afterClipId: string | null; assetId: string; durationUs?: number; timelineStartUs?: number }
   | { type: 'split'; clipId: string; offsetUs: number }
-  | { type: 'set_cover'; assetId: string; timeUs: number; framing?: CoverFraming | null; title?: unknown; packaging?: FinalEditPackagingConfig; expectedEditRevision?: number; expectedOutputVersionId?: string }
+  | { type: 'set_cover'; assetId: string; timeUs: number; framing?: CoverFraming | null; title?: unknown; packaging?: FinalEditPackagingConfig; expectedEditRevision?: number; expectedOutputVersionId?: string; expectedCoverEditBasis?: string }
   | { type: 'set_music_track'; trackId: string | null }
   | { type: 'set_music_params'; gainDb: number; fadeInSec: number; fadeOutSec: number }
   /** 原子 BGM 编辑：一次校验曲目并写入全部参数，只递增一次 editRevision。 */
@@ -178,7 +183,7 @@ type BatchClipCommand =
 
 /**
  * 撤销/重做快照:统一审片工作台编辑前后状态的可编辑字段集合。
- * 缺省字段按「无覆盖/默认值」恢复;clips 恒为完整列表。
+ * 缺省字段按「无覆盖/默认值」恢复；旧快照省略包装时保留当前值，clips 恒为完整列表。
  */
 export interface BatchOutputRestoreSnapshot {
   packaging?: unknown;
@@ -211,6 +216,10 @@ export interface BatchOutputClipEditResult {
   /** 这次有效编辑是否真的清除了既有审核态（reviewCleared=true 时前端应提示重新审核）。 */
   reviewCleared: boolean;
   warnings: string[];
+  /** 仅精调截帧或构图时，记录保存后快照，用于精确回放封面。 */
+  savedCoverBasis?: string;
+  /** 当前封面变更与后台首次贴纸合并时，撤销应使用的已提交包装。 */
+  coverRebase?: { beforeEditRevision: number; packaging: FinalEditPackagingConfig };
 }
 
 interface PlanLineageRow {
@@ -755,6 +764,7 @@ export function getBatchOutputArrangementView(
     editable: Boolean(lineage.currentVersionId) && lineage.inputState === 'frozen' && lineage.controlState !== 'stopped',
     ...batchSourceReview(db, arrangement),
     editRevision: readEditRevision(arrangement),
+    ...(arrangement ? { coverEditBasis: batchCoverEditBasis(arrangement) } : {}),
     visualDurationUs: clips.at(-1)?.timelineEndUs ?? 0,
     clips,
     preserveGaps: arrangement?.preserveGaps === true,
@@ -763,6 +773,9 @@ export function getBatchOutputArrangementView(
     subtitleCues,
     outputSize,
     packaging: parsePackagingConfig(arrangement?.packaging),
+    ...(lineage.currentVersionId && arrangement && lineage.inputState === 'frozen' && lineage.batchVersionId === lineage.batchCurrentVersionId
+      ? { stickerRecovery: readBatchStickerRecovery(db, lineage.currentVersionId, arrangement, lineage.controlState) }
+      : {}),
     subtitleOverride: hasManualSubtitleOverride(arrangement),
     subtitleStyle: resolveBatchSubtitleStyleOverride(frozenSubtitleStyle, arrangement?.subtitle),
     subtitleStyleDefault: frozenSubtitleStyle,
@@ -799,6 +812,7 @@ export function applyBatchOutputClipEdit(
   batchId: string,
   planId: string,
   edit: BatchOutputClipEdit,
+  afterCommit: (notify: () => void) => void = notify => notify(),
 ): BatchOutputClipEditResult {
   if (!edit || typeof edit !== 'object') {
     throw new BatchDomainError('invalid_input', '不支持的片段编辑类型');
@@ -969,7 +983,8 @@ export function applyBatchOutputClipEdit(
       throw new BatchDomainError('invalid_input', '不支持的片段编辑类型');
   }
 
-  return db.transaction(() => {
+  let packagingSwitch: { beforeEnabled: boolean; afterEnabled: boolean } | undefined;
+  const result = db.transaction(() => {
     const lineage = readPlanLineage(db, projectId, batchId, planId);
     if (lineage.inputState !== 'frozen') {
       throw new BatchDomainError('conflict', '批次尚未冻结,不能编辑成片片段');
@@ -994,6 +1009,8 @@ export function applyBatchOutputClipEdit(
       return record;
     });
     const editRevision = readEditRevision(arrangement);
+    const beforeEnabled = asRecord(arrangement.packaging)?.enabled === true;
+    const hadStickerSelection = asRecord(arrangement.packaging)?.stickers !== undefined;
     // 带专用提示的命令仍由下面各自的校验处理，保留封面、修剪及撤销的恢复指引。
     if (edit.type !== 'set_packaging' && edit.type !== 'set_source_range' && edit.type !== 'trim' && edit.type !== 'set_cover'
       && ((edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)
@@ -1016,16 +1033,25 @@ export function applyBatchOutputClipEdit(
     let visualChanged = false;
     let splitChanged = false;
     let deleted = false;
+    let coverRebase: BatchOutputClipEditResult['coverRebase'];
 
     if (edit.type === 'set_packaging') {
       if (edit.expectedEditRevision !== editRevision || edit.expectedOutputVersionId !== outputVersionId) throw new BatchDomainError('conflict', '成片已被修改，请刷新后再保存包装');
+      if (edit.stickerPlacement || edit.layoutResolutionOnly) {
+        if (lineage.controlState !== 'running') throw new BatchDomainError('conflict', '请先恢复批次，再更新布局');
+        if (edit.stickerPlacement) assertStickerContentCanChange(arrangement, edit.stickerPlacement === 'initial');
+      }
       validateBatchPackagingStickers(edit.config, Math.floor(Math.max(visualDurationUs(clips), finiteNumber(asRecord(arrangement.narration)?.durationUs) ?? 0) / 1e6 * FPS + 1e-6));
       if (edit.layoutResolutionOnly) {
-        if (!edit.config.layoutResolution) throw new BatchDomainError('invalid_input', '派生布局更新缺少解析结果');
+        const resolution = edit.config.layoutResolution;
         const current = parsePackagingConfig(arrangement.packaging);
+        if (!current.enabled || resolution?.status !== 'resolved'
+          || resolution.inputHash !== packagingAutoLayoutInputHash(batchPackagingLayoutInput(arrangement, current))) {
+          throw new BatchDomainError('conflict', '当前包装与布局结果不匹配，请刷新后重试');
+        }
         if (JSON.stringify(current.layoutResolution) === JSON.stringify(edit.config.layoutResolution)) return unchanged;
         // 后台重解析是派生缓存：不递增编辑修订、不清审核、不进入撤销历史。
-        arrangement.packaging = { ...current, layoutResolution: edit.config.layoutResolution };
+        arrangement.packaging = { ...asRecord(arrangement.packaging), layoutResolution: resolution };
         splitChanged = true;
       } else {
         const next = parsePackagingConfig(edit.config);
@@ -1269,9 +1295,20 @@ export function applyBatchOutputClipEdit(
       clips.splice(index, 1, first, second);
       splitChanged = true;
     } else if (edit.type === 'set_cover') {
-      if ((edit.expectedEditRevision !== undefined && edit.expectedEditRevision !== editRevision)
-        || (edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)) {
+      const staleRevision = edit.expectedEditRevision !== undefined && edit.expectedEditRevision !== editRevision;
+      const expectedBasis = edit.expectedCoverEditBasis;
+      const currentBasis = expectedBasis === undefined ? undefined : batchCoverEditBasis(arrangement);
+      const autoWrite = asRecord(arrangement.initialStickerAutoWrite);
+      // 冻结草稿的内容须正好匹配本次自动写入的前像，当前内容须仍是该写入的后像。
+      const automaticStickersOnly = staleRevision && edit.expectedEditRevision === editRevision - 1
+        && edit.expectedOutputVersionId === outputVersionId && edit.packaging === undefined && edit.title === undefined
+        && expectedBasis !== undefined && autoWrite?.before === expectedBasis && autoWrite.after === currentBasis;
+      if ((edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)
+        || ((staleRevision || expectedBasis !== currentBasis) && !automaticStickersOnly)) {
         throw new BatchDomainError('conflict', '成片已被修改，请重新打开封面编辑器');
+      }
+      if (automaticStickersOnly) {
+        coverRebase = { beforeEditRevision: editRevision, packaging: parsePackagingConfig(arrangement.packaging) };
       }
       const target = readAvailableEditingAsset(db, projectId, lineage.batchVersionId, edit.assetId.trim());
       if (!target) throw new BatchDomainError('invalid_input', '封面素材不在本批次冻结素材池或项目可用素材中');
@@ -1317,7 +1354,7 @@ export function applyBatchOutputClipEdit(
       const samePackaging = nextPackaging === undefined || JSON.stringify(nextPackaging) === JSON.stringify(parsePackagingConfig(arrangement.packaging));
       if (currentAssetId === edit.assetId.trim() && currentTimeUs === timeUs
         && !('clipId' in currentCover) && !('segmentId' in currentCover)
-        && sameEffectiveTitle && samePackaging) return unchanged;
+        && sameEffectiveTitle && samePackaging) return coverRebase ? { ...unchanged, coverRebase } : unchanged;
       arrangement.cover = nextCover;
       if (nextPackaging !== undefined) arrangement.packaging = nextPackaging;
       visualChanged = true;
@@ -1670,9 +1707,9 @@ export function applyBatchOutputClipEdit(
         currentMusic as { trackId?: unknown; gainDb?: unknown; fadeInSec?: unknown; fadeOutSec?: unknown },
       );
       validateBatchPackagingStickers(snapshot.packaging, Math.floor(Math.max(visualDurationUs(restoredClips), finiteNumber(nextNarration.durationUs) ?? 0) / 1e6 * FPS + 1e-6));
-      const nextPackaging = parsePackagingConfig(snapshot.packaging);
+      const nextPackaging = snapshot.packaging === undefined ? undefined : parsePackagingConfig(snapshot.packaging);
       const otherEqual =
-        JSON.stringify(parsePackagingConfig(arrangement.packaging)) === JSON.stringify(nextPackaging) &&
+        (nextPackaging === undefined || JSON.stringify(parsePackagingConfig(arrangement.packaging)) === JSON.stringify(nextPackaging)) &&
         audioEditsKey(arrangement.audio) === audioEditsKey(nextAudio)
         && currentSubtitleManual === subtitleManual
         && cuesKey(currentSubtitleManual ? readSubtitleCueRecords(arrangement) : null) === cuesKey(nextCues)
@@ -1686,7 +1723,7 @@ export function applyBatchOutputClipEdit(
         && normalizeNarrationGainDb(currentNarration.gainDb) === nextNarrationGainDb
         && Boolean(arrangement.preserveGaps) === nextPreserveGaps;
 
-      arrangement.packaging = nextPackaging;
+      if (nextPackaging !== undefined) arrangement.packaging = nextPackaging;
       // 应用恢复结果(写回由尾部统一处理:实质变化走 visualChanged,纯结构走 splitChanged)
       clips.splice(0, clips.length, ...restoredClips);
       if (nextAudio === undefined) delete arrangement.audio;
@@ -1718,9 +1755,14 @@ export function applyBatchOutputClipEdit(
     }
 
     if (visualChanged) {
+      // 撤销快照可以恢复包装内容，不能重启已经处理过的首次贴纸。
+      if (arrangement.initialStickerIntent === 'pending' && (hadStickerSelection || asRecord(arrangement.packaging)?.stickers !== undefined)) {
+        arrangement.initialStickerIntent = 'handled';
+      }
       arrangement.clips = clips;
       const nextEditRevision = editRevision + 1;
       arrangement.editRevision = nextEditRevision;
+      if (reviewPresentBefore) arrangement.initialStickerReviewBlocked = true;
       delete arrangement.review;
 
       // 封面是独立的冻结素材抽帧决定,范围是封面素材整段原片;
@@ -1729,6 +1771,8 @@ export function applyBatchOutputClipEdit(
       db.prepare(`
         UPDATE batch_output_versions SET arrangementJson = ? WHERE id = ?
       `).run(JSON.stringify(arrangement), outputVersionId);
+      const afterEnabled = asRecord(arrangement.packaging)?.enabled === true;
+      if (beforeEnabled !== afterEnabled) packagingSwitch = { beforeEnabled, afterEnabled };
       return {
         outputVersionId,
         editRevision: nextEditRevision,
@@ -1736,6 +1780,9 @@ export function applyBatchOutputClipEdit(
         visualChanged: true,
         reviewCleared: reviewPresentBefore,
         warnings,
+        ...(edit.type === 'set_cover' && edit.title === undefined && edit.packaging === undefined
+          ? { savedCoverBasis: batchCoverEditBasis(arrangement) } : {}),
+        ...(coverRebase ? { coverRebase } : {}),
       };
     }
 
@@ -1749,6 +1796,13 @@ export function applyBatchOutputClipEdit(
 
     return unchanged;
   })();
+  if (packagingSwitch) {
+    const event = JSON.stringify({
+      command: edit.type, outputVersionId: result.outputVersionId, editRevision: result.editRevision, ...packagingSwitch,
+    });
+    afterCommit(() => writeServiceLog('info', 'batch-packaging-switch', event));
+  }
+  return result;
 }
 
 /**

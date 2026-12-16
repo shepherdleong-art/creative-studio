@@ -2,7 +2,7 @@ import { getDb } from '@/lib/db';
 import { requireAccessContext } from '@/lib/media-core/access-context';
 import { withTeamRoute } from '@/lib/team-service/route-wrapper';
 import { teamServiceError } from '@/lib/team-service/http-error';
-import { readTeamReport } from '@/lib/team-service/report-reader';
+import { assertTeamReportNotCanceled, canceledTeamReportResponse, readTeamReport } from '@/lib/team-service/report-reader';
 import { readTeamUsageQuery, teamUsageResponseScope } from '@/lib/team-service/usage-request';
 
 /**
@@ -19,18 +19,21 @@ async function __teamRouteGET(request: Request): Promise<Response> {
     const db = getDb();
     if (section === 'summary') {
       const summary = await readTeamReport(db, viewer, 'usageSummary', { scope: query }, request.signal);
+      assertTeamReportNotCanceled(request.signal);
       return Response.json(summary, { headers: { 'Cache-Control': 'no-store' } });
     }
     if (section === 'tasks') {
       const tasks = await readTeamReport(db, viewer, 'usageTasks', { scope: query, page }, request.signal);
+      assertTeamReportNotCanceled(request.signal);
       return Response.json(tasks, { headers: { 'Cache-Control': 'no-store' } });
     }
     const result = await readTeamReport(db, viewer, 'usageAttempts', { scope: query, section, page }, request.signal);
+    assertTeamReportNotCanceled(request.signal);
     return Response.json({
       section, items: result.items, pagination: result.pagination, ...teamUsageResponseScope(viewer, query),
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
-    return teamServiceError(error, '团队用量读取失败。');
+    return canceledTeamReportResponse(error, request.signal) ?? teamServiceError(error, '团队用量读取失败。');
   }
 }
 

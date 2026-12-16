@@ -29,9 +29,13 @@ export interface BatchCoverEditorDraft {
   title: BatchCoverEditorTitleDraft;
   titleEdited?: boolean;
   packaging?: FinalEditPackagingConfig;
+  packagingEdited?: boolean;
   expectedEditRevision?: number;
   expectedOutputVersionId?: string;
+  expectedCoverEditBasis?: string;
 }
+
+type CoverEditorVersion = { editRevision: number; outputVersionId: string; coverEditBasis?: string };
 
 interface BatchCoverEditorDrawerProps {
   active: boolean;
@@ -43,7 +47,7 @@ interface BatchCoverEditorDrawerProps {
   outputPreset: OutputPresetId;
   packaging?: FinalEditPackagingConfig;
   packagingPreviewUrl?: string;
-  version?: { editRevision: number; outputVersionId: string };
+  version?: CoverEditorVersion;
   busy: boolean;
   onClose: () => void;
   onApply: (draft: BatchCoverEditorDraft) => Promise<boolean>;
@@ -79,7 +83,7 @@ function createDraft(
   outputWidth: number,
   asset: BatchOutputPoolAssetView | null,
   packaging?: FinalEditPackagingConfig,
-  version?: { editRevision: number; outputVersionId: string },
+  version?: CoverEditorVersion,
 ): BatchCoverEditorDraft {
   return {
     assetId,
@@ -89,6 +93,7 @@ function createDraft(
     packaging: packaging ? structuredClone(packaging) : undefined,
     expectedEditRevision: version?.editRevision,
     expectedOutputVersionId: version?.outputVersionId,
+    expectedCoverEditBasis: version?.coverEditBasis,
   };
 }
 
@@ -205,6 +210,7 @@ export default function BatchCoverEditorDrawer({
   };
   const updateTime = (timeUs: number) => setDraft((current) => ({ ...current, timeUs: clampTimeUs(timeUs, selectedAsset) }));
   const patchFraming = (patch: Partial<CoverFraming>) => setDraft((current) => ({ ...current, framing: { ...current.framing, ...patch } }));
+  const updatePackaging = (next: FinalEditPackagingConfig) => setDraft(current => ({ ...current, packaging: next, packagingEdited: true }));
   const patchTitle = (part: 'primary' | 'secondary', text: string) => setDraft((current) => ({
     ...current,
     titleEdited: true,
@@ -297,7 +303,7 @@ export default function BatchCoverEditorDrawer({
                 onFramingChange={!busy && (!draft.packaging?.enabled || canvasMode === 'image') ? framing => setDraft(current => ({ ...current, framing })) : undefined}
               />
               {draft.packaging?.enabled && packagingPreviewUrl && <BatchCoverPackagingPreview url={packagingPreviewUrl} config={draft.packaging} assetId={draft.assetId}
-                editable={!busy && canvasMode === 'text'} onChange={packaging => setDraft(current => ({ ...current, packaging }))} />}
+                editable={!busy && canvasMode === 'text'} onChange={updatePackaging} />}
               <div className={styles.coverSafeArea} aria-label="4% 导出安全区" />
             </div>
             <p>{draft.packaging?.enabled ? '双击文字修改，拖动调整文字位置，角点可缩放或旋转；切换「移动画面」拖动底图。' : '拖动画面调整构图；右侧可调整标题文字和样式。'} 虚线框为四边 4% 导出安全区。</p>
@@ -314,7 +320,7 @@ export default function BatchCoverEditorDrawer({
             </section>
 
             {draft.packaging && packagingPreviewUrl && <BatchPackagingEditor draft view={{ packaging: draft.packaging, editable: !busy }}
-              onSave={async packaging => { setDraft(current => ({ ...current, packaging })); return true; }} />}
+              onSave={async packaging => { updatePackaging(packaging); return true; }} />}
 
             {!draft.packaging?.enabled && (['primary', 'secondary'] as const).map((part) => {
               const label = part === 'primary' ? '主标题' : '副标题';

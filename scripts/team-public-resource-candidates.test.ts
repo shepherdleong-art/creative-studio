@@ -130,6 +130,24 @@ try {
   } catch {
     // Windows 未开启开发者模式时普通用户不能创建符号链接；其余类型仍覆盖。
   }
+  const cancellation = new AbortController();
+  const initialErrors = db.prepare('SELECT COUNT(*) FROM team_error_records').pluck().get();
+  const originalLstat = fs.promises.lstat;
+  try {
+    fs.promises.lstat = ((...args: Parameters<typeof originalLstat>) => {
+      cancellation.abort();
+      return originalLstat(...args);
+    }) as typeof originalLstat;
+    const canceled = await publicRoute.GET(new Request(request('GET', adminCookie), { signal: cancellation.signal }));
+    assert.equal(cancellation.signal.aborted, true);
+    assert.equal(canceled.status, 499, '公共资源核验期间离页不应报服务错误');
+    assert.equal(await canceled.text(), '');
+    assert.equal(canceled.headers.get('Cache-Control'), 'no-store');
+    assert.equal(db.prepare('SELECT COUNT(*) FROM team_error_records').pluck().get(), initialErrors);
+  } finally {
+    fs.promises.lstat = originalLstat;
+  }
+
   const mutableFs = fs as unknown as { lstatSync: typeof fs.lstatSync };
   const originalLstatSync = mutableFs.lstatSync;
   let syncLstatCalls = 0;

@@ -6,8 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { verifyStickerProductionMedia } from './packaging-sticker-production-media.mjs';
 import { createUiAcceptanceApi } from './team-server/ui-acceptance-fixtures.mjs';
 
-export function stickerTestServerLaunch(testEnv, port) {
-  const production = process.env.STICKER_TEST_STANDALONE;
+export function stickerTestServerLaunch(testEnv, port, { rollbackStandalone } = {}) {
+  const production = rollbackStandalone ?? process.env.STICKER_TEST_STANDALONE;
   if (!production) return {
     args: [path.resolve('node_modules/next/dist/bin/next'), 'dev', '--hostname', '127.0.0.1', '--port', String(port)],
     options: { cwd: process.cwd(), env: testEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
@@ -22,11 +22,13 @@ export function stickerTestServerLaunch(testEnv, port) {
       CREATIVE_STUDIO_DEPLOYMENT_ID: 'sticker-production-acceptance', CREATIVE_STUDIO_TRUSTED_ORIGIN: `http://127.0.0.1:${port}`,
       CREATIVE_STUDIO_TEAM_LOCAL_HTTP: '1', STICKER_FIXTURE_TEAM_EMPLOYEE: 'sticker-employee',
     });
-    const initialized = spawnSync(process.execPath, ['scripts/team-server/init-admin.mjs', '--employee-id', 'sticker-admin', '--name', '贴纸验收管理员'],
-      { cwd: process.cwd(), env: testEnv, encoding: 'utf8', windowsHide: true, timeout: 120_000 });
-    assert.equal(initialized.status, 0, 'isolated team administrator initialization failed');
-    adminCredential = /一次性凭据（仅显示本次）：(\S+)/.exec(initialized.stdout)?.[1];
-    assert.ok(adminCredential);
+    if (!rollbackStandalone) {
+      const initialized = spawnSync(process.execPath, ['scripts/team-server/init-admin.mjs', '--employee-id', 'sticker-admin', '--name', '贴纸验收管理员'],
+        { cwd: process.cwd(), env: testEnv, encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+      assert.equal(initialized.status, 0, 'isolated team administrator initialization failed');
+      adminCredential = /一次性凭据（仅显示本次）：(\S+)/.exec(initialized.stdout)?.[1];
+      assert.ok(adminCredential);
+    }
   }
   assert.ok(fs.existsSync(path.join(standalone, 'server.js')));
   for (const forbidden of ['data', 'storage', 'outputs', 'scripts', '.git', '.env.local']) {
@@ -155,21 +157,86 @@ export async function verifySingleStickerProductionExport(page, groupId) {
   fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, 'single-export.json'), JSON.stringify({ groupId, renderId: queued.id, packagingId, stickerCount: group.packaging.stickers.length, artifact, cover, media }, null, 2));
 }
 
-export async function verifyBatchStickerProductionExport(page, fixture, spec) {
+async function captureBatchIntroReferences(page, previewUrl, introTitles) {
+  const preview = await page.context().newPage();
+  try {
+    await preview.setViewportSize({ width: 1080, height: 1440 });
+    const response = await preview.goto(new URL(previewUrl, page.url()).href);
+    assert.equal(response.status(), 200);
+    await preview.waitForFunction(() => Boolean(window.__timelines?.overlay));
+    await preview.evaluate(async () => {
+      await document.fonts.ready;
+      window.__timelines.overlay.pause().seek(10 / 24);
+    });
+    await preview.addStyleTag({ content: 'html{background:#182838 !important}' });
+    const titleParts = ['title', 'subtitle'];
+    for (const part of titleParts) {
+      const text = preview.locator(`[data-point-id="cover:${part}"]`);
+      assert.equal(await text.count(), 1);
+      assert.ok(await text.isVisible());
+      assert.equal((await text.textContent()).trim(), introTitles.expected[part]);
+    }
+    const pairs = [];
+    for (const part of titleParts) {
+      const text = preview.locator(`[data-point-id="cover:${part}"]`);
+      const expected = await preview.screenshot({ type: 'png' });
+      // 在相同模板、几何和时间上只交换一个标题字段，形成逐字段负对照。
+      const renderTitle = (node, value) => {
+        node.textContent = value;
+        node.dataset.text = value;
+        window.__pointLayout.refit();
+      };
+      await text.evaluate(renderTitle, introTitles.other[part]);
+      const swapped = await preview.screenshot({ type: 'png' });
+      await text.evaluate(renderTitle, introTitles.expected[part]);
+      pairs.push({ part, text: introTitles.expected[part], otherText: introTitles.other[part], expected, swapped });
+    }
+    return pairs;
+  } finally {
+    await preview.close();
+  }
+}
+
+export async function verifyBatchStickerProductionExport(page, fixture, spec, { approved, solidBody, introTitles } = {}) {
   if (!process.env.STICKER_TEST_STANDALONE) return;
   fs.mkdirSync(process.env.STICKER_TEST_EVIDENCE_DIR, { recursive: true });
-  const prefix = spec.key === 'source' ? 'batch' : `batch-${spec.key}`;
-  if (spec.key === 'source') await verifyProductionResources(page, 'batch');
-  const arrangement = await json(page, `/api/batch-production/batches/${fixture.batchId}/outputs/${spec.planId}/arrangement?projectId=${fixture.projectId}`);
-  await json(page, `/api/batch-production/batches/${fixture.batchId}/outputs/review?projectId=${fixture.projectId}`, {
-    planIds: [spec.planId], decision: 'approved',
-  });
+  const prefix = approved ? 'batch-review-only' : spec.key === 'source' ? 'batch' : `batch-${spec.key}`;
+  if (approved || (spec.key === 'source' && !solidBody)) await verifyProductionResources(page, prefix);
+  const batchRoute = '/api/batch-production/batches/' + fixture.batchId;
+  const query = '?projectId=' + fixture.projectId;
+  const arrangementRoute = batchRoute + '/outputs/' + spec.planId + '/arrangement' + query;
+  const arrangement = approved ?? await json(page, arrangementRoute);
+  if (!approved) await json(page, batchRoute + '/outputs/review' + query, { planIds: [spec.planId], decision: 'approved' });
   const route = `/api/batch-production/batches/${fixture.batchId}/exports?projectId=${fixture.projectId}`;
   const exported = await poll(() => json(page, route, { planIds: [spec.planId] }), value => {
     assert.equal(value.failed, 0, JSON.stringify(value));
     assert.equal(value.skipped, 0, JSON.stringify(value));
     return value.published + value.alreadyPublished === 1;
   }, 'batch export');
+  let publication;
+  if (approved) {
+    const after = await json(page, arrangementRoute);
+    const { layoutResolution, ...packaging } = after.packaging;
+    assert.equal(layoutResolution?.status, 'resolved');
+    const afterContent = { ...after, packaging };
+    assert.equal(approved.stickerRecovery.action, 'revalidate_packaging_layout');
+    assert.equal(after.stickerRecovery.action, undefined, '导出补齐布局后应移除重试入口');
+    const approvedContent = { ...approved, stickerRecovery: { ...approved.stickerRecovery } };
+    delete approvedContent.stickerRecovery.action;
+    delete afterContent.coverEditBasis;
+    delete approvedContent.coverEditBasis;
+    assert.deepEqual(afterContent, approvedContent, '正式导出只可补派生布局');
+    const repeat = await Promise.all([1, 2].map(() => json(page, route, { planIds: [spec.planId] })));
+    assert.ok(repeat.every(value => value.items[0].status === 'already_published'));
+    const { tasks } = await json(page, batchRoute + '/tasks' + query);
+    const matching = tasks.filter(task => task.targetId === after.outputVersionId && task.workType === 'render');
+    assert.equal(matching.length, 1, '重复导出只复用一个整片任务');
+    assert.equal(matching[0].targetKind, 'output_version');
+    assert.equal(matching[0].status, 'succeeded');
+    publication = { taskId: matching[0].id, outputVersionId: after.outputVersionId,
+      editRevision: after.editRevision, layoutInputHash: layoutResolution.inputHash,
+      stickers: packaging.stickers?.length ?? 0, repeat: repeat.map(value => value.items[0].status) };
+  }
   const manifest = await json(page, `/api/batch-production/batches/${fixture.batchId}/downloads?projectId=${fixture.projectId}&scope=both`);
   assert.equal(manifest.items.filter(item => item.planId === spec.planId).length, 2);
   const archive = await download(page, `/api/batch-production/batches/${fixture.batchId}/downloads/zip?projectId=${fixture.projectId}&scope=both`, `${prefix}-stickers.zip`);
@@ -183,7 +250,54 @@ export async function verifyBatchStickerProductionExport(page, fixture, spec) {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), item.sha256);
     if (item.planId === spec.planId) fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, `${prefix}-stickers.${item.kind === 'video' ? 'mp4' : 'jpg'}`), bytes);
   }
-  const media = await verifyStickerProductionMedia(`${prefix}-stickers.mp4`, arrangement.packaging, spec.bodySec * 24 + 20);
-  fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, `${prefix}-export.json`), JSON.stringify({ exported, manifest, archive, media }, null, 2));
+  const introReferences = introTitles && await captureBatchIntroReferences(page,
+    batchRoute + '/outputs/' + spec.planId + '/packaging-preview' + query + '&format=html', introTitles);
+  const media = await verifyStickerProductionMedia(`${prefix}-stickers.mp4`, arrangement.packaging,
+    spec.bodySec * 24 + 20, { solidBody, introReferences });
+  if (approved) {
+    await json(page, batchRoute + '/outputs/review' + query, { planIds: [spec.planId], decision: 'rework' });
+    const rejected = await json(page, route, { planIds: [spec.planId] });
+    assert.equal(rejected.items[0].status, 'skipped');
+    assert.match(rejected.items[0].reason, /尚未审核通过/);
+    const rejectedManifest = await json(page, batchRoute + '/downloads' + query + '&scope=both');
+    assert.equal(rejectedManifest.items.length, manifest.items.length);
+    const retainedArchive = await download(page, batchRoute + '/downloads/zip' + query + '&scope=both', 'batch-review-only-retained.zip');
+    const retained = await JSZip.loadAsync(fs.readFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, retainedArchive.filename)));
+    for (const item of manifest.items) {
+      const bytes = await retained.file(item.relativeName).async('nodebuffer');
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), item.sha256, '返工后仍可下载此前发布的同一文件');
+    }
+    publication.afterRework = { status: rejected.items[0].status, retainedArchive };
+  }
+  fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, `${prefix}-export.json`), JSON.stringify({ exported, manifest, archive, media, publication }, null, 2));
   console.log(`Production batch export verified: ${spec.key}, ${media.decodedFrames} frames`);
+  return manifest;
+}
+
+export async function verifyBatchRollbackDownloads(page, fixture, expectedManifest, standalone) {
+  const route = `/api/batch-production/batches/${fixture.batchId}/downloads`;
+  const query = `?projectId=${fixture.projectId}&scope=both`;
+  const manifest = await json(page, route + query);
+  assert.equal(manifest.items.length, 4, '降级后两条已发布成片各有 JPG 和 MP4');
+  const archive = await download(page, route + '/zip' + query, 'batch-rollback.zip');
+  const { default: JSZip } = await import('jszip');
+  const zip = await JSZip.loadAsync(fs.readFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, archive.filename)));
+  const matchedItems = [];
+  for (const spec of fixture.specs) for (const kind of ['video', 'cover']) {
+    const expected = expectedManifest.items.find(item => item.planId === spec.planId && item.kind === kind);
+    const actual = manifest.items.find(item => item.planId === spec.planId && item.kind === kind);
+    assert.ok(expected && actual, `${spec.key} ${kind}`);
+    assert.equal(actual.relativeName, expected.relativeName);
+    assert.equal(actual.byteSize, expected.byteSize);
+    const bytes = await zip.file(expected.relativeName).async('nodebuffer');
+    assert.equal(bytes.length, expected.byteSize);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    assert.equal(sha256, expected.sha256);
+    assert.equal(actual.sha256, expected.sha256);
+    matchedItems.push({ plan: spec.key, kind, byteSize: bytes.length, sha256 });
+  }
+  const buildId = fs.readFileSync(path.join(standalone, '.next/BUILD_ID'), 'utf8').trim();
+  fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, 'rollback-download.json'),
+    JSON.stringify({ buildId, archive, matchedItems }, null, 2));
+  console.log('隔离降级下载通过，两条发布成片的 4 份文件均命中原始字节数和 SHA-256。');
 }
