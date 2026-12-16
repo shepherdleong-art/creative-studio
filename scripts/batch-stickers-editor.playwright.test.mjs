@@ -530,12 +530,38 @@ async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arran
   assert.notEqual(after.coverTimeUs, before.coverTimeUs);
   assert.deepEqual(after.packaging, layout.packaging);
   await drawer.waitFor({ state: 'hidden' });
+  const preUndoWorkspace = await page.request.get(workspaceUrl);
+  assert.equal(preUndoWorkspace.status(), 200);
+  const oldWorkspace = await preUndoWorkspace.json();
+  const holdWorkspace = route => route.fulfill({ json: oldWorkspace });
+  await page.route(workspaceUrl, holdWorkspace);
   await page.getByTitle('撤销 (⌘Z)').click();
   await eventually(async () => (await fetchArrangement(spec)).coverTimeUs === before.coverTimeUs, '撤销必须恢复封面帧');
   const undone = await fetchArrangement(spec);
   assert.deepEqual(undone.packaging, layout.packaging, '用旧抽屉保存后撤销仍应保留服务端提交的六张贴纸和布局');
   const redo = page.getByTitle('重做 (⌘⇧Z)');
   await eventually(() => redo.isEnabled(), '撤销完成后必须可以重做');
+  const isRestore = request => request.url() === clipsUrl && request.method() === 'POST'
+    && request.postDataJSON()?.type === 'restore_arrangement';
+  const lateDetail = Promise.withResolvers();
+  const holdDetail = async route => { await lateDetail.promise; await route.continue().catch(() => {}); };
+  await page.route(arrangementUrl, holdDetail);
+  try {
+    // A real workspace poll reveals the new revision after the explicit undo has finished.
+    await page.unroute(workspaceUrl, holdWorkspace);
+    await page.getByText('正在更新成片安排，播放器保持当前位置…', { exact: true }).waitFor();
+    assert.equal(await redo.isEnabled(), false, '普通成片详情未就绪时不得启用重做');
+    const restoreWhileLoading = page.waitForRequest(isRestore, { timeout: 300 }).then(() => true, error => {
+      if (error.name !== 'TimeoutError') throw error;
+      return false;
+    });
+    await page.keyboard.press('Control+Shift+Z');
+    assert.equal(await restoreWhileLoading, false, '详情刷新期间大写 Ctrl+Shift+Z 不得写入');
+  } finally {
+    lateDetail.resolve();
+    await page.unroute(arrangementUrl, holdDetail);
+  }
+  await eventually(() => redo.isEnabled(), '最新成片详情就绪后才可重做');
   await page.evaluate(() => {
     document.addEventListener('keydown', function recordRedo(event) {
       if (event.code !== 'KeyZ') return;
@@ -546,8 +572,7 @@ async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arran
     }, true);
   });
   const [redoResponse] = await Promise.all([
-    page.waitForResponse(response => response.url() === clipsUrl && response.request().method() === 'POST'
-      && response.request().postDataJSON()?.type === 'restore_arrangement', { timeout: 8_000 }).catch(error => {
+    page.waitForResponse(response => isRestore(response.request()), { timeout: 8_000 }).catch(error => {
       if (error.name !== 'TimeoutError') throw error;
       return null;
     }),
@@ -568,7 +593,7 @@ async function verifyCoverRebaseUndo(fixture, fetchArrangement, clipsPath, arran
   const staleRedo = await page.request.post(clipsUrl, { data: redoRequest });
   assert.equal(staleRedo.status(), 409, '旧修订的重做请求必须被拒绝');
   assert.deepEqual(await fetchArrangement(spec), redone);
-  console.log('反向精调、撤销、大写 Ctrl+Shift+Z 重做通过，六张贴纸、布局与旧修订门禁完整保留。');
+  console.log('反向精调与撤销、详情就绪门禁、大写 Ctrl+Shift+Z 重做通过，六张贴纸、布局与旧修订门禁完整保留。');
 }
 
 async function run() {

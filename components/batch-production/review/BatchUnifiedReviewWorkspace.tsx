@@ -1011,7 +1011,7 @@ export default function BatchUnifiedReviewWorkspace({
   }, [active, coverEditorOpen, sourceSession, stickerCopySourceId, selection, selectedPlanId, films, playheadSec, handleMediaEdit, handleDeleteSticker, handleUndo, handleRedo]);
 
   const canRestoreHistory = (entry: ReviewHistoryEntry | undefined) => !historyPending && !!entry
-    && (entry.kind !== 'sticker-copy' || stickerCopyTargetsReady(entry));
+    && (entry.kind === 'sticker-copy' ? stickerCopyTargetsReady(entry) : !!editableView(entry.planId));
   const approvedCount = films.filter((f) => f.approved).length;
 
   // v14 时间轴行筛选:全部 / 待检查 / 已确认 / 区间重复(只影响行展示,不改数据与眼睛)
