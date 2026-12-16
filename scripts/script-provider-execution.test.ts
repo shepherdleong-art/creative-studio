@@ -410,25 +410,45 @@ try {
   configureProvider('openai-compatible', 'DeepSeek-V4-1-Flash-OpenAi');
   db.prepare("UPDATE script_providers SET executionScope='company', baseUrl='http://127.0.0.1:4000/v1' WHERE id='qwen'").run();
   const { extractSellingPointsWithLLM } = await import('../lib/media-core/packaging-extraction.ts');
+  // 即使供应商仍配置旧的 1,200，纯文本卖点也应能收到超过这个长度的完整结果。
+  db.prepare("UPDATE script_providers SET maxTokens=1200 WHERE id='qwen'").run();
   const packagingBodies: Record<string, unknown>[] = [];
   globalThis.fetch = async (url, init) => {
     if (String(url).endsWith('/health/liveliness')) return new Response('ok');
-    packagingBodies.push(JSON.parse(String(init?.body)));
+    const body = JSON.parse(String(init?.body));
+    packagingBodies.push(body);
+    const outputTokens = body.max_tokens === 1200 ? 940 : 1845;
     return Response.json({
       choices: [{ message: { content: '{"points":["坐深有65厘米"]}' } }],
-      usage: { prompt_tokens: 250, completion_tokens: 1845, completion_tokens_details: { reasoning_tokens: 1804 } },
+      usage: { prompt_tokens: 250, completion_tokens: outputTokens, completion_tokens_details: { reasoning_tokens: outputTokens - 41 } },
     });
   };
-  const extract = () => runWithAccessContext(access('user-b'), () => extractSellingPointsWithLLM(
-    '这款沙发坐深有65厘米', 'qwen', undefined, { taskId: 'packaging-default', scope: { resourceType: 'project', resourceId: 'user-b-project' } },
+  const extract = (taskId = 'packaging-default') => runWithAccessContext(access('user-b'), () => extractSellingPointsWithLLM(
+    '这款沙发坐深有65厘米', 'qwen', undefined, { taskId, scope: { resourceType: 'project', resourceId: 'user-b-project' } },
   ));
   assert.deepEqual(await extract(), ['坐深有65厘米']);
   assert.deepEqual(await extract(), ['坐深有65厘米']);
   assert.equal(packagingBodies.length, 1);
   assert.equal(Object.hasOwn(packagingBodies[0], 'max_tokens'), false);
   assert.equal(packagingBodies[0].timeout, undefined, '包装卖点沿用代理默认时限');
-  assert.equal(packagingBodies[0].extra_body, undefined, 'B 组沿用公司 DeepSeek 默认推理');
+  assert.equal(packagingBodies[0].extra_body, undefined, '卖点提取保留模型默认推理');
   assert.equal((deepSeekAttempt.get('packaging-default') as {costState: string}).costState, 'settled');
+  const storedPackaging = JSON.parse(db.prepare(
+    "SELECT inputSnapshotJson FROM execution_operations WHERE taskId='packaging-default'",
+  ).pluck().get() as string);
+  assert.equal(storedPackaging.textDefaults, 'model');
+  assert.equal(storedPackaging.request.timeoutMs, 30_000);
+  assert.equal(storedPackaging.request.maxTokens, undefined);
+  const oldTask = 'packaging-legacy';
+  await call('user-b', oldTask, {
+    ...storedPackaging.request, maxTokens: 1200,
+    usageContext: { ...storedPackaging.request.usageContext, refId: oldTask },
+    executionContext: { ...storedPackaging.request.executionContext, taskId: oldTask },
+  });
+  assert.equal(packagingBodies[1].max_tokens, 1200);
+  assert.deepEqual(await extract(oldTask), ['坐深有65厘米']);
+  assert.equal(packagingBodies.length, 2, '已有旧额度回执的任务只复用结果，不再计费');
+  db.prepare("UPDATE script_providers SET maxTokens=8192 WHERE id='qwen'").run();
   globalThis.fetch = async (url) => String(url).endsWith('/health/liveliness')
     ? new Response('ok') : Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
   assert.deepEqual(await call('user-b', 'deepseek-missing-usage'), { ok: true });

@@ -121,17 +121,21 @@ export async function chatCompletion(
     : options.userPrompt;
 
   const modelKey = `${baseUrl}|${model}`;
+  const refType = options.usageContext?.refType;
   const defaults = generationDefaults(options, runtime?.maxTokens ?? config.maxTokens);
+  // 新选帧请求省略输出上限，不从图文默认值补回；旧快照显式保存的额度仍然生效。
+  const maxTokens = refType === 'one-click-film-auto-cover'
+    && runtime?.executionScope === 'company' && model === COMPANY_DEEPSEEK_SCRIPT_MODEL
+    ? options.maxTokens : defaults.maxTokens;
   const body: Record<string, unknown> = {
     model,
     messages: [
       { role: 'system', content: options.systemPrompt },
       { role: 'user', content: userContent },
     ],
-    ...(defaults.maxTokens !== undefined ? { max_tokens: defaults.maxTokens } : {}),
+    ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
   };
   // 按实际执行的超时选择代理预算。旧快照会在调用适配器之前恢复自己的预算。
-  const refType = options.usageContext?.refType;
   if ((refType === 'script-studio-vision' || refType === 'script-studio-generate')
     && runtime?.executionScope === 'company' && model === COMPANY_DEEPSEEK_SCRIPT_MODEL
     && options.timeoutMs === COMPANY_DEEPSEEK_SCRIPT_LIMITS.timeoutMs && isLoopbackLiteLlmUrl(baseUrl)) {

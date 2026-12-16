@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { authorizeManagedFileRead, requireAccessContext, runWithTaskAccessContext } from '../media-core/access-context.ts';
 import { FINAL_EDIT_FPS } from '../media-core/render-contract.ts';
+import { COMPANY_DEEPSEEK_SCRIPT_MODEL } from '../script-providers/company-deepseek.ts';
 import type { CompleteJsonInput } from '../script-providers/index.ts';
 import { isExecutionDeferredError } from '../media-core/execution/waiting.ts';
 import { PROVIDER_CONTENT_FILTER_HINT } from '../script-providers/error-diagnostics.ts';
@@ -116,10 +117,13 @@ async function prepareVisionRequest(
         images.push({ mimeType: 'image/jpeg', imageBase64: (await fs.readFile(file, { signal })).toString('base64') });
       }
       const taskId = `one-click-film-cover-${body.entryId}`;
+      // 公司 DeepSeek 的推理和候选编号共用输出额度，新选帧请求由模型决定输出长度。
+      const maxTokens = provider.executionScope === 'company' && provider.apiStyle === 'openai-compatible'
+        && provider.model === COMPANY_DEEPSEEK_SCRIPT_MODEL ? undefined : 256;
       return { candidates, request: {
         providerId: provider.id, model: provider.model,
         systemPrompt: '你是电商短视频封面选帧编辑。只返回一个 JSON 对象，包含 candidate 字段。',
-        userPrompt: JSON.stringify(prompt), images, maxTokens: 256, timeoutMs: 12_000,
+        userPrompt: JSON.stringify(prompt), images, maxTokens, timeoutMs: 12_000,
         usageContext: { enabled: true, projectId: run.projectId, refType: 'one-click-film-auto-cover',
           refId: body.entryId },
         executionContext: { taskId, step: 'select-cover-frame', inputRevision: `${body.signature}:a${attempt}`,

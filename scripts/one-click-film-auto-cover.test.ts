@@ -132,6 +132,70 @@ try {
   assert.deepEqual(auto, { kind: 'auto_frame', frame: 36, shotId: 's2', sourceSignature: body.signature, framing });
   assert.equal(current().revision, before + 1, '可见封面变化更新包装修订');
 
+  // 走实际选帧、快照和协议序列化，只在网络边界替换公司代理与 COS。
+  const originalFetch = globalThis.fetch;
+  const configureVision = db.prepare("UPDATE script_providers SET executionScope=?, model=?, maxTokens=1200 WHERE id='cover-fixture'");
+  const deepSeek = 'DeepSeek-V4-1-Flash-OpenAi';
+  const posts: Array<{ model: string; max_tokens?: number; extra_body?: unknown }> = [];
+  fs.mkdirSync(path.join(dataRoot, 'storage', 'run'), { recursive: true });
+  fs.writeFileSync(path.join(dataRoot, 'config.yaml'), 'model_list: []\n');
+  fs.writeFileSync(path.join(dataRoot, 'storage', 'run', 'stack.json'), JSON.stringify({ litellmPid: process.pid, proxyPort: address.port }));
+  const cosEnv = {
+    CREATIVE_STUDIO_COS_DOMAIN: 'cover.test',
+    CREATIVE_STUDIO_COS_SECRET_ID: 'fixture',
+    CREATIVE_STUDIO_COS_SECRET_KEY: 'fixture',
+  };
+  const previous = Object.keys(cosEnv).map(key => [key, process.env[key]] as const);
+  try {
+    Object.assign(process.env, cosEnv);
+    globalThis.fetch = async (url, init) => {
+      const endpoint = new URL(String(url));
+      if (endpoint.hostname === 'cover.test') return new Response(null, { status: 206 });
+      if (endpoint.pathname === '/health/liveliness') return new Response('ok');
+      assert.equal(endpoint.pathname, '/v1/chat/completions');
+      posts.push(JSON.parse(String(init?.body)));
+      return Response.json({ choices: [{ message: { content: '{"candidate":null}' } }] });
+    };
+    for (const [scope, model, maxTokens] of [
+      ['external', deepSeek, 256],
+      ['company', deepSeek + '-other', 256],
+      ['company', deepSeek, undefined],
+    ] as const) {
+      configureVision.run(scope, model);
+      const priorPosts = posts.length;
+      retry();
+      await syncFilmAutoCover(db, run, body);
+      await syncFilmAutoCover(db, run, body);
+      assert.equal(posts.length, priorPosts + 1, '同一轮选帧不重复提交');
+      const sent = posts.at(-1)!;
+      assert.equal(sent.model, model);
+      assert.equal(Object.hasOwn(sent, 'max_tokens'), maxTokens !== undefined, '公司 DeepSeek 选帧不透传供应商上限');
+      assert.equal(Object.hasOwn(sent, 'max_completion_tokens'), false);
+      assert.equal(sent.max_tokens, maxTokens);
+      assert.equal(sent.extra_body, undefined, '选帧保留默认推理');
+      assert.equal(current().autoCover?.reason, 'no_panorama');
+      assert.equal(current().autoCover?.media?.frame, 0);
+    }
+    const { completeJson } = await import('../lib/script-providers/index.ts');
+    const imageRequest = {
+      providerId: 'cover-fixture', systemPrompt: 'system', userPrompt: 'user',
+      images: [{ mimeType: 'image/jpeg', imageBase64: (await sharp({
+        create: { width: 4, height: 4, channels: 3, background: 'white' },
+      }).jpeg().toBuffer()).toString('base64') }],
+    };
+    await completeJson({ ...imageRequest, maxTokens: 256, usageContext: { refType: 'one-click-film-auto-cover' } });
+    assert.equal(posts.at(-1)!.max_tokens, 256, '旧选帧请求保留已冻结的上限');
+    await completeJson({ ...imageRequest, usageContext: { refType: 'video-analysis' } });
+    assert.equal(posts.at(-1)!.max_tokens, 1200, '其他带图请求沿用供应商上限');
+  } finally {
+    globalThis.fetch = originalFetch;
+    configureVision.run('external', 'fixture-vision');
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+
   code = 451;
   retry();
   await syncFilmAutoCover(db, run, body);
