@@ -426,6 +426,7 @@ try {
   assert.deepEqual(await extract(), ['坐深有65厘米']);
   assert.equal(packagingBodies.length, 1);
   assert.equal(Object.hasOwn(packagingBodies[0], 'max_tokens'), false);
+  assert.equal(packagingBodies[0].timeout, undefined, '包装卖点沿用代理默认时限');
   assert.equal(packagingBodies[0].extra_body, undefined, 'B 组沿用公司 DeepSeek 默认推理');
   assert.equal((deepSeekAttempt.get('packaging-default') as {costState: string}).costState, 'settled');
   globalThis.fetch = async (url) => String(url).endsWith('/health/liveliness')
@@ -445,13 +446,16 @@ try {
   const getSnapshot = db.prepare<[string], { inputSnapshotJson: string; inputHash: string }>(
     'SELECT inputSnapshotJson, inputHash FROM execution_operations WHERE taskId = ?',
   );
-  const replayBodies: Array<{ max_tokens: number; extra_body?: unknown }> = [];
+  const studioUsage = (refId: string) => ({
+    refId, refType: 'script-studio-generate', projectId: replayActor + '-project',
+  });
+  const replayBodies: Array<{ model: string; max_tokens: number; extra_body?: unknown; timeout?: number }> = [];
   globalThis.fetch = async (url, init) => {
     if (String(url).endsWith('/health/liveliness')) return new Response('ok');
     replayBodies.push(JSON.parse(String(init?.body)));
     return Response.json({ choices: [{ message: { content: '{"draft":"saved"}' } }] });
   };
-  await assert.rejects(call(replayActor, legacyTask, { maxTokens: 8192, thinking: 'disabled' }), LlmExecutionDeferredError);
+  await assert.rejects(call(replayActor, legacyTask, { maxTokens: 8192, thinking: 'disabled', usageContext: studioUsage(legacyTask) }), LlmExecutionDeferredError);
   const legacySnapshot = getSnapshot.get(legacyTask)!;
   const legacyRequest = JSON.parse(legacySnapshot.inputSnapshotJson).request;
   assert.equal(Object.hasOwn(legacyRequest.executionContext, 'preserveRequestLimits'), false);
@@ -461,6 +465,7 @@ try {
   const currentLimits = { maxTokens: 16_384, timeoutMs: 240_000 };
   const upgradedInput = (taskId: string) => ({
     ...currentLimits,
+    usageContext: studioUsage(taskId),
     executionContext: {
       taskId, step: 'complete:1', scope: { resourceType: 'project', resourceId: replayActor + '-project' },
       preserveRequestLimits: true,
@@ -477,6 +482,7 @@ try {
   }
   assert.deepEqual(replayBodies[0].extra_body, { thinking: { type: 'disabled' } });
   assert.equal(replayBodies[0].max_tokens, 8192);
+  assert.equal(replayBodies[0].timeout, undefined, '冻结旧首稿沿用代理默认时限');
   assert.deepEqual(await call(replayActor, legacyTask, upgradedInput(legacyTask)), { draft: 'saved' });
   await assert.rejects(call(replayActor, legacyTask, { ...upgradedInput(legacyTask), userPrompt: 'changed' }),
     { code: 'idempotency_conflict' });
@@ -490,7 +496,9 @@ try {
   assert.equal(JSON.parse(currentSnapshot.inputSnapshotJson).request.executionContext.preserveRequestLimits, true);
   assert.equal(replayBodies[1].max_tokens, 16_384);
   assert.equal(replayBodies[1].extra_body, undefined);
-  assert.deepEqual(await call(replayActor, currentTask, currentLimits), { draft: 'saved' });
+  assert.equal(replayBodies[1].model, 'DeepSeek-V4-1-Flash-OpenAi');
+  assert.equal(replayBodies[1].timeout, 230, '详情页长请求须比冻结的 240 秒应用上限早 10 秒返回');
+  assert.deepEqual(await call(replayActor, currentTask, { ...currentLimits, usageContext: studioUsage(currentTask) }), { draft: 'saved' });
   assert.deepEqual(getSnapshot.get(currentTask), currentSnapshot);
   assert.equal(replayBodies.length, 2);
 
@@ -514,6 +522,7 @@ try {
       if (String(url).endsWith('/health/liveliness')) return new Response('ok');
       posts++;
       const body = JSON.parse(String(init?.body));
+      assert.equal(body.timeout, undefined, '单条素材分析沿用代理默认时限');
       assert.deepEqual(body.extra_body, { thinking: { type: 'disabled' } });
       assert.deepEqual(body.response_format, { type: 'json_object' });
       return Response.json({ choices: [{ finish_reason: reason, message: { content: '', reasoning_content: 'private' } }], usage });
