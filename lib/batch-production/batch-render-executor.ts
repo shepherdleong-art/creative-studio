@@ -2,7 +2,8 @@ import type Database from 'better-sqlite3';
 import type { BatchTaskExecutor } from './executors.ts';
 import { registerManagedFile, requireAccessContext } from '../media-core/access-context.ts';
 import { withMediaResource } from '../media-core/media-resource-gate.ts';
-import { prepareBatchOutputStickers } from './packaging.ts';
+import { prepareBatchOutputStickers, readBatchInitialStickerState } from './packaging.ts';
+import { coverCanInitializeStickers, parseInitialStickerTaskKey, reserveInitialStickerSolve, scheduleInitialStickerWork } from './initial-sticker-work.ts';
 import type { resolvePackagingAutoLayout } from '../media-core/packaging-auto-layout-service.ts';
 import { publishSelectedBatchOutputs } from './phase-e.ts';
 import {
@@ -44,10 +45,10 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
     workTypes: ['render'],
     async execute(context) {
       const { db, claim, signal } = context;
-      if (claim.task.targetKind !== 'output_version' && claim.task.targetKind !== 'output_version_cover') {
-        throw new Error('正式渲染任务目标必须是 output_version 或 output_version_cover');
+      if (claim.task.targetKind !== 'output_version' && claim.task.targetKind !== 'output_version_cover' && claim.task.targetKind !== 'output_version_stickers') {
+        throw new Error('成片生产任务目标类型无效');
       }
-      const task = db.prepare(`SELECT projectId, batchId FROM batch_tasks WHERE id = ?`).get(claim.task.id) as { projectId: string; batchId: string } | undefined;
+      const task = db.prepare(`SELECT projectId, batchId, requestKey FROM batch_tasks WHERE id = ?`).get(claim.task.id) as { projectId: string; batchId: string; requestKey: string | null } | undefined;
       if (!task) throw new Error('正式渲染任务不存在');
       const lineage = db.prepare(`
         SELECT p.batchVersionId, p.id AS planId, o.id AS outputVersionId
@@ -78,6 +79,36 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
         ],
       });
 
+      const stickerScope = { projectId: task.projectId, batchId: task.batchId, outputVersionId: lineage.outputVersionId };
+      const prepareStickers = () => prepareBatchOutputStickers({
+        db, outputVersionId: lineage.outputVersionId, signal, resolveLayout: options.resolveStickerLayout,
+        reserveSolve: inputHash => reserveInitialStickerSolve(db, lineage.outputVersionId, inputHash, () => {
+          context.reportProgress({ phase: 'initial_stickers', initialStickerInputHash: inputHash }, { persistImmediately: true });
+          signal.throwIfAborted();
+        }),
+      });
+      if (claim.task.targetKind === 'output_version_stickers') {
+        const key = parseInitialStickerTaskKey(task.requestKey);
+        if (!key || key.outputVersionId !== lineage.outputVersionId) throw new Error('贴纸任务身份与成片不匹配');
+        const state = readBatchInitialStickerState(db, lineage.outputVersionId);
+        const stickers = state.status === 'pending' && state.inputHash === key.inputHash
+          ? await withMediaResource(
+            { taskId: claim.task.id, step: 'initial-stickers', wait: false, signal },
+            prepareStickers,
+          )
+          : undefined;
+        return { commit() {
+          const initialStickers = stickers?.commit() ?? readBatchInitialStickerState(db, lineage.outputVersionId);
+          if (initialStickers.status === 'skipped'
+            || (initialStickers.status === 'pending' && initialStickers.inputHash !== key.inputHash)) {
+            // 未能提交旧输入的结果。该输入再次有效时可以重新排队。
+            db.prepare('UPDATE batch_tasks SET requestKey = NULL WHERE id = ?').run(claim.task.id);
+          }
+          scheduleInitialStickerWork(db, stickerScope, { result: initialStickers, slot: key.slot });
+          return { resultJson: { initialStickers } };
+        } };
+      }
+
       if (claim.task.targetKind === 'output_version_cover') {
         const coverInput: BatchCoverRenderInput = {
           db,
@@ -101,9 +132,9 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
         const { stickers, result } = await withMediaResource(
           { taskId: claim.task.id, step: 'render-cover', wait: false, signal },
           async () => {
-            const stickers = await prepareBatchOutputStickers({
-              db, outputVersionId: lineage.outputVersionId, signal, resolveLayout: options.resolveStickerLayout,
-            });
+            const stickers = coverCanInitializeStickers(db, lineage.outputVersionId)
+              ? await prepareStickers()
+              : undefined;
             const result = await renderBatchOutputCover(coverInput);
             return { stickers, result };
           },
@@ -113,7 +144,8 @@ export function createBatchRenderExecutor(options: BatchRenderExecutorOptions = 
           resultJson,
           commit() {
             registerOutput(result.coverAbsolutePath, 'image/png');
-            const initialStickers = stickers.commit();
+            const initialStickers = stickers?.commit() ?? readBatchInitialStickerState(db, lineage.outputVersionId);
+            scheduleInitialStickerWork(db, stickerScope, { result: initialStickers, slot: 0 });
             return { resultJson: { ...resultJson, initialStickers } };
           },
           discard: () => discardBatchCoverRenderResult(result),

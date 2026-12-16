@@ -22,6 +22,7 @@ import { queueAssetPreparation } from '../lib/batch-production/asset-preparation
 // 目标 seam:任务级控制。这三个具名导出在 D2 之前不存在,
 // import 本身就会让整个测试文件在加载阶段失败——这就是 D0 期望的红。
 import { pauseTask, resumeTask, cancelTask } from '../lib/batch-production/scheduler.ts';
+import { createBatchTask, listBatchTasks } from '../lib/batch-production/tasks.ts';
 
 function createLegacyDatabase(root: string, name: string): Database.Database {
   const db = new Database(path.join(root, name));
@@ -199,7 +200,7 @@ try {
 
   // --- 场景 3:单独取消一个正在运行的任务,任务进入不可重试的终态,不影响批次或其他任务 ---
   const batch2 = createBatchProduction(db, 'project-1', '任务级取消测试', () => new Date('2026-08-03T09:00:00.000Z'));
-  createBatchSnapshot(db, 'project-1', batch2, {
+  const { planIds } = createBatchSnapshot(db, 'project-1', batch2, {
     scriptSelections: [{ scriptId: script, copyCount: 1 }],
     assetSelections: [
       { assetId: assetA, analysisId: analysisA },
@@ -255,6 +256,21 @@ try {
     assert.equal(controlState2, 'running', '单独取消一个任务不能停止整个批次');
   }
 
+  db.prepare("INSERT INTO batch_output_versions (id, planId, versionNumber, arrangementJson, createdAt) VALUES ('layout-control', ?, 1, '{}', datetime('now'))")
+    .run(planIds[0]);
+  db.prepare("UPDATE batch_output_plans SET currentVersionId='layout-control' WHERE id=?").run(planIds[0]);
+  const layoutId = createBatchTask(db, 'project-1', {
+    batchId: batch2, workType: 'render', targetKind: 'output_version_stickers', targetId: 'layout-control',
+  });
+  const layoutWorker = { db, workerId: 'layout-control', concurrency: 1, executors: [{
+    workTypes: ['render'],
+    async execute() { assert.fail('暂停或取消的布局任务不可执行'); },
+  } satisfies BatchTaskExecutor] };
+  pauseTask(db, 'project-1', layoutId);
+  assert.equal(await runPendingOnce(layoutWorker), 0);
+  cancelTask(db, 'project-1', layoutId);
+  assert.equal(await runPendingOnce(layoutWorker), 0);
+  assert.equal(listBatchTasks(db, batch2).find(task => task.id === layoutId)?.status, 'cancelled');
   db.close();
   console.log('batch-task-level-control tests passed');
 } finally {

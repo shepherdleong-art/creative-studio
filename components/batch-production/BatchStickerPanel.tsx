@@ -17,6 +17,7 @@ import {
 import { normalizePackagingStickerTracks } from '@/lib/media-core/packaging-sticker-timeline';
 import { StickerPanel, type StickerAssetChoice } from '@/components/mixcut/StickerPanel';
 
+export type BatchPackagingLayoutCommand = 'auto_layout_stickers' | 'recover_initial_stickers' | 'revalidate_packaging_layout' | 'reextract_points_layout';
 export type BatchAutoLayoutCandidatePayload = { autoGroupId: string; stickers: PackagingStickerInstance[] };
 export type BatchAutoLayoutCommandResult = {
   status: 'resolved' | 'infeasible' | 'budget_exceeded';
@@ -27,7 +28,7 @@ export type BatchAutoLayoutCommandResult = {
 const INTRO_SEC = FINAL_EDIT_INTRO_FRAMES / FINAL_EDIT_FPS;
 
 export type BatchStickerPanelView = Pick<BatchOutputClipEditView, 'packaging' | 'editable'>
-  & Partial<Pick<BatchOutputClipEditView, 'visualDurationUs' | 'narration'>>;
+  & Partial<Pick<BatchOutputClipEditView, 'visualDurationUs' | 'narration' | 'editRevision' | 'stickerRecovery'>>;
 
 export default function BatchStickerPanel({
   active,
