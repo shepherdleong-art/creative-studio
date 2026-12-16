@@ -461,6 +461,12 @@ try {
   }
   changePollAssociation.run('alice', 'interrupted-video', pollAttempt.operationId, interrupted.errorId);
 
+  const otherVideoFailure = recordTeamError(db, {
+    actorUserId: 'alice', module: 'video', attemptId: videoAttempt.attemptId,
+    stage: 'remote_poll', code: 'provider_reference_image_content_rejected',
+  });
+  assert.equal(otherVideoFailure.videoPollStatus, undefined, '已分类的专用视频诊断保留原有状态标签');
+
   const unlinked = recordTeamError(db, {
     actorUserId: 'alice', module: 'video', taskId: 'terminal-video', stage: 'remote_poll', code: 'provider_failed',
   });

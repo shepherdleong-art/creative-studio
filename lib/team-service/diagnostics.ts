@@ -354,6 +354,8 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
   const videoPollFailed = !remotePollRecovered
     && (videoPollFailure === VIDEO_PROVIDER_FAILED || videoPollFailure === VIDEO_PROVIDER_MEDIA_METADATA_FAILED);
   const videoPollStatus = row.module === 'video' && row.stage === 'remote_poll'
+    && (row.code === 'provider_poll_failed' || row.code === VIDEO_PROVIDER_FAILED
+      || row.code === VIDEO_PROVIDER_MEDIA_METADATA_FAILED)
     ? remotePollRecovered ? 'recovered' : videoPollFailed ? 'failed' : 'checking'
     : undefined;
   const taskId = optionalTaskId(row.taskId);
