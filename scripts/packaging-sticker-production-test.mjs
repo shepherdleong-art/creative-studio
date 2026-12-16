@@ -155,21 +155,39 @@ export async function verifySingleStickerProductionExport(page, groupId) {
   fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, 'single-export.json'), JSON.stringify({ groupId, renderId: queued.id, packagingId, stickerCount: group.packaging.stickers.length, artifact, cover, media }, null, 2));
 }
 
-export async function verifyBatchStickerProductionExport(page, fixture, spec) {
+export async function verifyBatchStickerProductionExport(page, fixture, spec, { approved, solidBody } = {}) {
   if (!process.env.STICKER_TEST_STANDALONE) return;
   fs.mkdirSync(process.env.STICKER_TEST_EVIDENCE_DIR, { recursive: true });
-  const prefix = spec.key === 'source' ? 'batch' : `batch-${spec.key}`;
-  if (spec.key === 'source') await verifyProductionResources(page, 'batch');
-  const arrangement = await json(page, `/api/batch-production/batches/${fixture.batchId}/outputs/${spec.planId}/arrangement?projectId=${fixture.projectId}`);
-  await json(page, `/api/batch-production/batches/${fixture.batchId}/outputs/review?projectId=${fixture.projectId}`, {
-    planIds: [spec.planId], decision: 'approved',
-  });
+  const prefix = approved ? 'batch-review-only' : spec.key === 'source' ? 'batch' : `batch-${spec.key}`;
+  if (approved || (spec.key === 'source' && !solidBody)) await verifyProductionResources(page, prefix);
+  const batchRoute = '/api/batch-production/batches/' + fixture.batchId;
+  const query = '?projectId=' + fixture.projectId;
+  const arrangementRoute = batchRoute + '/outputs/' + spec.planId + '/arrangement' + query;
+  const arrangement = approved ?? await json(page, arrangementRoute);
+  if (!approved) await json(page, batchRoute + '/outputs/review' + query, { planIds: [spec.planId], decision: 'approved' });
   const route = `/api/batch-production/batches/${fixture.batchId}/exports?projectId=${fixture.projectId}`;
   const exported = await poll(() => json(page, route, { planIds: [spec.planId] }), value => {
     assert.equal(value.failed, 0, JSON.stringify(value));
     assert.equal(value.skipped, 0, JSON.stringify(value));
     return value.published + value.alreadyPublished === 1;
   }, 'batch export');
+  let publication;
+  if (approved) {
+    const after = await json(page, arrangementRoute);
+    const { layoutResolution, ...packaging } = after.packaging;
+    assert.equal(layoutResolution?.status, 'resolved');
+    assert.deepEqual({ ...after, packaging }, approved, '正式导出只可补派生布局');
+    const repeat = await Promise.all([1, 2].map(() => json(page, route, { planIds: [spec.planId] })));
+    assert.ok(repeat.every(value => value.items[0].status === 'already_published'));
+    const { tasks } = await json(page, batchRoute + '/tasks' + query);
+    const matching = tasks.filter(task => task.targetId === after.outputVersionId && task.workType === 'render');
+    assert.equal(matching.length, 1, '重复导出只复用一个整片任务');
+    assert.equal(matching[0].targetKind, 'output_version');
+    assert.equal(matching[0].status, 'succeeded');
+    publication = { taskId: matching[0].id, outputVersionId: after.outputVersionId,
+      editRevision: after.editRevision, layoutInputHash: layoutResolution.inputHash,
+      stickers: packaging.stickers?.length ?? 0, repeat: repeat.map(value => value.items[0].status) };
+  }
   const manifest = await json(page, `/api/batch-production/batches/${fixture.batchId}/downloads?projectId=${fixture.projectId}&scope=both`);
   assert.equal(manifest.items.filter(item => item.planId === spec.planId).length, 2);
   const archive = await download(page, `/api/batch-production/batches/${fixture.batchId}/downloads/zip?projectId=${fixture.projectId}&scope=both`, `${prefix}-stickers.zip`);
@@ -183,7 +201,22 @@ export async function verifyBatchStickerProductionExport(page, fixture, spec) {
     assert.equal(createHash('sha256').update(bytes).digest('hex'), item.sha256);
     if (item.planId === spec.planId) fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, `${prefix}-stickers.${item.kind === 'video' ? 'mp4' : 'jpg'}`), bytes);
   }
-  const media = await verifyStickerProductionMedia(`${prefix}-stickers.mp4`, arrangement.packaging, spec.bodySec * 24 + 20);
-  fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, `${prefix}-export.json`), JSON.stringify({ exported, manifest, archive, media }, null, 2));
+  const media = await verifyStickerProductionMedia(`${prefix}-stickers.mp4`, arrangement.packaging, spec.bodySec * 24 + 20, { solidBody });
+  if (approved) {
+    await json(page, batchRoute + '/outputs/review' + query, { planIds: [spec.planId], decision: 'rework' });
+    const rejected = await json(page, route, { planIds: [spec.planId] });
+    assert.equal(rejected.items[0].status, 'skipped');
+    assert.match(rejected.items[0].reason, /尚未审核通过/);
+    const rejectedManifest = await json(page, batchRoute + '/downloads' + query + '&scope=both');
+    assert.equal(rejectedManifest.items.length, manifest.items.length);
+    const retainedArchive = await download(page, batchRoute + '/downloads/zip' + query + '&scope=both', 'batch-review-only-retained.zip');
+    const retained = await JSZip.loadAsync(fs.readFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, retainedArchive.filename)));
+    for (const item of manifest.items) {
+      const bytes = await retained.file(item.relativeName).async('nodebuffer');
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), item.sha256, '返工后仍可下载此前发布的同一文件');
+    }
+    publication.afterRework = { status: rejected.items[0].status, retainedArchive };
+  }
+  fs.writeFileSync(path.join(process.env.STICKER_TEST_EVIDENCE_DIR, `${prefix}-export.json`), JSON.stringify({ exported, manifest, archive, media, publication }, null, 2));
   console.log(`Production batch export verified: ${spec.key}, ${media.decodedFrames} frames`);
 }

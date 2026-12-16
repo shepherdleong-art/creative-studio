@@ -38,3 +38,29 @@
 ## Comments
 
 - 2026-12-16 已完成规格及工单拆分。现场核对、取消误报复现及首次贴纸漏补实验见功能方案。尚未实施修复。
+
+## 联调验收与正式服交接
+
+隔离联调基点为 `429e4566`，前序已归档各票记录。以下文件名相对于本任务的忽略产物目录 `outputs/04-测试与验收/2026-12-16-团队生产超时与批量视频包装修复/`。浏览器、代理和媒体均使用隔离环境，正式服待应用与核验。
+
+| 验收 | 通过的命令或既有证据 | 实测及待证 |
+| --- | --- | --- |
+| A1 | `node scripts/litellm-router-timeout.test.mjs`、`script-provider-execution.test.ts`。联跑 `01-04-integration.log` | LiteLLM 1.89.2 加回环假上游。缩时对照为普通 408 约 1114 ms、长预算成功约 1744 ms、长预算超时约 3241 ms。五次测量各一次上游调用。主动取消后上游连接约 3207 ms 才关闭。正式服版本、配置和自然流量待核验 |
+| A2 | `script-studio-detail-status.test.ts`、`script-studio-direct-vision.test.ts`、`script-studio-runtime.test.ts`、`script-studio-progress.playwright.test.mjs` | 假上游两次 408、重试成功、主动取消、真实零候选和可信部分结果覆盖，旧卖点库保留。Chromium 核验刷新、浅色／深色窄屏及原模型重试 |
+| B1、B2 | `openai-video-adapter.test.ts`、`video-queue-resume.test.ts`、`team-diagnostics.test.ts`、`team-error-automation.test.ts`、`unified-kling-queue.test.ts`。通用 UI 为 `team-error-resolution.playwright.test.mjs` | 可灵特定结论由假 COS、假网关、真实队列及诊断 API 核验。先受理再 100% 失败时仅一次提交、一次查询，无下载，另验证轮询异常、未知、备用和新轮次。未证实现场 302 有本地缺陷，具体含义、失败媒体和费用待证。通用诊断 UI 在短 I 盘临时目录复跑，36 次布局测量和 A–G 剪贴板／授权／下载全过。首次较深临时路径在隔离库首管理员备份报 `backup_failed`。证据 `03-诊断浏览器复跑/ui-acceptance.json` 与同名日志 |
+| C1、C2 | `team-usage-routes.test.ts`、`team-diagnostics-restart-suppression.test.ts`、`team-task-pagination.test.ts`、`TEAM_USAGE_PRODUCTION=1 node scripts/team-usage-pagination.playwright.test.mjs` | 当前信号取消返回空 499、无故障记录，旧响应不覆盖新筛选。真实错误保留 500／503 和脱敏编号，权限和参数保留 403／400。Chromium 通过，WebKit 独立复跑覆盖原 100 ms 门槛及取消。历史四条的各自触发条件不可证。证据 `04-团队用量/webkit-repeat/result.json` |
+| D1 | `batch-packaging-extraction.test.ts`、`batch-cover-title.test.ts`、`batch-output-restore-arrangement.test.ts`、`batch-review-interactions.playwright.test.mjs`、`packaging-stickers-editor.playwright.test.mjs --batch-cover-only` | 两份手动脚本各自首次分配、普通封面无标题、包装标题单层显示、精调、关闭／开启与留空后重读。05 复现旧撤销快照省略字段导致开关被关闭，并添加实际开关切换日志。现场哪次操作关闭开关仍未复现 |
+| D2、D3、D4 | `batch-allocation-store.test.ts`、`batch-cover-team-edit.test.ts`、`batch-cover-contract.test.ts`、`batch-scheduler.test.ts`、`batch-task-level-control.test.ts`、`batch-task-request-key.test.ts`、`batch-packaging-preview-stability.playwright.test.mjs` 及批量封面用例 | 受控迟到顺序覆盖精调与原封面取消、反向先布置、143／144 帧、审核和手动清空。实测跨重启预算、重复请求、确定无解、显式恢复及按片隔离。浏览器另验证真实 v2 布局、保留手调和状态反馈 |
+| D5 | `batch-export-layout.test.ts`、`batch-export-concurrency.test.ts`、`batch-output-export-freshness.test.ts`、`batch-cover-team-edit.test.ts`、团队 standalone 的 `batch-stickers-editor.playwright.test.mjs --review-export-only` | Node 回归覆盖布局失败／取消、过期契约、换版、审核变化、封面和整片身份以及旧正式产物不变。独立媒体用例的修前对照在 `b92dc2b4` 通过封面保存和真实封面任务后以 `undefined !== 6` 失败。新构建精调后补足六张，审核先提交的另一条保持零贴纸和原修订。两条正式 MP4 分别解码 236／308 帧、24 fps，核对 20 帧片头、零贴纸正文、六张贴纸的像素及两个 ZIP 的 SHA-256。空贴纸成片重复提交复用单个整片任务，返工后旧正式视频和封面仍可下载。隔离降级重启后旧 ZIP 两项哈希一致 |
+
+完整检查通过 `npm.cmd run build`、`node node_modules/typescript/bin/tsc --noEmit --incremental false`、对修复范围定向 ESLint、`npm.cmd run check:main-path` 和 `git diff --check`。ESLint 有两处既有的 `ScriptStudioPanel.tsx` 图片告警。D5 构建、修前和修后记录在 `08-联调/`。
+
+完整 `packaging-stickers-editor.playwright.test.mjs` 的单条段落在新版和基线都于原 iframe 不重载断言得到 `Frame was detached`。保留断言。该断言后的单条编辑和正式媒体待验，`--batch-cover-only` 只记批量封面与恢复覆盖。对照见 `05-full-before-change.log` 和 `05-full-standalone-repeat.log`。
+
+独立完整 `batch-stickers-editor.playwright.test.mjs` 在相同团队 standalone 配置做了对照。新版首跑的新增贴纸 iframe 等待依赖旧面板自动重算。按 07 已有入口显式重算后，原 iframe、编辑和来源冲突断言通过。完整套件仍未通过。一次新版跑到双目标复制成功后，整体撤销请求未出现。第二次新版和原版 `b92dc2b4` 均在双目标复制返回布局未完成的 409，完整套件的后续整体历史、卖点字体及三条正式媒体未全验。独立 D5 的媒体结果见上表。
+
+### 正式服计划与独立回退
+
+- A1 使用通过核验的 LiteLLM 1.89.2 及外置 YAML，默认 110 秒、零代理重试。仅符合预算的长请求传 230 秒覆盖，应用等待 240 秒。先核对实际 WinSW 路径和别名，再遵循 22:00 至次日 08:00 窗口切换。应用可独立回退，已另行批准的外置配置修正可按 YAML 和 ACL 备份独立恢复。详见 [识图代理时限变更与回滚](../../../2026-12-16-详情页识图代理超时变更与回滚.md)。
+- A2 的识图终态、B 的视频诊断与 C 的用量读取可分别回退应用改动，保留旧任务、费用、诊断与卖点库。B 退回旧应用时，仍按原远端 ID 核查未知任务。
+- D 的包装改动回退前用新版排空布局工作或保持暂停。07 的隔离结果表明旧 worker 会将可领取的 `output_version_stickers` 记为 `failed / executor_error`，已有贴纸、封面及尝试记录仍可读取。恢复到支持该类型的版本后按任务控制恢复未运行的暂停任务。需要重新布置的输出按单条显式恢复处理，已审核先返工。详见 [批量生产模块](../../../reference/批量生产模块.md#首次贴纸生产与降级)。
