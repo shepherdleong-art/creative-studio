@@ -3,13 +3,22 @@ import type { LibrarySellingPointInput } from '../libraries.ts';
 import type { ScriptStudioPointType } from '../types.ts';
 import { DIRECT_VISION, DIRECT_VISION_VERSION } from '../direct-vision-contract.ts';
 import { normalizeImportance } from '../selling-point-normalize.ts';
-import { isExecutionControlError } from '../../media-core/execution/waiting.ts';
+import { isExecutionControlError, isExecutionDeferredError } from '../../media-core/execution/waiting.ts';
 import type { VisionExtractor, VisionExtractionResult, VisionExtractionBatchMetric } from './vision-extract.ts';
 
 const pointTypes = new Set(['appearance', 'structure', 'scenario', 'spec', 'material', 'certification', 'efficacy', 'other']);
 const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export class IncompleteVisionExtraction extends Error {
+  readonly completedPoints: LibrarySellingPointInput[];
+
+  constructor(completedPoints: LibrarySellingPointInput[], cause: unknown) {
+    super('仅取得部分批次识图结果', { cause });
+    this.completedPoints = completedPoints;
+  }
 }
 
 /** 直接识图并组织完整卖点。所有页面共享批次，引用由本地映射回页/切片。 */
@@ -65,7 +74,9 @@ export function createDirectVisionExtractor(
                 preserveImageBytes: true, temperature: 1, ...limits, signal,
                 executionStep: `batch:${index}:request:${attempt + 1}`,
               }));
-              if (!Array.isArray(raw.sellingPoints) || !raw.sellingPoints.length) throw new Error('识图结果未包含卖点，请重试');
+              if (!Array.isArray(raw.sellingPoints) || (raw.sellingPoints.length === 0 && attempt === 0)) {
+                throw new Error('识图结果未包含卖点，请重试');
+              }
               const sellingPoints: LibrarySellingPointInput[] = raw.sellingPoints.map((value) => {
                 const point = record(value);
                 const refs = point.imageRefs;
@@ -110,7 +121,14 @@ export function createDirectVisionExtractor(
       // 等待已经发出的请求收尾，防止失败返回后仍有后台请求写日志。
       const workers = await Promise.allSettled(Array.from({ length: Math.min(DIRECT_VISION.concurrency, batches.length) }, () => worker()));
       const failure = workers.find((result) => result.status === 'rejected');
-      if (failure?.status === 'rejected') throw failure.reason;
+      if (failure) {
+        const completedPoints = results.flatMap((result) => result.sellingPoints);
+        if (completedPoints.length > 0 && !signal?.aborted && !isExecutionDeferredError(failure.reason)
+          && !(failure.reason instanceof Error && failure.reason.name === 'AbortError')) {
+          throw new IncompleteVisionExtraction(completedPoints, failure.reason);
+        }
+        throw failure.reason;
+      }
       return {
         ...results[0]!, sellingPoints: results.flatMap((result) => result.sellingPoints),
         pageIdentities: results.flatMap((result) => result.pageIdentities ?? []), batchMetrics: metrics,
