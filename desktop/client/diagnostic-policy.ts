@@ -10,6 +10,17 @@ export interface DiagnosticIdentity {
   resourceId?: string;
 }
 
+export interface DiagnosticFeatureProjection {
+  exceptionType: 'type_error' | 'range_error' | 'reference_error' | 'syntax_error' | 'uri_error' | 'error';
+  summaryCode: 'nullish_property_access' | 'invalid_index_access' | 'undefined_reference'
+    | 'invalid_syntax' | 'render_failed' | 'async_rejection' | 'unknown_ui_error';
+  messageFingerprint: string;
+  fingerprintVersion: 'client-ui-v1' | '';
+  sourceFile?: string;
+  sourceLine?: number;
+  sourceColumn?: number;
+}
+
 const TRANSIENT_CLIENT_PATTERNS = [
   /chunkloaderror|loading (?:css )?chunk .*failed/i,
   /error loading dynamically imported module|importing a module script failed/i,
@@ -19,18 +30,60 @@ const TRANSIENT_CLIENT_PATTERNS = [
   /unexpected token ['"]?<|<!doctype[\s\S]*is not valid json/i,
 ];
 
+const PAGE_ROUTES = new Set([
+  '/', '/projects', '/projects/new', '/canvas', '/one-click-film/new',
+  '/settings', '/usage', '/team/errors', '/team/tasks', '/team/downloads',
+  '/team/account', '/team/recycle-bin', '/team/login', '/team/admin/operations',
+  '/team/admin/pools', '/team/admin/reconcile', '/team/admin/resources', '/team/admin/users',
+]);
+
+const DYNAMIC_ROUTES: ReadonlyArray<{ pattern: RegExp; template: string }> = [
+  { pattern: /^\/projects\/[^/]+$/, template: '/projects/<id>' },
+  { pattern: /^\/canvas\/[^/]+$/, template: '/canvas/<id>' },
+  { pattern: /^\/one-click-film\/[^/]+$/, template: '/one-click-film/<id>' },
+  { pattern: /^\/team\/errors\/[^/]+\/task$/, template: '/team/errors/<id>/task' },
+];
+
+const SAFE_SOURCE_FILE = /^(?!.*(?:\.\.|\/\/))static\/chunks\/[a-z0-9][a-z0-9._/-]{0,99}\.js$/i;
+const EXCEPTION_NAMES: Readonly<Record<string, DiagnosticFeatureProjection['exceptionType']>> = {
+  TypeError: 'type_error',
+  RangeError: 'range_error',
+  ReferenceError: 'reference_error',
+  SyntaxError: 'syntax_error',
+  URIError: 'uri_error',
+  Error: 'error',
+};
+
+function readProperty(value: unknown, key: string): unknown {
+  if (value === null || value === undefined) return undefined;
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeString(value: unknown): string {
+  try {
+    return typeof value === 'string' ? value : String(value ?? '');
+  } catch {
+    return '';
+  }
+}
+
 function diagnosticText(reason: unknown): string {
   const parts: string[] = [];
   let current = reason;
   for (let depth = 0; depth < 3 && current !== undefined && current !== null; depth += 1) {
-    if (typeof current !== 'object') {
-      parts.push(String(current));
+    if (typeof current !== 'object' && typeof current !== 'function') {
+      parts.push(safeString(current));
       break;
     }
-    const candidate = current as { name?: unknown; message?: unknown; cause?: unknown };
-    if (typeof candidate.name === 'string') parts.push(candidate.name);
-    if (typeof candidate.message === 'string') parts.push(candidate.message);
-    current = candidate.cause;
+    const name = readProperty(current, 'name');
+    const message = readProperty(current, 'message');
+    if (typeof name === 'string') parts.push(name);
+    if (typeof message === 'string') parts.push(message);
+    current = readProperty(current, 'cause');
   }
   return parts.join(' ');
 }
@@ -65,7 +118,12 @@ export function diagnosticMessageFingerprint(reason: unknown): string {
   return normalized ? shortHash(normalized) : '';
 }
 
-/** Keep only a bounded route path; never retain an origin, query or fragment. */
+function routeTemplate(pathname: string): string {
+  if (PAGE_ROUTES.has(pathname)) return pathname;
+  return DYNAMIC_ROUTES.find(({ pattern }) => pattern.test(pathname))?.template ?? '';
+}
+
+/** Keep only a known page template; never retain an origin, query, fragment or unknown path. */
 export function diagnosticRoute(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) return '';
   let pathname = value.trim();
@@ -76,20 +134,104 @@ export function diagnosticRoute(value: unknown): string {
   }
   pathname = pathname.split(/[?#]/, 1)[0] ?? '';
   if (!pathname.startsWith('/')) return '';
-  return pathname
-    .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=\/|$)/gi, '/<id>')
-    .slice(0, 160);
+  if (pathname.length > 1) pathname = pathname.replace(/\/+$/, '');
+  if (pathname.length > 160) return '';
+  return routeTemplate(pathname);
+}
+
+export function isExpectedClientFormFailure(reason: unknown): boolean {
+  const response = readProperty(reason, 'response');
+  const status = readProperty(response, 'status');
+  return typeof status === 'number' && (status === 400 || status === 409 || status === 422);
 }
 
 export function isTransientClientDiagnostic(reason: unknown): boolean {
-  if (reason && typeof reason === 'object') {
-    const candidate = reason as { name?: unknown; code?: unknown };
-    if (candidate.name === 'AbortError' || candidate.code === 'ABORT_ERR') return true;
-  }
+  if (readProperty(reason, 'name') === 'AbortError' || readProperty(reason, 'code') === 'ABORT_ERR') return true;
   const text = diagnosticText(reason);
   if (!text) return false;
   if (/AbortError|the operation was aborted|the user aborted a request/i.test(text)) return true;
   return TRANSIENT_CLIENT_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function exceptionType(reason: unknown): DiagnosticFeatureProjection['exceptionType'] {
+  const name = readProperty(reason, 'name');
+  if (typeof name === 'string' && EXCEPTION_NAMES[name]) return EXCEPTION_NAMES[name];
+  const prefix = diagnosticText(reason).match(/^(?:uncaught\s+)?(TypeError|RangeError|ReferenceError|SyntaxError|URIError|Error)\b/i)?.[1];
+  return prefix && EXCEPTION_NAMES[prefix]
+    ? EXCEPTION_NAMES[prefix]
+    : 'error';
+}
+
+function summaryCode(
+  type: DiagnosticFeatureProjection['exceptionType'],
+  text: string,
+  phase: string,
+): DiagnosticFeatureProjection['summaryCode'] {
+  if (type === 'type_error') {
+    return /\b(?:null|undefined)\b|cannot read propert|reading ['"][^'"]+['"]|is not a function/i.test(text)
+      ? 'nullish_property_access'
+      : phase === 'unhandledrejection' ? 'async_rejection' : 'render_failed';
+  }
+  if (type === 'range_error') {
+    return /\b(?:index|length|array|range)\b/i.test(text)
+      ? 'invalid_index_access'
+      : phase === 'unhandledrejection' ? 'async_rejection' : 'render_failed';
+  }
+  if (type === 'reference_error') return 'undefined_reference';
+  if (type === 'syntax_error') return 'invalid_syntax';
+  if (!text) return 'unknown_ui_error';
+  if (phase === 'unhandledrejection') return 'async_rejection';
+  return type === 'error' ? 'render_failed' : 'unknown_ui_error';
+}
+
+function sourceLocation(
+  reason: unknown,
+  origin: string | undefined,
+): Pick<DiagnosticFeatureProjection, 'sourceFile' | 'sourceLine' | 'sourceColumn'> {
+  const stack = readProperty(reason, 'stack');
+  if (typeof stack !== 'string' || !stack) return {};
+  for (const line of stack.slice(0, 20_000).split(/\r?\n/).slice(0, 40)) {
+    const match = line.match(/(https?:\/\/[^\s()?#]+|\/(?:_next\/static|static)\/[^\s()?#]+):(\d+):(\d+)(?:[?#][^\s()]*)?/);
+    if (!match) continue;
+    let pathname = match[1];
+    if (/^https?:\/\//i.test(pathname)) {
+      if (!origin) continue;
+      try {
+        const parsed = new URL(pathname);
+        if (parsed.origin !== origin) continue;
+        pathname = parsed.pathname;
+      } catch {
+        continue;
+      }
+    }
+    if (!pathname.startsWith('/_next/static/') && !pathname.startsWith('/static/')) continue;
+    let file = pathname.slice(1).split(/[?#]/, 1)[0] ?? '';
+    if (file.startsWith('_next/')) file = file.slice('_next/'.length);
+    const sourceLine = Number(match[2]);
+    const sourceColumn = Number(match[3]);
+    if (!SAFE_SOURCE_FILE.test(file)
+      || !Number.isSafeInteger(sourceLine) || sourceLine < 1 || sourceLine > 1_000_000
+      || !Number.isSafeInteger(sourceColumn) || sourceColumn < 1 || sourceColumn > 1_000_000) continue;
+    return { sourceFile: file, sourceLine, sourceColumn };
+  }
+  return {};
+}
+
+export function diagnosticFeatures(
+  reason: unknown,
+  phase: string,
+  origin?: string,
+): DiagnosticFeatureProjection {
+  const text = normalizedDiagnosticMessage(reason);
+  const type = exceptionType(reason);
+  const messageFingerprint = text ? shortHash(text) : '';
+  return {
+    exceptionType: type,
+    summaryCode: summaryCode(type, text, phase),
+    messageFingerprint,
+    fingerprintVersion: messageFingerprint ? 'client-ui-v1' : '',
+    ...sourceLocation(reason, origin),
+  };
 }
 
 export function diagnosticEventSignature(event: DiagnosticIdentity): string {
