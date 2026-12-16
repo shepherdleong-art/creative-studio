@@ -1,4 +1,5 @@
 import { parsePackagingConfig, type FinalEditPackagingConfig } from '../media-core/packaging-vars.ts';
+import { writeServiceLog } from '../logger.ts';
 import { validateBatchPackagingStickers } from './packaging.ts';
 import { sourceClipRange } from '../media-core/source-clip-range.ts';
 import { resolveBatchOutputSize } from './output-presets.ts';
@@ -178,7 +179,7 @@ type BatchClipCommand =
 
 /**
  * 撤销/重做快照:统一审片工作台编辑前后状态的可编辑字段集合。
- * 缺省字段按「无覆盖/默认值」恢复;clips 恒为完整列表。
+ * 缺省字段按「无覆盖/默认值」恢复；旧快照省略包装时保留当前值，clips 恒为完整列表。
  */
 export interface BatchOutputRestoreSnapshot {
   packaging?: unknown;
@@ -969,7 +970,8 @@ export function applyBatchOutputClipEdit(
       throw new BatchDomainError('invalid_input', '不支持的片段编辑类型');
   }
 
-  return db.transaction(() => {
+  let packagingSwitch: { beforeEnabled: boolean; afterEnabled: boolean } | undefined;
+  const result = db.transaction(() => {
     const lineage = readPlanLineage(db, projectId, batchId, planId);
     if (lineage.inputState !== 'frozen') {
       throw new BatchDomainError('conflict', '批次尚未冻结,不能编辑成片片段');
@@ -994,6 +996,8 @@ export function applyBatchOutputClipEdit(
       return record;
     });
     const editRevision = readEditRevision(arrangement);
+    const beforeEnabled = asRecord(arrangement.packaging)?.enabled === true;
+    const hadStickerSelection = asRecord(arrangement.packaging)?.stickers !== undefined;
     // 带专用提示的命令仍由下面各自的校验处理，保留封面、修剪及撤销的恢复指引。
     if (edit.type !== 'set_packaging' && edit.type !== 'set_source_range' && edit.type !== 'trim' && edit.type !== 'set_cover'
       && ((edit.expectedOutputVersionId !== undefined && edit.expectedOutputVersionId !== outputVersionId)
@@ -1670,9 +1674,9 @@ export function applyBatchOutputClipEdit(
         currentMusic as { trackId?: unknown; gainDb?: unknown; fadeInSec?: unknown; fadeOutSec?: unknown },
       );
       validateBatchPackagingStickers(snapshot.packaging, Math.floor(Math.max(visualDurationUs(restoredClips), finiteNumber(nextNarration.durationUs) ?? 0) / 1e6 * FPS + 1e-6));
-      const nextPackaging = parsePackagingConfig(snapshot.packaging);
+      const nextPackaging = snapshot.packaging === undefined ? undefined : parsePackagingConfig(snapshot.packaging);
       const otherEqual =
-        JSON.stringify(parsePackagingConfig(arrangement.packaging)) === JSON.stringify(nextPackaging) &&
+        (nextPackaging === undefined || JSON.stringify(parsePackagingConfig(arrangement.packaging)) === JSON.stringify(nextPackaging)) &&
         audioEditsKey(arrangement.audio) === audioEditsKey(nextAudio)
         && currentSubtitleManual === subtitleManual
         && cuesKey(currentSubtitleManual ? readSubtitleCueRecords(arrangement) : null) === cuesKey(nextCues)
@@ -1686,7 +1690,7 @@ export function applyBatchOutputClipEdit(
         && normalizeNarrationGainDb(currentNarration.gainDb) === nextNarrationGainDb
         && Boolean(arrangement.preserveGaps) === nextPreserveGaps;
 
-      arrangement.packaging = nextPackaging;
+      if (nextPackaging !== undefined) arrangement.packaging = nextPackaging;
       // 应用恢复结果(写回由尾部统一处理:实质变化走 visualChanged,纯结构走 splitChanged)
       clips.splice(0, clips.length, ...restoredClips);
       if (nextAudio === undefined) delete arrangement.audio;
@@ -1718,6 +1722,10 @@ export function applyBatchOutputClipEdit(
     }
 
     if (visualChanged) {
+      // 撤销快照可以恢复包装内容，不能重启已经处理过的首次贴纸。
+      if (arrangement.initialStickerIntent === 'pending' && (hadStickerSelection || asRecord(arrangement.packaging)?.stickers !== undefined)) {
+        arrangement.initialStickerIntent = 'handled';
+      }
       arrangement.clips = clips;
       const nextEditRevision = editRevision + 1;
       arrangement.editRevision = nextEditRevision;
@@ -1729,6 +1737,8 @@ export function applyBatchOutputClipEdit(
       db.prepare(`
         UPDATE batch_output_versions SET arrangementJson = ? WHERE id = ?
       `).run(JSON.stringify(arrangement), outputVersionId);
+      const afterEnabled = asRecord(arrangement.packaging)?.enabled === true;
+      if (beforeEnabled !== afterEnabled) packagingSwitch = { beforeEnabled, afterEnabled };
       return {
         outputVersionId,
         editRevision: nextEditRevision,
@@ -1749,6 +1759,12 @@ export function applyBatchOutputClipEdit(
 
     return unchanged;
   })();
+  if (packagingSwitch) {
+    writeServiceLog('info', 'batch-packaging-switch', JSON.stringify({
+      command: edit.type, outputVersionId: result.outputVersionId, editRevision: result.editRevision, ...packagingSwitch,
+    }));
+  }
+  return result;
 }
 
 /**

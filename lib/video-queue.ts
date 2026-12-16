@@ -4,6 +4,7 @@ import { videoJobUsageMeasurement } from './usage-video-measurement.ts';
 import { getDb } from './db.ts';
 import { runMediaQueueWorkers } from './media-queue-workers.ts';
 import { runWithAcceptedTaskAccess } from './team-service/accepted-access.ts';
+import { videoPollFailureCode, videoPollFailureMessage } from './video-poll-failure.ts';
 import { isReassembledReworkJob, protectReassembledQueue, REASSEMBLED_SUBMIT_UNCERTAIN } from './reassembled-shot-guard.ts';
 import { getVideoAdapter } from './video-providers/index.ts';
 import { redactMediaUrlForLog } from './gateway-media-url.ts';
@@ -1147,6 +1148,7 @@ async function runAuthorizedVideoJob(
 
     // Step 2: Poll with graduated intervals
     let polled = false;
+    let lastPollStatus: string | undefined;
     const pollStartedAt = Date.now();
     const maxPollMs = resolveVideoPollingTimeoutMs({
       requestedTimeoutMs: timeoutMs || DEFAULT_VIDEO_TIMEOUT_MS,
@@ -1178,9 +1180,15 @@ async function runAuthorizedVideoJob(
           inputRevision: legacyMediaExecutionRevision(job.executionRevision),
           stage: 'remote_poll', errorCode: 'provider_poll_failed',
         });
-        throw error;
+        const message = submissionEmployeeCopy('unknown', 'remote_query_failed').detail;
+        logWarn(message);
+        db.prepare(`UPDATE video_jobs SET status = 'needs_check', errorMessage = ?,
+          providerStatus = 'needs_check', finishedAt = datetime('now')
+          WHERE id = ? AND status = 'running'`).run(message, job.id);
+        return;
       }
 
+      lastPollStatus = pollResult.status;
       const elapsedSec = Math.round((Date.now() - pollStartedAt) / 1000);
       db.prepare(
         `UPDATE video_jobs SET providerStatus = ?, providerRawResponse = ?, lastPolledAt = datetime('now'), pollCount = pollCount + 1
@@ -1204,10 +1212,12 @@ async function runAuthorizedVideoJob(
 
       if (pollResult.status === 'failed') {
         // 供应商明确失败:终态,不补抓、不自动重试(避免无意义的重复提交)。
-        const failureMessage = pollResult.errorMessage || 'unknown';
+        const failureMessage = pollResult.errorMessage || '';
         const rejectionCode = unifiedExecution ? videoInputRejectionCode(failureMessage) : null;
-        await settleVideoExecution('failed', undefined, rejectionCode ?? 'provider_failed');
-        logError(`Video generation failed: ${failureMessage}`);
+        const failureCode = rejectionCode ?? videoPollFailureCode(failureMessage);
+        const safeFailureMessage = videoPollFailureMessage(failureCode);
+        await settleVideoExecution('failed', undefined, failureCode);
+        logError(safeFailureMessage);
         if (unifiedExecution) {
           const operation = db.prepare(`SELECT id, currentAttemptId
             FROM execution_operations WHERE mediaTaskId = ? AND channelKey = ?`)
@@ -1231,7 +1241,7 @@ async function runAuthorizedVideoJob(
             source: 'provider',
             outcome: 'terminal_failed',
             remoteId: failedAttempt?.remoteId ?? job.providerTaskId ?? taskId,
-            errorCode: rejectionCode ?? (pollResult.errorMessage || 'provider_failed'),
+            errorCode: failureCode,
           });
           try {
             const decision = handleUnifiedKlingExplicitFailure(db, job.id, {
@@ -1261,12 +1271,19 @@ async function runAuthorizedVideoJob(
                ELSE '已停止后续生成；供应商最终返回失败，本次生成未产出成片。' END,
              providerStatus = 'failed', finishedAt = datetime('now')
            WHERE id = ? AND status = 'running'`
-        ).run(`Video generation failed: ${failureMessage}`, job.id);
+        ).run(safeFailureMessage, job.id);
         return;
       }
     }
 
     if (!polled) {
+      if (lastPollStatus === 'unknown') {
+        await captureLegacyMediaFailure({
+          module: 'video', taskId: job.id,
+          inputRevision: legacyMediaExecutionRevision(job.executionRevision),
+          stage: 'remote_poll', errorCode: 'provider_poll_failed',
+        });
+      }
       // Polling timeout with task_id → needs_check
       logWarn(`Video polling timeout (task_id=${taskId}) → needs_check`);
       db.prepare(

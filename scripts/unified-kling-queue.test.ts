@@ -42,6 +42,7 @@ const {
 } = await import('../lib/media-core/unified-media/video-requests.ts');
 const { listUnifiedReconcileTasks } = await import('../lib/team-service/unified-reconcile.ts');
 const { listTeamTasks } = await import('../lib/team-service/tasks.ts');
+const { listTeamErrors, getTeamErrorDiagnostic } = await import('../lib/team-service/diagnostics.ts');
 const { queryTeamUsage } = await import('../lib/team-service/usage.ts');
 const { providerHttpError } = await import('../lib/media-core/submission-evidence.ts');
 const { requestUnifiedKlingCancellation } = await import('../lib/media-core/unified-media/video-execution.ts');
@@ -63,6 +64,8 @@ const submitted: Array<{
 }> = [];
 let downloadFailureRemaining = 0;
 const failedPollTasks = new Set<string>();
+const memberView = { userId: 'member', role: 'employee' as const };
+let failureWhileBackupRuns: ReturnType<typeof getTeamErrorDiagnostic> | undefined;
 
 globalThis.fetch = (async (input) => {
   const url = String(input);
@@ -94,6 +97,11 @@ videoProviders.registerTestVideoAdapter('openai-video', {
       multiShot: request.multiShot,
       tailImagePath: request.tailImagePath,
     });
+    if (request.prompt === 'qiniu-poll-terminal-failure' && request.model === 'kling-3.0') {
+      const original = listTeamErrors(getDb(), memberView).items
+        .find(item => item.taskId === 'job-poll-failure' && item.stage === 'remote_poll');
+      if (original) failureWhileBackupRuns = getTeamErrorDiagnostic(getDb(), memberView, original.errorId);
+    }
     if (request.prompt.includes('unknown-submit')) {
       throw providerHttpError(503, 'upstream unavailable');
     }
@@ -434,6 +442,13 @@ try {
   );
   assert.equal(unifiedChannel('job-poll-failure', 'qiniu')?.state, 'failed');
   assert.equal(unifiedChannel('job-poll-failure', 'tencent')?.state, 'succeeded');
+  assert.equal(failureWhileBackupRuns?.videoPollStatus, 'checking');
+  assert.match(failureWhileBackupRuns.actionHint, /继续核查/);
+  const recovered = getTeamErrorDiagnostic(db, memberView, failureWhileBackupRuns.errorId);
+  assert.equal(recovered.videoPollStatus, 'recovered');
+  assert.equal(recovered.outcome, 'recovered');
+  assert.equal(recovered.safeMessage, '该任务已有成功结果。');
+  assert.equal(listTeamErrors(db, memberView, { actionableOnly: true, errorId: recovered.errorId }).items.length, 0);
   const rejectedJob = 'job-input-rejection';
   await videoQueue.runVideoQueue({ projectId: rejected.projectId, concurrency: 1, timeoutMs: 30_000 });
   assert.equal(videoStatus('job-poll-rejection'), 'failed');

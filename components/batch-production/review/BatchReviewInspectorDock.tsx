@@ -434,8 +434,8 @@ export default function BatchReviewInspectorDock({
                   assetId: draft.assetId,
                   timeUs: draft.timeUs,
                   framing: draft.framing,
-                  title: !draft.packaging?.enabled || draft.titleEdited ? draft.title : undefined,
-                  packaging: draft.packaging,
+                  title: draft.titleEdited ? draft.title : undefined,
+                  packaging: draft.packagingEdited ? draft.packaging : undefined,
                   expectedEditRevision: draft.expectedEditRevision,
                   expectedOutputVersionId: draft.expectedOutputVersionId,
                 });

@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { BatchOutputClipEditView } from '../lib/batch-production/output-arrangement.ts';
 
-import { BATCH_SCHEMA_MIGRATIONS } from '../lib/batch-production/schema.ts';
-import { createAsset, createAnalysisVersion } from '../lib/batch-production/assets.ts';
-import { createBatchProduction, createBatchProductionVersion, addAssetToPool } from '../lib/batch-production/versions.ts';
-import { createProjectScript, snapshotScriptIntoBatch } from '../lib/batch-production/scripts.ts';
-import { createOutputPlansForSnapshot, createOutputVersion } from '../lib/batch-production/plans.ts';
-import {
-  applyBatchOutputClipEdit,
-  getBatchOutputArrangementView,
-  type BatchOutputClipEditView,
-} from '../lib/batch-production/output-arrangement.ts';
-import { BatchDomainError } from '../lib/batch-production/errors.ts';
-import { setBatchPlanReviews } from '../lib/batch-production/review.ts';
+const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-restore-arrangement-'));
+process.env.CREATIVE_STUDIO_DATA_ROOT = dataRoot;
+process.on('exit', () => fs.rmSync(dataRoot, { recursive: true, force: true }));
+const { BATCH_SCHEMA_MIGRATIONS } = await import('../lib/batch-production/schema.ts');
+const { createAsset, createAnalysisVersion } = await import('../lib/batch-production/assets.ts');
+const { createBatchProduction, createBatchProductionVersion, addAssetToPool } = await import('../lib/batch-production/versions.ts');
+const { createProjectScript, snapshotScriptIntoBatch } = await import('../lib/batch-production/scripts.ts');
+const { createOutputPlansForSnapshot, createOutputVersion } = await import('../lib/batch-production/plans.ts');
+const { applyBatchOutputClipEdit, getBatchOutputArrangementView } = await import('../lib/batch-production/output-arrangement.ts');
+const { BatchDomainError } = await import('../lib/batch-production/errors.ts');
+const { setBatchPlanReviews } = await import('../lib/batch-production/review.ts');
 
 /**
  * 撤销/重做回放命令 restore_arrangement 的领域验证:
@@ -334,4 +337,56 @@ assert.throws(
 // 非法快照不得改写数据
 assert.equal(getBatchOutputArrangementView(db, projectId, batchId, plans[0]).editRevision, 5);
 
+console.log('✓ 7. 缺失包装字段的旧快照可恢复片段，保留当前包装');
+const packaging = { enabled: true, template: 'overlay-journal' as const, varsOverrides: { title: '', subtitle: '原副标题' }, pointCues: [] };
+const enabled = applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+  type: 'set_packaging', config: packaging, expectedOutputVersionId: outputVersionId, expectedEditRevision: 5,
+});
+applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+  type: 'restore_arrangement', snapshot: beforeSnapshot, expectedEditRevision: enabled.editRevision,
+});
+const restoredLegacy = getBatchOutputArrangementView(db, projectId, batchId, plans[0]);
+assert.equal(restoredLegacy.clips[0].sourceEndUs, 3_000_000);
+assert.equal(restoredLegacy.packaging?.enabled, true, '旧快照省略包装字段不表示关闭');
+assert.equal(restoredLegacy.packaging?.template, packaging.template);
+assert.deepEqual(restoredLegacy.packaging?.varsOverrides, packaging.varsOverrides);
+
+console.log('✓ 8. 显式关闭、撤销、重做和脱敏变更证据');
+const disabled = applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+  type: 'set_cover', assetId: poolAsset1, timeUs: 500_000, packaging: { ...packaging, enabled: false },
+  expectedOutputVersionId: outputVersionId, expectedEditRevision: restoredLegacy.editRevision,
+});
+const afterDisable = getBatchOutputArrangementView(db, projectId, batchId, plans[0]);
+assert.equal(afterDisable.packaging?.enabled, false);
+assert.deepEqual(afterDisable.packaging?.varsOverrides, packaging.varsOverrides);
+const staleRestore = { type: 'restore_arrangement' as const, snapshot: { ...snapshotOfView(afterDisable), packaging } };
+assert.throws(() => applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+  ...staleRestore, expectedEditRevision: restoredLegacy.editRevision,
+}), (error: unknown) => error instanceof BatchDomainError && error.code === 'conflict');
+
+const undoDisable = applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+  ...staleRestore, expectedEditRevision: disabled.editRevision,
+});
+assert.equal(getBatchOutputArrangementView(db, projectId, batchId, plans[0]).packaging?.enabled, true);
+const redoDisable = applyBatchOutputClipEdit(db, projectId, batchId, plans[0], {
+  type: 'restore_arrangement', snapshot: { ...snapshotOfView(afterDisable), packaging: afterDisable.packaging },
+  expectedEditRevision: undoDisable.editRevision,
+});
+assert.equal(getBatchOutputArrangementView(db, projectId, batchId, plans[0]).packaging?.enabled, false);
+
+const logDir = path.join(dataRoot, 'storage', 'logs');
+const logLines = fs.existsSync(logDir) ? fs.readdirSync(logDir)
+  .flatMap(file => fs.readFileSync(path.join(logDir, file), 'utf8').split(/\r?\n/)) : [];
+const switchEvents = logLines.flatMap(line => {
+  const event = /\[batch-packaging-switch\] (\{.*\})$/.exec(line);
+  return event ? [JSON.parse(event[1])] : [];
+});
+assert.deepEqual(switchEvents, [
+  { command: 'set_packaging', outputVersionId, editRevision: enabled.editRevision, beforeEnabled: false, afterEnabled: true },
+  { command: 'set_cover', outputVersionId, editRevision: disabled.editRevision, beforeEnabled: true, afterEnabled: false },
+  { command: 'restore_arrangement', outputVersionId, editRevision: undoDisable.editRevision, beforeEnabled: false, afterEnabled: true },
+  { command: 'restore_arrangement', outputVersionId, editRevision: redoDisable.editRevision, beforeEnabled: true, afterEnabled: false },
+], '只允许记录已提交的开关变化和规定的脱敏字段');
+
+db.close();
 console.log('✓ All restore_arrangement undo/redo replay tests passed');
