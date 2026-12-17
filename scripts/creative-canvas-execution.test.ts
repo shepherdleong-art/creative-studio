@@ -287,6 +287,25 @@ try {
   assert.match(remoteRejected.readTask()?.errorMessage ?? '', /may contain real person|可能包含真人/,
     '已受理任务的远端终态失败也必须显示具体原因');
 
+  const safety = createSingleImageTask('安全审核画布', 'safety-node', 'safety-run');
+  const safetyScheduler = createCanvasScheduler({
+    db, workerId: 'safety-worker', storageRoot: path.join(root, 'storage'),
+    adapter: { ...adapter, async poll() {
+      return { status: 'failed' as const, code: 'gateway_task_failed', message: 'Your request was rejected by the safety system. private-detail' };
+    } },
+    execution: { facade: runtime.facade, instance: identity }, pollIntervalMs: 1,
+  });
+  extraSchedulers.push(safetyScheduler);
+  await safetyScheduler.tick();
+  await safetyScheduler.drain();
+  assert.equal(safety.readTask()?.phase, 'failed');
+  assert.equal(safety.readTask()?.errorCode, 'image_safety_rejected');
+  assert.equal(safety.readTask()?.errorMessage, '上游安全审核拒绝，请更换其他模型');
+  const { listTeamErrors } = await import('../lib/team-service/diagnostics.ts');
+  const safetyErrors = listTeamErrors(db, { userId: 'user-a', role: 'employee' }).items.filter(item => item.taskId === safety.taskId);
+  assert.equal(safetyErrors.length, 1);
+  assert.equal(safetyErrors[0].safeMessage, '上游安全审核拒绝，请更换其他模型');
+
 
   // 崩溃发生在 06 已收到远端回执、画布尚未保存 remoteId 的窗口：恢复只接续，不重提。
   const restarted = createSingleImageTask('重启画布', 'restart-node', 'restart-run');

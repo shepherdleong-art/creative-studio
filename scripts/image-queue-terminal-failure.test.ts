@@ -33,7 +33,7 @@ for (const status of [400, 401, 403, 404, 409, 410, 422, 501]) {
 }
 const { configureLegacyMediaProviderPool } = await import('../lib/legacy-media-execution.ts');
 const { updateActorPolicy } = await import('../lib/media-core/execution/pools.ts');
-const { listTeamErrors } = await import('../lib/team-service/diagnostics.ts');
+const { listTeamErrors, getTeamErrorDiagnostic } = await import('../lib/team-service/diagnostics.ts');
 const originalFetch = globalThis.fetch;
 let polls = 0;
 let submissions = 0;
@@ -159,6 +159,11 @@ try {
   assert.equal(job.providerTaskId, 'remote-failed-image', '保留失败任务身份供诊断');
   assert.equal(job.attempt, 1, '续查不能增加付费提交次数');
   assert.match(job.errorMessage, /safety system/);
+  const { readShotSetDetail } = await import('../lib/shot-set-read.ts');
+  db.prepare("INSERT INTO shot_sets (id, projectId, name) VALUES ('set', 'project', 'test')").run();
+  db.prepare("INSERT INTO shots (id, shotSetId, indexNum, sourceImageId, latestJobId) VALUES ('shot', 'set', 1, 'input', 'job')").run();
+  const shots = readShotSetDetail(db, 'set')?.shots as { jobErrorMessage: string }[];
+  assert.equal(shots[0].jobErrorMessage, '上游安全审核拒绝，请更换其他模型');
   assert.equal(polls, 1);
   assert.equal(submissions, 0);
   await queue.runQueue({ projectId: 'project', concurrency: 1, maxAttempts: 5, timeoutMs: 30_000 });
@@ -174,7 +179,7 @@ try {
       .run(providerId, providerId, type);
     for (const mode of ['server', 'local']) {
       process.env.CREATIVE_STUDIO_DEPLOYMENT_MODE = mode;
-      remoteError = mode === 'server' ? 'upstream task failed' : 'rejected by the safety system';
+      remoteError = type === 'gateway-task-image' ? 'Your request was rejected by the safety system.' : 'upstream task failed';
       const id = `${type}-${mode}`;
       seedJob(id, providerId);
       const before: { polls: number; submissions: number } = { polls, submissions };
@@ -190,7 +195,20 @@ try {
       if (mode === 'server') {
         assert.equal(db.prepare('SELECT status FROM execution_operations WHERE taskId = ?').pluck().get(id), 'failed');
         assert.equal(db.prepare(`SELECT COUNT(*) FROM execution_reservations WHERE kind = 'concurrency' AND state = 'held'`).pluck().get(), 0);
-        assert.equal(listTeamErrors(db, { userId: 'member', role: 'employee' }).items.filter((item) => item.taskId === id).length, 1);
+        const viewer = { userId: 'member', role: 'employee' } as const;
+        const errors = listTeamErrors(db, viewer).items.filter((item) => item.taskId === id);
+        assert.equal(errors.length, 1);
+        const diagnostic = getTeamErrorDiagnostic(db, viewer, errors[0].errorId);
+        if (type === 'gateway-task-image') {
+          assert.equal(diagnostic.code, 'image_safety_rejected');
+          assert.equal(diagnostic.safeMessage, '上游安全审核拒绝，请更换其他模型');
+          assert.equal(errors[0].safeMessage, diagnostic.safeMessage);
+          assert.equal(diagnostic.actionHint, '');
+          assert.equal(db.prepare('SELECT safeMessage FROM team_error_records WHERE id=?').pluck().get(diagnostic.errorId), diagnostic.safeMessage);
+        } else {
+          assert.equal(diagnostic.code, 'provider_failed');
+          assert.doesNotMatch(diagnostic.safeMessage, /审核拒绝/);
+        }
       }
     }
   }

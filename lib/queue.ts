@@ -1,5 +1,6 @@
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { parseUsageSnapshot } from './usage-snapshot.ts';
+import { IMAGE_SAFETY_REJECTED, isImageSafetyRejection } from './image-safety-rejection.ts';
 import {
   isReassembledReworkJob,
   protectReassembledQueue,
@@ -878,6 +879,7 @@ async function runAuthorizedJob(
 
     async function failRemoteImageTask(message: string): Promise<void> {
       const failureMessage = sanitizeErrorMessage(sanitizeGatewayMediaDiagnostic(message, apiKey));
+      const errorCode = isImageSafetyRejection(failureMessage) ? IMAGE_SAFETY_REJECTED : 'provider_failed';
       // A remote terminal failure is final even if execution bookkeeping fails.
       // Persist it before settlement so the catch/recovery path cannot requeue it.
       db.prepare(`UPDATE jobs SET status = 'failed', providerStatus = 'failed',
@@ -886,7 +888,7 @@ async function runAuthorizedJob(
       logError(failureMessage);
       let settled = false;
       try {
-        await settleImageExecution('failed', undefined, 'provider_failed');
+        await settleImageExecution('failed', undefined, errorCode);
         settled = true;
       } catch (error) {
         logWarn(`远端任务已失败并停止，执行记录同步失败: ${sanitizeErrorMessage(sanitizeGatewayMediaDiagnostic(error instanceof Error ? error.message : String(error), apiKey))}`);
@@ -912,7 +914,7 @@ async function runAuthorizedJob(
           source: 'provider',
           outcome: 'terminal_failed',
           remoteId: attempt?.remoteId ?? job.providerTaskId ?? null,
-          errorCode: 'provider_failed',
+          errorCode,
         });
         const decision = handleUnifiedImageExplicitFailure(db, job.id, {
           evidence,

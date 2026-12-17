@@ -40,6 +40,14 @@ assert.equal(imageJob.inputFilename, 'input.png');
 assert.equal(imageJob.unifiedModel, 'image2');
 for (const key of ['providerRawResponse', 'remoteImageUrl']) assert.equal(key in imageJob, false);
 
+const rejected = '网关任务失败: Your request was rejected by the safety system. private-detail';
+const rejection = imageJobForClient({ status: 'failed', errorMessage: rejected });
+assert.equal(rejection.errorMessage, '上游安全审核拒绝，请更换其他模型');
+for (const message of ['An error occurred with the upstream model service.', 'safety system timeout', 'HTTP 403 rejected']) {
+  assert.equal(imageJobForClient({ status: 'failed', errorMessage: message }).errorMessage, message);
+}
+assert.equal(imageJobForClient({ status: 'needs_check', errorMessage: rejected }).errorMessage, rejected);
+
 const videoJob = videoJobForClient({
   id: 'video-1',
   projectId: 'project-1',

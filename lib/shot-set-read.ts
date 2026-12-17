@@ -6,6 +6,7 @@ import { readProjectShotSetStatuses, resolveShotSetStatus } from './shot-set-sta
 import { toStorageImageUrl } from './storage-url.ts';
 import { resolveVideoJobDisplayNames } from './video-output-filenames.ts';
 import { videoJobForClient } from './client-media-dto.ts';
+import { imageFailureForClient } from './image-safety-rejection.ts';
 
 export interface ProjectShotSetSummary extends Record<string, unknown> {
   id: string;
@@ -131,6 +132,7 @@ export function readShotSetDetail(
 
   const shotsWithUrls = shots.map(({ sourcePath, generatedPath, ...shot }) => ({
     ...shot,
+    jobErrorMessage: imageFailureForClient(shot.jobStatus, shot.jobErrorMessage),
     sourceImageUrl: toImageUrl(storageRoot, typeof sourcePath === 'string' ? sourcePath : null),
     generatedImageUrl: toImageUrl(storageRoot, typeof generatedPath === 'string' ? generatedPath : null),
     resultCandidates: candidatesByShotId.get(String(shot.id)) || [],

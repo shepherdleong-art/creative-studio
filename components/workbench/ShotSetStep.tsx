@@ -13,6 +13,7 @@ import ImagePreview from '@/components/media/ImagePreview';
 import { useTeamStepPreview } from '@/components/team/TeamViewContext';
 import { afterStepPaint } from './after-step-paint';
 import { MAX_SHOTS_PER_SET } from '@/lib/shot-set-domain';
+import { IMAGE_SAFETY_MESSAGE } from '@/lib/image-safety-rejection';
 import { parseRedoReferenceIds } from '@/lib/shot-redo-state';
 import { UNIFIED_IMAGE_ANCHOR_ID, UNIFIED_IMAGE_MODEL_KEY } from '@/lib/media-core/unified-media/catalog';
 import type { SceneReferenceRecord } from '@/lib/result-gallery-jobs';
@@ -524,6 +525,8 @@ export default function ShotSetStep({
     ? versionError.message
     : '';
   const shotState = resolveShotResultState(currentShot?.jobStatus, Boolean(resultUrl));
+  const showSafetyInPreview = view === 'compare' && !resultUrl && shotState === 'failed'
+    && currentShot?.jobErrorMessage === IMAGE_SAFETY_MESSAGE;
   const canMark = canMarkShotAvailable(shotState);
   const canRetry = canRetryShot(shotState);
   const canRegenerate = canRegenerateShot(shotState);
@@ -1071,7 +1074,9 @@ export default function ShotSetStep({
                         {shotState === 'failed' ? (
                           <>
                             <b>这张没生成出来</b>
-                            <span>{currentShot.jobStatus === 'failed' ? '生成失败，可以重新生成' : '结果文件缺失，可以重试'}</span>
+                            {showSafetyInPreview
+                              ? <span role="alert">{IMAGE_SAFETY_MESSAGE}</span>
+                              : <span>{currentShot.jobStatus === 'failed' ? '生成失败，可以重新生成' : '结果文件缺失，可以重试'}</span>}
                             {canRetry ? (
                               <button
                                 type="button"
@@ -1305,7 +1310,7 @@ export default function ShotSetStep({
                   />
                 </label>
                 <p className={s.note}>重新生成会多出一版，旧版保留，可以切回去。</p>
-                {shotState === 'failed' && currentShot.jobErrorMessage ? <p className={s.errorText} role="alert">{currentShot.jobErrorMessage}</p> : null}
+                {shotState === 'failed' && !showSafetyInPreview && currentShot.jobErrorMessage ? <p className={s.errorText} role="alert">{currentShot.jobErrorMessage}</p> : null}
                 {error ? <p className={s.errorText} role="alert">{error}</p> : null}
               </div>
               <button

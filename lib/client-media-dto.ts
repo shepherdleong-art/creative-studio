@@ -1,5 +1,6 @@
 import { resolveStorageRelativePath, toStorageImageUrl, toStorageVideoUrl } from './storage-url.ts';
 import { videoPollFailureCode, videoPollFailureMessage } from './video-poll-failure.ts';
+import { imageFailureForClient } from './image-safety-rejection.ts';
 
 type Row = Record<string, unknown>;
 
@@ -114,12 +115,14 @@ export function projectImageForClient(row: Row): Row {
 
 /** Safe image-job projection: no raw upstream response or signed media URL. */
 export function imageJobForClient(row: Row): Row {
-  return pick(row, [
+  const output = pick(row, [
     ...IMAGE_JOB_FIELDS,
     'inputFilename',
     'outputFilename',
     'creationSequence',
   ]);
+  if (output.errorMessage) output.errorMessage = imageFailureForClient(row.status, output.errorMessage);
+  return output;
 }
 
 /** Safe video-job projection: physical paths become booleans and API media URLs. */

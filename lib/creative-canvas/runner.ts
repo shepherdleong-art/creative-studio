@@ -1,4 +1,5 @@
 import { providerErrorMessage } from '../provider-error-message.ts';
+import { IMAGE_SAFETY_MESSAGE, IMAGE_SAFETY_REJECTED, isImageSafetyRejection } from '../image-safety-rejection.ts';
 import { createHash } from 'node:crypto';
 import { requireAccessContext, runWithTaskAccessContext } from '../media-core/access-context.ts';
 import type {
@@ -1100,12 +1101,14 @@ async function runAuthorizedCanvasTask(options: RunCanvasTaskOptions): Promise<C
       break;
     }
     if (outcome.status === 'failed') {
-      captureFailure('remote_poll', outcome.code ?? 'provider_failed');
-      const evidence = canvasTerminalEvidence(task, adapter, 'terminal_failed', providerTaskId, outcome.code);
+      const safetyRejected = task.mediaKind === 'image' && isImageSafetyRejection(outcome.message);
+      const errorCode = safetyRejected ? IMAGE_SAFETY_REJECTED : outcome.code;
+      captureFailure('remote_poll', errorCode ?? 'provider_failed');
+      const evidence = canvasTerminalEvidence(task, adapter, 'terminal_failed', providerTaskId, errorCode);
       if (options.execution && executionAttempt) {
         executionAttempt = await options.execution.facade.reconcile({
           attemptId: executionAttempt.id,
-          evidence: { kind: 'terminal', outcome: 'failed', actualCost: null, errorCode: outcome.code },
+          evidence: { kind: 'terminal', outcome: 'failed', actualCost: null, errorCode },
           source: 'provider',
         });
       }
@@ -1150,7 +1153,7 @@ async function runAuthorizedCanvasTask(options: RunCanvasTaskOptions): Promise<C
           phase: 'failed',
           submissionState: 'terminal',
           errorCode: evidence.error?.code ?? 'provider_failed',
-          errorMessage: canvasFailureMessage(evidence, outcome.message),
+          errorMessage: safetyRejected ? IMAGE_SAFETY_MESSAGE : canvasFailureMessage(evidence, outcome.message),
           leaseOwner: null,
           leaseUntil: null,
         },

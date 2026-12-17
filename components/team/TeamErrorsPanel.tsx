@@ -328,7 +328,7 @@ export default function TeamErrorsPanel({ role }: { role: WorkspaceRole }) {
                   {item.stage === 'client_ui' && (
                     <p className="mt-1 break-words text-[12px] text-ink-tertiary">{clientPath(item)}</p>
                   )}
-                  <p className="mt-1.5 text-[13px] leading-6 text-ink-secondary">下一步：{item.actionHint}</p>
+                  {item.actionHint && <p className="mt-1.5 text-[13px] leading-6 text-ink-secondary">下一步：{item.actionHint}</p>}
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
                     <span data-testid="error-impact" className="font-medium text-ink-secondary">
                       {item.impactLabel}

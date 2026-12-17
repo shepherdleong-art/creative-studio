@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import type { ExecutionErrorCapture } from '../media-core/execution/context.ts';
 import { VIDEO_INPUT_REJECTION_CODES, videoInputRejectionHint } from '../media-core/submission-evidence.ts';
 import { getTaskPrincipal } from './task-principals.ts';
+import { IMAGE_SAFETY_MESSAGE, IMAGE_SAFETY_REJECTED } from '../image-safety-rejection.ts';
 import {
   VIDEO_MEDIA_METADATA_FAILURE_MARKER,
   VIDEO_PROVIDER_FAILED,
@@ -222,11 +223,17 @@ const STAGE_MESSAGES: Record<TeamErrorStage, string> = {
   storage: '结果保存或存储处理失败，请检查服务磁盘后重试；若持续失败，请联系管理员。',
 };
 
+function stageMessage(stage: TeamErrorStage, code: string): string {
+  if (stage === 'remote_poll' && code === IMAGE_SAFETY_REJECTED) return IMAGE_SAFETY_MESSAGE;
+  return STAGE_MESSAGES[stage] ?? '发生故障，请凭错误编号联系管理员。';
+}
+
 export function teamErrorActionHint(
   stage: TeamErrorStage,
   context: {
     taskAssociation?: 'verified' | 'unknown';
     classification?: ClientUiClassification;
+    code?: string;
   } = {},
 ): string {
   if (stage === 'client_ui') {
@@ -241,6 +248,7 @@ export function teamErrorActionHint(
   if (stage === 'download') return '确认网络和服务磁盘可用后重试下载，不要重新提交已受理的生成任务。';
   if (stage === 'storage' || stage === 'local_media') return '保留当前任务，检查服务磁盘与媒体运行环境后重试；不要重复提交已受理任务。';
   if (stage === 'server_api') return '稍后重试当前操作；若持续失败，请将错误编号提供给管理员排查。';
+  if (stage === 'remote_poll' && context.code === IMAGE_SAFETY_REJECTED) return '';
   if (stage === 'remote_poll') return '保留任务并继续核查远端结果；不要重复提交生成，必要时凭错误编号联系管理员。';
   return '按当前任务提供的重试入口操作；若仍失败，请凭错误编号联系管理员。';
 }
@@ -387,18 +395,18 @@ function mapError(row: ErrorRow, similarStats: TeamErrorSimilarStats | null = nu
       ? VIDEO_PROVIDER_FAILED
       : row.code,
     statusCode: row.statusCode,
-    safeMessage: remotePollRecovered && row.module === 'video'
+    safeMessage: remotePollRecovered && (row.module === 'video' || row.code === IMAGE_SAFETY_REJECTED)
       ? '该任务已有成功结果。'
       : videoPollFailed
         ? videoPollFailureMessage(videoPollFailure)
         : videoPollFailure === 'checking'
           ? '当前生成轮次仍需核查远端结果。'
-          : STAGE_MESSAGES[row.stage] ?? '发生故障，请凭错误编号联系管理员。',
+          : stageMessage(row.stage, row.code),
     actionHint: remotePollRecovered
       ? '该任务已有成功结果，历史诊断已保留，无需重复生成。'
       : videoPollFailed
         ? rejectionHint ?? '请核对当前任务和费用状态，确认后可按需单条重做。'
-        : teamErrorActionHint(row.stage, { taskAssociation, classification }),
+        : teamErrorActionHint(row.stage, { taskAssociation, classification, code: row.code }),
     origin: ['server', 'server_api', 'worker', 'client'].includes(row.origin)
       ? row.origin as TeamErrorOrigin : teamErrorOrigin(row.stage),
     outcome: remotePollRecovered || row.outcome === 'recovered' ? 'recovered' : 'final',
@@ -445,7 +453,7 @@ function recoveredRemotePollSql(db: Database.Database): string {
       AND (e.module <> 'video' OR (${videoPollIdentitySql}))
   ))`;
   const successfulUnifiedTask = tableExists(db, 'execution_media_tasks')
-    ? `((e.code IN ('provider_poll_failed', 'provider_failed') OR ${videoTerminalProviderCodeSql}) AND EXISTS (
+    ? `((e.code IN ('provider_poll_failed', 'provider_failed', '${IMAGE_SAFETY_REJECTED}') OR ${videoTerminalProviderCodeSql}) AND EXISTS (
       SELECT 1 FROM execution_attempts a
       JOIN execution_operations o ON o.id = a.operationId
       JOIN execution_media_tasks t ON t.id = o.mediaTaskId
@@ -623,7 +631,7 @@ export function recordTeamError(
     associated?.scopeType ?? input.scope?.resourceType ?? null,
     associated?.scopeId ?? input.scope?.resourceId ?? null,
     stage, code, optionalStatus(input.statusCode),
-    STAGE_MESSAGES[stage],
+    stageMessage(stage, code),
     optionalVersion(input.clientVersion) ?? optionalVersion(associated?.clientVersion),
     optionalVersion(input.serverReleaseId) ?? optionalVersion(associated?.serverReleaseId),
     optionalVersion(input.configVersion) ?? optionalVersion(associated?.configVersion),
