@@ -89,7 +89,15 @@ function nowIso(now?: () => Date): string {
   return (now ?? (() => new Date()))().toISOString();
 }
 
-const activeBatchTaskControllers = new Set<AbortController>();
+// Next 的 instrumentation 和不同 API chunk 可各自加载本模块。只有首次启动能恢复旧租约。
+const schedulerKey = Symbol.for('creative-studio.batch-scheduler.v1');
+interface SchedulerRuntime {
+  active: Set<AbortController>;
+  current: { state: SchedulerState; controller: SchedulerController } | null;
+}
+const schedulerGlobal = globalThis as typeof globalThis & { [schedulerKey]?: SchedulerRuntime };
+const schedulerRuntime: SchedulerRuntime = schedulerGlobal[schedulerKey] ??= { active: new Set(), current: null };
+const activeBatchTaskControllers = schedulerRuntime.active;
 
 /** 广播停机到不一定已经拿到 scheduler controller 的批量执行器。 */
 export function abortRunningBatchTasks(): number {
@@ -426,12 +434,9 @@ async function executeOne(
     controlState: string; expectedState: string; targetIsCurrent: number;
   } | undefined;
 
-  // 独立心跳:定期续租并检查控制状态,不依赖执行器是否报告进度。
-  // 同时检查批次 controlState 和这个任务自己的 expectedState——单独暂停/取消
-  // 一个任务(不动批次 controlState)必须能在下一个心跳周期内被感知并中止,
-  // 不必等任务自然跑完。
+  // 语义评分暂停只阻止下一次请求，保留在途回执。停止和租约失效仍由心跳立即中断。
   let coverContractSuperseded = false;
-  const heartbeat = setInterval(() => {
+  const checkControl = (beforeRequest: boolean): void => {
     if (!renewLease(db, claim.attempt.id, { workerId, now, leaseDurationMs })) {
       interrupt('lease_lost');
       return;
@@ -439,10 +444,13 @@ async function executeOne(
     const control = currentControl();
     if (control?.targetIsCurrent === 0) {
       interrupt('superseded');
-    } else if (control && (control.controlState !== 'running' || control.expectedState !== 'running')) {
+    } else if (!control || control.controlState === 'stopped' || control.expectedState === 'stopped'
+      || ((beforeRequest || !executor?.pauseBetweenRequests)
+        && (control.controlState === 'paused' || control.expectedState === 'paused'))) {
       interrupt('batch_control');
     }
-  }, heartbeatMs);
+  };
+  const heartbeat = setInterval(() => checkControl(false), heartbeatMs);
 
   try {
     if (!executor) {
@@ -457,6 +465,7 @@ async function executeOne(
       db,
       claim,
       signal: executorSignal,
+      checkControl: () => checkControl(true),
       reportProgress,
     });
     if (execution.deferred) {
@@ -650,12 +659,15 @@ async function executeOne(
       });
       // 批量任务失败同步进项目日志:此前只落在 batch_task_attempts,
       // 界面上完全不可见。
+      const semanticFailures = claim.task.workType === 'semantic_score' && executorErrorCode === 'semantic_fallback'
+        ? db.prepare("SELECT COUNT(*) FROM batch_task_attempts WHERE taskId = ? AND status = 'failed'").pluck().get(claim.task.id) as number
+        : null;
       log({
         jobId: claim.task.id,
         projectId: claim.task.projectId,
-        level: claim.task.workType === 'semantic_score' && executorErrorCode === 'semantic_fallback' ? 'warn' : 'error',
-        message: claim.task.workType === 'semantic_score' && executorErrorCode === 'semantic_fallback'
-          ? `[批量生产] ${semanticFallbackMessage(claim.attempt.attemptNumber)}（第 ${claim.attempt.attemptNumber} 次）原因：${failureMessage}`
+        level: semanticFailures !== null ? 'warn' : 'error',
+        message: semanticFailures !== null
+          ? `[批量生产] ${semanticFallbackMessage(semanticFailures)}（第 ${semanticFailures} 次失败）原因：${failureMessage}`
           : `[批量生产] ${claim.task.workType} 任务失败（第 ${claim.attempt.attemptNumber} 次）: ${failureMessage}`,
         attempt: claim.attempt.attemptNumber,
       });
@@ -680,9 +692,6 @@ interface SchedulerState {
   wake: SchedulerWake;
 }
 
-let schedulerInstance: SchedulerState | null = null;
-let schedulerController: SchedulerController | null = null;
-
 /**
  * 启动进程内单例调度循环:启动时先做一次恢复(旧实例 running 尝试失效),
  * 然后为每个执行位启动独立持续循环。空闲位不会等待其他 lane 的长任务
@@ -694,9 +703,7 @@ let schedulerController: SchedulerController | null = null;
 export function startBatchScheduler(
   options: SchedulerRunOptions & { intervalMs?: number },
 ): SchedulerController {
-  if (schedulerInstance && schedulerController) {
-    return schedulerController;
-  }
+  if (schedulerRuntime.current) return schedulerRuntime.current.controller;
   const { db, intervalMs = 2_000 } = options;
   const concurrency = options.concurrency ?? 2;
   const analysisConcurrency = options.analysisConcurrency ?? 0;
@@ -747,10 +754,9 @@ export function startBatchScheduler(
     await Promise.all([...slotRuns, maintenance]);
   };
 
-  state.loopPromise = loop();
-  schedulerInstance = state;
   const controller: SchedulerController = {
     async stop() {
+      if (schedulerRuntime.current?.state !== state) return;
       setBatchSchedulerDraining(true);
       if (!state.stopped) {
         state.stopped = true;
@@ -759,22 +765,20 @@ export function startBatchScheduler(
       }
       // 不提前释放单例:必须等当前一轮中止并落账,避免重启后双调度器共存。
       await state.loopPromise;
-      if (schedulerInstance === state && schedulerController === controller) {
-        schedulerInstance = null;
-        schedulerController = null;
-      }
+      if (schedulerRuntime.current?.state === state) schedulerRuntime.current = null;
     },
     get running() {
       return !state.stopped;
     },
   };
-  schedulerController = controller;
+  schedulerRuntime.current = { state, controller };
+  state.loopPromise = loop();
   return controller;
 }
 
 /** 返回当前进程的批量调度器；未启动时为 null。 */
 export function getBatchSchedulerController(): SchedulerController | null {
-  return schedulerController;
+  return schedulerRuntime.current?.controller ?? null;
 }
 
 /**
@@ -782,6 +786,7 @@ export function getBatchSchedulerController(): SchedulerController | null {
  * 未启动或正在停止时返回 false;唤醒本身幂等,可由任意 API 请求重复调用。
  */
 export function wakeBatchScheduler(): boolean {
+  const schedulerInstance = schedulerRuntime.current?.state;
   if (!schedulerInstance || schedulerInstance.stopped) return false;
   schedulerInstance.wake.wake();
   return true;
@@ -789,9 +794,7 @@ export function wakeBatchScheduler(): boolean {
 
 /** 测试用:重置进程内单例状态。 */
 export async function resetSchedulerSingletonForTests(): Promise<void> {
-  await schedulerController?.stop();
-  schedulerInstance = null;
-  schedulerController = null;
+  await schedulerRuntime.current?.controller.stop();
   setBatchSchedulerDraining(false);
 }
 

@@ -20,9 +20,11 @@ import {
   batchSemanticScriptKey,
   persistBatchSemanticMatrix,
   readBatchSemanticMatrix,
+  scoreBatchSemanticMatrix,
 } from '../lib/batch-production/semantic-match.ts';
 import type { ClaimedBatchTask } from '../lib/batch-production/tasks.ts';
 import { runPendingOnce } from '../lib/batch-production/runner.ts';
+import { pauseBatch, resumeBatch, stopBatch } from '../lib/batch-production/scheduler.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creative-studio-batch-semantic-executor-'));
 const db = new Database(path.join(root, 'workbench.db'));
@@ -244,6 +246,36 @@ try {
   assert.equal(logs.filter(entry => entry.level === 'error').length, 0);
   assert.equal((db.prepare('SELECT status FROM batch_tasks WHERE id = ?').get(logged.taskId) as { status: string }).status, 'failed',
     '日志降级不改变任务审计和重试合同');
+  // 真实领取、心跳、分块与落账。暂停等已发请求收回，不得发下一块；停止仍立即取消。
+  for (const action of ['pause', 'stop'] as const) {
+    const sample = setupBatch({ ...contentAnalysis, scenes: Array.from({ length: 33 }, () => contentAnalysis.scenes[0]) });
+    let requests = 0;
+    let canceled = false;
+    const run = () => runPendingOnce({ db, workerId: 'pause-test', concurrency: 1, heartbeatMs: 10,
+      log: entry => logs.push(entry),
+      executors: [createSemanticScoreExecutor({ listProviders: () => providers,
+        scoreBatch: input => scoreBatchSemanticMatrix({ ...input, score: async ({ sentences, scenes }) => {
+          requests++;
+          if (requests === 1) {
+            (action === 'pause' ? pauseBatch : stopBatch)(db, 'project-1', sample.batchId);
+            await new Promise(resolve => setTimeout(resolve, 100));
+            canceled = input.signal!.aborted;
+          }
+          return { score_matrix: sentences.map(() => scenes.map(() => 0.8)), hook_scores: scenes.map(() => 0.7) };
+        } }),
+      })],
+    });
+    await run();
+    assert.equal(canceled, action === 'stop', '暂停不得切断已发评分请求，停止仍须立刻中止');
+    assert.equal(requests, 1);
+    const first = db.prepare('SELECT status,errorCode FROM batch_task_attempts WHERE taskId=?').get(sample.taskId);
+    assert.deepEqual(first, { status: 'interrupted', errorCode: action === 'pause' ? 'batch_paused' : 'batch_stopped' });
+    if (action === 'pause') {
+      resumeBatch(db, 'project-1', sample.batchId);
+      await run();
+      assert.equal(db.prepare('SELECT status FROM batch_tasks WHERE id=?').pluck().get(sample.taskId), 'succeeded');
+    }
+  }
   console.log('batch semantic score executor tests passed');
 } finally {
   db.close();

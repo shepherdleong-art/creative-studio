@@ -60,7 +60,7 @@ async function __teamRoutePOST(request: NextRequest, context: { params: Promise<
     // 快照确认后对该版本每个脚本快照幂等排队语义矩阵打分;失败/无供应商/
     // 无内容分析都不阻塞快照响应(分配有现成关键词+质量兜底)。
     try {
-      const queued = await queueBatchSemanticScoreTasks(getDb(), projectId, id, result.batchVersionId, {});
+      const queued = await queueBatchSemanticScoreTasks(getDb(), projectId, id, result.batchVersionId, { reviveFailed: 'auto' });
       if (queued.created.length > 0) ensureBatchSchedulerStarted();
     } catch (error) {
       writeLog({

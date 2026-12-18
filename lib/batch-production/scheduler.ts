@@ -40,11 +40,12 @@ function nowIso(now?: () => Date): string {
   return (now ?? (() => new Date()))().toISOString();
 }
 
-let schedulerDraining = false;
+const drainingKey = Symbol.for('creative-studio.batch-scheduler.draining');
+const schedulerGlobal = globalThis as typeof globalThis & { [drainingKey]?: boolean };
 
 /** 进程停机时先关闭 claim 闸门，再等待已领取任务收尾。 */
 export function setBatchSchedulerDraining(draining: boolean): void {
-  schedulerDraining = draining;
+  schedulerGlobal[drainingKey] = draining;
 }
 
 /**
@@ -57,7 +58,7 @@ export function claimNextTask(
   db: Database.Database,
   options: ClaimTaskOptions,
 ): ClaimedBatchTask | null {
-  if (schedulerDraining) return null;
+  if (schedulerGlobal[drainingKey]) return null;
   const { workerId, leaseDurationMs = 5 * 60_000 } = options;
   const startedAt = nowIso(options.now);
   // 退避名单只来自本进程的短时延期记录。用 JSON 数组绑定,避免 SQLite
@@ -416,7 +417,7 @@ export function expireStaleLeases(
     `).all(now) as Array<{ id: string; taskId: string }>;
     for (const { id, taskId } of stale) {
       db.prepare(`
-        UPDATE batch_task_attempts SET status = 'interrupted', finishedAt = ? WHERE id = ?
+        UPDATE batch_task_attempts SET status = 'interrupted', errorCode = 'lease_expired', finishedAt = ? WHERE id = ?
       `).run(now, id);
       settleRecoveredTask(db, taskId, now);
       refreshBatchProgress(db, taskId, options.now);
@@ -441,7 +442,7 @@ export function recoverInterruptedWork(
     `).all() as Array<{ id: string; taskId: string }>;
     for (const { id, taskId } of running) {
       db.prepare(`
-        UPDATE batch_task_attempts SET status = 'interrupted', finishedAt = ? WHERE id = ?
+        UPDATE batch_task_attempts SET status = 'interrupted', errorCode = 'startup_recovery', finishedAt = ? WHERE id = ?
       `).run(now, id);
       settleRecoveredTask(db, taskId, now);
       refreshBatchProgress(db, taskId, options.now);
@@ -478,12 +479,6 @@ export function settleInterruptedTask(
     if (!attempt) {
       return;
     }
-    const interrupted = db.prepare(`
-      UPDATE batch_task_attempts SET status = 'interrupted', finishedAt = ?
-      WHERE id = ? AND status = 'running'
-    `).run(finishedAt, attemptId);
-    // 旧尝试可能已被租约恢复并产生新尝试;此时不得再覆盖当前任务状态。
-    if (interrupted.changes === 0) return;
     const batch = db.prepare(`
       SELECT COALESCE(p.controlState, 'running') AS controlState, t.expectedState FROM batch_tasks t
       LEFT JOIN batch_productions p ON p.id = t.batchId
@@ -492,6 +487,17 @@ export function settleInterruptedTask(
       controlState: BatchControlState;
       expectedState: BatchTaskExpectedState;
     } | undefined;
+    const code = reason !== 'batch_control' ? reason
+      : batch?.controlState === 'stopped' ? 'batch_stopped'
+      : batch?.expectedState === 'stopped' ? 'task_stopped'
+      : batch?.controlState === 'paused' ? 'batch_paused'
+      : batch?.expectedState === 'paused' ? 'task_paused' : 'batch_control';
+    const interrupted = db.prepare(`
+      UPDATE batch_task_attempts SET status = 'interrupted', errorCode = ?, finishedAt = ?
+      WHERE id = ? AND status = 'running'
+    `).run(code, finishedAt, attemptId);
+    // 旧尝试可能已被租约恢复并产生新尝试;此时不得再覆盖当前任务状态。
+    if (interrupted.changes === 0) return;
     if (
       reason === 'user_stop'
       || reason === 'superseded'
@@ -507,14 +513,10 @@ export function settleInterruptedTask(
         UPDATE batch_tasks SET status = 'queued', expectedState = 'paused', updatedAt = ?
         WHERE id = ? AND status = 'running'
       `).run(finishedAt, attempt.taskId);
-    } else if (reason === 'scheduler_shutdown') {
+    } else {
+      // 暂停信号到达后，用户可能已在执行器收尾前点了继续。以最新持久控制态为准。
       db.prepare(`
         UPDATE batch_tasks SET status = 'queued', expectedState = 'running', updatedAt = ?
-        WHERE id = ? AND status = 'running'
-      `).run(finishedAt, attempt.taskId);
-    } else {
-      db.prepare(`
-        UPDATE batch_tasks SET status = 'queued', expectedState = 'paused', updatedAt = ?
         WHERE id = ? AND status = 'running'
       `).run(finishedAt, attempt.taskId);
     }

@@ -811,6 +811,13 @@ try {
     intervalMs: 50,
   });
   assert.equal(same, controller, '重复初始化必须幂等返回同一实例');
+  const otherRunner: typeof import('../lib/batch-production/runner.ts') = await import(
+    new URL('../lib/batch-production/runner.ts?route=workspace', import.meta.url).href
+  );
+  assert.equal(otherRunner.getBatchSchedulerController(), controller, '独立 API 模块不能把在线调度器当成崩溃实例');
+  assert.equal(otherRunner.startBatchScheduler({
+    db, workerId: 'another-route', executors: [countingExecutor], concurrency: 1,
+  }), controller);
   await waitFor(() => (
     db.prepare(`
       SELECT COUNT(*) AS n FROM batch_tasks
@@ -818,6 +825,7 @@ try {
     `).get(batchD) as { n: number }
   ).n === 2, 5000);
   await controller.stop();
+  assert.equal(otherRunner.getBatchSchedulerController(), null);
   assert.equal(controller.running, false, 'stop 后 controller.running 必须反映真实状态');
   const before = executedCount;
   await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1385,6 +1393,7 @@ try {
   const leaseAttempts = listTaskAttempts(db, continuousLeaseTask);
   assert.equal(leaseAttempts.length, 2, '租约恢复必须形成新的任务尝试');
   assert.equal(leaseAttempts[0]?.status, 'interrupted', '丢失租约的旧尝试必须保留为 interrupted');
+  assert.equal(leaseAttempts[0]?.errorCode, 'lease_expired');
   await leaseController.stop();
 
   db.close();

@@ -1,6 +1,15 @@
 /** 开跑自动重试有界；手动重试不受此限制。供服务端与进度展示共用。 */
 export const SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS = 3;
 
+/** worker 中断不消耗业务重试。未核清的调用和执行身份冲突只能显式处理。 */
+export function canAutoRetrySemanticScore(
+  attempts: readonly { status: string; errorCode: string | null }[],
+): boolean {
+  const failures = attempts.filter(attempt => attempt.status === 'failed');
+  const code = failures.at(-1)?.errorCode;
+  return (code == null || code === 'semantic_fallback') && failures.length < SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS;
+}
+
 /** 只输出固定分类，不能把模型原文、凭据、URL 或提示词带入日志。 */
 export function semanticScoreFailureHint(error: unknown): string {
   const record = error && typeof error === 'object' ? error as { name?: unknown; message?: unknown; status?: unknown } : {};

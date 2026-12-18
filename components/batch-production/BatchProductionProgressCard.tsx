@@ -147,7 +147,7 @@ export default function BatchProductionProgressCard({
             }`}>
               {stage.status === 'done' ? '✓' : stage.status === 'failed' || stage.status === 'warning' ? '!' : ''}
             </span>
-            <span className={`flex-1 font-medium ${stage.status === 'running' && !stopped ? 'text-accent' : stage.status === 'failed' ? 'text-fail' : stage.status === 'waiting' ? 'text-ink-tertiary' : 'text-ink'}`}>
+            <span className={`grow shrink-0 font-medium ${stage.status === 'running' && !stopped ? 'text-accent' : stage.status === 'failed' ? 'text-fail' : stage.status === 'waiting' ? 'text-ink-tertiary' : 'text-ink'}`}>
               {stage.label}
             </span>
             {typeof stage.percent === 'number' && stage.status === 'running' && !stopped && (
@@ -156,7 +156,7 @@ export default function BatchProductionProgressCard({
             <span className={`min-w-0 text-right ${stage.status === 'warning' ? 'text-warn' : stage.status === 'failed' ? 'text-fail' : stage.status === 'waiting' ? 'text-ink-tertiary' : 'text-ink-secondary'}`}>
               {stopped && (stage.status === 'running' || stage.status === 'waiting')
                 ? '已停止'
-                : stage.status === 'waiting' ? '等待' : stage.status === 'failed' ? '失败' : stage.status === 'warning' ? '关键词兜底' : stage.status === 'running' ? '进行中' : '已完成'}
+                : stage.status === 'waiting' ? '等待' : stage.status === 'failed' ? '失败' : stage.status === 'warning' ? '提示' : stage.status === 'running' ? '进行中' : '已完成'}
               {stage.detail ? ` · ${stage.detail}` : ''}
             </span>
           </li>

@@ -60,6 +60,8 @@ export interface BatchTaskExecutionContext {
   db: Database.Database;
   claim: ClaimedBatchTask;
   signal: AbortSignal;
+  /** 在每次发送前重验暂停、停止和租约，失效时中止 signal。 */
+  checkControl?: () => void;
   /** 报告当前阶段与真实进度(调度器负责节流落库) */
   reportProgress(progress: BatchTaskProgress, options?: { persistImmediately?: boolean }): void;
 }
@@ -67,6 +69,8 @@ export interface BatchTaskExecutionContext {
 export interface BatchTaskExecutor {
   /** 该执行器接受的任务种类 */
   workTypes: BatchTaskWorkType[];
+  /** 仅供逐次调用 checkControl 的执行器使用，已发送的请求先收回回执。 */
+  pauseBetweenRequests?: boolean;
   execute(context: BatchTaskExecutionContext): Promise<{
     resultJson?: unknown;
     /** 链内等待统一准入或媒体容量；runner 保存检查点并复用原 attempt 续跑。 */
@@ -371,6 +375,7 @@ export function createSemanticScoreExecutor(options: SemanticScoreExecutorOption
   const scoreBatch = options.scoreBatch ?? scoreBatchSemanticMatrix;
   return {
     workTypes: ['semantic_score'],
+    pauseBetweenRequests: true,
     async execute(context) {
       const { db, claim, signal } = context;
       if (claim.task.targetKind !== 'script_snapshot') throw new Error('语义匹配任务的目标必须是脚本快照');
@@ -442,6 +447,7 @@ export function createSemanticScoreExecutor(options: SemanticScoreExecutorOption
       });
       const businessAttempt = resolveBatchLlmAttempt(db, claim);
       const outcome = await scoreBatch({
+        beforeRequest: context.checkControl,
         sentences,
         scenes,
         providerId: provider.providerId,

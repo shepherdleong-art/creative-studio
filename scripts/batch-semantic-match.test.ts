@@ -300,7 +300,7 @@ try {
   // 无条件复活 + 供应商持续失败 = 无限重试循环(每 2-4 秒白打一次供应商 API)。
   const batchId3 = createBatchProduction(db, 'project-1', '门禁上限批次');
   const versionId3 = createBatchProductionVersion(db, batchId3, { copyCount: 1 });
-  const snapshotId3 = snapshotScriptIntoBatch(db, versionId3, { scriptId, copyCount: 1 });
+  snapshotScriptIntoBatch(db, versionId3, { scriptId, copyCount: 1 });
   addAssetToPool(db, versionId3, { assetId, analysisId });
   const prepA = await prepareBatchSemanticScoreBeforeStart(db, 'project-1', batchId3, versionId3, {
     listProviders: () => providers,
@@ -322,13 +322,28 @@ try {
     now: () => new Date('2026-08-06T06:02:00.000Z'),
   });
   assert.equal(prepB.pending, 1, '尝试次数低于上限时门禁必须复活失败任务');
+  const gate = () => prepareBatchSemanticScoreBeforeStart(db, 'project-1', batchId3, versionId3, {
+    listProviders: () => providers,
+  });
+  db.prepare("UPDATE batch_tasks SET status='failed' WHERE id=?").run(gateTaskId);
+  db.prepare("UPDATE batch_task_attempts SET errorCode='llm_execution_unknown' WHERE id='att-1'").run();
+  assert.equal((await gate()).pending, 0, '结果待核对时不允许自动开新付费意图');
+  assert.equal((await gate()).pending, 0, '反复续跑也不重发');
+  db.prepare("UPDATE batch_task_attempts SET errorCode='semantic_fallback' WHERE id='att-1'").run();
+  const interrupted = db.prepare(`
+    INSERT INTO batch_task_attempts (id, taskId, attemptNumber, status, startedAt, createdAt)
+    VALUES (?, ?, ?, 'interrupted', '2026-08-06T06:02:00.000Z', '2026-08-06T06:02:00.000Z')
+  `);
+  db.prepare("UPDATE batch_task_attempts SET attemptNumber=3 WHERE id='att-1'").run();
+  for (let i = 1; i <= 2; i++) interrupted.run('pause-' + i, gateTaskId, i);
+  assert.equal((await gate()).pending, 1, '两次中断加一次实际失败，仍可自动重试');
   // 尝试次数达到上限:门禁不再复活,pending 归零,开跑走关键词兜底
   db.prepare(`UPDATE batch_tasks SET status = 'failed' WHERE id = ?`).run(gateTaskId);
   for (let n = 2; n <= SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS; n++) {
     db.prepare(`
       INSERT INTO batch_task_attempts (id, taskId, attemptNumber, status, startedAt, createdAt)
       VALUES (?, ?, ?, 'failed', '2026-08-06T06:03:00.000Z', '2026-08-06T06:03:00.000Z')
-    `).run(`att-${n}`, gateTaskId, n);
+    `).run(`att-${n}`, gateTaskId, n + 2);
   }
   const prepC = await prepareBatchSemanticScoreBeforeStart(db, 'project-1', batchId3, versionId3, {
     listProviders: () => providers,

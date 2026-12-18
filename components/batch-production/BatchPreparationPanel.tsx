@@ -919,7 +919,7 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
     const narrationFailed = narration.filter((task) => task.status === 'failed').length;
     const narrationActive = narration.filter((task) => task.status === 'running' || task.status === 'queued').length;
     const allocationProgress = batchAllocationProgress(batchTasks, workspace);
-    const semanticProgress = batchSemanticProgress(semantic, allocationProgress.status === 'done');
+    const semanticProgress = batchSemanticProgress(semantic, allocationProgress.status === 'done', frozenScriptSnapshots, workspace?.allocationReport);
     const startedAtMs = productionTasks.length > 0
       ? Math.min(...productionTasks.map((task) => new Date(task.createdAt).getTime()))
       : null;
@@ -967,7 +967,7 @@ function BatchPreparationSession({ projectId, active = true }: BatchPreparationP
         ),
       ],
     };
-  }, [batchStatus, batchTasks, workspace, hasActiveBatchTask, nowMs]);
+  }, [batchStatus, batchTasks, workspace, hasActiveBatchTask, nowMs, frozenScriptSnapshots]);
 
   // 开跑后滚到进度卡。progressView 只在 setBatchStatus('running') 之后才非空,
   // 所以不能在 startBatch 里同步滚(那时元素还不存在);等它出现再用 rAF 滚。

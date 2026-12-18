@@ -245,6 +245,8 @@ export interface AllocationArrangement {
 export interface AllocationOutput {
   planId: string;
   scriptSnapshotId: string | null;
+  /** 本次配画面时是否已有语义评分。历史报告缺此字段。 */
+  semanticMatrixUsed?: boolean;
   title: string;
   status: 'available' | 'blocked';
   arrangement: AllocationArrangement;
@@ -370,6 +372,7 @@ interface UsedInterval {
 
 interface ExistingOutput {
   planId?: string;
+  semanticMatrixUsed?: boolean;
   scriptSnapshotId?: string | null;
   title?: string;
   status?: 'available' | 'blocked';
@@ -807,6 +810,7 @@ function normalizeExistingOutputs(value: unknown): ExistingOutput[] {
     return {
       planId: nonEmptyString(item.planId ?? item.id),
       scriptSnapshotId: typeof item.scriptSnapshotId === 'string' ? item.scriptSnapshotId : null,
+      ...(typeof item.semanticMatrixUsed === 'boolean' ? { semanticMatrixUsed: item.semanticMatrixUsed } : {}),
       title: typeof item.title === 'string' ? item.title : '',
       status: item.status === 'blocked' ? 'blocked' : 'available',
       warnings: arrayFrom(item.warnings).map(String),
@@ -1373,6 +1377,7 @@ function assignOne(
   return {
     planId: plan.planId,
     scriptSnapshotId: plan.scriptSnapshotId,
+    semanticMatrixUsed: plan.segments.some(segment => Object.keys(segment.semanticScores).length > 0),
     title: plan.title,
     status: arrangement.blockers.length ? 'blocked' : 'available',
     arrangement,

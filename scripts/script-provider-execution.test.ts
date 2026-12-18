@@ -410,6 +410,62 @@ try {
   configureProvider('openai-compatible', 'DeepSeek-V4-1-Flash-OpenAi');
   db.prepare("UPDATE script_providers SET executionScope='company', baseUrl='http://127.0.0.1:4000/v1' WHERE id='qwen'").run();
   const { extractSellingPointsWithLLM } = await import('../lib/media-core/packaging-extraction.ts');
+  // 批量语义评分走真实快照、准入和兼容协议，只模拟网络响应。
+  const { scoreBatchSemanticMatrix } = await import('../lib/batch-production/semantic-match.ts');
+  const scoringBodies: Record<string, unknown>[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+    scoringBodies.push(JSON.parse(String(init?.body)));
+    return Response.json({
+      choices: [{ message: { content: '{"score_matrix":[[0.8]],"hook_scores":[0.7]}' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 8240, completion_tokens_details: { reasoning_tokens: 8100 } },
+    });
+  };
+  const score = (taskId: string, model = 'DeepSeek-V4-1-Flash-OpenAi') => runWithAccessContext(access('user-b'), () => scoreBatchSemanticMatrix({
+    providerId: 'qwen', model, sentences: [{ id: 's', text: '产品', keywords: [] }],
+    scenes: [{ assetKey: 'a', assetFingerprint: 'fp', sceneIndex: 0, startUs: 0, endUs: 1e6, description: '产品', labels: [], quality: 1 }],
+    execution: { taskId, scope: { resourceType: 'project', resourceId: 'user-b-project' } },
+  }));
+  assert.equal((await score('semantic-default')).fallback, false);
+  assert.equal(Object.hasOwn(scoringBodies[0], 'max_tokens'), false, '公司 DeepSeek 推理不能被 8000 截断');
+  const storedScoring = JSON.parse(db.prepare("SELECT inputSnapshotJson FROM execution_operations WHERE taskId='semantic-default'").pluck().get() as string);
+  assert.equal(storedScoring.request.maxTokens, undefined);
+  const legacyId = 'semantic-legacy';
+  await call('user-b', legacyId, {
+    ...storedScoring.request, maxTokens: 8000,
+    usageContext: { ...storedScoring.request.usageContext, refId: legacyId },
+    executionContext: { ...storedScoring.request.executionContext, taskId: legacyId, preserveRequestLimits: undefined },
+  });
+  assert.equal((await score(legacyId)).fallback, false);
+  assert.equal(scoringBodies.length, 2, '重入沿用旧快照，不能重新提交');
+  assert.equal(scoringBodies[1].max_tokens, 8000);
+  await score('semantic-other', 'model-x');
+  assert.equal(scoringBodies[2].max_tokens, 8000);
+  configureProvider('openai-compatible', 'DeepSeek-V4-1-Flash-OpenAi');
+  await score('semantic-external');
+  assert.equal(scoringBodies[3].max_tokens, 8000, '同名外部模型不变');
+  db.prepare("UPDATE script_providers SET executionScope='company', baseUrl='http://127.0.0.1:4000/v1' WHERE id='qwen'").run();
+  let chunkPosts = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/health/liveliness')) return new Response('ok');
+    const rows = ++chunkPosts === 1 ? 4 : 1;
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify({ score_matrix: Array(rows).fill([0.8]), hook_scores: [0.7] }) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 80 },
+    });
+  };
+  const resumeScore = (pause?: AbortController) => runWithAccessContext(access('user-b'), () => scoreBatchSemanticMatrix({
+    providerId: 'qwen', model: 'DeepSeek-V4-1-Flash-OpenAi',
+    sentences: Array.from({ length: 5 }, (_, i) => ({ id: 's' + i, text: '产品' + i, keywords: [] })),
+    scenes: [{ assetKey: 'a', assetFingerprint: 'fp', sceneIndex: 0, startUs: 0, endUs: 1e6, description: '产品', labels: [], quality: 1 }],
+    execution: { taskId: 'semantic-resume', scope: { resourceType: 'project', resourceId: 'user-b-project' },
+      businessAttempt: { id: 'intent', number: 1 }, inputRevision: 'intent' },
+    signal: pause?.signal, beforeRequest: () => { if (chunkPosts === 1) pause?.abort(); },
+  }));
+  await assert.rejects(resumeScore(new AbortController()), { name: 'AbortError' });
+  assert.equal(chunkPosts, 1);
+  assert.equal((await resumeScore()).fallback, false);
+  assert.equal(chunkPosts, 2, '两块各发送一次，继续时不重新发送已结算的分块');
   // 即使供应商仍配置旧的 1,200，纯文本卖点也应能收到超过这个长度的完整结果。
   db.prepare("UPDATE script_providers SET maxTokens=1200 WHERE id='qwen'").run();
   const packagingBodies: Record<string, unknown>[] = [];

@@ -10,7 +10,8 @@ import {
   type SemanticSentence,
 } from '../media-core/semantic-matrix.ts';
 import { createBatchTask } from './tasks.ts';
-import { SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS, semanticScoreFailureHint } from './semantic-score-policy.ts';
+import { canAutoRetrySemanticScore, semanticScoreFailureHint } from './semantic-score-policy.ts';
+import { COMPANY_DEEPSEEK_SCRIPT_MODEL } from '../script-providers/company-deepseek.ts';
 
 /**
  * 批量“语义矩阵打分”的装配层:句段/场景构造、内容指纹键、矩阵持久化与
@@ -227,6 +228,7 @@ export async function scoreBatchSemanticMatrix(input: {
   };
   /** 测试注入;默认 buildSemanticMatrixPrompt + completeJson(纯文本,无 COS 门禁)。 */
   score?: (chunk: BatchSemanticScoreChunk) => Promise<unknown>;
+  beforeRequest?: () => void;
   model?: string;
   sleep?: (delayMs: number) => Promise<void>;
   signal?: AbortSignal;
@@ -235,23 +237,25 @@ export async function scoreBatchSemanticMatrix(input: {
   input.signal?.throwIfAborted();
   if (!input.sentences.length || !input.scenes.length) return { fallback: true, diagnostic: '缺少句段或场景' };
   const chunkAttempts = new Map<string, number>();
+  const providers = input.score ? undefined : await import('../script-providers/index.ts');
+  const provider = providers?.getProviderMeta(input.providerId);
+  const useModelLimit = provider?.executionScope === 'company' && provider.apiStyle === 'openai-compatible'
+    && (input.model || provider.model) === COMPANY_DEEPSEEK_SCRIPT_MODEL;
   const score = input.score ?? (async (chunk: BatchSemanticScoreChunk) => {
     const prompts = buildSemanticMatrixPrompt({ sentences: [...chunk.sentences], scenes: [...chunk.scenes] });
-    const { completeJson } = await import('../script-providers/index.ts');
     const sentenceOffset = input.sentences.indexOf(chunk.sentences[0]!);
     const sceneOffset = input.scenes.indexOf(chunk.scenes[0]!);
     const chunkKey = `${sentenceOffset}:${sceneOffset}`;
     const requestAttempt = (chunkAttempts.get(chunkKey) ?? 0) + 1;
     chunkAttempts.set(chunkKey, requestAttempt);
-    return completeJson({
+    return providers!.completeJson({
       providerId: input.providerId,
       ...(input.model ? { model: input.model } : {}),
       systemPrompt: prompts.systemPrompt,
       userPrompt: prompts.userPrompt,
       temperature: 0.2,
-      // 推理型模型（GPT-5-5 等）的思考过程会吃 max_tokens 预算：1500 会被
-      // 思考占满、可见输出为空（finish_reason=length），矩阵解析必败。
-      maxTokens: 8000,
+      // 公司 DeepSeek 的思考可能耗尽 8000 token，纯文本新请求沿用模型默认上限。
+      maxTokens: useModelLimit ? undefined : 8000,
       signal: input.signal,
       usageContext: input.execution ? {
         projectId: input.execution.scope.resourceType === 'project' ? input.execution.scope.resourceId : undefined,
@@ -264,6 +268,7 @@ export async function scoreBatchSemanticMatrix(input: {
         scope: input.execution.scope,
         inputRevision: input.execution.inputRevision,
         businessAttempt: input.execution.businessAttempt,
+        preserveRequestLimits: true,
       } : undefined,
     });
   });
@@ -284,6 +289,7 @@ export async function scoreBatchSemanticMatrix(input: {
         sentenceCount: sentences.length,
         sceneCount: scenes.length,
         score: () => {
+          input.beforeRequest?.();
           input.signal?.throwIfAborted();
           return score({ sentences, scenes });
         },
@@ -375,7 +381,7 @@ export { SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS } from './semantic-score-policy.ts';
  * 对一个批次版本的每份脚本快照幂等创建 semantic_score 任务。
  * 无内容分析场景或解析不到供应商时静默返回空结果(分配有兜底)。
  * reviveFailed: 'always'(默认,手动入口)无条件复活失败任务;
- * 'auto'(开跑门禁)在尝试次数达上限后保留 failed,让开跑走关键词兜底。
+ * 'auto'(确认快照、开跑门禁)仅重试可恢复的失败，不重发待核对的调用。
  */
 export async function queueBatchSemanticScoreTasks(
   db: Database.Database,
@@ -437,15 +443,15 @@ export async function queueBatchSemanticScoreTasks(
     `).get(requestKey, projectId) as { id: string; status: string } | undefined;
     if (existingTask?.status === 'failed') {
       // 失败任务的复活分两档:
-      // - always(手动「重新生成语义匹配」/确认快照):无条件原地回 queued;
-      // - auto(开跑前门禁):只有尝试次数低于上限才复活。门禁会被前端自动续跑
+      // - always(手动「重新生成语义匹配」):无条件原地回 queued;
+      // - auto(确认快照和开跑前门禁):只重试可恢复失败。门禁会被前端自动续跑
       //   反复触发,无条件复活 + 供应商持续失败 = 无限重试循环(实测 21 分钟
       //   白打 306 次供应商 API);达到上限后保留 failed,由开跑流程走关键词兜底。
       const reviveFailed = options.reviveFailed ?? 'always';
-      const autoAttempts = db.prepare(`
-        SELECT COUNT(*) AS n FROM batch_task_attempts WHERE taskId = ?
-      `).get(existingTask.id) as { n: number };
-      if (reviveFailed === 'always' || autoAttempts.n < SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS) {
+      const attempts = db.prepare(`
+        SELECT status, errorCode FROM batch_task_attempts WHERE taskId = ? ORDER BY attemptNumber
+      `).all(existingTask.id) as Array<{ status: string; errorCode: string | null }>;
+      if (reviveFailed === 'always' || canAutoRetrySemanticScore(attempts)) {
         const updatedAt = (options.now ?? (() => new Date()))().toISOString();
         db.prepare(`
           UPDATE batch_tasks

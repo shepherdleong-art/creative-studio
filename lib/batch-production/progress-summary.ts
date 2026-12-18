@@ -1,29 +1,52 @@
 import type { BatchTaskTargetKind, BatchTaskWorkType, BatchTaskView } from './tasks.ts';
-import { SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS } from './semantic-score-policy.ts';
+import { canAutoRetrySemanticScore } from './semantic-score-policy.ts';
 
 /** 分开展示可降级的语义匹配与真正的任务错误，不改任务的重试/审计状态。 */
 export function batchSemanticProgress(
-  tasks: readonly Pick<BatchTaskView, 'status' | 'attemptCount' | 'attempts'>[],
+  allTasks: readonly Pick<BatchTaskView, 'targetId' | 'status' | 'attemptCount' | 'attempts'>[],
   allocated: boolean,
+  snapshots: readonly { id: string }[] = [],
+  allocationReport?: unknown,
 ): { status: 'waiting' | 'running' | 'done' | 'warning' | 'failed'; detail?: string; percent?: number } {
+  const numbers = new Map(snapshots.map(({ id }, index) => [id, index + 1]));
+  const tasks = numbers.size ? allTasks.filter(task => numbers.has(task.targetId)) : allTasks;
   if (!tasks.length) return { status: 'waiting' };
   const succeeded = tasks.filter(task => task.status === 'succeeded').length;
   const failed = tasks.filter(task => task.status === 'failed');
+  const unknown = failed.filter(task => task.attempts.at(-1)?.errorCode === 'llm_execution_unknown');
   const fallback = failed.filter(task => task.attempts.at(-1)?.errorCode === 'semantic_fallback');
   if (tasks.some(task => task.status === 'running' || task.status === 'queued')) {
     return { status: 'running', detail: `${succeeded}/${tasks.length}，匹配或重试中`, percent: succeeded / tasks.length };
   }
-  if (failed.length > fallback.length) return { status: 'failed', detail: '匹配任务异常，请查看日志' };
+  if (failed.length > fallback.length + unknown.length) return { status: 'failed', detail: '匹配任务异常，请查看日志' };
+  if (!allocated && fallback.some(task => canAutoRetrySemanticScore(task.attempts))) {
+    return { status: 'waiting', detail: 'AI 匹配暂不可用，等待自动重试' };
+  }
+  // 分配报告记录的是当时实际使用的评分，优先于后来重试的结果。旧报告按任务兼容。
+  const ids = new Set(failed.map(task => task.targetId));
+  if (allocated && allocationReport && typeof allocationReport === 'object'
+    && 'outputs' in allocationReport && Array.isArray(allocationReport.outputs)) {
+    const matrix = new Map<string, boolean>();
+    for (const output of allocationReport.outputs) {
+      if (typeof output?.scriptSnapshotId !== 'string' || typeof output.semanticMatrixUsed !== 'boolean') continue;
+      const id = output.scriptSnapshotId;
+      matrix.set(id, matrix.get(id) !== false && output.semanticMatrixUsed);
+    }
+    for (const [id, used] of matrix) {
+      if (used) ids.delete(id);
+      else if (numbers.has(id)) ids.add(id);
+    }
+  }
+  if (ids.size || unknown.length) {
+    const affected = [...ids].map(id => numbers.get(id)).filter(n => n !== undefined).sort((a, b) => a - b);
+    const label = affected.length === ids.size ? `脚本 ${affected.join('、')} ` : `${ids.size} 份脚本`;
+    const detail = ids.size ? `${label}${allocated ? '已' : '将'}使用关键词匹配` : '已复用语义评分';
+    return { status: 'warning', detail: detail + (unknown.length ? '，AI 结果待核对' : '，生产可继续'), percent: 1 };
+  }
   if (tasks.some(task => task.status === 'cancelled')) {
     return { status: 'waiting', detail: '匹配尚未完成' };
   }
-  if (fallback.length) {
-    if (!allocated && fallback.some(task => task.attemptCount < SEMANTIC_SCORE_MAX_AUTO_ATTEMPTS)) {
-      return { status: 'waiting', detail: 'AI 匹配暂不可用，等待自动重试' };
-    }
-    return { status: 'warning', detail: `${fallback.length} 份${allocated ? '已' : '将'}使用素材描述关键词匹配，生产可继续`, percent: 1 };
-  }
-  return { status: 'done', detail: `${succeeded}/${tasks.length}`, percent: 1 };
+  return { status: 'done', detail: failed.length ? '已复用语义评分' : `${succeeded}/${tasks.length}`, percent: 1 };
 }
 
 /** 计划卡在确认输入时就存在；只有分配结果或实际成片版本才能证明已配画面。 */

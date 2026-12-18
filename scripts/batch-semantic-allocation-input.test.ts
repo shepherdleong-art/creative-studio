@@ -78,6 +78,7 @@ try {
 
   const firstRun = persistBatchAllocation(db, 'project-1', versionId, { seed: 'semantic-seed', now: () => new Date('2026-08-06T01:00:00.000Z') });
   assert.equal(firstRun.created, true);
+  assert.equal(firstRun.result.outputs[0].semanticMatrixUsed, false);
 
   // 2. 落库矩阵后:segments 带 semanticScores/hookScores/keywords,指纹变化产生新 run
   persistBatchSemanticMatrix(db, {
@@ -105,6 +106,7 @@ try {
   assert.equal(secondRun.created, true, '矩阵就绪后输入指纹必须变化并产生新分配运行');
   assert.notEqual(secondRun.inputFingerprint, firstRun.inputFingerprint);
   assert.notEqual(secondRun.runId, firstRun.runId);
+  assert.equal(secondRun.result.outputs[0].semanticMatrixUsed, true);
 
   // 3. 历史路径:bodyText 自带 segments 时保留原 id 与时间,按 index 对齐补分
   const batchId2 = createBatchProduction(db, 'project-1', '历史段批次');
